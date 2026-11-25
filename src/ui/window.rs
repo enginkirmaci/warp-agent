@@ -4148,8 +4148,10 @@ fn settings_variant_picker(
         icons: PICKER_ICONS,
         trigger_icon: None,
         provider_badge: false,
-        refresh: false,
-        refresh_label: "",
+        // a catalog read before the backend knew its efforts (or replayed
+        // from the cache) would otherwise dead-end on "no variants"
+        refresh: true,
+        refresh_label: "Refresh variants",
         stop_trigger_mousedown: false,
         visible_rows: 10,
         selected_accent: false,
@@ -4202,6 +4204,12 @@ fn settings_variant_picker(
             window,
             cx,
         );
+        let refresh_store = store.clone();
+        let refresh_harness = harness.clone();
+        picker.set_on_refresh(Box::new(move |cx| {
+            let harness = refresh_harness.read(cx).0.clone();
+            refresh_store.update(cx, |store, cx| store.refresh_models(harness, cx));
+        }));
         picker.observe_entity(&store, cx);
         picker.observe_entity(&state, cx);
         picker.observe_entity(&model, cx);
@@ -4220,21 +4228,31 @@ fn variant_data(
     filter: &str,
     cx: &App,
 ) -> PickerData {
-    let fonts = store.read(cx).fonts;
-    let accent = store.read(cx).accent.accent;
     let model = model.read(cx).value().trim().to_string();
     let selected = state.read(cx).value().trim().to_string();
     let harness = harness.read(cx).0.clone();
     let filter = filter.to_lowercase();
+    let store = store.read(cx);
     let variants: Vec<String> = store
-        .read(cx)
         .variants_for(&harness, &model)
         .into_iter()
         .filter(|variant| filter.is_empty() || variant.to_lowercase().contains(&filter))
         .collect();
+    // an empty list means "no tiers" only once the backend has answered:
+    // until then it means "not read yet", which a refresh can fix
+    let live = store.models_are_live(&harness);
+    let refreshing = store.models_refreshing.as_ref() == Some(&harness);
+    let fonts = store.fonts;
+    let accent = store.accent.accent;
 
     PickerData {
-        body: PickerBody::Rows(variant_rows(&model, &variants, &selected)),
+        body: PickerBody::Rows(variant_rows(
+            &model,
+            &variants,
+            &selected,
+            live,
+            &crate::harness::label(&harness),
+        )),
         selected: Selection {
             badge: None,
             label: if selected.is_empty() {
@@ -4248,13 +4266,21 @@ fn variant_data(
         fonts,
         accent,
         show_tooltips: false,
-        refreshing: false,
+        refreshing,
     }
 }
 
 /// The rows under the Variant filter. An empty model says what to pick first;
-/// a model with no tiers says so instead of showing an empty list.
-fn variant_rows(model: &str, variants: &[String], selected: &str) -> Vec<PickerRow> {
+/// a model with no tiers says so instead of showing an empty list. While the
+/// harness's catalog is still the cache's, the message names the refresh
+/// instead — its empty list is not evidence that the model has no tiers.
+fn variant_rows(
+    model: &str,
+    variants: &[String],
+    selected: &str,
+    live: bool,
+    harness_label: &str,
+) -> Vec<PickerRow> {
     let mut rows = Vec::with_capacity(variants.len() + 2);
     rows.push(PickerRow::Item(PickerItem {
         id: "variant-row-default".into(),
@@ -4273,7 +4299,14 @@ fn variant_rows(model: &str, variants: &[String], selected: &str) -> Vec<PickerR
     } else if variants.is_empty() {
         rows.push(PickerRow::Message {
             id: "variant-message-empty".into(),
-            label: "This model reports no variants.".to_string(),
+            label: if live {
+                "This model reports no variants.".to_string()
+            } else {
+                format!(
+                    "No {} variants yet — refresh once it reports its models.",
+                    harness_label
+                )
+            },
         });
     } else {
         for variant in variants {
@@ -4446,21 +4479,38 @@ mod variant_rows_tests {
 
     #[test]
     fn an_empty_model_asks_for_one_instead_of_listing_nothing() {
-        let rows = variant_rows("", &[], "");
+        let rows = variant_rows("", &[], "", true, "DeepSeek (dsh)");
         assert_eq!(labels(&rows), ["Default"]);
         assert_eq!(message(&rows), Some("Pick a model to see its variants."));
     }
 
     #[test]
     fn a_model_without_tiers_explains_the_empty_list() {
-        let rows = variant_rows("zai/glm", &[], "");
+        let rows = variant_rows("zai/glm", &[], "", true, "DeepSeek (dsh)");
         assert_eq!(labels(&rows), ["Default"]);
         assert_eq!(message(&rows), Some("This model reports no variants."));
     }
 
+    /// A cached catalog's empty list is not evidence: the picker names the
+    /// refresh instead of claiming the model has no tiers.
+    #[test]
+    fn an_unread_catalog_points_at_the_refresh() {
+        let rows = variant_rows("zai/glm", &[], "", false, "DeepSeek (dsh)");
+        assert_eq!(
+            message(&rows),
+            Some("No DeepSeek (dsh) variants yet — refresh once it reports its models.")
+        );
+    }
+
     #[test]
     fn the_models_variants_follow_default_and_the_saved_pick_is_selected() {
-        let rows = variant_rows("zai/glm", &["low".into(), "max".into()], "max");
+        let rows = variant_rows(
+            "zai/glm",
+            &["low".into(), "max".into()],
+            "max",
+            true,
+            "DeepSeek (dsh)",
+        );
         assert_eq!(labels(&rows), ["Default", "low", "max"]);
         assert_eq!(message(&rows), None);
         let selected: Vec<&str> = rows

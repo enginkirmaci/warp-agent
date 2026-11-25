@@ -872,6 +872,15 @@ impl Store {
         variants_for_entry(&self.model_infos, harness, model)
     }
 
+    /// Whether this session read a harness's catalog from its backend, as
+    /// opposed to replaying the on-disk cache. The settings Variant picker
+    /// uses it to tell "this model has no tiers" apart from "the catalog has
+    /// not been read yet" — a cache entry written by an older backend keeps
+    /// its empty variant list until a live load replaces it.
+    pub fn models_are_live(&self, harness: &HarnessId) -> bool {
+        self.models_live.contains(harness)
+    }
+
     pub fn seed_variant(&self) -> Option<String> {
         self.settings.default_variant.clone()
     }

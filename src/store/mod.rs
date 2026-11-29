@@ -2595,6 +2595,17 @@ impl Store {
         self.ipc_runs.keys().copied().collect()
     }
 
+    /// The session a live door run is driving, if it has one yet.
+    ///
+    /// Two prompts started side by side reach the backend in whatever order
+    /// the net thread schedules them, so a probe cannot pick "the second
+    /// session" and expect it to belong to the second client. It has to ask
+    /// which session a given run owns.
+    #[doc(hidden)]
+    pub fn probe_session_for_run(&self, run: u64) -> Option<String> {
+        self.ipc_runs.get(&run).and_then(|r| r.session_id.clone())
+    }
+
     /// Stops every managed child and returns the ack the quit path can wait
     /// on: the net thread answers only once its adapters (and the `opencode
     /// serve` / `dsh web` children they own) are stopped. A caller that times

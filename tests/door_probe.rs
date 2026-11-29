@@ -39,22 +39,29 @@ fn send_prompt(env: &DoorEnv, client: &mut Wire, id: u64) {
     }));
 }
 
-/// Reads the answer to one run-prompt, idling that run's turn when the fake
-/// backend has created its session. `baseline` is the number of turns already
-/// open, so each prompt idles its own chat and not an earlier one's.
+/// Reads the answer to one run-prompt, idling the turn of the run it is
+/// waiting on.
+///
+/// The session is found **through the run**, not by position: two prompts sent
+/// side by side reach the backend in whatever order the net thread schedules
+/// them, so "the session at index 1" is not reliably the second client's — the
+/// first draft of this probe idled the wrong turn now and then and hung until
+/// its deadline.
 fn read_answer(
     env: &DoorEnv,
     cx: &mut TestAppContext,
     store: &gpui::Entity<Store>,
     client: &mut Wire,
     id: u64,
-    baseline: usize,
+    run: u64,
 ) -> Value {
     let deadline = Instant::now() + PATIENCE;
     let mut idled = false;
     loop {
         env.pump(cx, store);
-        if !idled && let Some(session) = env.held_sessions().get(baseline).cloned() {
+        if !idled
+            && let Some(session) = store.read_with(cx, |store, _| store.probe_session_for_run(run))
+        {
             env.idle(cx, store, &session);
             idled = true;
         }
@@ -163,10 +170,14 @@ fn two_clients_get_their_own_runs(cx: &mut TestAppContext) {
         "an id this connection never used does not name a run: {stranger}"
     );
 
-    // and the second client's own turn, idled by the fake backend, answers on
-    // its own request id with the run the door minted
-    // the second prompt's chat is the second session the fake backend made
-    let second_answer = read_answer(&env, cx, &store, &mut second, 1, 1);
+    // The cancelled run has already left the map, so the one still live is the
+    // second client's — found by what is left, not by an index in `before`.
+    let surviving = store.read_with(cx, |store, _| store.probe_ipc_runs());
+    let second_run = *surviving
+        .iter()
+        .find(|run| before.contains(run))
+        .expect("the second client's run is still live after the first was cancelled");
+    let second_answer = read_answer(&env, cx, &store, &mut second, 1, second_run);
     let second_id = run_id(&second_answer);
     assert_eq!(second_answer["ok"], true, "the untouched run answers");
     assert!(

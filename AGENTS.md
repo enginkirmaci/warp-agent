@@ -217,7 +217,9 @@ is a git repository, and the first send creates the checkout under
 `<repo>/.worktrees/<slug>`, installs it as a workspace and creates the session
 there. The branch is named from the prompt's first line at that send, never
 asked for and never shown in the composer; afterwards the chat is bound to that
-checkout, and a taken name gets the next free suffix from the kit.
+checkout, and a taken name gets the next free suffix from the kit. Two sends
+that race for the same name both get a checkout: the kit re-picks and retries,
+so neither chat has to ask again.
 
 - `warpui-kit-worktree` owns every rule (`create`, `list`, `remove`, `prune`,
   `attach`, branch naming, the local exclude entry). This app never runs git

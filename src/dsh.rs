@@ -1829,25 +1829,33 @@ pub async fn run_pump(
             attempts = 0;
             delay = crate::oc::RECONNECT_INITIAL;
         }
-        attempts += 1;
-        if attempts >= crate::oc::RECONNECT_MAX_ATTEMPTS {
-            tracing::error!(
-                "[{ws_key}] dsh event stream still down after {} attempts — giving up",
+        // Past the ladder's patience the status says `Failed` and the retry
+        // interval stays at the maximum — but the pump keeps trying, so a
+        // server that comes back is picked up instead of staying dead. The
+        // reported attempt is capped, so the number stops climbing while the
+        // retries continue.
+        attempts = attempts.saturating_add(1);
+        let down = attempts >= crate::oc::RECONNECT_MAX_ATTEMPTS;
+        if down && attempts == crate::oc::RECONNECT_MAX_ATTEMPTS {
+            tracing::warn!(
+                "[{ws_key}] dsh event stream down for {} attempts; retrying at the maximum backoff",
                 crate::oc::RECONNECT_MAX_ATTEMPTS
             );
-            let _ = event_tx
-                .send(UiEvent::StreamStatus {
-                    ws_key: ws_key.clone(),
-                    status: StreamStatus::Failed,
-                })
-                .await;
-            return;
         }
-        if was_connected.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        // a failed attach that never connected still reports, so a pump that
+        // could not reach the server once is not silent
+        if down || was_connected.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let status = if down {
+                StreamStatus::Failed
+            } else {
+                StreamStatus::Reconnecting {
+                    attempt: attempts.min(crate::oc::RECONNECT_MAX_ATTEMPTS),
+                }
+            };
             let _ = event_tx
                 .send(UiEvent::StreamStatus {
                     ws_key: ws_key.clone(),
-                    status: StreamStatus::Reconnecting { attempt: attempts },
+                    status,
                 })
                 .await;
         }
@@ -1867,22 +1875,28 @@ async fn reconnect_pace(
     event_tx: &async_channel::Sender<UiEvent>,
     ws_key: &str,
 ) -> bool {
-    // true = keep retrying (the caller loops), false = stop the pump
-    *attempts += 1;
-    if *attempts >= crate::oc::RECONNECT_MAX_ATTEMPTS {
+    // true = keep retrying (the caller loops), false = the pump was asked to
+    // stop. Past the ladder's patience the status is `Failed`, but the pump
+    // KEEPS RETRYING at the maximum backoff: a server that restarts an hour
+    // later must reattach, and giving up left the app "connected" with a dead
+    // stream forever. The reported attempt is capped so the number stops
+    // climbing while the retries continue.
+    *attempts = attempts.saturating_add(1);
+    let reported = (*attempts).min(crate::oc::RECONNECT_MAX_ATTEMPTS);
+    let down = *attempts >= crate::oc::RECONNECT_MAX_ATTEMPTS;
+    let status = if down {
+        StreamStatus::Failed
+    } else {
+        StreamStatus::Reconnecting { attempt: reported }
+    };
+    // a failed attach that never connected still reports, so a pump that could
+    // not reach the server once is not silent
+    let should_report = down || was_connected.swap(false, std::sync::atomic::Ordering::AcqRel);
+    if should_report {
         let _ = event_tx
             .send(UiEvent::StreamStatus {
                 ws_key: ws_key.to_string(),
-                status: StreamStatus::Failed,
-            })
-            .await;
-        return false;
-    }
-    if was_connected.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        let _ = event_tx
-            .send(UiEvent::StreamStatus {
-                ws_key: ws_key.to_string(),
-                status: StreamStatus::Reconnecting { attempt: *attempts },
+                status,
             })
             .await;
     }

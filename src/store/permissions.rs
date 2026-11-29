@@ -379,34 +379,6 @@ impl Store {
         self.repaint(cx);
     }
 
-    pub(super) fn on_question_resolved(&mut self, data: &serde_json::Value) {
-        let Some(request_id) = data.get("requestID").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        let mut summary = "dismissed".to_string();
-        if let Some(answers) = data.get("answers").and_then(serde_json::Value::as_array) {
-            let answers: Vec<String> = answers
-                .iter()
-                .map(|x| {
-                    x.as_array()
-                        .map(|l| {
-                            l.iter()
-                                .filter_map(|l| l.as_str())
-                                .filter(|l| !l.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default()
-                })
-                .filter(|x| !x.is_empty())
-                .collect();
-            if !answers.is_empty() {
-                summary = format!("answered: {}", answers.join(" · "));
-            }
-        }
-        self.resolve_question(request_id, &summary);
-    }
-
     pub(super) fn resolve_question(&mut self, request_id: &str, summary: &str) {
         for tile in &mut self.open_tiles {
             for item in &mut tile.items {

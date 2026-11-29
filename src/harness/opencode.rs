@@ -3,11 +3,11 @@
 //! This is a behaviour-preserving extraction of the app's existing client: one
 //! managed `opencode serve` per workspace, attach-to-healthy, the 25 s
 //! readiness wait, the SSE pump with the reconnect ladder, the REST catalogs
-//! and the idle stop. The store still reads the legacy net path until the
-//! contract ticket; the adapter is the seam the host and the probes use.
+//! and the idle stop. The net thread's host owns one instance per workspace
+//! and forwards this adapter's typed stream; the store reads only that, never
+//! the transport module.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,65 @@ use crate::oc::{
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
 
+/// What every surface says while the SSE pump has no live stream. The pump
+/// keeps retrying at this state; nothing reports "ready" until it reattaches.
+const STREAM_DOWN: &str = "event stream is down";
+
+/// One failed attach decided as a ladder step.
+///
+/// The ladder has a fixed shape the pump must not drift from: it backs off to
+/// `RECONNECT_MAX`, it reports at most `RECONNECT_MAX_ATTEMPTS`, and it never
+/// stops retrying. Pure so a unit test can pin all three without a socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LadderStep {
+    /// The attempt number to report, capped at the ladder's own maximum so a
+    /// long outage does not print an ever-climbing count.
+    reported: u32,
+    /// Whether this failure is past the ladder's patience.
+    down: bool,
+    /// Seconds the pump waits before the next attach.
+    delay: Duration,
+}
+
+impl LadderStep {
+    /// `elapsed` is how long the stream that just dropped had stayed up.
+    fn after_failure(attempts: u32, delay: Duration, elapsed: Duration) -> Self {
+        let (attempts, delay) = if elapsed >= RECONNECT_RESET_AFTER {
+            (0, RECONNECT_INITIAL)
+        } else {
+            (attempts, delay)
+        };
+        let attempts = attempts.saturating_add(1);
+        Self {
+            reported: attempts.min(RECONNECT_MAX_ATTEMPTS),
+            down: attempts >= RECONNECT_MAX_ATTEMPTS,
+            delay: (delay * 2).min(RECONNECT_MAX),
+        }
+    }
+
+    fn event(self) -> HarnessEvent {
+        if self.down {
+            HarnessEvent::Disconnected {
+                reason: Some(STREAM_DOWN.into()),
+            }
+        } else {
+            HarnessEvent::Reconnecting {
+                attempt: self.reported,
+            }
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        if self.down {
+            STREAM_DOWN
+        } else {
+            "opencode event stream is reconnecting"
+        }
+    }
+}
+
 /// How the managed `opencode serve` child is launched. The registry carries
-/// this spec, so the legacy net path and this adapter share one definition.
+/// this spec, so the registry and the adapter share one definition.
 pub(crate) fn launch_spec() -> LaunchSpec {
     LaunchSpec {
         args: launch_args,
@@ -69,6 +126,10 @@ pub struct OpenCodeV1Harness {
     process: Option<ServerProcess>,
     client: Option<ApiClient>,
     health: Arc<Mutex<HarnessHealth>>,
+    /// Why the SSE pump has no live stream, when it has none: the pump owns
+    /// this and the periodic HTTP health poll must not overrule it, or a
+    /// healthy process would read "ready" over a dead event stream.
+    stream_down: Arc<Mutex<Option<&'static str>>>,
     tx: Sender<HarnessEvent>,
     rx: Receiver<HarnessEvent>,
     stop: Option<Sender<()>>,
@@ -94,6 +155,7 @@ impl OpenCodeV1Harness {
                 state: HealthState::Starting,
                 detail: None,
             })),
+            stream_down: Arc::new(Mutex::new(None)),
             tx,
             rx,
             stop: None,
@@ -138,10 +200,10 @@ impl OpenCodeV1Harness {
         let tx = self.tx.clone();
         let health = Arc::clone(&self.health);
         let pending = Arc::clone(&self.pending);
+        let stream_down = Arc::clone(&self.stream_down);
         let task = self.runtime.spawn(async move {
             let mut attempts = 0u32;
             let mut delay = RECONNECT_INITIAL;
-            let was_connected = Arc::new(AtomicBool::new(false));
             loop {
                 let (cancel_tx, cancel_rx) = async_channel::bounded::<()>(1);
                 let started = Instant::now();
@@ -158,9 +220,9 @@ impl OpenCodeV1Harness {
                 let on_attached = {
                     let tx = tx.clone();
                     let health = Arc::clone(&health);
-                    let was_connected = Arc::clone(&was_connected);
+                    let stream_down = Arc::clone(&stream_down);
                     move || {
-                        was_connected.store(true, Ordering::Release);
+                        *stream_down.lock().expect("stream state") = None;
                         *health.lock().expect("health") = HarnessHealth::ready();
                         let _ = tx.try_send(HarnessEvent::Connected);
                     }
@@ -173,24 +235,21 @@ impl OpenCodeV1Harness {
                 if let Err(err) = result {
                     tracing::warn!("opencode event stream dropped: {err:#}");
                 }
-                if started.elapsed() >= RECONNECT_RESET_AFTER {
-                    attempts = 0;
-                    delay = RECONNECT_INITIAL;
-                }
-                attempts += 1;
-                if attempts >= RECONNECT_MAX_ATTEMPTS {
-                    *health.lock().expect("health") =
-                        HarnessHealth::unavailable("opencode event stream is down");
-                    let _ = tx.try_send(HarnessEvent::Disconnected {
-                        reason: Some("event stream is down".into()),
-                    });
-                    return;
-                }
-                if was_connected.swap(false, Ordering::AcqRel) {
-                    *health.lock().expect("health") =
-                        HarnessHealth::unavailable("opencode event stream is reconnecting");
-                    let _ = tx.try_send(HarnessEvent::Reconnecting { attempt: attempts });
-                }
+                // The ladder never gives up. A pump that returned would leave
+                // the HTTP health poll saying "ready" over a chat that can no
+                // longer receive a token: the app looks connected and behaves
+                // frozen. Past `RECONNECT_MAX_ATTEMPTS` the pump keeps retrying
+                // at `RECONNECT_MAX`, the adapter's health reads unavailable,
+                // and the stream is reported as down (not as one more
+                // reconnecting attempt) so the chat head can say so.
+                let step = LadderStep::after_failure(attempts, delay, started.elapsed());
+                attempts = step.reported;
+                delay = step.delay;
+                *stream_down.lock().expect("stream state") = Some(step.reason());
+                *health.lock().expect("health") = HarnessHealth::unavailable(step.reason());
+                // a capped attempt repeats unchanged on every later failure,
+                // so the store's transition check stops rewriting its note
+                let _ = tx.try_send(step.event());
                 loop {
                     tokio::select! {
                         _ = stop_rx.recv() => return,
@@ -219,6 +278,7 @@ impl OpenCodeV1Harness {
     ) {
         let tx = self.tx.clone();
         let health = Arc::clone(&self.health);
+        let stream_down = Arc::clone(&self.stream_down);
         let task = self.runtime.spawn(async move {
             loop {
                 // the first probe runs before the wait: a start that already
@@ -232,10 +292,15 @@ impl OpenCodeV1Harness {
                     _ = stop_rx.recv() => return,
                     healthy = client.healthy() => healthy,
                 };
-                let state = if healthy {
-                    HarnessHealth::ready()
-                } else {
-                    HarnessHealth::unavailable("opencode health check failed")
+                // HTTP health and the event stream are two different facts:
+                // a process answering /global/health over a dead SSE stream is
+                // the "connected but frozen" state the stream-down latch
+                // exists to prevent
+                let down = *stream_down.lock().expect("stream state");
+                let state = match (healthy, down) {
+                    (true, None) => HarnessHealth::ready(),
+                    (true, Some(reason)) => HarnessHealth::unavailable(reason),
+                    (false, _) => HarnessHealth::unavailable("opencode health check failed"),
                 };
                 *health.lock().expect("health") = state.clone();
                 let _ = tx.try_send(HarnessEvent::Health(state));
@@ -298,6 +363,10 @@ impl Harness for OpenCodeV1Harness {
         let exit_probe = process.exit_probe();
         self.process = Some(process);
         self.client = Some(client.clone());
+        // a fresh start has no stream history: the first attach clears the
+        // latch anyway, but the health poll must not read a stale "down" in
+        // the gap before it
+        *self.stream_down.lock().expect("stream state") = None;
         self.set_health(HarnessHealth::ready());
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
         self.stop = Some(stop_tx);
@@ -1223,15 +1292,68 @@ fn read_strings(value: Option<&Value>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenCodeV1Harness, translate_event};
+    use super::{LadderStep, OpenCodeV1Harness, translate_event};
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessId, HealthState, MessageRole,
         PartPayload, PermissionDecision, SessionId, SessionState, Todo, ToolState,
+    };
+    use crate::oc::{
+        RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
     };
     use crate::store::ChatItem;
     use crate::store::Store;
     use crate::store::test_support::{HomeGuard, lock_home};
     use serde_json::json;
+    use std::time::Duration;
+
+    /// The ladder's contract: cap the backoff, cap the reported count, and
+    /// keep stepping forever. A pump that returned at the cap left the app
+    /// saying "connected" over a dead stream, so "never stops" is the fix.
+    #[test]
+    fn the_reconnect_ladder_caps_and_never_gives_up() {
+        let mut delay = RECONNECT_INITIAL;
+        let mut reported = 0;
+        let mut ever_down = false;
+        for round in 0..(RECONNECT_MAX_ATTEMPTS * 3) {
+            let step = LadderStep::after_failure(round, delay, Duration::from_secs(1));
+            assert!(
+                step.delay <= RECONNECT_MAX,
+                "round {round} backed off past the cap: {:?}",
+                step.delay
+            );
+            assert!(
+                step.reported <= RECONNECT_MAX_ATTEMPTS,
+                "round {round} reported more attempts than the ladder has"
+            );
+            // it always yields a step to send, never a "stop"
+            assert!(matches!(
+                step.event(),
+                HarnessEvent::Reconnecting { .. } | HarnessEvent::Disconnected { .. }
+            ));
+            ever_down |= step.down;
+            delay = step.delay;
+            reported = step.reported;
+        }
+        assert!(ever_down, "the ladder never reached its down state");
+        assert_eq!(reported, RECONNECT_MAX_ATTEMPTS);
+        assert_eq!(delay, RECONNECT_MAX);
+
+        // the down report is the stream-down fact, not another attempt count
+        let down = LadderStep::after_failure(RECONNECT_MAX_ATTEMPTS, RECONNECT_MAX, Duration::ZERO);
+        assert!(down.down);
+        assert_eq!(down.delay, RECONNECT_MAX);
+        assert!(matches!(
+            down.event(),
+            HarnessEvent::Disconnected { reason: Some(_) }
+        ));
+
+        // a stream that stayed up long enough restarts the ladder
+        let reset =
+            LadderStep::after_failure(RECONNECT_MAX_ATTEMPTS, RECONNECT_MAX, RECONNECT_RESET_AFTER);
+        assert!(!reset.down);
+        assert_eq!(reset.reported, 1);
+        assert_eq!(reset.delay, RECONNECT_INITIAL * 2);
+    }
 
     #[test]
     fn v1_session_and_message_events_become_typed() {

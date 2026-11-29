@@ -327,6 +327,9 @@ impl Store {
                                 self.settle_reconnect_note(&ws_key, cx);
                             }
                             oc::StreamStatus::Reconnecting { attempt } => {
+                                // past the cap every drop reports the same
+                                // attempt, so the count stops climbing
+                                let attempt = attempt.min(oc::RECONNECT_MAX_ATTEMPTS);
                                 self.reconnect_note(
                                     &ws_key,
                                     &format!(
@@ -338,16 +341,11 @@ impl Store {
                                 );
                             }
                             oc::StreamStatus::Failed => {
-                                self.reconnect_note(
-                                    &ws_key,
-                                    &format!(
-                                        "Connection lost — gave up after {} attempts. Restart the server to retry.",
-                                        oc::RECONNECT_MAX_ATTEMPTS
-                                    ),
-                                    true,
-                                    cx,
-                                );
-                                self.reconnect_notes.remove(&ws_key);
+                                // the stream has no live connection: the
+                                // opencode pump keeps retrying at its capped
+                                // backoff, and the chat head's pill carries
+                                // the same state beside this note
+                                self.reconnect_note(&ws_key, "Event stream is down.", true, cx);
                             }
                         }
                         self.repaint(cx);

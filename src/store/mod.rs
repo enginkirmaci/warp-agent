@@ -1579,12 +1579,24 @@ impl Store {
     /// A session without a workspace (fresh draft) falls back to the selected
     /// workspace; a stopped workspace has no runtime and never reads true.
     pub fn stream_reconnecting(&self, session_id: Option<&str>) -> bool {
+        self.stream_status_for(session_id)
+            .is_some_and(|status| matches!(status, oc::StreamStatus::Reconnecting { .. }))
+    }
+
+    /// Whether this session's workspace event stream has no live connection at
+    /// all — the pump is either retrying at its capped backoff or has stopped.
+    /// The chat head draws this as "stream down" rather than "reconnecting":
+    /// the health poll can still answer ready while no token can arrive.
+    pub fn stream_down(&self, session_id: Option<&str>) -> bool {
+        self.stream_status_for(session_id)
+            .is_some_and(|status| matches!(status, oc::StreamStatus::Failed))
+    }
+
+    fn stream_status_for(&self, session_id: Option<&str>) -> Option<oc::StreamStatus> {
         let path = session_id
             .and_then(|id| self.net_key_for_session(id))
-            .or_else(|| self.selected_workspace.clone());
-        path.and_then(|p| self.runtimes.get(&p))
-            .map(|rt| matches!(rt.stream_status, oc::StreamStatus::Reconnecting { .. }))
-            .unwrap_or(false)
+            .or_else(|| self.selected_workspace.clone())?;
+        self.runtimes.get(&path).map(|rt| rt.stream_status)
     }
 
     /// Gauge inputs over every running workspace; any reconnecting server
@@ -1593,6 +1605,15 @@ impl Store {
         self.runtimes
             .values()
             .any(|rt| matches!(rt.stream_status, oc::StreamStatus::Reconnecting { .. }))
+    }
+
+    /// Any workspace whose event stream has no live connection. The title
+    /// bar's gauge takes this leg ahead of the HTTP-health one: the process
+    /// can answer health while the stream is gone.
+    pub fn any_stream_down(&self) -> bool {
+        self.runtimes
+            .values()
+            .any(|rt| matches!(rt.stream_status, oc::StreamStatus::Failed))
     }
 
     pub fn any_stream_unhealthy(&self) -> bool {
@@ -2576,6 +2597,19 @@ impl Store {
             path.to_string(),
             WorkspaceRuntime {
                 stream_status: oc::StreamStatus::Connected,
+                healthy: Some(true),
+            },
+        );
+    }
+
+    /// Sets one workspace's stream status, for probes that must see the
+    /// "stream down" state a pump reports without running a pump.
+    #[doc(hidden)]
+    pub fn probe_set_stream_status(&mut self, path: &str, status: oc::StreamStatus) {
+        self.runtimes.insert(
+            path.to_string(),
+            WorkspaceRuntime {
+                stream_status: status,
                 healthy: Some(true),
             },
         );
@@ -3972,6 +4006,56 @@ mod lineage_tests {
             lineage_harness("child", &harnesses, &subagents),
             HarnessId::from("opencode")
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_state_tests {
+    use super::*;
+    use crate::store::test_support::{HomeGuard, lock_home};
+
+    /// A stream that has no live connection must read as "down", not as
+    /// "reconnecting": the health poll can still answer ready, and the head
+    /// is the only place that difference is visible.
+    #[gpui_kit::gpui::test]
+    fn a_failed_stream_reads_as_down_and_not_as_reconnecting(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.probe_set_stream_status(&folder, oc::StreamStatus::Failed);
+            });
+        });
+        store.read_with(cx, |store, _| {
+            assert!(store.stream_down(None));
+            assert!(!store.stream_reconnecting(None));
+            assert!(store.any_stream_down());
+            assert!(!store.any_stream_reconnecting());
+        });
+        // a reconnecting stream is the other state, and neither claims the other
+        store.update(cx, |store, _| {
+            store.probe_set_stream_status(&folder, oc::StreamStatus::Reconnecting { attempt: 3 });
+        });
+        store.read_with(cx, |store, _| {
+            assert!(store.stream_reconnecting(None));
+            assert!(!store.stream_down(None));
+            assert!(!store.any_stream_down());
+            assert!(store.any_stream_reconnecting());
+        });
+        // connected clears both
+        store.update(cx, |store, _| {
+            store.probe_set_stream_status(&folder, oc::StreamStatus::Connected);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(!store.stream_reconnecting(None));
+            assert!(!store.stream_down(None));
+            assert!(!store.any_stream_down());
+        });
     }
 }
 

@@ -324,9 +324,9 @@ fn star_toggle(
             })
             .child(crate::ui::icon(
                 if favorite {
-                    "icons/star-filled.svg"
+                    "icons/icon-star-filled.svg"
                 } else {
-                    "icons/star.svg"
+                    "icons/icon-star.svg"
                 },
                 px(icon_px),
                 if favorite {
@@ -1128,7 +1128,7 @@ impl WarpWindow {
             .child(
                 shell::rail_item_inked(
                     "rail-chats",
-                    "icons/chat-outline.svg",
+                    "icons/icon-chat-outline.svg",
                     "Chats",
                     !in_settings && !in_about,
                     ink,
@@ -1153,19 +1153,25 @@ impl WarpWindow {
             )
             .child(div().flex_1())
             .child(
-                shell::rail_item_inked("open-flow", "icons/flow.svg", "Flow", in_flow, ink)
+                shell::rail_item_inked("open-flow", "icons/icon-flow.svg", "Flow", in_flow, ink)
                     .debug_selector(|| "rail-flow".into())
                     .on_click(cx.listener(|this, _, window, cx| this.open_flow(window, cx))),
             )
             .child(
-                shell::rail_item_inked("open-about", "icons/about.svg", "About", in_about, ink)
-                    .debug_selector(|| "rail-about".into())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_about(cx))),
+                shell::rail_item_inked(
+                    "open-about",
+                    "icons/icon-about.svg",
+                    "About",
+                    in_about,
+                    ink,
+                )
+                .debug_selector(|| "rail-about".into())
+                .on_click(cx.listener(|this, _, _, cx| this.open_about(cx))),
             )
             .child(
                 shell::rail_item_inked(
                     "open-settings",
-                    "icons/cog.svg",
+                    "icons/icon-cog.svg",
                     "Settings",
                     in_settings,
                     ink,
@@ -1227,7 +1233,7 @@ impl WarpWindow {
                     .child(
                         div()
                             .text_size(px(fonts.font_meta))
-                            .text_color(theme::text_faint())
+                            .text_color(theme::text_muted())
                             .child(if count == 1 {
                                 "1 chat".to_string()
                             } else {
@@ -1238,7 +1244,7 @@ impl WarpWindow {
             .child(
                 div()
                     .text_size(px(fonts.font_meta))
-                    .text_color(theme::text_faint())
+                    .text_color(theme::text_muted())
                     .child("In the order they started."),
             );
         for (ix, job) in jobs.into_iter().enumerate() {
@@ -1252,12 +1258,13 @@ impl WarpWindow {
                     .flex()
                     .items_start()
                     .gap_2()
-                    .rounded(px(4.))
+                    // the row is a control-ish fill; 6 is the ladder's radius
+                    .rounded(px(6.))
                     .px_1()
                     .py_1()
                     .child(warpui_kit_core::motion::spinner(
                         SharedString::from(format!("running-row-spin-{ix}")),
-                        "icons/spinner.svg",
+                        "icons/icon-spinner.svg",
                         px(fonts.icon_tiny),
                         theme::BEHIND,
                     ))
@@ -1282,7 +1289,7 @@ impl WarpWindow {
                                 col.child(
                                     div()
                                         .text_size(px(fonts.font_meta))
-                                        .text_color(theme::text_faint())
+                                        .text_color(theme::text_muted())
                                         .whitespace_nowrap()
                                         .overflow_hidden()
                                         .text_ellipsis()
@@ -1307,7 +1314,11 @@ impl WarpWindow {
         // healthy and unknown both stay muted, like the plain window glyph
         let gauge_color = {
             let store = self.store.read(cx);
-            if store.any_stream_reconnecting() {
+            if store.any_stream_down() {
+                // a dead event stream outranks the health answer: the server
+                // may still pass its poll while no event can arrive
+                theme::DANGER
+            } else if store.any_stream_reconnecting() {
                 theme::WARN
             } else if store.any_stream_unhealthy() {
                 theme::DANGER
@@ -1369,7 +1380,7 @@ impl WarpWindow {
                     "Keyboard shortcuts",
                 )
                 .child(crate::ui::icon(
-                    "icons/keyboard.svg",
+                    "icons/icon-keyboard.svg",
                     px(fonts.icon_medium),
                     theme::text_muted(),
                 )),
@@ -1414,7 +1425,7 @@ impl WarpWindow {
                         }))
                         .child(warpui_kit_core::motion::spinner(
                             "activity-spinner",
-                            "icons/spinner.svg",
+                            "icons/icon-spinner.svg",
                             px(fonts.icon_tiny),
                             theme::BEHIND,
                         ))
@@ -1451,13 +1462,13 @@ impl WarpWindow {
                 )
                 .child(if visible {
                     crate::ui::icon(
-                        "icons/panel-left-on.svg",
+                        "icons/icon-panel-left-on.svg",
                         px(fonts.icon_medium),
                         theme::text_muted(),
                     )
                 } else {
                     crate::ui::icon(
-                        "icons/panel-left-off.svg",
+                        "icons/icon-panel-left-off.svg",
                         px(fonts.icon_medium),
                         theme::text_muted(),
                     )
@@ -1481,7 +1492,7 @@ impl WarpWindow {
                     "Minimize",
                 )
                 .child(crate::ui::icon(
-                    "icons/dash.svg",
+                    "icons/icon-dash.svg",
                     px(fonts.icon_medium),
                     theme::text_muted(),
                 )),
@@ -1535,7 +1546,7 @@ impl WarpWindow {
                     "Close",
                 )
                 .child(crate::ui::icon(
-                    "icons/close.svg",
+                    "icons/icon-close.svg",
                     px(fonts.icon_medium),
                     theme::text_muted(),
                 )),
@@ -1744,7 +1755,7 @@ impl WarpWindow {
                 // the prototype's filter is prose with a search icon, not a
                 // mono value field
                 mono: false,
-                icon: Some("icons/search.svg"),
+                icon: Some("icons/icon-search.svg"),
             }));
         }
         let filter = self.sidebar_filter.to_lowercase();
@@ -2176,7 +2187,7 @@ impl WarpWindow {
                             "Add a workspace folder",
                         )
                         .child(crate::ui::icon(
-                            "icons/plus.svg",
+                            "icons/icon-plus.svg",
                             px(fonts.icon_small),
                             theme::text_dim(),
                         )),
@@ -2217,7 +2228,7 @@ impl WarpWindow {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(theme::text_dim())
             .child(crate::ui::icon(
-                "icons/branch.svg",
+                "icons/icon-branch.svg",
                 px(fonts.icon_tiny),
                 theme::BRANCH,
             ))
@@ -2251,7 +2262,7 @@ impl WarpWindow {
                     "New chat",
                 )
                 .child(crate::ui::icon(
-                    "icons/plus.svg",
+                    "icons/icon-plus.svg",
                     px(fonts.icon_small),
                     theme::text_muted(),
                 )),
@@ -2275,9 +2286,9 @@ impl WarpWindow {
         let glyph: Option<gpui::AnyElement> = (!general).then(|| {
             crate::ui::icon(
                 if ws.is_expanded() {
-                    "icons/folder-open-outline.svg"
+                    "icons/icon-folder-open-outline.svg"
                 } else {
-                    "icons/folder-outline.svg"
+                    "icons/icon-folder-outline.svg"
                 },
                 px(fonts.icon_medium),
                 theme::text_muted(),
@@ -2477,7 +2488,7 @@ impl WarpWindow {
                             "New chat",
                         )
                         .child(crate::ui::icon(
-                            "icons/plus.svg",
+                            "icons/icon-plus.svg",
                             px(fonts.icon_small),
                             theme::text_dim(),
                         )),
@@ -2523,7 +2534,7 @@ impl WarpWindow {
                                 "Workspace actions",
                             )
                             .child(crate::ui::icon(
-                                "icons/kebab.svg",
+                                "icons/icon-kebab.svg",
                                 px(fonts.icon_medium),
                                 theme::text_muted(),
                             )),
@@ -2622,7 +2633,7 @@ impl WarpWindow {
         let delete_armed = self.delete_armed.as_deref() == Some(id.as_str());
         let id_del = id.clone();
         let gutter: gpui::AnyElement = if waiting {
-            crate::ui::icon("icons/shield.svg", px(fonts.icon_tiny), theme::CHANGES)
+            crate::ui::icon("icons/icon-shield.svg", px(fonts.icon_tiny), theme::CHANGES)
                 .into_any_element()
         } else if chat.is_running {
             // the gutter is 16 px: no room for the word, so the row's running
@@ -2636,7 +2647,7 @@ impl WarpWindow {
                     .items_center()
                     .child(warpui_kit_core::motion::spinner(
                         SharedString::from(format!("chat-spinner-{id}")),
-                        "icons/spinner.svg",
+                        "icons/icon-spinner.svg",
                         px(fonts.icon_tiny),
                         theme::BEHIND,
                     )),
@@ -2664,7 +2675,7 @@ impl WarpWindow {
                         pin_store.update(cx, |s, cx| s.toggle_pin(&pin_id, cx));
                     })
                     .child(crate::ui::icon(
-                        "icons/pin.svg",
+                        "icons/icon-pin.svg",
                         px(fonts.icon_small),
                         if pinned { accent } else { theme::text_muted() },
                     )),
@@ -2843,7 +2854,7 @@ impl WarpWindow {
                                 },
                             )
                             .child(crate::ui::icon(
-                                "icons/trash.svg",
+                                "icons/icon-trash.svg",
                                 px(fonts.icon_medium),
                                 if delete_armed {
                                     theme::DEL
@@ -2889,7 +2900,7 @@ impl WarpWindow {
                                 "Chat actions",
                             )
                             .child(crate::ui::icon(
-                                "icons/kebab.svg",
+                                "icons/icon-kebab.svg",
                                 px(fonts.icon_medium),
                                 theme::text_muted(),
                             )),
@@ -3295,7 +3306,7 @@ impl WarpWindow {
                         .child(
                             div()
                                 .text_size(px(fonts.font_body))
-                                .text_color(theme::text_faint())
+                                .text_color(theme::text_muted())
                                 .child(hint),
                         ),
                 );
@@ -3325,7 +3336,7 @@ impl WarpWindow {
                     .px_3()
                     .py_2()
                     .child(crate::ui::icon(
-                        "icons/clock.svg",
+                        "icons/icon-clock.svg",
                         px(fonts.icon_small),
                         theme::text_muted(),
                     ))
@@ -3676,7 +3687,7 @@ impl WarpWindow {
                                 control = control.child(
                                     div()
                                         .text_size(px(fonts.font_body))
-                                        .text_color(theme::text_faint())
+                                        .text_color(theme::text_muted())
                                         .child(suffix),
                                 );
                             }
@@ -3792,7 +3803,7 @@ impl WarpWindow {
                     .child(
                         div()
                             .text_size(px(fonts.font_body))
-                            .text_color(theme::text_faint())
+                            .text_color(theme::text_muted())
                             .child("minutes"),
                     );
                 rows.push(kit::row_with_desc(
@@ -3946,10 +3957,10 @@ impl Render for InputLeaf {
 
 /// The app's icon paths for the shared picker shell.
 const PICKER_ICONS: PickerIcons = PickerIcons {
-    check: "icons/check.svg",
-    chevron_down: "icons/chevron-down.svg",
-    trash: "icons/trash.svg",
-    refresh: "icons/refresh.svg",
+    check: "icons/icon-check.svg",
+    chevron_down: "icons/icon-chevron-down.svg",
+    trash: "icons/icon-trash.svg",
+    refresh: "icons/icon-refresh.svg",
 };
 
 /// The settings "model" slot: a shared FilteredPicker whose pick writes the

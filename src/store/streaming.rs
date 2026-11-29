@@ -2,6 +2,14 @@ use super::*;
 
 impl Store {
     // ---- stream events (HandleEvent port) ----
+    //
+    // The raw frame is the store's one event vocabulary, but no adapter writes
+    // it directly any more: `store/harness_events.rs` translates each typed
+    // `HarnessEvent` into the opencode-shaped JSON this match reads, then calls
+    // back in through [`Store::on_net_event`]. Each arm below names the typed
+    // event that produces it, so a dead arm is visible rather than plausible.
+    // The one exception is `server.connected`, which the net thread sends as a
+    // raw frame because it is the store's "attached" note, not harness data.
 
     pub(super) fn handle_stream_event(
         &mut self,
@@ -15,6 +23,9 @@ impl Store {
             .unwrap_or("");
         let data = evt.get("properties").unwrap_or(evt);
         match type_ {
+            // raw: `oc::forward_events` on every successful attach. The dsh
+            // pump emits the same frame for its own tiles, but its adapter
+            // consumes it before the store sees it.
             "server.connected" => {
                 let harness = crate::harness::harness_for_key(ws_key)
                     .map(|id| crate::harness::label(&id))
@@ -25,6 +36,7 @@ impl Store {
                     cx,
                 );
             }
+            // HarnessEvent::SessionCreated / SessionChanged
             "session.created" | "session.updated" => {
                 if let Some(info) = data.get("info") {
                     let tracked_id = info.get("id").and_then(serde_json::Value::as_str);
@@ -50,6 +62,7 @@ impl Store {
                 self.notify_stream(cx);
                 return;
             }
+            // HarnessEvent::MessageSnapshot
             "message.updated" => {
                 if let Some(tile_key) = self.tile_from_data(data, ws_key) {
                     self.with_tile(&tile_key, |tile, store, _| {
@@ -59,6 +72,7 @@ impl Store {
                 }
                 return;
             }
+            // HarnessEvent::PartSnapshot
             "message.part.updated" => {
                 // the stream re-sends unchanged part snapshots constantly while a
                 // turn runs; only an actual transcript change may repaint
@@ -72,11 +86,15 @@ impl Store {
                 }
                 return;
             }
+            // HarnessEvent::PermissionAsked (v1 and attached/v2 agree on the
+            // `permission`/`patterns` shape the card reads)
             "permission.asked" => self.on_permission_asked(data, false, cx),
             "permission.v2.asked" => self.on_permission_asked(data, true, cx),
-            "permission.replied" | "permission.v2.replied" => self.on_permission_replied(data),
+            // HarnessEvent::QuestionAsked. A reply/dismissal arrives as
+            // HarnessEvent::QuestionResolved, which resolves the card directly;
+            // no `question.replied` frame is left to match here.
             "question.asked" => self.on_question_asked(data, cx),
-            "question.replied" | "question.rejected" => self.on_question_resolved(data),
+            // HarnessEvent::SessionStatus { state: Busy | Retry }
             "session.status" => {
                 let status = read_status(data);
                 let status_session = read_session_id(data);
@@ -94,6 +112,7 @@ impl Store {
                     }
                 }
             }
+            // HarnessEvent::SessionStatus { state: Idle }
             "session.idle" => {
                 let idle_session = read_session_id(data);
                 if let Some(sid) = idle_session {
@@ -171,6 +190,7 @@ impl Store {
                     }
                 }
             }
+            // HarnessEvent::Todos
             "todo.updated" => {
                 if let Some(tile_key) = self.tile_from_data(data, ws_key) {
                     let spring = self
@@ -181,11 +201,14 @@ impl Store {
                     }
                 }
             }
+            // HarnessEvent::PartRemoved
             "message.part.removed" => {
                 if let Some(tile_key) = self.tile_from_data(data, ws_key) {
                     self.with_tile(&tile_key, |tile, _store, _k| tile.on_part_removed(data));
                 }
             }
+            // HarnessEvent::Error { session: Some(..) }; a server-level error
+            // is announced directly and never reaches this match
             "session.error" => {
                 let (message, retryable) = read_error_info(data);
                 let error_session = read_session_id(data);

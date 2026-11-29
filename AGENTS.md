@@ -27,14 +27,17 @@ through a bold run.
 - `src/main.rs` — the Windows console attribute and the `run()` call.
 - `src/store/` — the app state: workspaces, the shared tile grid, transcripts,
   queues, permissions, runs, sessions, sidebar, streaming and parsing.
-- `src/oc.rs` — `opencode serve` lifecycle plus its REST/SSE client on the net
-  thread.
-- `src/dsh.rs` — DeepSeek Harness (`dsh web`) client and the event translation
-  into opencode-shaped events.
+- `src/oc.rs` — the `opencode serve` protocol transport: child lifecycle, the
+  REST client and the SSE pump with its reconnect ladder.
+- `src/dsh.rs` — the DeepSeek Harness (`dsh web`) protocol transport: the
+  request envelope, the mux WebSocket and the fold into opencode-shaped
+  messages.
 - `src/harness/` — the app-level `Harness` trait, the compile-time registry and
-  host, and the opencode v1 / dsh adapters. The old `oc.rs`/`dsh.rs` paths still
-  run the app until the contract ticket; the adapters translate each protocol
-  into the typed `HarnessEvent` vocabulary.
+  host, and the opencode v1 / dsh adapters. Every chat runs through an adapter:
+  `harness/opencode.rs` and `harness/dsh.rs` own their transport module and
+  translate each protocol into the typed `HarnessEvent` vocabulary, and the net
+  thread's host owns the instances. No store code parses a harness wire format;
+  `oc.rs` and `dsh.rs` are the adapters' transport, not a second app path.
 - `src/ipc.rs` — the warp-agent door: token-authenticated NDJSON on the net
   thread's runtime.
 - `src/flow.rs` — warp-flow's door client: two NDJSON connections (verbs,

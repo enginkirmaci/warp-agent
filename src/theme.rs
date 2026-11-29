@@ -1,8 +1,9 @@
-//! The WarpAgent palette: the family palette, type and scale from
+//! The WarpAgent theme: the family palette, type and scale from
 //! warpui-kit-core, re-exported under the app's `theme::` paths, plus the
-//! accent-preset swap and the app-only sidebar metrics. Surfaces step chrome <
+//! accent-preset swap and the app-only layout metrics. Surfaces step chrome <
 //! canvas < card < popup < chip; font/icon size tokens ride one factor so the
-//! shared text size rescales the whole UI.
+//! shared text size rescales the whole UI. This file holds layout constants
+//! only — no colour of its own and no alias over a kit reader.
 
 pub use warpui_kit_core::fonts::{FontTokens, active_tokens, code_font, ui_font};
 // every shared color const stays reachable as `theme::X`; the fixed semantic
@@ -10,7 +11,7 @@ pub use warpui_kit_core::fonts::{FontTokens, active_tokens, code_font, ui_font};
 // the accent family come from the live palette ramp
 pub use warpui_kit_core::palette::{
     ADD, AccentColors, BEHIND, BRANCH, CHANGES, DANGER, DEL, HOVER, RUNNING, SUCCESS_BRIGHT, WARN,
-    WORKING, tint,
+    accent_ink, tint,
 };
 // ---- gpui-kit theme mapping ------------------------------------------------
 
@@ -46,29 +47,11 @@ pub const SPLITTER_WIDTH: f32 = 4.0;
 // readers themselves are the kit's, re-exported.
 
 pub use warpui_kit_core::palette::{
-    accent_ink, accent_soft, border_light, hairline, line_strong, panel, popup, raised, surface,
-    text, text_dim, text_muted, well, window_chrome,
+    border_light, hairline, line_strong, panel, popup, raised, surface, text, text_dim, text_muted,
+    well, window_chrome,
 };
 
-// the app's older spellings, one-liners over the readers above
-pub fn brand_bg() -> gpui::Rgba {
-    accent_soft()
-}
-pub fn bubble_assistant() -> gpui::Rgba {
-    panel()
-}
-pub fn bubble_user() -> gpui::Rgba {
-    raised()
-}
-pub fn chip() -> gpui::Rgba {
-    raised()
-}
-pub fn overlay() -> gpui::Rgba {
-    popup()
-}
-pub fn q_opt_selected() -> gpui::Rgba {
-    raised()
-}
-pub fn text_faint() -> gpui::Rgba {
-    text_muted()
-}
+// ---- layout constants ------------------------------------------------------
+// This file adds layout numbers only. Colours are read straight from the kit
+// readers above (or `theme::X` for a fixed semantic constant); a per-app alias
+// is how a second colour vocabulary starts, so there are none.

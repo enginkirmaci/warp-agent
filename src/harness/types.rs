@@ -283,8 +283,8 @@ pub enum Readiness {
 
 /// How one managed harness's child process is launched.
 ///
-/// This is descriptor data, not a branch: the legacy net path and the adapters
-/// ask the registry for it, so neither has to name a harness to know how its
+/// This is descriptor data, not a branch: the net thread and the adapters ask
+/// the registry for it, so neither has to name a harness to know how its
 /// process starts. An attached harness has no launch spec at all.
 #[derive(Clone, Copy, Debug)]
 pub struct LaunchSpec {

@@ -101,10 +101,10 @@ pub fn render_markdown(
         let key = format!("{flash_base}#code{}", block.index);
         let flashed = flash_active.as_deref() == Some(key.as_str());
         let (icon_path, icon_color, border) = if flashed {
-            ("icons/check.svg", accent, accent)
+            ("icons/icon-check.svg", accent, accent)
         } else {
             (
-                "icons/copy.svg",
+                "icons/icon-copy.svg",
                 crate::theme::text_muted(),
                 crate::theme::hairline(),
             )
@@ -124,7 +124,7 @@ pub fn render_markdown(
                     .rounded_sm()
                     .border_1()
                     .border_color(border)
-                    .bg(crate::theme::chip())
+                    .bg(crate::theme::raised())
                     .hover(|s| s.bg(crate::theme::HOVER))
                     .on_click(move |_, _, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));

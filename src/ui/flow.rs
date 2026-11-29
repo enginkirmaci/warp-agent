@@ -522,7 +522,7 @@ impl FlowSheet {
                     .items_center()
                     .gap_2()
                     .child(crate::ui::icon(
-                        "icons/chat-outline.svg",
+                        "icons/icon-chat-outline.svg",
                         px(fonts.icon_small),
                         theme::CHANGES,
                     ))
@@ -554,7 +554,7 @@ impl FlowSheet {
                 .child(
                     div()
                         .text_size(px(fonts.font_meta))
-                        .text_color(theme::text_faint())
+                        .text_color(theme::text_muted())
                         .child(format!("asked by {}", question.asked_by_label())),
                 )
                 .child(self.question_body(question, window, cx));
@@ -705,7 +705,7 @@ impl FlowSheet {
                         .rounded(px(6.))
                         .border_1()
                         .border_color(theme::line_strong())
-                        .when(checked, |style| style.bg(theme::q_opt_selected()))
+                        .when(checked, |style| style.bg(theme::raised()))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::raised()))
                         .child(check_box(checked, fonts.icon_tiny, accent))
@@ -1261,7 +1261,7 @@ impl Render for FlowSheet {
                                     .children(matches!(status, FlowStatus::Looking).then(|| {
                                         warpui_kit_core::motion::spinner(
                                             "flow-status-spinner",
-                                            "icons/spinner.svg",
+                                            "icons/icon-spinner.svg",
                                             px(fonts.icon_tiny),
                                             theme::text_muted(),
                                         )
@@ -1296,7 +1296,7 @@ impl Render for FlowSheet {
                             .border_t_1()
                             .border_color(palette::hairline())
                             .text_size(px(fonts.font_meta))
-                            .text_color(theme::text_faint())
+                            .text_color(theme::text_muted())
                             .child(
                                 div()
                                     .flex_1()
@@ -1441,7 +1441,8 @@ fn check_box(checked: bool, size: f32, accent: Rgba) -> AnyElement {
         .items_center()
         .justify_center()
         .children(
-            checked.then(|| crate::ui::icon("icons/check.svg", px(size), palette::on_accent())),
+            checked
+                .then(|| crate::ui::icon("icons/icon-check.svg", px(size), palette::on_accent())),
         )
         .into_any_element()
 }

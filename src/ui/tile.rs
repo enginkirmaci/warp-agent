@@ -31,7 +31,7 @@ pub enum TileDensity {
     Full,
     /// Under 560: the locked harness keeps its icon, the context its numbers.
     Compact,
-    /// Under 440: the variant keeps its gauge, and Running its dot.
+    /// Under 440: the variant keeps its gauge, and Running its word.
     Tight,
 }
 
@@ -656,7 +656,7 @@ fn thinking_dots(id: &str, color: gpui::Hsla) -> gpui::AnyElement {
     for dot in 0..3u32 {
         // the svg is the animated element (a box cannot animate in this gpui);
         // each dot runs a third of a cycle behind the one before it
-        let glyph = crate::ui::icon("icons/dot.svg", px(5.), color);
+        let glyph = crate::ui::icon("icons/icon-dot.svg", px(5.), color);
         let body = if warpui_kit_core::motion::reduced() {
             glyph.into_any_element()
         } else {
@@ -1148,9 +1148,13 @@ impl TileView {
                 let flash_key = item_id.to_string();
                 let flashed = self.copied_flash.as_deref() == Some(item_id);
                 let (copy_icon_path, copy_icon_color, copy_border) = if flashed {
-                    ("icons/check.svg", accent, accent)
+                    ("icons/icon-check.svg", accent, accent)
                 } else {
-                    ("icons/copy.svg", theme::text_muted(), theme::hairline())
+                    (
+                        "icons/icon-copy.svg",
+                        theme::text_muted(),
+                        theme::hairline(),
+                    )
                 };
                 let editor = self.md_editor(item_id, text.clone(), window, cx);
                 let menu_store = self.store.clone();
@@ -1225,7 +1229,7 @@ impl TileView {
                             .min_w_0()
                             .max_w(px(MESSAGE_WIDTH))
                             .rounded(px(8.))
-                            .bg(theme::bubble_user())
+                            .bg(theme::raised())
                             .p_2()
                             .px_3()
                             .flex()
@@ -1271,7 +1275,7 @@ impl TileView {
                                             .rounded_sm()
                                             .border_1()
                                             .border_color(copy_border)
-                                            .bg(theme::bubble_user())
+                                            .bg(theme::raised())
                                             .opacity(0.)
                                             .group_hover("umsg", |s| s.opacity(1.))
                                             .hover(|s| s.bg(theme::HOVER))
@@ -1315,9 +1319,13 @@ impl TileView {
                 let flash_key = item_id.to_string();
                 let flashed = self.copied_flash.as_deref() == Some(item_id);
                 let (copy_icon_path, copy_icon_color, copy_border) = if flashed {
-                    ("icons/check.svg", accent, accent)
+                    ("icons/icon-check.svg", accent, accent)
                 } else {
-                    ("icons/copy.svg", theme::text_muted(), theme::hairline())
+                    (
+                        "icons/icon-copy.svg",
+                        theme::text_muted(),
+                        theme::hairline(),
+                    )
                 };
                 let markdown = render_markdown(
                     &self.md_editor(item_id, text, window, cx),
@@ -1343,7 +1351,7 @@ impl TileView {
                             .max_w(px(MESSAGE_WIDTH))
                             .group("amsg")
                             .rounded(px(8.))
-                            .bg(theme::bubble_assistant())
+                            .bg(theme::panel())
                             .p_2()
                             .px_3()
                             .flex()
@@ -1375,7 +1383,7 @@ impl TileView {
                                             .rounded_sm()
                                             .border_1()
                                             .border_color(copy_border)
-                                            .bg(theme::bubble_assistant())
+                                            .bg(theme::panel())
                                             .opacity(0.)
                                             .group_hover("amsg", |s| s.opacity(1.))
                                             .hover(|s| s.bg(theme::HOVER))
@@ -1476,7 +1484,7 @@ impl TileView {
                         div()
                             .max_w(px(380.))
                             .rounded_lg()
-                            .bg(theme::bubble_user())
+                            .bg(theme::raised())
                             .p_2()
                             .flex()
                             .flex_col()
@@ -1609,9 +1617,11 @@ impl TileView {
                     .gap_2()
                     .min_w_0()
                     .child(
+                        // a control-ish fill, so it takes the ladder's control
+                        // radius (6), not an off-ladder 4
                         div()
                             .flex_shrink_0()
-                            .rounded(px(4.))
+                            .rounded(px(6.))
                             .px_1p5()
                             .bg(theme::raised())
                             .text_size(px(fonts.font_mono_meta))
@@ -1657,7 +1667,7 @@ impl TileView {
                                             gpui::ElementId::Name(
                                                 format!("tool-spin-{item_id}").into(),
                                             ),
-                                            "icons/spinner.svg",
+                                            "icons/icon-spinner.svg",
                                             px(fonts.icon_tiny),
                                             theme::BEHIND,
                                         )),
@@ -1787,13 +1797,13 @@ impl TileView {
             .child(
                 div()
                     .text_size(px(fonts.font_meta))
-                    .text_color(theme::text_faint())
+                    .text_color(theme::text_muted())
                     .child(SharedString::from(label.to_string())),
             )
             .child(match lang {
                 Some(lang) => div()
                     .rounded_md()
-                    .bg(theme::chip())
+                    .bg(theme::raised())
                     .p_2()
                     .child(render_code(
                         text,
@@ -1805,7 +1815,7 @@ impl TileView {
                     )),
                 None => div()
                     .rounded_md()
-                    .bg(theme::chip())
+                    .bg(theme::raised())
                     .p_2()
                     .text_size(px(fonts.font_meta))
                     .font_family(theme::code_font())
@@ -1953,9 +1963,9 @@ impl TileView {
             }))
             .child(crate::ui::icon(
                 if open {
-                    "icons/chevron-down.svg"
+                    "icons/icon-chevron-down.svg"
                 } else {
-                    "icons/chevron-right.svg"
+                    "icons/icon-chevron-right.svg"
                 },
                 px(fonts.icon_tiny),
                 theme::text_muted(),
@@ -2028,7 +2038,7 @@ impl TileView {
                                     .items_center()
                                     .gap_2()
                                     .child(crate::ui::icon(
-                                        "icons/shield.svg",
+                                        "icons/icon-shield.svg",
                                         px(fonts.icon_small),
                                         theme::CHANGES,
                                     ))
@@ -2200,7 +2210,7 @@ impl TileView {
                     .items_center()
                     .gap_2()
                     .child(crate::ui::icon(
-                        "icons/chat-outline.svg",
+                        "icons/icon-chat-outline.svg",
                         px(fonts.icon_small),
                         theme::CHANGES,
                     ))
@@ -2240,7 +2250,7 @@ impl TileView {
                                 }
                             })
                             .child(crate::ui::icon(
-                                "icons/close.svg",
+                                "icons/icon-close.svg",
                                 px(fonts.icon_small),
                                 theme::text_dim(),
                             )),
@@ -2408,7 +2418,7 @@ impl TileView {
                     div()
                         .text_size(px(fonts.font_meta))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::text_faint())
+                        .text_color(theme::text_muted())
                         .child(SharedString::from(entry.header.clone())),
                 )
             })
@@ -2473,7 +2483,7 @@ impl TileView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(theme::line_strong())
-                    .when(selected, |d| d.bg(theme::q_opt_selected()))
+                    .when(selected, |d| d.bg(theme::raised()))
                     .when(!selected, |d| d.hover(|s| s.bg(theme::raised())))
                     .cursor_pointer()
                     .when(!entry_locked, |d| {
@@ -2502,7 +2512,7 @@ impl TileView {
                                     .items_center()
                                     .justify_center()
                                     .child(crate::ui::icon(
-                                        "icons/check.svg",
+                                        "icons/icon-check.svg",
                                         px(fonts.icon_nano),
                                         theme::surface(),
                                     ))
@@ -2517,7 +2527,7 @@ impl TileView {
                                     .into_any_element()
                             }
                         } else if selected {
-                            crate::ui::icon("icons/check.svg", px(fonts.icon_small), accent)
+                            crate::ui::icon("icons/icon-check.svg", px(fonts.icon_small), accent)
                                 .into_any_element()
                         } else {
                             div()
@@ -2546,7 +2556,7 @@ impl TileView {
                                 d.child(
                                     div()
                                         .text_size(px(fonts.font_meta))
-                                        .text_color(theme::text_faint())
+                                        .text_color(theme::text_muted())
                                         .child(SharedString::from(description)),
                                 )
                             }),
@@ -2578,6 +2588,9 @@ struct TileSnap {
     is_busy: bool,
     is_connected: bool,
     is_reconnecting: bool,
+    /// The event stream has no live connection: the head says so even when the
+    /// server answers its health poll, which is exactly the frozen case.
+    is_stream_down: bool,
     is_focused: bool,
     title: String,
     ctx: String,
@@ -2678,33 +2691,40 @@ impl TileView {
 
         let mut header_right = div().flex_shrink_0().flex().items_center().gap_1p5();
         // stream-status pill: amber while this tile's workspace pump retries
-        // its event stream
-        if snap.is_reconnecting {
+        // its event stream, salmon once it has no live connection at all. The
+        // health poll can still answer ready in that state, so the head is
+        // where a dead stream has to say so — the word is not optional.
+        if snap.is_stream_down || snap.is_reconnecting {
+            let (ink, word, detail) = if snap.is_stream_down {
+                (
+                    theme::DANGER,
+                    "stream down",
+                    "Event stream is down — reconnecting at the slow interval.",
+                )
+            } else {
+                (theme::WARN, "reconnecting", "Connection lost — retrying…")
+            };
             header_right = header_right.child(
                 tip(
                     div()
                         .id("reconnect-pill")
+                        .role(Role::Status)
+                        .aria_label(detail)
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .px_2()
                         .py_1()
                         .rounded_lg()
-                        .bg(theme::tint(theme::WARN)),
-                    "Connection lost — retrying…",
+                        .bg(theme::tint(ink)),
+                    detail,
                 )
-                .child(
-                    div()
-                        .size(px(5.))
-                        .rounded_full()
-                        .bg(theme::WARN)
-                        .flex_shrink_0(),
-                )
+                .child(div().size(px(5.)).rounded_full().bg(ink).flex_shrink_0())
                 .child(
                     div()
                         .text_size(px(fonts.font_meta))
-                        .text_color(theme::WARN)
-                        .child("reconnecting"),
+                        .text_color(ink)
+                        .child(word),
                 ),
             );
         }
@@ -2754,8 +2774,12 @@ impl TileView {
                 .child(if snap.has_ctx {
                     readout.into_any_element()
                 } else {
-                    crate::ui::icon("icons/expand.svg", px(fonts.icon_small), theme::text_dim())
-                        .into_any_element()
+                    crate::ui::icon(
+                        "icons/icon-expand.svg",
+                        px(fonts.icon_small),
+                        theme::text_dim(),
+                    )
+                    .into_any_element()
                 }),
             );
         } else if snap.has_ctx {
@@ -2772,10 +2796,13 @@ impl TileView {
             );
         }
 
+        // A running chat always carries a word, at every density: the family
+        // rule is "never motion alone", and a tooltip is not a visible word.
+        // The tight row is one word narrower, which is why the word is short.
         let state = snap
             .waiting
             .map(|word| (word, true))
-            .or((snap.is_busy && snap.density != TileDensity::Tight).then_some(("Running", false)));
+            .or(snap.is_busy.then_some(("Running", false)));
 
         div()
             .debug_selector(|| "tile-head".into())
@@ -2806,7 +2833,7 @@ impl TileView {
                     "Close",
                 )
                 .child(crate::ui::icon(
-                    "icons/close.svg",
+                    "icons/icon-close.svg",
                     px(fonts.icon_small),
                     theme::text_dim(),
                 )),
@@ -2839,9 +2866,9 @@ impl TileView {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .child(crate::ui::icon(
                             if word == "Needs approval" {
-                                "icons/shield.svg"
+                                "icons/icon-shield.svg"
                             } else {
-                                "icons/chat-outline.svg"
+                                "icons/icon-chat-outline.svg"
                             },
                             px(fonts.icon_tiny),
                             theme::CHANGES,
@@ -2863,7 +2890,7 @@ impl TileView {
                                     "tile-state-spin-{}",
                                     snap.title
                                 ))),
-                                "icons/spinner.svg",
+                                "icons/icon-spinner.svg",
                                 px(fonts.icon_tiny),
                                 theme::BEHIND,
                             )),
@@ -2872,18 +2899,6 @@ impl TileView {
                 }
                 d.child(stat.child(word))
             })
-            .when(
-                snap.is_busy && snap.waiting.is_none() && snap.density == TileDensity::Tight,
-                |d| {
-                    d.child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(theme::WORKING)
-                            .flex_shrink_0(),
-                    )
-                },
-            )
             .child(div().flex_1())
             .child(header_right)
             .into_any_element()
@@ -2915,7 +2930,7 @@ impl TileView {
                         .items_center()
                         .gap_2()
                         .child(crate::ui::icon(
-                            "icons/clock.svg",
+                            "icons/icon-clock.svg",
                             px(fonts.icon_tiny),
                             theme::text_muted(),
                         ))
@@ -2998,7 +3013,7 @@ impl TileView {
                                 }
                             })
                             .child(crate::ui::icon(
-                                "icons/edit.svg",
+                                "icons/icon-edit.svg",
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )),
@@ -3029,7 +3044,7 @@ impl TileView {
                                 }
                             })
                             .child(crate::ui::icon(
-                                "icons/close.svg",
+                                "icons/icon-close.svg",
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )),
@@ -3052,7 +3067,7 @@ impl TileView {
                 let key = self.key.clone();
                 let mut chip = div()
                     .rounded_lg()
-                    .bg(theme::chip())
+                    .bg(theme::raised())
                     .p_1()
                     .flex()
                     .flex_col()
@@ -3068,7 +3083,7 @@ impl TileView {
                     }
                 } else {
                     chip = chip.child(crate::ui::icon(
-                        "icons/doc.svg",
+                        "icons/icon-doc.svg",
                         px(64.),
                         theme::text_muted(),
                     ));
@@ -3092,7 +3107,7 @@ impl TileView {
                             }
                         })
                         .child(crate::ui::icon(
-                            "icons/close.svg",
+                            "icons/icon-close.svg",
                             px(fonts.icon_small),
                             theme::text_muted(),
                         )),
@@ -3122,7 +3137,7 @@ impl TileView {
             .rounded(px(6.))
             .text_color(theme::WARN)
             .child(crate::ui::icon(
-                "icons/branch.svg",
+                "icons/icon-branch.svg",
                 px(fonts.icon_tiny),
                 theme::WARN,
             ))
@@ -3211,7 +3226,7 @@ impl TileView {
             )
             .when(snap.harness_locked, |d| {
                 d.child(crate::ui::icon(
-                    "icons/spark.svg",
+                    "icons/icon-spark.svg",
                     px(fonts.icon_tiny),
                     theme::text_muted(),
                 ))
@@ -3226,7 +3241,7 @@ impl TileView {
             })
             .when(!snap.harness_locked, |d| {
                 d.child(crate::ui::icon(
-                    "icons/chevron-down.svg",
+                    "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
                     theme::text_muted(),
                 ))
@@ -3276,7 +3291,7 @@ impl TileView {
                         })),
                 )
                 .child(crate::ui::icon(
-                    "icons/chevron-down.svg",
+                    "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
                     theme::text_muted(),
                 )),
@@ -3330,7 +3345,7 @@ impl TileView {
                         )),
                 )
                 .child(crate::ui::icon(
-                    "icons/chevron-down.svg",
+                    "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
                     theme::text_muted(),
                 )),
@@ -3365,7 +3380,7 @@ impl TileView {
                     TileView::a11y_activator(cx, TileView::toggle_variant_picker),
                 )
                 .child(crate::ui::icon(
-                    "icons/gauge.svg",
+                    "icons/icon-gauge.svg",
                     px(fonts.icon_small),
                     theme::text_muted(),
                 ))
@@ -3378,7 +3393,7 @@ impl TileView {
                     )
                 })
                 .child(crate::ui::icon(
-                    "icons/chevron-down.svg",
+                    "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
                     theme::text_muted(),
                 )),
@@ -3526,7 +3541,7 @@ impl TileView {
                     "Stop",
                 )
                 .child(crate::ui::icon(
-                    "icons/stop.svg",
+                    "icons/icon-stop.svg",
                     px(fonts.icon_small),
                     theme::text_dim(),
                 )),
@@ -3553,7 +3568,7 @@ impl TileView {
                 "Send",
             )
             .child(crate::ui::icon(
-                "icons/arrow-up.svg",
+                "icons/icon-arrow-up.svg",
                 px(fonts.icon_small),
                 theme::text(),
             )),
@@ -3597,7 +3612,7 @@ impl TileView {
                             let (icon, text) = if task.completed() {
                                 (
                                     crate::ui::icon(
-                                        "icons/circle-check.svg",
+                                        "icons/icon-circle-check.svg",
                                         px(fonts.icon_small),
                                         theme::SUCCESS_BRIGHT,
                                     )
@@ -3617,7 +3632,7 @@ impl TileView {
                                             .items_center()
                                             .child(motion::spinner(
                                                 "task-spinner",
-                                                "icons/spinner.svg",
+                                                "icons/icon-spinner.svg",
                                                 px(fonts.icon_small),
                                                 theme::BEHIND,
                                             )),
@@ -3629,7 +3644,7 @@ impl TileView {
                             } else if task.cancelled() {
                                 (
                                     crate::ui::icon(
-                                        "icons/dash.svg",
+                                        "icons/icon-dash.svg",
                                         px(fonts.icon_small),
                                         theme::text_muted(),
                                     )
@@ -3639,7 +3654,7 @@ impl TileView {
                             } else {
                                 (
                                     crate::ui::icon(
-                                        "icons/clock.svg",
+                                        "icons/icon-clock.svg",
                                         px(fonts.icon_small),
                                         theme::text_muted(),
                                     )
@@ -3732,7 +3747,7 @@ impl TileView {
                                     ))
                                     .when(agent.is_subagent, |d| {
                                         d.child(crate::ui::icon(
-                                            "icons/play.svg",
+                                            "icons/icon-play.svg",
                                             px(fonts.icon_nano),
                                             if agent.is_running {
                                                 accent
@@ -3743,7 +3758,7 @@ impl TileView {
                                     })
                                     .when(agent.needs_attention, |d| {
                                         d.child(crate::ui::icon(
-                                            "icons/warn.svg",
+                                            "icons/icon-warn.svg",
                                             px(fonts.icon_medium),
                                             theme::WARN,
                                         ))
@@ -3773,7 +3788,7 @@ impl TileView {
                                     )
                                     .child(div().flex_1())
                                     .child(crate::ui::icon(
-                                        "icons/chevron-right.svg",
+                                        "icons/icon-chevron-right.svg",
                                         px(fonts.icon_tiny),
                                         theme::text_muted(),
                                     ))
@@ -3803,7 +3818,7 @@ impl TileView {
                                                     }
                                                 })
                                                 .child(crate::ui::icon(
-                                                    "icons/stop.svg",
+                                                    "icons/icon-stop.svg",
                                                     px(fonts.icon_small),
                                                     theme::text_muted(),
                                                 )),
@@ -3821,7 +3836,7 @@ impl TileView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(theme::line_strong())
-                    .bg(theme::overlay())
+                    .bg(theme::popup())
                     .p_3()
                     .shadow_lg()
                     .id("flyout-body")
@@ -4157,7 +4172,7 @@ impl TileView {
                             "Attach files",
                         )
                         .child(crate::ui::icon(
-                            "icons/plus.svg",
+                            "icons/icon-plus.svg",
                             px(fonts.icon_small),
                             theme::text_muted(),
                         )),
@@ -4189,13 +4204,13 @@ impl TileView {
                         )
                         .child(if snap.allow_on {
                             crate::ui::icon(
-                                "icons/shield-filled.svg",
+                                "icons/icon-shield-filled.svg",
                                 px(fonts.icon_small),
                                 theme::WARN,
                             )
                         } else {
                             crate::ui::icon(
-                                "icons/shield.svg",
+                                "icons/icon-shield.svg",
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )
@@ -4231,10 +4246,14 @@ impl TileView {
                         // WARN: teal, unused elsewhere in this app, so the
                         // three composer toggles read apart at a glance
                         .child(if snap.mcp_on {
-                            crate::ui::icon("icons/plug.svg", px(fonts.icon_small), theme::BRANCH)
+                            crate::ui::icon(
+                                "icons/icon-plug.svg",
+                                px(fonts.icon_small),
+                                theme::BRANCH,
+                            )
                         } else {
                             crate::ui::icon(
-                                "icons/plug.svg",
+                                "icons/icon-plug.svg",
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )
@@ -4285,20 +4304,20 @@ impl TileView {
                             .child(if snap.worktree_creating {
                                 motion::spinner(
                                     "worktree-spinner",
-                                    "icons/spinner.svg",
+                                    "icons/icon-spinner.svg",
                                     px(fonts.icon_small),
                                     theme::text_muted(),
                                 )
                             } else if snap.worktree_on {
                                 crate::ui::icon(
-                                    "icons/branch.svg",
+                                    "icons/icon-branch.svg",
                                     px(fonts.icon_small),
                                     theme::BRANCH,
                                 )
                                 .into_any_element()
                             } else {
                                 crate::ui::icon(
-                                    "icons/branch.svg",
+                                    "icons/icon-branch.svg",
                                     px(fonts.icon_small),
                                     theme::text_muted(),
                                 )
@@ -4618,6 +4637,7 @@ impl Render for TileView {
                     .map(|id| store.has_runtime(id))
                     .unwrap_or(store.is_server_running),
                 is_reconnecting: store.stream_reconnecting(tile.session_id.as_deref()),
+                is_stream_down: store.stream_down(tile.session_id.as_deref()),
                 is_focused: tile.is_focused,
                 title: tile.title.clone(),
                 ctx: tile.context_text.clone().unwrap_or_default(),
@@ -4828,18 +4848,18 @@ impl Render for TileView {
             .justify_center()
             .gap_2()
             .when(snap.is_busy, |d| {
-                d.child(thinking_dots(&self.key, theme::text_faint().into()))
+                d.child(thinking_dots(&self.key, theme::text_muted().into()))
             })
             .when(!snap.is_busy, |d| {
                 d.child(crate::ui::icon(
-                    "icons/spark.svg",
+                    "icons/icon-spark.svg",
                     px(32.),
-                    theme::text_faint(),
+                    theme::text_muted(),
                 ))
                 .child(
                     div()
                         .text_size(px(fonts.font_body))
-                        .text_color(theme::text_faint())
+                        .text_color(theme::text_muted())
                         .child("Nothing here yet — say hello, or / for commands · @ for files"),
                 )
             });
@@ -4959,7 +4979,7 @@ impl Render for TileView {
                                 .rounded_full()
                                 .border_1()
                                 .border_color(theme::hairline())
-                                .bg(theme::chip())
+                                .bg(theme::raised())
                                 .p_2()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -4971,7 +4991,7 @@ impl Render for TileView {
                             "Jump to latest",
                         )
                         .child(crate::ui::icon(
-                            "icons/arrow-down.svg",
+                            "icons/icon-arrow-down.svg",
                             px(fonts.icon_medium),
                             theme::text(),
                         )),
@@ -5247,7 +5267,7 @@ impl Render for SuggestMenu {
                 .py_1()
                 .text_size(px(fonts.font_meta))
                 .italic()
-                .text_color(theme::text_faint())
+                .text_color(theme::text_muted())
                 .child(label)
         };
         let mut rows = div().flex().flex_col();
@@ -5330,7 +5350,7 @@ impl Render for SuggestMenu {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(fonts.font_control))
-                                    .text_color(theme::text_faint())
+                                    .text_color(theme::text_muted())
                                     .child(if cmd.source == "skill" {
                                         "skill"
                                     } else {
@@ -5386,7 +5406,7 @@ impl Render for SuggestMenu {
                                         this.accept_row(window, cx);
                                     }))
                                     .child(crate::ui::icon(
-                                        "icons/doc.svg",
+                                        "icons/icon-doc.svg",
                                         px(fonts.icon_small),
                                         theme::text_muted(),
                                     ))
@@ -5522,10 +5542,10 @@ impl Render for ComposerField {
 
 /// The app's icon paths for the shared picker shell.
 const PICKER_ICONS: PickerIcons = PickerIcons {
-    check: "icons/check.svg",
-    chevron_down: "icons/chevron-down.svg",
-    trash: "icons/trash.svg",
-    refresh: "icons/refresh.svg",
+    check: "icons/icon-check.svg",
+    chevron_down: "icons/icon-chevron-down.svg",
+    trash: "icons/icon-trash.svg",
+    refresh: "icons/icon-refresh.svg",
 };
 
 /// The composer's model dropdown: a shared FilteredPicker mounted by the tile

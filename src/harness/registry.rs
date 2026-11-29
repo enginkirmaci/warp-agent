@@ -26,8 +26,9 @@ pub struct HarnessDescriptor {
     pub capabilities: HarnessCapabilities,
     /// How the managed child is launched; `None` for an attached harness.
     pub launch: Option<LaunchSpec>,
-    /// `None` until the adapter ticket fills the factory; the registry still
-    /// resolves the id, label, connection and capabilities in the expand phase.
+    /// The adapter's constructor. Every builtin descriptor fills it; a host
+    /// that registers a descriptor without one still resolves the id, label,
+    /// connection and capabilities, but cannot start an instance.
     pub factory: Option<fn(HarnessConfig) -> Box<dyn Harness>>,
 }
 
@@ -45,9 +46,9 @@ impl HarnessRegistry {
 
     /// The app's compiled-in harness list.
     ///
-    /// The labels and wire ids deliberately match the old harness enum during
-    /// the expand phase; the contract ticket removes that enum and the door and
-    /// settings move to this table together.
+    /// The labels and wire ids are the door's and the settings page's own
+    /// vocabulary: there is no separate harness enum to keep in step, so this
+    /// table is the one list those callers iterate.
     pub fn builtin() -> Self {
         Self {
             entries: vec![

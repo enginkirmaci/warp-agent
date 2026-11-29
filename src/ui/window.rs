@@ -470,6 +470,8 @@ pub struct WarpWindow {
     /// The OS title the last frame set: the same activity line as the
     /// titlebar chip, written only when it changes.
     window_title: String,
+    /// A retry frame was asked for while the answer is unknown.
+    zoom_retry: bool,
     /// The title-bar running panel is open: every live chat, in the order it
     /// started. Closed by a press outside, Escape, or the last chat settling.
     running_open: bool,
@@ -575,6 +577,7 @@ impl WarpWindow {
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: UniformListScrollHandle::default(),
             window_title: String::new(),
+            zoom_retry: false,
             running_open: false,
             root_focus,
             shortcuts_open: false,
@@ -1292,7 +1295,10 @@ impl WarpWindow {
         Some(panel.into_any_element())
     }
 
-    fn render_titlebar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        // the family's answer, with one retry while the compositor has not
+        // listed the surface yet — see the kit helper
+        let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
         let (fonts, visible) = {
             let store = self.store.read(cx);
             (store.fonts, store.sidebar_visible)
@@ -1480,7 +1486,7 @@ impl WarpWindow {
                     theme::text_muted(),
                 )),
             )
-            .when(shell::zoom_control_available(window), |bar| {
+            .when(zoom_available, |bar| {
                 bar.child(
                     tip(
                         div()

@@ -167,6 +167,33 @@ fn sidebar_scope_counts(store: &Store) -> [(SidebarScope, usize); 4] {
     ]
 }
 
+/// The list's summary line: the counts that are non-zero, separated by a dot,
+/// or one sentence when there is nothing to count.
+///
+/// `"0 open"` on a fresh install is a count with nothing to count — it reads
+/// as a pane that failed rather than one that is empty. Parts that are zero are
+/// dropped for the same reason: `"0 open · 2 running"` describes neither.
+fn summary_words(need: usize, running: usize, open: usize) -> Vec<String> {
+    let mut words = Vec::new();
+    if need > 0 {
+        words.push(if need == 1 {
+            "1 needs attention".to_string()
+        } else {
+            format!("{need} need attention")
+        });
+    }
+    if running > 0 {
+        words.push(format!("{running} running"));
+    }
+    if open > 0 {
+        words.push(format!("{open} open"));
+    }
+    if words.is_empty() {
+        words.push("No chats yet".to_string());
+    }
+    words
+}
+
 /// The Settings page's sections: the design's list of four, each with its own
 /// group of rows in the pane beside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1781,23 +1808,21 @@ impl WarpWindow {
             .gap_1()
             .text_size(px(fonts.font_meta))
             .text_color(theme::text_dim());
-        if need > 0 {
-            summary = summary.child(
+        for (index, word) in summary_words(need, running, open).into_iter().enumerate() {
+            if index > 0 {
+                summary = summary.child("·");
+            }
+            // Only the attention count leads in the warning colour: it is the
+            // one a person has to act on.
+            summary = summary.child(if index == 0 && need > 0 {
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::CHANGES)
-                    .child(if need == 1 {
-                        "1 needs attention".to_string()
-                    } else {
-                        format!("{need} need attention")
-                    }),
-            );
-            summary = summary.child("·");
+                    .child(word)
+            } else {
+                div().child(word)
+            });
         }
-        if running > 0 {
-            summary = summary.child(format!("{running} running ·"));
-        }
-        summary = summary.child(format!("{open} open"));
 
         let scope_counts = sidebar_scope_counts(self.store.read(cx));
         let scope_strip = self.render_scope_strip(&fonts, scope_counts, cx);
@@ -4439,6 +4464,47 @@ mod scope_tests {
         assert!(workspace_in_scope(&waiting, SidebarScope::Running, 1));
         assert!(!workspace_in_scope(&idle, SidebarScope::Running, 0));
         assert!(workspace_in_scope(&idle, SidebarScope::All, 0));
+    }
+}
+#[cfg(test)]
+mod summary_tests {
+    use super::summary_words;
+
+    /// The shape a fresh install shows. `"0 open"` was the whole line, and it
+    /// reads as a pane that failed rather than one with nothing in it yet.
+    #[test]
+    fn an_empty_store_says_so_instead_of_counting_zero() {
+        assert_eq!(summary_words(0, 0, 0), vec!["No chats yet".to_string()]);
+    }
+
+    /// The three-part shape: attention first because a person has to act on
+    /// it, then what is moving, then what is open.
+    #[test]
+    fn the_counts_lead_with_attention_and_separate_with_a_dot() {
+        assert_eq!(
+            summary_words(2, 1, 4),
+            vec![
+                "2 need attention".to_string(),
+                "1 running".to_string(),
+                "4 open".to_string()
+            ]
+        );
+        assert_eq!(
+            summary_words(1, 0, 3),
+            vec!["1 needs attention".to_string(), "3 open".to_string()]
+        );
+    }
+
+    /// A zero part is dropped, not printed: `"0 open · 2 running"` describes
+    /// neither state, and the counts that are real carry the line.
+    #[test]
+    fn a_zero_part_is_left_out() {
+        assert_eq!(summary_words(0, 2, 0), vec!["2 running".to_string()]);
+        assert_eq!(summary_words(0, 0, 3), vec!["3 open".to_string()]);
+        assert_eq!(
+            summary_words(1, 0, 0),
+            vec!["1 needs attention".to_string()]
+        );
     }
 }
 

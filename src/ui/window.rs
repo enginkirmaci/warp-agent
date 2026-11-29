@@ -1480,32 +1480,38 @@ impl WarpWindow {
                     theme::text_muted(),
                 )),
             )
-            .child(
-                tip(
-                    div()
-                        .id("zoom")
-                        .role(Role::Button)
-                        .aria_label("Zoom · server health")
-                        .cursor_pointer()
-                        .w(px(36.))
-                        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            window.zoom_window();
-                            // the compositor toggles asynchronously — nudge a
-                            // re-render so the maximize/restore glyph keeps up
-                            cx.notify();
-                        })),
-                    "Zoom · server health",
+            .when(shell::zoom_control_available(window), |bar| {
+                bar.child(
+                    tip(
+                        div()
+                            .id("zoom")
+                            .role(Role::Button)
+                            .aria_label("Zoom · server health")
+                            .cursor_pointer()
+                            .w(px(36.))
+                            .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::raised()))
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                window.zoom_window();
+                                // the compositor toggles asynchronously —
+                                // nudge a re-render so the maximize/restore
+                                // glyph keeps up
+                                cx.notify();
+                            })),
+                        "Zoom · server health",
+                    )
+                    // the family's window-state glyph; its stroke doubles as
+                    // the server-health gauge: amber reconnecting, salmon
+                    // unhealthy, neutral otherwise
+                    .child(shell::zoom_glyph(
+                        shell::is_window_maximized(window, cx),
+                        gauge_color,
+                    )),
                 )
-                // the family's window-state glyph; its stroke doubles as the
-                // server-health gauge: amber reconnecting, salmon unhealthy,
-                // neutral otherwise
-                .child(shell::zoom_glyph(window.is_maximized(), gauge_color)),
-            )
+            })
             .child(
                 tip(
                     div()
@@ -4251,7 +4257,7 @@ fn variant_data(
             &variants,
             &selected,
             live,
-            &crate::harness::label(&harness),
+            crate::harness::label(&harness),
         )),
         selected: Selection {
             badge: None,

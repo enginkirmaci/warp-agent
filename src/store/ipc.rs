@@ -40,6 +40,19 @@ pub struct IpcRun {
     pub reply: Reply,
 }
 
+/// A door run whose cancel arrived before its session did. The run's reply is
+/// answered ("cancelled") and its entry leaves the run map at once; this is
+/// what the later abort needs, so the cancelled turn is stopped the moment it
+/// becomes legal to stop it.
+#[derive(Clone, Debug)]
+pub struct CancelledRun {
+    /// The workspace the run named, for the abort when no session map entry
+    /// exists yet.
+    pub workspace: String,
+    /// The chat the run's prompt is queued on.
+    pub tile_key: String,
+}
+
 /// The workspace a door command names. `general` — the empty string too — is
 /// the built-in Tasks workspace, which is where a client sends a run that
 /// carries its own context (the wands do); anything else is a folder path that
@@ -510,10 +523,29 @@ impl Store {
 
     /// Broadcasts one typed event to door subscribers. The connection filters
     /// on the top-level harness/session/run keys before it forwards a frame.
+    /// `run` is stamped from the session that raised the event, when a door
+    /// run owns it: without it the documented `run` filter would match
+    /// nothing, because the typed vocabulary has no run of its own.
     pub(super) fn ipc_broadcast_harness_event(&self, harness: &HarnessId, event: &HarnessEvent) {
+        let mut frame = harness_event_wire(harness, event);
+        if let Some(run) = frame
+            .get("session")
+            .and_then(Value::as_str)
+            .and_then(|session| self.ipc_run_for_session(session))
+        {
+            frame["run"] = json!(run);
+        }
         self.net.send(NetCommand::IpcBroadcast {
-            line: harness_event_wire(harness, event).to_string(),
+            line: frame.to_string(),
         });
+    }
+
+    /// The door run id that owns a session, if one is still watching it.
+    fn ipc_run_for_session(&self, session_id: &str) -> Option<u64> {
+        self.ipc_runs
+            .iter()
+            .find(|(_, run)| run.session_id.as_deref() == Some(session_id))
+            .map(|(run, _)| *run)
     }
 
     /// Opens a workspace from the door or a launch arg: adds it when
@@ -732,18 +764,26 @@ impl Store {
         let Some(entry) = self.ipc_runs.remove(&run) else {
             return Ok(json!({"cancelled": false}));
         };
+        // The abort is legal only once the session exists and reads busy. In
+        // both earlier states — a draft with no session, and a session that
+        // has not turned busy yet — a cancelled turn would stream on
+        // unwatched, so the cancel is latched and the session-ready/status
+        // paths fire it. The run entry leaves the map now either way: that is
+        // what answers "cancelled" on the wire.
+        let sent = entry
+            .session_id
+            .as_deref()
+            .is_some_and(|session_id| self.ipc_abort_run(run, &entry, session_id));
+        if !sent {
+            self.ipc_cancel_pending.insert(
+                run,
+                CancelledRun {
+                    workspace: entry.workspace.clone(),
+                    tile_key: entry.tile_key.clone(),
+                },
+            );
+        }
         if let Some(session_id) = entry.session_id.clone() {
-            if self.running_by_session.contains(&session_id) {
-                let ws_key = self
-                    .net_key_for_session(&session_id)
-                    .unwrap_or_else(|| entry.workspace.clone());
-                self.net.send(NetCommand::Request {
-                    ws_key,
-                    request: ApiRequest::Abort {
-                        session_id: session_id.clone(),
-                    },
-                });
-            }
             // the run entry is gone, so the idle watcher will not clean up
             // behind this chat: retire it here
             if entry.background {
@@ -755,6 +795,76 @@ impl Store {
         }
         // dropping the run's reply sender reads as "cancelled" on the wire
         Ok(json!({"cancelled": true}))
+    }
+
+    /// Sends the abort for one door run whose session is known, when that
+    /// session reads busy. Returns whether it sent: a settled turn needs no
+    /// abort, and an abort for an idle session would be a stray server call.
+    fn ipc_abort_run(&mut self, run: u64, entry: &IpcRun, session_id: &str) -> bool {
+        if !self.running_by_session.contains(session_id) {
+            return false;
+        }
+        let ws_key = self
+            .net_key_for_session(session_id)
+            .unwrap_or_else(|| entry.workspace.clone());
+        self.net.send(NetCommand::Request {
+            ws_key,
+            request: ApiRequest::Abort {
+                session_id: session_id.to_string(),
+            },
+        });
+        self.ipc_cancel_pending.remove(&run);
+        self.ipc_run_log(run, "cancelled");
+        true
+    }
+
+    /// Honors cancels that arrived before their run had a session. Called
+    /// wherever a session is bound to a run and wherever a session turns busy,
+    /// so a turn that starts after the cancel still gets its abort. A latched
+    /// run whose chat is this session's fires once; the latch is spent then.
+    pub(super) fn ipc_honor_pending_cancels(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.ipc_cancel_pending.is_empty() || !self.running_by_session.contains(session_id) {
+            return;
+        }
+        let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {
+            return;
+        };
+        let doomed: Vec<u64> = self
+            .ipc_cancel_pending
+            .iter()
+            .filter(|(_, cancelled)| cancelled.tile_key == tile_key)
+            .map(|(run, _)| *run)
+            .collect();
+        for run in doomed {
+            let Some(cancelled) = self.ipc_cancel_pending.remove(&run) else {
+                continue;
+            };
+            let ws_key = self
+                .net_key_for_session(session_id)
+                .unwrap_or_else(|| cancelled.workspace.clone());
+            self.net.send(NetCommand::Request {
+                ws_key,
+                request: ApiRequest::Abort {
+                    session_id: session_id.to_string(),
+                },
+            });
+            self.ipc_run_log(run, "cancelled");
+            // a background run's chat retires with its cancelled turn; the
+            // run's reply is already answered, so no sender waits on it
+            if self
+                .tile_for_session(session_id)
+                .is_some_and(|tile| tile.background)
+            {
+                self.retire_background_run(session_id, cx);
+            }
+        }
+    }
+
+    /// Drops the latched cancel of a run whose answer already landed another
+    /// way (its turn idled, or its chat died): the latch must not outlive the
+    /// run it names.
+    pub(super) fn ipc_forget_cancelled_run(&mut self, run: u64) {
+        self.ipc_cancel_pending.remove(&run);
     }
 
     fn ipc_models(
@@ -906,12 +1016,23 @@ impl Store {
             .map(|(run, _)| *run)
             .collect();
         for run in doomed {
+            self.ipc_forget_cancelled_run(run);
             if let Some(entry) = self.ipc_runs.remove(&run) {
                 let _ = entry.reply.send(Err(error.to_string()));
                 if entry.background {
                     self.detach_tile(&entry.tile_key, cx);
                 }
             }
+        }
+        // a latched cancel names a run that will never have a session here
+        let orphans: Vec<u64> = self
+            .ipc_cancel_pending
+            .iter()
+            .filter(|(_, cancelled)| cancelled.workspace == workspace)
+            .map(|(run, _)| *run)
+            .collect();
+        for run in orphans {
+            self.ipc_forget_cancelled_run(run);
         }
     }
 
@@ -1491,6 +1612,201 @@ mod tests {
         );
         assert_eq!(params["session"], "s1");
         assert_eq!(params["text"], "hello");
+    }
+
+    /// A harness event raised by a session a door run owns carries that run:
+    /// it is what makes `subscribe`'s documented `run` filter match anything.
+    #[gpui_kit::gpui::test]
+    fn a_harness_event_from_a_door_run_carries_its_run(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let _home = crate::store::test_support::HomeGuard::new();
+        let (store, net) = cx.update(Store::for_probe_with_net);
+        let run = 7;
+        let session = "s1";
+        store.update(cx, |store, _| {
+            store.ipc_runs.insert(
+                run,
+                IpcRun {
+                    workspace: "/tmp/door-ws".into(),
+                    tile_key: "chat:s1".into(),
+                    session_id: Some(session.into()),
+                    background: true,
+                    reply: tokio::sync::oneshot::channel().0,
+                },
+            );
+        });
+        store.update(cx, |store, _| {
+            store.ipc_broadcast_harness_event(
+                &HarnessId::from("opencode"),
+                &HarnessEvent::SessionStatus {
+                    session: SessionId::new(session),
+                    state: SessionState::Busy,
+                },
+            );
+        });
+        let frame = std::iter::from_fn(|| net.try_recv().ok())
+            .find_map(|command| match command {
+                NetCommand::IpcBroadcast { line } => {
+                    Some(serde_json::from_str::<Value>(&line).expect("a JSON frame"))
+                }
+                _ => None,
+            })
+            .expect("a broadcast frame");
+        assert_eq!(frame["event"], "harness-event");
+        assert_eq!(frame["session"], session);
+        assert_eq!(
+            frame["run"], run,
+            "the frame names the run that owns the session"
+        );
+
+        // no run owns this session: the frame is still a harness event, just
+        // without a run to filter on
+        store.update(cx, |store, _| {
+            store.ipc_broadcast_harness_event(
+                &HarnessId::from("opencode"),
+                &HarnessEvent::SessionStatus {
+                    session: SessionId::new("not-a-door-run"),
+                    state: SessionState::Busy,
+                },
+            );
+        });
+        let frame = std::iter::from_fn(|| net.try_recv().ok())
+            .find_map(|command| match command {
+                NetCommand::IpcBroadcast { line } => {
+                    Some(serde_json::from_str::<Value>(&line).expect("a JSON frame"))
+                }
+                _ => None,
+            })
+            .expect("a broadcast frame");
+        assert!(frame.get("run").is_none());
+    }
+
+    /// A cancel that arrives while the run's abort is not yet legal — no
+    /// session, or a session that has not turned busy — is remembered and
+    /// honoured the moment it becomes so: without that, a cancelled turn would
+    /// stream on with nothing watching it.
+    #[gpui_kit::gpui::test]
+    fn a_cancel_before_the_session_lands_is_honoured_later(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let home = crate::store::test_support::HomeGuard::new();
+        let (store, net) = cx.update(Store::for_probe_with_net);
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let run = 9;
+        // the run is a draft: its tile has no session yet
+        store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+            store.ipc_runs.insert(
+                run,
+                IpcRun {
+                    workspace: folder.clone(),
+                    tile_key: "draft:probe".into(),
+                    session_id: None,
+                    background: false,
+                    reply: tokio::sync::oneshot::channel().0,
+                },
+            );
+        });
+        // the cancel lands while the run is still a draft: no abort is legal
+        let answer = store.update(cx, |store, cx| store.ipc_cancel_run(run, cx));
+        assert_eq!(answer.expect("cancel answers")["cancelled"], true);
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.ipc_cancel_pending.contains_key(&run),
+                "the cancel waits for the session"
+            );
+            assert!(!store.ipc_runs.contains_key(&run));
+        });
+        while net.try_recv().is_ok() {}
+
+        // the session lands on that draft and turns busy: the latch fires
+        let tile_key = store.update(cx, |store, cx| {
+            store.seed_probe_tile(&folder, "s1", "probe", Vec::new(), false, cx)
+        });
+        store.update(cx, |store, cx| {
+            store.ipc_cancel_pending.insert(
+                run,
+                CancelledRun {
+                    workspace: folder.clone(),
+                    tile_key: tile_key.clone(),
+                },
+            );
+            store.running_by_session.insert("s1".into());
+            store.ipc_honor_pending_cancels("s1", cx);
+        });
+        let abort = std::iter::from_fn(|| net.try_recv().ok()).find_map(|command| match command {
+            NetCommand::Request {
+                request: ApiRequest::Abort { session_id },
+                ..
+            } => Some(session_id),
+            _ => None,
+        });
+        assert_eq!(
+            abort.as_deref(),
+            Some("s1"),
+            "the latched cancel sends the turn's abort"
+        );
+        store.read_with(cx, |store, _| {
+            assert!(store.ipc_cancel_pending.is_empty(), "the latch is spent");
+        });
+    }
+
+    /// A cancel that lands on a session which has not turned busy yet still
+    /// fires: the abort is illegal for an idle session, so it waits for the
+    /// turn to start rather than being dropped.
+    #[gpui_kit::gpui::test]
+    fn a_cancel_before_the_turn_turns_busy_still_fires(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let home = crate::store::test_support::HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let (store, net) = cx.update(Store::for_probe_with_net);
+        let run = store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+            let tile_key = store.seed_probe_tile(&folder, "s1", "probe", Vec::new(), false, cx);
+            let run = 11;
+            store.ipc_runs.insert(
+                run,
+                IpcRun {
+                    workspace: folder.clone(),
+                    tile_key: tile_key.clone(),
+                    session_id: Some("s1".into()),
+                    background: false,
+                    reply: tokio::sync::oneshot::channel().0,
+                },
+            );
+            run
+        });
+        // the session exists but the turn has not started: no abort is legal
+        let answer = store.update(cx, |store, cx| store.ipc_cancel_run(run, cx));
+        assert_eq!(answer.expect("cancel answers")["cancelled"], true);
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.ipc_cancel_pending.contains_key(&run),
+                "the cancel waits for the turn to start"
+            );
+            assert!(!store.ipc_runs.contains_key(&run));
+        });
+        while net.try_recv().is_ok() {}
+
+        // the turn starts: the latched cancel fires against that session
+        store.update(cx, |store, cx| {
+            store.running_by_session.insert("s1".into());
+            store.ipc_honor_pending_cancels("s1", cx);
+        });
+        let abort = std::iter::from_fn(|| net.try_recv().ok()).find_map(|command| match command {
+            NetCommand::Request {
+                request: ApiRequest::Abort { session_id },
+                ..
+            } => Some(session_id),
+            _ => None,
+        });
+        assert_eq!(abort.as_deref(), Some("s1"));
+        store.read_with(cx, |store, _| {
+            assert!(store.ipc_cancel_pending.is_empty());
+        });
     }
 
     /// `harness start` parks on the app's own server-start bookkeeping and

@@ -86,6 +86,11 @@ impl Store {
                         self.set_subagent_running(sid, busy);
                     } else {
                         self.set_running(Some(sid), busy);
+                        // the run turned busy after its cancel arrived: the
+                        // abort is only legal now
+                        if busy {
+                            self.ipc_honor_pending_cancels(sid, cx);
+                        }
                     }
                 }
             }

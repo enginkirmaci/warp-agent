@@ -130,9 +130,23 @@ server and Warp Station is the client. Endpoint files are
 `{"id", "cmd"}` request and one answer.
 
 - Commands: `ping`, `open-workspace`, `new-chat`, `run-prompt`, `cancel`,
-  `models`, `status` (plus pushed `status` events).
+  `models`, `status` (plus pushed `status` events), and the `harness`,
+  `subscribe`, `unsubscribe` namespace (ADR-0006).
 - `new-chat`/`run-prompt` take a folder or `general` for the built-in Tasks
   workspace, and `harness`/`model`/`variant`.
+- `run-prompt`'s run id is the door's, not the client's request id: the answer
+  keeps the client's id in `id` and adds the minted `run`. Two connections may
+  both ask with id 1; the store's run map is app-wide, so the door mints above
+  the client namespace and translates a client's `cancel`/`run` filter back.
+- The reader owns its socket on a task of its own and hands over whole lines;
+  the connection's `select!` must never poll a `read_line` future it may drop
+  (tokio's `read_line` is not cancel safe, and a push mid-request used to eat
+  the frame). `tests/door_probe.rs` pins that with a push between the bytes of
+  one request.
+- `subscribe` pushes `harness-event` frames; the `run` filter matches because
+  the store stamps `run` on a frame raised by a session a door run owns.
+- Quit waits (bounded, `STOP_TIMEOUT`) for the net thread to confirm its
+  adapters and children are stopped and the door unpublished.
 - Warp Station sends `new-chat` with a worktree's folder to start a chat
   inside that checkout; the door opens it as a workspace like any other.
 - `models` returns the harnesses and each model's variants; `refresh: true`

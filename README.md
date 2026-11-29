@@ -71,9 +71,11 @@ integration surface for the other warp apps.
 | `~/.warp/logs/` | the suite's shared rolling logs |
 
 The door is a token-authenticated NDJSON server on `127.0.0.1` that the other
-warp apps drive: `open-workspace`, `new-chat`, `run-prompt`, `models` and
-`status`. Changing its commands, file names or location is a cross-app
-contract change.
+warp apps drive: `ping`, `open-workspace`, `new-chat`, `run-prompt`, `cancel`,
+`models`, `status`, and the `harness`/`subscribe`/`unsubscribe` namespace.
+Changing its commands, fields, file names or location is a cross-app contract
+change. A `run-prompt` answer carries the client's request id in `id` and the
+door-minted run id in `run`; a client may cancel and filter with either.
 
 ## Siblings
 

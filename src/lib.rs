@@ -7,9 +7,10 @@ mod assets;
 mod dsh;
 pub mod flow;
 pub mod harness;
-mod ipc;
+pub mod ipc;
 mod logging;
-mod oc;
+#[doc(hidden)]
+pub mod oc;
 mod paths;
 mod services;
 mod settings;
@@ -26,6 +27,44 @@ use ui::window::WarpWindow;
 
 /// Folder args from the launch command, opened once the store exists.
 static LAUNCH_FOLDERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// How long a quit waits for the net thread to report its children stopped.
+/// Well under gpui's own `SHUTDOWN_TIMEOUT` (200 ms) so our wait can never be
+/// the reason a quit is cut short; a normal stop answers in milliseconds,
+/// because stopping an adapter only signals its child.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Supervises the net thread to the end of the process: a panic there is
+/// logged with its message instead of vanishing in a detached thread.
+/// Dropping the `JoinHandle` (the old shape) left it unsupervised.
+fn supervise_net_thread(handle: std::thread::JoinHandle<()>) {
+    std::thread::Builder::new()
+        .name("net-supervisor".into())
+        .spawn(move || {
+            if handle.join().is_err() {
+                tracing::error!("the net thread panicked; a later launch reaps any child it left");
+            }
+        })
+        .ok();
+}
+
+/// Waits on the net thread's stop acknowledgement, bounded so a wedged lane
+/// cannot delay the exit past the platform's own quit budget.
+async fn stop_with_deadline(waited: std::sync::mpsc::Receiver<()>, timeout: std::time::Duration) {
+    let started = std::time::Instant::now();
+    loop {
+        match waited.try_recv() {
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if started.elapsed() >= timeout {
+                    tracing::warn!("the net thread did not confirm its stop in {timeout:?}");
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
 
 /// The app's one startup: net thread, store, shared bootstrap, key bindings,
 /// the window and its shutdown hook.
@@ -57,7 +96,7 @@ pub fn run() {
     application()
         .with_assets(assets::EmbedAssets::new())
         .run(|cx: &mut App| {
-            let (_net_handle, net_sender, event_rx, flow_sender) = oc::spawn_net_thread();
+            let (net_handle, net_sender, event_rx, flow_sender) = oc::spawn_net_thread();
             let store = Store::new(cx, net_sender, flow_sender);
 
             // the shared startup: kit init, the shared text size (seeded from
@@ -193,14 +232,22 @@ pub fn run() {
             // a quit that does not go through the window must still stop the
             // long-lived children: on non-Linux builds nothing kills them with
             // this process, and another quit path would leave `opencode serve`
-            // / `dsh web` running. Store::shutdown is idempotent, so the
-            // window path below may call it again.
+            // / `dsh web` running.
+            //
+            // The future is where the waiting happens, not the closure: gpui
+            // drops the window before it polls quit handlers and gives them
+            // only `SHUTDOWN_TIMEOUT` (200 ms), so the wait is bounded well
+            // under that and can never hold the exit hostage. Store::shutdown
+            // is idempotent, so the window path below may call it again.
             let quit_store = store.downgrade();
             cx.on_app_quit(move |cx| {
-                if let Some(store) = quit_store.upgrade() {
-                    store.update(cx, |s, _| s.shutdown());
+                let waited = quit_store
+                    .upgrade()
+                    .map(|store| store.update(cx, |s, _| s.shutdown_and_wait()));
+                async move {
+                    let Some(waited) = waited else { return };
+                    stop_with_deadline(waited, STOP_TIMEOUT).await;
                 }
-                async {}
             })
             .detach();
 
@@ -214,6 +261,61 @@ pub fn run() {
             })
             .detach();
 
+            // the net thread is supervised, never dropped: a panic there is
+            // logged with its message instead of vanishing inside a detached
+            // thread, and the handle is joined when the app's run loop ends
+            supervise_net_thread(net_handle);
+
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quit's stop wait is bounded: a net thread that never acknowledges
+    /// must not hold the exit, and an answered one returns at once.
+    #[test]
+    fn the_stop_wait_is_bounded_and_returns_on_ack() {
+        let (ack, waited) = std::sync::mpsc::sync_channel(1);
+        ack.send(()).expect("the ack slot");
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime for one future");
+        runtime.block_on(stop_with_deadline(waited, STOP_TIMEOUT));
+        assert!(
+            started.elapsed() < STOP_TIMEOUT,
+            "an ack ends the wait immediately"
+        );
+
+        // nobody ever answers: the wait still ends, at its deadline
+        let (_ack, waited) = std::sync::mpsc::sync_channel::<()>(1);
+        let started = std::time::Instant::now();
+        runtime.block_on(stop_with_deadline(waited, STOP_TIMEOUT));
+        assert!(
+            started.elapsed() >= STOP_TIMEOUT,
+            "an unanswered stop waits its bounded window, then gives up"
+        );
+    }
+
+    /// The quit path's stop asks the store for the acknowledgement, and the
+    /// store's own shutdown is what sends the per-server stops first.
+    #[gpui_kit::gpui::test]
+    fn shutdown_and_wait_asks_for_a_stop_and_hands_back_its_ack(cx: &mut gpui::TestAppContext) {
+        let _lock = store::test_support::lock_home();
+        let _home = store::test_support::HomeGuard::new();
+        let (store, net) = cx.update(Store::for_probe_with_net);
+        let waited = store.update(cx, |store, _| store.shutdown_and_wait());
+        let command = std::iter::from_fn(|| net.try_recv().ok())
+            .find(|command| matches!(command, oc::NetCommand::Shutdown { .. }))
+            .expect("the quit path asks the net thread to stop");
+        let oc::NetCommand::Shutdown { ack } = command else {
+            unreachable!()
+        };
+        ack.send(()).expect("the ack is accepted");
+        assert!(waited.try_recv().is_ok(), "the ack reaches the quit wait");
+    }
 }

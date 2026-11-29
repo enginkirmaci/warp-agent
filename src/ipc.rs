@@ -5,14 +5,16 @@
 //! the UiEvent pump and answers ride a oneshot back to the wire.
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use warpui_kit_platform::door::{self, ANSWER_TIMEOUT, MAX_LINE, cmd, token_matches};
 
 use crate::harness::HarnessId;
@@ -20,6 +22,19 @@ use crate::oc::UiEvent;
 use crate::paths::AppPaths;
 
 pub use warpui_kit_platform::door::PROTOCOL;
+
+/// The first run id the door mints. A client's `run` is its own per-connection
+/// request id (small, starts at 1), and the door's run id must not alias one:
+/// otherwise a cancel carrying a stranger's request id could name another
+/// connection's run. Two disjoint namespaces are what make the client id and
+/// the door id interchangeable on the wire.
+const RUN_ID_BASE: u64 = 1 << 32;
+
+/// One connection's run ids: the client's request id → the door's run id.
+/// A run-prompt mints one, `cancel` and the `subscribe` run filter resolve
+/// through it, and outgoing frames are rewritten the other way so a client
+/// that only knows its own ids keeps working unchanged.
+type RunIds = Arc<Mutex<HashMap<u64, u64>>>;
 
 /// The door endpoint as currently published; None until an instance binds.
 pub fn read_endpoint() -> Option<(u16, String)> {
@@ -64,10 +79,13 @@ pub enum IpcCommand {
         model: DoorModel,
         reply: Reply,
     },
-    /// `run` is the wire request id. The reply fires only when the turn
-    /// idles (or dies), not when the prompt is accepted. `background` keeps
-    /// the run out of the app's own UI — no tile, no focus, no sidebar row —
-    /// for clients that consume the answer themselves (protocol 2).
+    /// `run` is the door-minted run id (see [`RUN_ID_BASE`]), never the
+    /// client's own request id: the store's run map is app-wide, so two
+    /// clients both starting at 1 used to collide. The reply fires only when
+    /// the turn idles (or dies), not when the prompt is accepted.
+    /// `background` keeps the run out of the app's own UI — no tile, no
+    /// focus, no sidebar row — for clients that consume the answer
+    /// themselves (protocol 2).
     RunPrompt {
         run: u64,
         workspace: String,
@@ -117,6 +135,25 @@ pub async fn start(
 ) -> anyhow::Result<Door> {
     start_in(AppPaths::config_dir(), event_tx, events).await
 }
+
+/// Starts the door on a caller-owned channel: the probe seam for the door
+/// itself, where a real store drains the `UiEvent`s the door relays. The
+/// broadcast sender is returned too, so a probe can push an event between the
+/// bytes of a request.
+#[doc(hidden)]
+pub async fn spawn_for_probe(
+    dir: PathBuf,
+    event_tx: async_channel::Sender<UiEvent>,
+    events: broadcast::Sender<String>,
+) -> anyhow::Result<(Door, broadcast::Sender<String>)> {
+    let door = start_in(dir, event_tx, events.clone()).await?;
+    Ok((door, events))
+}
+
+/// The first run id the door mints; a probe asserts a run id is at or above
+/// it instead of guessing the counter's live value.
+#[doc(hidden)]
+pub const FIRST_RUN_ID: u64 = RUN_ID_BASE;
 
 /// Test seam for [`start`]: the door publishes into `dir` instead.
 pub async fn start_in(
@@ -173,8 +210,21 @@ async fn accept_loop(
     }
 }
 
-/// Length-checked token compare lives in the protocol crate (the timing
-/// guarantee travels with the contract).
+/// The token compare itself lives in the protocol crate (the timing guarantee
+/// travels with the contract).
+///
+/// The run-id mint: a process-wide counter, so two connections that each start
+/// their request ids at 1 never share a run.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(RUN_ID_BASE);
+
+/// The token-is-the-only-gate handshake, then the connection loop. The reader
+/// owns the `BufReader` in its own task and hands over whole lines: tokio's
+/// `read_line` is **not** cancel safe, so a `select!` that polled it beside the
+/// outgoing broadcast (`biased`, push first) could drop a half-read request
+/// every time a push landed mid-frame — its tail then parsed as a bad frame
+/// and the `run-prompt` was never answered. Reading completes in the task;
+/// the channel receive is cancel safe, so a push may overtake a request
+/// without eating it.
 async fn handle_conn(
     stream: TcpStream,
     event_tx: async_channel::Sender<UiEvent>,
@@ -185,11 +235,13 @@ async fn handle_conn(
     let (read, write) = stream.into_split();
     let (lines_tx, lines_rx) = tokio::sync::mpsc::channel::<String>(64);
     let subscriptions = Arc::new(Mutex::new(Vec::<Subscription>::new()));
+    let runs: RunIds = Arc::new(Mutex::new(HashMap::new()));
     tokio::spawn(write_pump(write, lines_rx));
-    let mut reader = BufReader::new(read);
+    let reader = BufReader::new(read);
+    let mut lines_in = spawn_line_reader(reader);
 
     // auth handshake: one line, then the door stays NDJSON forever
-    let Some(line) = read_line(&mut reader).await else {
+    let Some(line) = lines_in.recv().await else {
         return;
     };
     let authed = match serde_json::from_str::<Value>(&line) {
@@ -213,9 +265,23 @@ async fn handle_conn(
             outgoing = events.recv() => {
                 match outgoing {
                     Ok(line) => {
-                        match harness_event_frames(&line, &subscriptions) {
+                        match harness_event_frames(&line, &subscriptions, &runs) {
                             None => {
-                                if lines_tx.send(line).await.is_err() {
+                                // a status push has no run; a run-log does,
+                                // and this connection sees its own id
+                                let mut frame: Value = match serde_json::from_str(&line) {
+                                    Ok(frame) => frame,
+                                    Err(_) => {
+                                        if lines_tx.send(line).await.is_err() {
+                                            return;
+                                        }
+                                        continue;
+                                    }
+                                };
+                                if let Ok(runs) = runs.lock() {
+                                    owned_run(&mut frame, &runs);
+                                }
+                                if lines_tx.send(frame.to_string()).await.is_err() {
                                     return;
                                 }
                             }
@@ -249,7 +315,7 @@ async fn handle_conn(
                     }
                 }
             }
-            incoming = read_line(&mut reader) => match incoming {
+            incoming = lines_in.recv() => match incoming {
                 Some(line) => line,
                 None => return,
             },
@@ -276,8 +342,25 @@ async fn handle_conn(
             event_tx.clone(),
             lines_tx.clone(),
             subscriptions.clone(),
+            runs.clone(),
         ));
     }
+}
+
+/// Reads NDJSON lines off the socket until EOF, a cap breach or a read error,
+/// then closes the channel. Keeping the `BufReader` here, rather than in the
+/// connection's `select!`, is what makes a push mid-request harmless: the
+/// read future is never dropped part-way through a frame.
+fn spawn_line_reader(mut reader: BufReader<OwnedReadHalf>) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel::<String>(64);
+    tokio::spawn(async move {
+        while let Some(line) = read_line(&mut reader).await {
+            if tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
 }
 
 async fn write_pump(mut write: OwnedWriteHalf, mut lines: tokio::sync::mpsc::Receiver<String>) {
@@ -319,12 +402,14 @@ fn parse_harness(request: &Value) -> Result<Option<HarnessId>, String> {
 fn harness_event_frames(
     line: &str,
     subscriptions: &Mutex<Vec<Subscription>>,
+    runs: &RunIds,
 ) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(line).ok()?;
     if value.get("event").and_then(Value::as_str) != Some("harness-event") {
         return None;
     }
     let subscriptions = subscriptions.lock().ok()?;
+    let runs = runs.lock().ok()?;
     let mut frames = Vec::new();
     for subscription in subscriptions.iter() {
         let matches = |expected: Option<&str>, actual: Option<&str>| match expected {
@@ -343,12 +428,17 @@ fn harness_event_frames(
         ) {
             continue;
         }
-        if let Some(run) = subscription.run
-            && value.get("run").and_then(Value::as_u64) != Some(run)
-        {
+        let Some(filtered) = filter_run(subscription.run, &value, &runs) else {
             continue;
-        }
+        };
         let mut frame = value.clone();
+        // the frame goes back in the client's namespace, so a client that only
+        // ever saw its request id never has to learn the door's
+        if let Some(run) = filtered {
+            frame["run"] = json!(run);
+        } else {
+            owned_run(&mut frame, &runs);
+        }
         frame["subscription"] = json!(subscription.id);
         frames.push(frame.to_string());
     }
@@ -361,6 +451,7 @@ async fn serve_request(
     event_tx: async_channel::Sender<UiEvent>,
     lines: tokio::sync::mpsc::Sender<String>,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
+    runs: RunIds,
 ) {
     let cmd = request
         .get("cmd")
@@ -378,6 +469,9 @@ async fn serve_request(
         (!value.trim().is_empty()).then_some(value)
     };
     let (reply_tx, reply_rx) = oneshot::channel();
+    // the run this request minted, if it is a run-prompt: stamped on the
+    // answer so the client learns the id it must cancel and filter with
+    let mut request_run = None;
 
     if cmd == cmd::SUBSCRIBE || cmd == cmd::UNSUBSCRIBE {
         let subscription = request
@@ -469,8 +563,13 @@ async fn serve_request(
                         return;
                     }
                 };
+                // the store's run map is app-wide while a request id is only
+                // per connection: mint the run here, and remember which client
+                // request it belongs to for cancel and the run filter
+                let run = mint_run(&runs, id);
+                request_run = Some(run);
                 Some(IpcCommand::RunPrompt {
-                    run: id,
+                    run,
                     workspace: field("workspace").unwrap_or_else(|| "general".into()),
                     prompt,
                     model: DoorModel {
@@ -492,7 +591,7 @@ async fn serve_request(
         },
         cmd::CANCEL => match request.get("run").and_then(Value::as_u64) {
             Some(run) => Some(IpcCommand::CancelRun {
-                run,
+                run: resolve_run(&runs, run),
                 reply: reply_tx,
             }),
             None => {
@@ -560,7 +659,90 @@ async fn serve_request(
             Err(_) => Err("timed out".into()),
         }
     };
+    // the answer's `id` stays the client's request id, and the run the door
+    // minted rides beside it: that is what a client needs for `cancel` and
+    // the `run` subscription filter on a door it does not own the ids of
+    let answer = match answer {
+        Ok(mut payload) if cmd == cmd::RUN_PROMPT => {
+            if let Some(run) = request_run {
+                payload["run"] = json!(run);
+            }
+            Ok(payload)
+        }
+        answer => answer,
+    };
     let _ = reply(&lines, id, answer).await;
+    // the mapping outlives the answer: a cancel or a subscription filter that
+    // names this run may still arrive on this connection, and the run stays in
+    // the store's map until its turn settles
+}
+
+/// The client's own name for a run, given either spelling. A connection owns
+/// its runs by its request ids, so a filter or a cancel written with either
+/// the request id or the `run` the answer handed back resolves to that
+/// request id; an id this connection never minted passes through untouched and
+/// names nothing (the store answers "cancelled: false").
+fn client_run(runs: &HashMap<u64, u64>, id: u64) -> u64 {
+    if runs.contains_key(&id) {
+        return id;
+    }
+    runs.iter()
+        .find(|(_, minted)| **minted == id)
+        .map(|(&client, _)| client)
+        .unwrap_or(id)
+}
+
+/// Rewrites a frame's `run` into this connection's own namespace, when the
+/// connection owns that run. Both spellings stay usable on the wire: Station's
+/// run loop filters `run-log` by the id it asked with, while a client that
+/// took the returned `run` cancels with that — and [`client_run`] accepts
+/// either, so the frame can always come back in the request-id form both
+/// understand.
+fn owned_run(value: &mut Value, runs: &HashMap<u64, u64>) {
+    let Some(run) = value.get("run").and_then(Value::as_u64) else {
+        return;
+    };
+    let client = client_run(runs, run);
+    if client != run {
+        value["run"] = json!(client);
+    }
+}
+
+/// Whether a subscription's `run` filter admits this frame. `None` filters it
+/// out; `Some(id)` passes it and names the run in the client's own spelling so
+/// the frame can be stamped with it. An unfiltered subscription admits every
+/// frame and lets [`owned_run`] translate whatever run the frame carries.
+fn filter_run(filter: Option<u64>, value: &Value, runs: &HashMap<u64, u64>) -> Option<Option<u64>> {
+    let Some(filter) = filter else {
+        return Some(None);
+    };
+    let client = client_run(runs, filter);
+    let expected = runs.get(&client).copied().unwrap_or(client);
+    (value.get("run").and_then(Value::as_u64) == Some(expected)).then_some(Some(client))
+}
+
+/// Mints a fresh door run id for one `run-prompt` and records it against the
+/// client's request id. Wrapping back into the client namespace is impossible:
+/// the counter starts past any plausible request id and only grows.
+fn mint_run(runs: &RunIds, client: u64) -> u64 {
+    let run = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut runs) = runs.lock() {
+        runs.insert(client, run);
+    }
+    run
+}
+
+/// The door run id a client's `run` names: its own request id resolves through
+/// this connection's map, and an id the client already got as a door id (or a
+/// foreign one) passes through so the store can answer "cancelled: false".
+fn resolve_run(runs: &RunIds, run: u64) -> u64 {
+    match runs.lock() {
+        Ok(runs) => {
+            let client = client_run(&runs, run);
+            runs.get(&client).copied().unwrap_or(client)
+        }
+        Err(_) => run,
+    }
 }
 
 async fn reply(
@@ -847,6 +1029,141 @@ mod tests {
             "newer-token"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The door mints its own run ids and resolves a client's cancel back
+    /// through them: the same request id on two connections names two runs,
+    /// and neither can cancel the other's. The store's map is app-wide, so
+    /// this is the mapping that keeps two Station windows apart.
+    #[tokio::test]
+    async fn run_ids_are_minted_per_door_and_resolved_per_connection() {
+        let dir = scratch_dir("run-ids");
+        let (event_tx, event_rx) = async_channel::unbounded::<UiEvent>();
+        let (broadcast_tx, _) = broadcast::channel::<String>(16);
+        let door = start_in(dir.clone(), event_tx, broadcast_tx).await.unwrap();
+        // every run-prompt and cancel the store sees, as the door named them
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok(UiEvent::Ipc { command }) = event_rx.recv().await {
+                match command {
+                    IpcCommand::RunPrompt { run, reply, .. } => {
+                        let _ = seen_tx.send(("run", run));
+                        // parked: the turn never idles, so the run stays live
+                        std::mem::forget(reply);
+                    }
+                    IpcCommand::CancelRun { run, reply } => {
+                        let _ = seen_tx.send(("cancel", run));
+                        let _ = reply.send(Ok(json!({"cancelled": true})));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut first = connect(door.port).await;
+        let mut second = connect(door.port).await;
+        for client in [&mut first, &mut second] {
+            say(client, json!({"auth": door.token})).await;
+            assert!(hear(client).await["ok"].as_bool().unwrap());
+        }
+
+        // both connections ask with request id 1
+        for client in [&mut first, &mut second] {
+            say(
+                client,
+                json!({"id": 1, "cmd": cmd::RUN_PROMPT, "prompt": "hi"}),
+            )
+            .await;
+        }
+        let ("run", first_run) = seen_rx.recv().await.unwrap() else {
+            panic!("first run");
+        };
+        let ("run", second_run) = seen_rx.recv().await.unwrap() else {
+            panic!("second run");
+        };
+        assert_ne!(
+            first_run, second_run,
+            "one request id on two connections names two runs"
+        );
+        assert!(first_run >= FIRST_RUN_ID && second_run >= FIRST_RUN_ID);
+
+        // a cancel in the client's own namespace resolves to its own run, and
+        // the other connection's cancel does not reach it
+        say(&mut first, json!({"id": 2, "cmd": cmd::CANCEL, "run": 1})).await;
+        let ("cancel", cancelled) = seen_rx.recv().await.unwrap() else {
+            panic!("a cancel");
+        };
+        assert_eq!(cancelled, first_run, "the cancel names the caller's run");
+        assert_ne!(cancelled, second_run, "and never the other client's");
+
+        // cancelling by the id the answer handed back works too: a client may
+        // track either the request id or the minted run
+        say(
+            &mut second,
+            json!({"id": 2, "cmd": cmd::CANCEL, "run": second_run}),
+        )
+        .await;
+        let ("cancel", cancelled) = seen_rx.recv().await.unwrap() else {
+            panic!("a cancel");
+        };
+        assert_eq!(cancelled, second_run);
+
+        drop(first);
+        drop(second);
+        unpublish(&door);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `subscribe` run filter now has frames to match: the store stamps a
+    /// run on an owned session's event. The filter is accepted in either
+    /// namespace, and the frame comes back in the client's own.
+    #[tokio::test]
+    async fn subscribe_run_filter_matches_the_stamped_frame() {
+        let runs: RunIds = Arc::new(Mutex::new(HashMap::new()));
+        let minted = mint_run(&runs, 4);
+        let frame = json!({
+            "event": "harness-event",
+            "harness": "opencode",
+            "session": "s1",
+            "run": minted,
+            "type": "session-status",
+            "data": {"state": "busy"},
+        })
+        .to_string();
+        // filtered by the request id the client asked with
+        let by_request = Arc::new(Mutex::new(vec![Subscription {
+            id: "sub-a".into(),
+            harness: Some("opencode".into()),
+            session: None,
+            run: Some(4),
+        }]));
+        let frames = harness_event_frames(&frame, &by_request, &runs).expect("a harness event");
+        assert_eq!(frames.len(), 1);
+        let pushed: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(pushed["run"], 4, "the client's own id, not the door's");
+        assert_eq!(pushed["subscription"], "sub-a");
+
+        // filtered by the minted id the answer handed back
+        let by_minted = Arc::new(Mutex::new(vec![Subscription {
+            id: "sub-b".into(),
+            harness: None,
+            session: None,
+            run: Some(minted),
+        }]));
+        let frames = harness_event_frames(&frame, &by_minted, &runs).expect("a harness event");
+        assert_eq!(frames.len(), 1);
+        let pushed: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(pushed["run"], 4);
+
+        // a filter naming another run drops it
+        let other = Arc::new(Mutex::new(vec![Subscription {
+            id: "sub-c".into(),
+            harness: None,
+            session: None,
+            run: Some(minted + 1),
+        }]));
+        let frames = harness_event_frames(&frame, &other, &runs).expect("a harness event");
+        assert!(frames.is_empty(), "another run's filter does not match");
     }
 
     /// run-prompt reaches the store with the background flag parsed off the

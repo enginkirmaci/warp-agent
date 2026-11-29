@@ -1316,6 +1316,14 @@ pub enum NetCommand {
     },
     /// Stop the workspace's server and event pump.
     StopServer { ws_key: String },
+    /// Stop every server and end the lane. The acknowledgement is sent only
+    /// after the adapters (and the `opencode serve` / `dsh web` children they
+    /// own) are stopped, so a quit that waits on it knows the processes are
+    /// gone rather than merely asked to go. The endpoint files are removed as
+    /// the loop winds down, immediately after.
+    Shutdown {
+        ack: std::sync::mpsc::SyncSender<()>,
+    },
     /// Run a request against the workspace's API; results come back as UiEvents.
     Request { ws_key: String, request: ApiRequest },
     /// Fire-and-forget message send. `command` is `(name, args)` when the text
@@ -1766,6 +1774,9 @@ async fn net_main(
         }
     };
     net_loop(registry, command_rx, event_tx, &door_tx).await;
+    // the door outlives every command by only as long as this loop: a client
+    // that reads the endpoint after a quit finds a closed port, never a live
+    // token with nothing behind it
     if let Some(door) = &door {
         crate::ipc::unpublish(door);
     }
@@ -2189,9 +2200,39 @@ async fn net_loop(
             NetCommand::IpcBroadcast { line } => {
                 let _ = door_tx.send(line);
             }
+            NetCommand::Shutdown { ack } => {
+                // stop everything on this lane now, then answer: the quit
+                // path waits on the ack, so it must not ride the loop's
+                // teardown (which runs after the channel closes)
+                stop_all(&instances, &starting, &start_cancelled, &host).await;
+                let _ = ack.send(());
+                break;
+            }
         }
     }
-    // shutdown: stop every spawned adapter and its pump
+    // the lane closed without a Shutdown command (the app dropped its sender):
+    // the same teardown, without anyone to acknowledge
+    stop_all(&instances, &starting, &start_cancelled, &host).await;
+}
+
+/// Stops every managed child and pump on the net thread's runtime. Shared by
+/// the `Shutdown` command and the loop's own fall-through so both quit paths
+/// leave the same state: no adapter running, no boot in flight.
+async fn stop_all(
+    instances: &Arc<Mutex<HashMap<String, RunningHarness>>>,
+    starting: &Arc<Mutex<HashSet<String>>>,
+    start_cancelled: &Arc<Mutex<HashSet<String>>>,
+    host: &Arc<Mutex<crate::harness::HarnessHost>>,
+) {
+    // a boot still in flight must not install itself after this: it honours
+    // the cancellation set when its start returns
+    let boots: Vec<String> = starting.lock().expect("starting").iter().cloned().collect();
+    if !boots.is_empty() {
+        let mut cancelled = start_cancelled.lock().expect("start cancellation");
+        for key in boots {
+            cancelled.insert(key);
+        }
+    }
     let remaining: Vec<RunningHarness> = instances
         .lock()
         .expect("instances")

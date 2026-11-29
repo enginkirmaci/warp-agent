@@ -531,6 +531,9 @@ impl Store {
                         }
                         self.ipc_run_log(run, "session ready");
                     }
+                    // a cancel that arrived while this run was still a draft
+                    // can only be sent now that the session exists
+                    self.ipc_honor_pending_cancels(&info.id, cx);
                 }
                 Err(err) => {
                     // drop the matching queued send or a later create would

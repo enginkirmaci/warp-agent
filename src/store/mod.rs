@@ -458,6 +458,12 @@ pub struct Store {
     stream_dirty: Vec<String>,
     /// one-shot prompts DevTools runs through the door, keyed by wire id
     ipc_runs: HashMap<u64, ipc::IpcRun>,
+    /// Runs a door client cancelled before their session existed. The run's
+    /// entry leaves `ipc_runs` at once — that is what answers "cancelled" —
+    /// but the abort itself is only legal once the session exists and reads
+    /// busy, so what the abort needs is latched here and honoured then.
+    /// Without it a cancelled turn streams on with nothing watching it.
+    ipc_cancel_pending: HashMap<u64, ipc::CancelledRun>,
     /// Sessions a background door run owns: never listed in a workspace's
     /// sidebar section even when a server session list names them (their
     /// list refresh races the run), and forgotten when the run retires.
@@ -659,6 +665,7 @@ impl Store {
             stream_dirty: Vec::new(),
             tile_placeholder: None,
             ipc_runs: HashMap::new(),
+            ipc_cancel_pending: HashMap::new(),
             hidden_sessions: HashSet::new(),
             deleted_sessions: ui.deleted_sessions.iter().cloned().collect(),
             ipc_models_waiters: Vec::new(),
@@ -2558,6 +2565,46 @@ impl Store {
         // full save_state (not ui.save) so open tiles mirror into ui.workspaces
         self.save_state();
         self.settings.save();
+    }
+
+    /// Marks one workspace's server as up, for the door probe: a real store
+    /// over a dead net lane needs the runtime fact a backend would have sent,
+    /// without a process behind it.
+    #[doc(hidden)]
+    pub fn probe_mark_server_running(&mut self, path: &str) {
+        self.runtimes.insert(
+            path.to_string(),
+            WorkspaceRuntime {
+                stream_status: oc::StreamStatus::Connected,
+                healthy: Some(true),
+            },
+        );
+    }
+
+    /// The workspace folder a session belongs to, for the door probe: a fake
+    /// backend has to address the same workspace key the store does.
+    #[doc(hidden)]
+    pub fn probe_workspace_for_session(&self, session_id: &str) -> Option<String> {
+        self.workspace_by_session.get(session_id).cloned()
+    }
+
+    /// The run ids the door has live, for the door probe: a test that mints
+    /// through two connections must see two runs, not one collision.
+    #[doc(hidden)]
+    pub fn probe_ipc_runs(&self) -> Vec<u64> {
+        self.ipc_runs.keys().copied().collect()
+    }
+
+    /// Stops every managed child and returns the ack the quit path can wait
+    /// on: the net thread answers only once its adapters (and the `opencode
+    /// serve` / `dsh web` children they own) are stopped. A caller that times
+    /// out still exits — a wedged net thread must not hang the window — but
+    /// the ordinary quit is now a wait instead of a hope.
+    pub fn shutdown_and_wait(&mut self) -> std::sync::mpsc::Receiver<()> {
+        self.shutdown();
+        let (ack, waited) = std::sync::mpsc::sync_channel(1);
+        self.net.send(NetCommand::Shutdown { ack });
+        waited
     }
 
     pub fn select_workspace(&mut self, path: &str, cx: &mut Context<Self>) {

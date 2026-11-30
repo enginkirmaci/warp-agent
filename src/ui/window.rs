@@ -1443,7 +1443,6 @@ impl WarpWindow {
                     format!("{label} — show every running chat"),
                 ))
             })
-            .child(shell::bar_separator())
             .child(
                 tip(
                     div()

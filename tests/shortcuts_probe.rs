@@ -211,11 +211,17 @@ fn the_env_hook_opens_a_focused_sheet_and_every_close_returns_the_root(cx: &mut 
     assert!(!open(cx, &window), "Ctrl+/ closes the sheet again");
     assert!(is_focused(cx, &root), "the chord close restores the root");
 
-    // The titlebar icon is the pointer path into the same surface.
-    click_at(cx, "shortcuts-toggle");
+    // Rule R2 of the family title bars removed the title-bar shortcuts
+    // control, so the chords are the way in. Asserting the absence keeps a
+    // control from quietly returning to the bar unnoticed.
+    assert!(
+        cx.debug_bounds("shortcuts-toggle").is_none(),
+        "the title bar carries no shortcuts control"
+    );
+    cx.simulate_keystrokes("ctrl-/");
     draw(cx);
-    assert!(open(cx, &window), "the titlebar icon opens the sheet");
-    assert!(is_focused(cx, &card), "the titlebar path focuses the card");
+    assert!(open(cx, &window), "Ctrl+/ opens the sheet");
+    assert!(is_focused(cx, &card), "the chord focuses the card");
 
     // A press on the scrim is the remaining close path.
     let corner = point(gpui::px(4.), gpui::px(4.));

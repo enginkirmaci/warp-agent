@@ -1358,59 +1358,42 @@ impl WarpWindow {
         // keeps naming work whose tile was closed
         let activity = self.store.read(cx).activity();
         shell::title_bar()
-            .pl_3()
-            // the app's own mark on the family's graphite tile, the same
-            // two-tone drawing the About screen and the sibling apps draw
-            .child(about::brand_tile(
-                about::AppId::Agent,
-                28.,
-                fonts.icon_small,
-            ))
+            // the app's own mark, bare in the accent, then the family's
+            // two-voice wordmark — both from `AppId::Agent`, so the bar cannot
+            // name an app this is not
             .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(fonts.font_brand))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .child("Warp Agent"),
-            )
-            // the family: the sibling apps this window can open, right after
-            // its own mark and name, behind one separator
-            .child(
-                shell::app_links().child(tip(
-                    shell::app_link("launch-station", about::AppId::Station, "Open Warp Station")
-                        .on_click(|_, _, _| {
-                            if let Err(err) = crate::services::launch_sibling("warp-station") {
-                                tracing::warn!("could not launch warp-station: {err}");
-                            }
-                        }),
-                    "Open Warp Station",
-                )),
-            )
-            .child(
-                tip(
-                    div()
-                        .id("shortcuts-toggle")
-                        .debug_selector(|| "shortcuts-toggle".into())
-                        .role(Role::Button)
-                        .aria_label("Keyboard shortcuts")
-                        .cursor_pointer()
-                        .w(px(36.))
-                        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_shortcuts(window, cx);
-                        })),
-                    "Keyboard shortcuts",
-                )
-                .child(crate::ui::icon(
-                    "icons/icon-keyboard.svg",
-                    px(fonts.icon_medium),
-                    theme::text_muted(),
-                )),
+                shell::title_bar_left()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(about::glyph(
+                                about::AppId::Agent,
+                                px(fonts.icon_large),
+                                theme::accent_ink(),
+                            ))
+                            .child(shell::wordmark(about::AppId::Agent)),
+                    )
+                    .child(shell::bar_separator())
+                    // the family: the sibling apps this window can open, right
+                    // after its own mark and name
+                    .child(
+                        shell::app_links().child(tip(
+                            shell::app_link(
+                                "launch-station",
+                                about::AppId::Station,
+                                "Open Warp Station",
+                            )
+                            .on_click(|_, _, _| {
+                                if let Err(err) = crate::services::launch_sibling("warp-station") {
+                                    tracing::warn!("could not launch warp-station: {err}");
+                                }
+                            }),
+                            "Open Warp Station",
+                        )),
+                    ),
             )
             .child(
                 div()
@@ -1460,6 +1443,7 @@ impl WarpWindow {
                     format!("{label} — show every running chat"),
                 ))
             })
+            .child(shell::bar_separator())
             .child(
                 tip(
                     div()
@@ -1501,82 +1485,57 @@ impl WarpWindow {
                     )
                 }),
             )
-            .child(div().w(px(1.)).h(px(20.)).mx_1().bg(theme::hairline()))
+            .child(shell::bar_separator())
+            // The window controls go through the kit helpers: Agent was the
+            // last app copying their 36px geometry line by line, so its
+            // cluster could drift from the other four without anything
+            // noticing. The gauge colour still rides in as the zoom glyph's
+            // stroke — that is the one thing here the kit does not own.
             .child(
-                tip(
-                    div()
-                        .id("minimize-window")
-                        .role(Role::Button)
-                        .aria_label("Minimize")
-                        .cursor_pointer()
-                        .w(px(36.))
-                        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(|_, window, _| window.minimize_window()),
-                    "Minimize",
-                )
-                .child(crate::ui::icon(
-                    "icons/icon-dash.svg",
-                    px(fonts.icon_medium),
-                    theme::text_muted(),
-                )),
-            )
-            .when(zoom_available, |bar| {
-                bar.child(
-                    tip(
-                        div()
-                            .id("zoom")
-                            .role(Role::Button)
-                            .aria_label("Zoom · server health")
-                            .cursor_pointer()
-                            .w(px(36.))
-                            .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(theme::raised()))
-                            .on_click(cx.listener(|_, _, window, cx| {
+                shell::window_cluster()
+                    .when(shell::minimize_control_visible(), |row| {
+                        row.child(shell::window_button(
+                            "minimize-window",
+                            "Minimize",
+                            true,
+                            crate::ui::icon(
+                                "icons/icon-dash.svg",
+                                px(fonts.icon_medium),
+                                theme::text_muted(),
+                            )
+                            .into_any_element(),
+                            |_, window, _| window.minimize_window(),
+                        ))
+                    })
+                    .when(zoom_available, |row| {
+                        row.child(shell::window_button(
+                            "zoom",
+                            "Zoom · server health",
+                            true,
+                            // the family's window-state glyph; its stroke
+                            // doubles as the server-health gauge: amber
+                            // reconnecting, salmon unhealthy, neutral otherwise
+                            shell::zoom_glyph(shell::is_window_maximized(window, cx), gauge_color),
+                            cx.listener(|_, _, window, cx| {
                                 window.zoom_window();
                                 // the compositor toggles asynchronously —
                                 // nudge a re-render so the maximize/restore
                                 // glyph keeps up
                                 cx.notify();
-                            })),
-                        "Zoom · server health",
-                    )
-                    // the family's window-state glyph; its stroke doubles as
-                    // the server-health gauge: amber reconnecting, salmon
-                    // unhealthy, neutral otherwise
-                    .child(shell::zoom_glyph(
-                        shell::is_window_maximized(window, cx),
-                        gauge_color,
+                            }),
+                        ))
+                    })
+                    .child(shell::window_close_button(
+                        "close-window",
+                        true,
+                        crate::ui::icon(
+                            "icons/icon-close.svg",
+                            px(fonts.icon_medium),
+                            theme::text_muted(),
+                        )
+                        .into_any_element(),
+                        |_, window, _| window.remove_window(),
                     )),
-                )
-            })
-            .child(
-                tip(
-                    div()
-                        .id("close-window")
-                        .role(Role::Button)
-                        .aria_label("Close")
-                        .cursor_pointer()
-                        .w(px(36.))
-                        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::tint(theme::DANGER)))
-                        .on_click(|_, window, _| window.remove_window()),
-                    "Close",
-                )
-                .child(crate::ui::icon(
-                    "icons/icon-close.svg",
-                    px(fonts.icon_medium),
-                    theme::text_muted(),
-                )),
             )
             .into_any_element()
     }

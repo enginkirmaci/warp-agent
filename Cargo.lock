@@ -4517,7 +4517,7 @@ dependencies = [
  "log",
  "mac-notification-sys",
  "serde",
- "tauri-winrt-notification",
+ "tauri-winrt-notification 0.8.1",
  "zbus 6.2.1",
 ]
 
@@ -7114,6 +7114,17 @@ checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
 
 [[package]]
 name = "tauri-winrt-notification"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ed071c670382e85fc2f48ae706492d8c338f4f89bf72520d32f8abfe880aade"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows 0.61.3",
+ "windows-version",
+]
+
+[[package]]
+name = "tauri-winrt-notification"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
@@ -8070,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.64"
+version = "0.1.66"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8104,16 +8115,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-core"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "async-channel",
  "futures-util",
@@ -8128,8 +8139,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-diff"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8141,8 +8152,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-markdown"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8156,8 +8167,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-picker"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "gpui-kit",
  "gpui-pre",
@@ -8166,8 +8177,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8176,6 +8187,7 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "tauri-winrt-notification 0.7.3",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -8183,8 +8195,8 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-worktree"
-version = "0.2.171"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.171#ffd4c062601f7c51e08e544c39d4d22004c5c025"
+version = "0.2.173"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.173#28ab143a9b43e3a52161086eb9edbb356094982c"
 dependencies = [
  "anyhow",
 ]

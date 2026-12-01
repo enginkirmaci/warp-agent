@@ -8,22 +8,8 @@ Harness, and each chat can run in its own git worktree.
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
 
-## Install
-
-The normal way is the suite bundle, which installs every warp app at once:
-
-- **Linux** — download `warp-suite-<version>-linux.tar.gz` from the
-  [suite release](https://github.com/enginkirmaci/warp-suite/releases), extract
-  it, and run `./install.sh`. Binaries go to `~/.local/bin`, desktop entries
-  and icons to `~/.local/share`; everything is per-user, no root needed.
-- **Windows** — download `warp-suite-<version>-windows-x64.zip`, extract it,
-  and run `install.cmd`. It installs under
-  `%LOCALAPPDATA%\Programs\warp-suite` with a Start Menu folder. The same ZIP
-  is portable: run the executables under `apps\` without installing.
-
-Warp Agent also ships on its own: the Linux tarball and the Windows portable
-zip and installer are on
-[this repository's releases](https://github.com/enginkirmaci/warp-agent/releases).
+The install bundle, the per-app release assets and the app table are in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
 ## Run
 
@@ -76,27 +62,6 @@ warp apps drive: `ping`, `open-workspace`, `new-chat`, `run-prompt`, `cancel`,
 Changing its commands, fields, file names or location is a cross-app contract
 change. A `run-prompt` answer carries the client's request id in `id` and the
 door-minted run id in `run`; a client may cancel and filter with either.
-
-## Siblings
-
-| App | What it adds |
-| --- | --- |
-| [warp-station](https://github.com/enginkirmaci/warp-station) | the repository workbench that drives this app's door |
-| [warp-flow](https://github.com/enginkirmaci/warp-flow) | the workflow engine, whose steps are chats here |
-| [warp-notes](https://github.com/enginkirmaci/warp-notes) | per-repo markdown notes |
-| [warp-pomodoro](https://github.com/enginkirmaci/warp-pomodoro) | the focus timer |
-| [warp-snapit](https://github.com/enginkirmaci/warp-snapit) | the Windows zone snapper |
-
-## Build and package
-
-```sh
-cargo build --release
-```
-
-The `release` workflow packages this repository alone: on Linux it stages the
-binary, the desktop entry and the hicolor icons into a tarball; on Windows it
-writes the portable zip and the Inno Setup installer. The assets stay here
-under `packaging/linux/` and `packaging/windows/`.
 
 ## License
 

@@ -137,6 +137,8 @@ impl DshHarness {
             directory,
             updated_ms: info.updated_ms,
             created_ms: info.created_ms,
+            running: info.running,
+            origin: info.origin,
         }
     }
 
@@ -239,6 +241,8 @@ impl DshHarness {
                 directory: directory.map(PathBuf::from),
                 updated_ms: info.updated_ms,
                 created_ms: info.created_ms,
+                running: info.running,
+                origin: info.origin,
             })
             .collect())
     }
@@ -516,11 +520,12 @@ impl Harness for DshHarness {
 
     fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError> {
         let handle = self.handle()?;
-        self.block_on(handle.rpc(
-            "session/cancel",
-            json!({ "request": { "sessionId": session.as_str() } }),
-        ))
-        .map(|_| ())
+        // A subagent is its own activation, not part of the parent's turn:
+        // dsh's own client cancels one through `subagents/interruptByUser`,
+        // and `session/cancel` against a child is refused. The parent map the
+        // list already fills is what tells the two apart.
+        let (method, args) = interrupt_call(handle.is_child(session.as_str()), session.as_str());
+        self.block_on(handle.rpc(method, args)).map(|_| ())
     }
 
     fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
@@ -690,6 +695,23 @@ impl Harness for DshHarness {
     }
 }
 
+/// The RPC that stops one session's work: a subagent through its own
+/// interruption endpoint, a chat through the turn cancel. Split out so the
+/// routing is testable without a live host.
+fn interrupt_call(is_child: bool, session_id: &str) -> (&'static str, serde_json::Value) {
+    if is_child {
+        (
+            "subagents/interruptByUser",
+            json!({ "childSessionId": session_id }),
+        )
+    } else {
+        (
+            "session/cancel",
+            json!({ "request": { "sessionId": session_id } }),
+        )
+    }
+}
+
 impl Drop for DshHarness {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -698,7 +720,7 @@ impl Drop for DshHarness {
 
 #[cfg(test)]
 mod tests {
-    use super::{DshHarness, archive_request, filediffs, translate_event};
+    use super::{DshHarness, archive_request, filediffs, interrupt_call, translate_event};
     use crate::harness::{
         FormFieldKind, Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState,
         MessageRole, PartPayload, PermissionDecision, SessionId,
@@ -715,6 +737,23 @@ mod tests {
         ));
         assert_eq!(harness.health().state, HealthState::Unavailable);
         harness.stop().expect("a failed start still stops");
+    }
+
+    /// A subagent's Stop must not send the parent's cancel: the host refuses
+    /// `session/cancel` on a child, and the child would keep working.
+    #[test]
+    fn a_subagent_stop_uses_its_own_endpoint_and_a_chat_keeps_the_cancel() {
+        let (method, args) = interrupt_call(true, "child-1");
+        assert_eq!(method, "subagents/interruptByUser");
+        assert_eq!(args.get("childSessionId"), Some(&json!("child-1")));
+        assert!(args.get("request").is_none(), "a child takes the bare id");
+
+        let (method, args) = interrupt_call(false, "session-root");
+        assert_eq!(method, "session/cancel");
+        assert_eq!(
+            args.pointer("/request/sessionId"),
+            Some(&json!("session-root"))
+        );
     }
 
     #[test]

@@ -315,6 +315,24 @@ pub struct RunningJob {
     pub detail: Option<String>,
 }
 
+/// One row of the title bar's running panel: a live chat, or a run under it.
+/// The panel and the flyout draw the same tree; only the root differs, so a
+/// nested run is never invisible from the one surface a person can find.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelRow {
+    /// "chat:<id>" or "run:<id>": also the row's probe selector.
+    pub key: String,
+    pub title: String,
+    /// The workspace, when the window holds more than one.
+    pub detail: Option<String>,
+    /// How far under the chat the row sits; 0 is the chat itself.
+    pub depth: usize,
+    /// Running / Needs you / Done, the design's word for the state.
+    pub status: String,
+    pub is_subagent: bool,
+    pub needs_attention: bool,
+}
+
 pub struct Store {
     pub settings: AppSettings,
     pub ui: UiState,
@@ -411,7 +429,6 @@ pub struct Store {
     /// `session/list` (which still names children after they finish) so an
     /// open parent can offer them even though the sidebar cannot.
     subagent_chats: HashMap<String, Vec<SubagentChat>>,
-    running_subagents: HashSet<String>,
     /// auto-allow countdowns keyed by permission id
     countdowns: HashMap<String, i64>,
     prompt_history: Vec<String>,
@@ -644,7 +661,6 @@ impl Store {
             context_limit_by_model,
             subagent_by_session: HashMap::new(),
             subagent_chats: HashMap::new(),
-            running_subagents: HashSet::new(),
             countdowns: HashMap::new(),
             prompt_history: Vec::new(),
             pending_sends: Vec::new(),
@@ -1552,6 +1568,7 @@ impl Store {
         if running {
             self.begin_running(session_id);
             self.running_by_session.insert(session_id.to_string());
+            self.sync_run_rows();
         }
         self.repaint(cx);
         key
@@ -1561,6 +1578,12 @@ impl Store {
         self.focused_tile
             .as_deref()
             .and_then(|key| self.tile_by_key(key))
+    }
+
+    /// The focused tile's own key, for a surface that addresses a tile view
+    /// rather than its chat.
+    pub fn focused_tile_key(&self) -> Option<String> {
+        self.focused_tile.clone()
     }
 
     pub fn tile_for_session(&self, session_id: &str) -> Option<&ChatTile> {
@@ -1624,46 +1647,124 @@ impl Store {
         self.running_by_session.contains(session_id)
     }
 
+    /// Seeds one subagent run under a chat for a real-view probe: the parent
+    /// link and the running flag, exactly as a stream's `session.updated`
+    /// would land them. Nothing is sent on the net channel.
+    #[doc(hidden)]
+    pub fn seed_probe_run(&mut self, parent: &str, session_id: &str, agent: &str) {
+        self.track_session_info(Some(session_id), Some(parent), Some(agent), None);
+        self.begin_running(session_id);
+        self.running_by_session.insert(session_id.to_string());
+        self.sync_run_rows();
+        self.refresh_tile_agents();
+    }
+
     /// Running chats the sidebar shows. A background run's chat stays hidden
     /// until its run retires it, so it does not count: the door client owns
-    /// that result and no row spins for it.
+    /// that result and no row spins for it. A subagent run is never a chat
+    /// here — the chip and the OS title count chats, not runs.
     pub fn running_chats(&self) -> usize {
-        self.running_by_session
+        self.live_chats().len()
+    }
+
+    /// The chats that count as live: one whose own turn runs, or one with a
+    /// live run anywhere beneath it. A chat whose own turn ended but whose
+    /// subagent still works is still doing something a person waits on.
+    pub(super) fn live_chats(&self) -> Vec<String> {
+        let mut chats: Vec<String> = self
+            .running_by_session
             .iter()
+            .filter(|id| self.is_app_session(id))
+            .filter(|id| !self.subagent_by_session.contains_key(*id))
             .filter(|id| !self.hidden_sessions.contains(*id))
-            .count()
+            .cloned()
+            .collect();
+        for run in &self.running_by_session {
+            if !self.subagent_by_session.contains_key(run) {
+                continue;
+            }
+            let Some(root) = self.lineage(run).last().cloned() else {
+                continue;
+            };
+            if self.is_app_session(&root)
+                && !self.subagent_by_session.contains_key(&root)
+                && !self.hidden_sessions.contains(&root)
+                && !chats.contains(&root)
+            {
+                chats.push(root);
+            }
+        }
+        chats
     }
 
     /// Every live chat, in the order it started. The title bar's chip counts
     /// this list and its panel draws it; one caller owns both so the count
     /// and the rows can never disagree. The same hidden filter as
-    /// [Self::running_chats] keeps the panel off the door's background runs.
+    /// [Self::running_chats] keeps the panel off the door's background runs,
+    /// and a subagent run never becomes a chat row of its own.
     pub fn running_jobs(&self) -> Vec<RunningJob> {
         let mut jobs: Vec<(u64, RunningJob)> = Vec::new();
-        for id in &self.running_by_session {
-            if self.hidden_sessions.contains(id) {
-                continue;
-            }
-            let seq = self.running_order.get(id).copied().unwrap_or(u64::MAX);
-            let workspace = self.workspace_name_for(id);
-            // the chat's visible name: the tile's title (a rename reaches it
-            // at once), or the session registry when no tile is open
-            let title = self
-                .tile_for_session(id)
-                .map(|tile| tile.title.clone())
-                .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| self.title_for(id));
+        for id in self.live_chats() {
+            let seq = self.running_order.get(&id).copied().unwrap_or(u64::MAX);
+            let workspace = self.workspace_name_for(&id);
             jobs.push((
                 seq,
                 RunningJob {
                     key: format!("chat:{id}"),
-                    title,
+                    title: self.job_title(&id),
                     detail: (!workspace.is_empty()).then_some(workspace),
                 },
             ));
         }
         jobs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
         jobs.into_iter().map(|(_, job)| job).collect()
+    }
+
+    /// The running panel's rows: every live chat followed by its live runs,
+    /// indented by depth, from the same tree the flyouts read. A chat is listed
+    /// when it or any run beneath it is live, so a root whose own turn ended
+    /// while a child works stays in the panel.
+    pub fn panel_rows(&self) -> Vec<PanelRow> {
+        let mut rows: Vec<PanelRow> = Vec::new();
+        for root in &self.running_agents {
+            let live_below = self.running_agents.iter().any(|row| {
+                row.is_running && self.lineage(&row.session_id).contains(&root.session_id)
+            });
+            if !live_below {
+                continue;
+            }
+            if !root.is_subagent && self.hidden_sessions.contains(&root.session_id) {
+                continue;
+            }
+            rows.push(PanelRow {
+                key: if root.is_subagent {
+                    format!("run:{}", root.session_id)
+                } else {
+                    format!("chat:{}", root.session_id)
+                },
+                title: if root.is_subagent {
+                    root.title.clone()
+                } else {
+                    self.job_title(&root.session_id)
+                },
+                detail: (!root.workspace.is_empty() && self.multiple_workspaces())
+                    .then(|| root.workspace.clone()),
+                depth: root.depth,
+                status: root.status_word().to_string(),
+                is_subagent: root.is_subagent,
+                needs_attention: root.needs_attention,
+            });
+        }
+        rows
+    }
+
+    /// A chat's visible name: the tile's title (a rename reaches it at once),
+    /// or the session registry when no tile is open.
+    fn job_title(&self, session_id: &str) -> String {
+        self.tile_for_session(session_id)
+            .map(|tile| tile.title.clone())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| self.title_for(session_id))
     }
 
     /// What the title bar says, from the same list the running panel draws.
@@ -2224,6 +2325,12 @@ impl Store {
                         .any(|sid| self.running_by_session.contains(sid))
                 })
                 .unwrap_or(false)
+                // a subagent's own workspace entry may be gone (or never exist):
+                // its run still holds the server up through the chat that
+                // spawned it, and stopping the server would abort it
+                || self.running_by_session.iter().any(|sid| {
+                    self.effective_workspace_path(sid).as_deref() == Some(key.as_str())
+                })
                 || self
                     .pending_opens
                     .iter()
@@ -3517,6 +3624,8 @@ mod command_flow_tests {
                             updated_ms: 2,
                             created_ms: 1,
                             parent_id: None,
+                            running: false,
+                            origin: None,
                         },
                         SessionInfo {
                             id: "session-child".into(),
@@ -3524,6 +3633,8 @@ mod command_flow_tests {
                             updated_ms: 3,
                             created_ms: 1,
                             parent_id: Some("session-root".into()),
+                            running: false,
+                            origin: Some(crate::oc::SessionOrigin::Subagent),
                         },
                     ]),
                 },
@@ -3644,6 +3755,8 @@ mod command_flow_tests {
                         updated_ms: 1,
                         created_ms: 1,
                         parent_id: None,
+                        running: false,
+                        origin: None,
                     }),
                 },
                 cx,
@@ -3912,6 +4025,391 @@ mod command_flow_tests {
             );
             store.set_running(Some("session-two"), false);
             assert_eq!(store.activity(), None);
+        });
+    }
+
+    /// The plan's slice 3: a chat's flyout is its whole subtree in pre-order,
+    /// so a depth ≥ 2 run appears under the chat that started it — not only
+    /// under its direct parent — and a running root counts as one chat while
+    /// its runs never inflate the title bar's count.
+    #[gpui_kit::gpui::test]
+    fn a_nested_run_shows_in_the_root_flyout_and_the_chat_count_stays_chats(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _lock = super::test_support::lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        let key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                let key = store.seed_probe_tile(
+                    &folder,
+                    "session-root",
+                    "Root chat",
+                    Vec::new(),
+                    true,
+                    cx,
+                );
+                // a two-level run: root → child → grandchild
+                store.track_session_info(
+                    Some("session-child"),
+                    Some("session-root"),
+                    Some("Explore"),
+                    None,
+                );
+                store.track_session_info(
+                    Some("session-grandchild"),
+                    Some("session-child"),
+                    Some("Build"),
+                    None,
+                );
+                store.set_running(Some("session-child"), true);
+                store.set_running(Some("session-grandchild"), true);
+                key
+            })
+        });
+
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&key).expect("root tile");
+            let sessions: Vec<(&str, usize)> = tile
+                .tile_agents
+                .iter()
+                .map(|row| (row.session_id.as_str(), row.depth))
+                .collect();
+            assert_eq!(
+                sessions,
+                vec![("session-child", 0), ("session-grandchild", 1)],
+                "the root's flyout holds the whole subtree, indented"
+            );
+            assert!(
+                store
+                    .tile_by_key(&key)
+                    .unwrap()
+                    .tile_agents_summary()
+                    .contains("2 running"),
+                "the summary counts every live row"
+            );
+            // the chip and the OS title count chats, never runs
+            assert_eq!(store.running_chats(), 1);
+            assert_eq!(store.activity().as_deref(), Some("Root chat"));
+            let panel = store.panel_rows();
+            assert_eq!(
+                panel
+                    .iter()
+                    .map(|row| (row.title.as_str(), row.depth))
+                    .collect::<Vec<_>>(),
+                vec![
+                    ("Root chat", 0),
+                    ("Explore → Root chat", 1),
+                    ("Build → Explore", 2),
+                ],
+                "the panel hangs every run under its chat, one step per level"
+            );
+        });
+
+        // the middle subagent's own chat sees its child, not its parent
+        let child_key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.seed_probe_tile(
+                    &folder,
+                    "session-child",
+                    "Explore → Root chat",
+                    Vec::new(),
+                    true,
+                    cx,
+                )
+            })
+        });
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.refresh_tile_agents();
+                store.repaint(cx);
+            })
+        });
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&child_key).expect("child tile");
+            assert_eq!(
+                tile.tile_agents
+                    .iter()
+                    .map(|row| row.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["session-grandchild"],
+                "a subagent chat lists its own subtree only"
+            );
+        });
+    }
+
+    /// Slice 3b: siblings under one parent come in start order, and a wide
+    /// fan-out is a tree the flyout caps rather than a wall of rows.
+    #[gpui_kit::gpui::test]
+    fn sibling_runs_order_by_start_and_a_wide_fan_out_stays_a_tree(cx: &mut gpui::TestAppContext) {
+        let _lock = super::test_support::lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.seed_probe_tile(&folder, "session-root", "Root chat", Vec::new(), true, cx);
+                // two children started in this order, then one of them's own
+                store.seed_probe_run("session-root", "session-a", "Explore");
+                store.seed_probe_run("session-root", "session-b", "Build");
+                store.seed_probe_run("session-a", "session-a2", "Test");
+            });
+        });
+
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_for_session("session-root").expect("root tile");
+            assert_eq!(
+                tile.tile_agents
+                    .iter()
+                    .map(|row| (row.session_id.as_str(), row.depth))
+                    .collect::<Vec<_>>(),
+                vec![("session-a", 0), ("session-a2", 1), ("session-b", 0),],
+                "pre-order: a child, its subtree, then the next sibling"
+            );
+            // every row carries the parent it hangs under, for its aria label
+            assert_eq!(tile.tile_agents[1].parent_title, "Explore");
+            assert_eq!(tile.tile_agents[2].parent_title, "Root chat");
+            let rows = store.panel_rows();
+            assert!(
+                rows.iter().all(|row| row.status == "Running"),
+                "a live run's row always carries a status word"
+            );
+        });
+    }
+
+    /// Slice 5b: a subagent's own chat never draws a permission or question
+    /// card — every ask lands in the root chat of its lineage, and answering
+    /// there replies with the asking session.
+    #[gpui_kit::gpui::test]
+    fn a_subagents_ask_lands_in_the_root_chat_not_its_own(cx: &mut gpui::TestAppContext) {
+        let _lock = super::test_support::lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.seed_probe_tile(&folder, "session-root", "Root chat", Vec::new(), true, cx);
+                store.seed_probe_run("session-root", "session-child", "Explore");
+                store.seed_probe_run("session-child", "session-grandchild", "Build");
+                // a tile of the grandchild's own, as a person would open it
+                store.seed_probe_tile(
+                    &folder,
+                    "session-grandchild",
+                    "Build chat",
+                    Vec::new(),
+                    true,
+                    cx,
+                );
+                store.on_permission_asked(
+                    &serde_json::json!({
+                        "id": "perm-depth-2",
+                        "sessionID": "session-grandchild",
+                        "action": "bash",
+                        "resources": ["run the tests"],
+                    }),
+                    true,
+                    cx,
+                );
+            });
+        });
+
+        store.read_with(cx, |store, _| {
+            let root = store.tile_for_session("session-root").expect("root tile");
+            assert!(
+                root.items.iter().any(
+                    |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-depth-2")
+                ),
+                "the ask lands in the root chat"
+            );
+            let own = store
+                .tile_for_session("session-grandchild")
+                .expect("the subagent's own chat");
+            assert!(
+                !own.items
+                    .iter()
+                    .any(|item| matches!(item.as_ref(), ChatItem::Permission(_))),
+                "a subagent's own chat never draws the card"
+            );
+            let row = store
+                .running_agents
+                .iter()
+                .find(|row| row.session_id == "session-grandchild")
+                .expect("the asking run has a row");
+            assert_eq!(row.status_word(), "Needs you");
+        });
+    }
+
+    /// Slice 1: a `session/title` update carries no parent, and that must not
+    /// read as "this session has no parent" — one title event used to wipe the
+    /// mapping and the child's row.
+    #[gpui_kit::gpui::test]
+    fn a_parentless_title_update_keeps_the_subagent_mapping(cx: &mut gpui::TestAppContext) {
+        let _lock = super::test_support::lock_home();
+        let _home = HomeGuard::new();
+        let store = cx.update(Store::for_probe);
+        store.update(cx, |store, cx| {
+            store.track_session_info(
+                Some("session-child"),
+                Some("session-root"),
+                Some("Explore"),
+                None,
+            );
+            store.set_running(Some("session-child"), true);
+            // the title fold: no parentID at all, only a title
+            let kept = store.track_session_parent(Some("session-child"), None, false, None, None);
+            assert!(!kept, "an unchanged event reports no change");
+            assert_eq!(
+                store
+                    .subagent_by_session
+                    .get("session-child")
+                    .map(|info| info.parent_session_id.as_str()),
+                Some("session-root"),
+                "the parent survives a title update"
+            );
+            assert!(
+                store
+                    .running_agents
+                    .iter()
+                    .any(|row| row.session_id == "session-child"),
+                "the child keeps its row"
+            );
+
+            // an event that explicitly says there is no parent still detaches
+            let detached =
+                store.track_session_parent(Some("session-child"), None, true, None, None);
+            assert!(detached);
+            assert!(!store.subagent_by_session.contains_key("session-child"));
+            let _ = cx;
+        });
+    }
+
+    /// The plan's slice 5: a card that is still pending when its chat closes
+    /// goes back to the parked map, so reopening the chat brings it back once —
+    /// dsh has no pull that could restore a card the store dropped.
+    #[gpui_kit::gpui::test]
+    fn closing_a_chat_with_a_pending_card_parks_it_and_reopening_restores_one(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _lock = super::test_support::lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        let key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                // the ask comes from a grandchild: decision B keeps the card in
+                // the root chat, and the run row marks the asking session
+                store.track_session_info(
+                    Some("session-child"),
+                    Some("session-root"),
+                    Some("Explore"),
+                    None,
+                );
+                store.track_session_info(
+                    Some("session-grandchild"),
+                    Some("session-child"),
+                    Some("Build"),
+                    None,
+                );
+                let key = store.seed_probe_tile(
+                    &folder,
+                    "session-root",
+                    "Root chat",
+                    Vec::new(),
+                    true,
+                    cx,
+                );
+                // a blocked run is a running one: the card parks the turn
+                store.set_running(Some("session-child"), true);
+                store.set_running(Some("session-grandchild"), true);
+                store.on_permission_asked(
+                    &serde_json::json!({
+                        "id": "perm-1",
+                        "sessionID": "session-grandchild",
+                        "action": "bash",
+                        "resources": ["rm -rf build"],
+                    }),
+                    true,
+                    cx,
+                );
+                key
+            })
+        });
+
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&key).expect("root tile");
+            assert!(
+                tile.items.iter().any(
+                    |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-1")
+                ),
+                "the grandchild's card lands in the root chat"
+            );
+            let row = store
+                .running_agents
+                .iter()
+                .find(|row| row.session_id == "session-grandchild")
+                .expect("the grandchild has a row");
+            assert!(row.needs_attention, "the asking run says Needs you");
+            assert_eq!(row.status_word(), "Needs you");
+        });
+
+        // closing the chat parks the card instead of losing it
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.detach_tile(&key, cx));
+        });
+        store.read_with(cx, |store, _| {
+            let parked = store
+                .pending_by_session
+                .get("session-root")
+                .expect("the card is parked under its owner");
+            assert_eq!(parked.len(), 1);
+            assert_eq!(parked[0].id, "perm-1");
+            assert!(store.tile_by_key(&key).is_none(), "the chat is closed");
+        });
+
+        // reopening restores exactly one card
+        let reopened = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                let reopened = store.seed_probe_tile(
+                    &folder,
+                    "session-root",
+                    "Root chat",
+                    Vec::new(),
+                    true,
+                    cx,
+                );
+                store.flush_pending_permissions("session-root", cx);
+                store.flush_pending_questions("session-root", cx);
+                reopened
+            })
+        });
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&reopened).expect("reopened tile");
+            let cards = tile
+                .items
+                .iter()
+                .filter(|item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-1"))
+                .count();
+            assert_eq!(cards, 1, "the reopened chat holds the card once");
+            assert!(
+                store
+                    .pending_by_session
+                    .get("session-root")
+                    .is_none_or(|parked| parked.is_empty()),
+                "the parked copy is spent"
+            );
         });
     }
 }

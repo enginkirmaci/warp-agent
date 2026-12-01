@@ -5,10 +5,9 @@ impl Store {
 
     pub(super) fn drop_pending(&mut self, session_ids: &[String]) {
         for sid in session_ids {
-            if self.pending_by_session.remove(sid).is_some() {
-                self.mark_attention(sid, false);
-            }
+            self.pending_by_session.remove(sid);
             self.pending_questions_by_session.remove(sid);
+            self.mark_attention(sid, false);
         }
     }
 
@@ -36,28 +35,79 @@ impl Store {
                     tile.items.push(Arc::new(ChatItem::Permission(item)));
                 }
             }
-            self.mark_attention(session_id, false);
         }
         let _ = cx;
     }
 
     pub(super) fn flush_pending_questions(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(pending) = self.pending_questions_by_session.remove(session_id) {
-            if let Some(tile) = self.tile_for_session_mut(session_id) {
-                for item in pending {
-                    if item.is_pending()
-                        && !tile
-                            .items
-                            .iter()
-                            .any(|i| matches!(i.as_ref(), ChatItem::Question(q) if q.id == item.id))
-                    {
-                        tile.items.push(Arc::new(ChatItem::Question(item)));
-                    }
+        if let Some(pending) = self.pending_questions_by_session.remove(session_id)
+            && let Some(tile) = self.tile_for_session_mut(session_id)
+        {
+            for item in pending {
+                if item.is_pending()
+                    && !tile
+                        .items
+                        .iter()
+                        .any(|i| matches!(i.as_ref(), ChatItem::Question(q) if q.id == item.id))
+                {
+                    tile.items.push(Arc::new(ChatItem::Question(item)));
                 }
             }
-            self.mark_attention(session_id, false);
         }
         let _ = cx;
+    }
+
+    /// A closing chat gives its still-pending cards back to the parked maps, so
+    /// reopening it brings them back exactly once. dsh has no pull that could
+    /// restore a card the store dropped: closing without this loses the ask and
+    /// leaves the asking run blocked with nothing left to answer.
+    pub(super) fn repark_pending_cards(&mut self, session_id: &str) {
+        let mut cards: Vec<PermissionItem> = Vec::new();
+        let mut questions: Vec<QuestionItem> = Vec::new();
+        if let Some(tile) = self
+            .open_tiles
+            .iter()
+            .find(|tile| tile.session_id.as_deref() == Some(session_id))
+        {
+            for item in &tile.items {
+                match item.as_ref() {
+                    ChatItem::Permission(p) if p.is_pending() => cards.push(p.clone()),
+                    ChatItem::Question(q) if q.is_pending() => questions.push(q.clone()),
+                    _ => {}
+                }
+            }
+        }
+        if cards.is_empty() && questions.is_empty() {
+            return;
+        }
+        let asking: Vec<String> = cards
+            .iter()
+            .map(|card| card.session_id.clone())
+            .chain(questions.iter().map(|question| question.session_id.clone()))
+            .collect();
+        let parked = self
+            .pending_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        for card in cards {
+            if !parked.iter().any(|existing| existing.id == card.id) {
+                parked.push(card);
+            }
+        }
+        let parked = self
+            .pending_questions_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        for question in questions {
+            if !parked.iter().any(|existing| existing.id == question.id) {
+                parked.push(question);
+            }
+        }
+        // the row keeps saying *Needs you* for a parked ask: the session behind
+        // it is still blocked, and the rail dot is the only pointer left to it
+        for session in asking {
+            self.mark_attention(&session, true);
+        }
     }
 
     pub(super) fn pull_pending_questions(&mut self, ws_key: &str, session_id: &str) {
@@ -69,72 +119,89 @@ impl Store {
         });
     }
 
-    pub fn mark_attention(&mut self, session_id: &str, attention: bool) {
-        // light the row itself, or the run that spawned it for subagent asks
-        let index = self
-            .running_agents
-            .iter()
-            .position(|r| r.session_id == session_id)
-            .or_else(|| {
-                self.running_agents
-                    .iter()
-                    .position(|r| r.parent_session_id.as_deref() == Some(session_id))
-            });
-        if let Some(index) = index {
-            self.running_agents[index].needs_attention = attention;
+    /// Rebuilds the rows: *Needs you* is derived from whether the session has
+    /// a pending card, so answering one clears it and parking one keeps it.
+    /// The argument is kept for the call sites' intent — a card was added or
+    /// settled — and never stored, because a flag beside the cards could drift
+    /// from them (an auto-allowed ask is still pending until it settles).
+    pub fn mark_attention(&mut self, _session_id: &str, _attention: bool) {
+        self.sync_run_rows();
+    }
+
+    /// Every session whose own ask is still waiting on a person, whether the
+    /// card is drawn in a tile or parked for later.
+    fn pending_ask_sessions(&self) -> HashSet<String> {
+        let mut waiting: HashSet<String> = self
+            .pending_by_session
+            .values()
+            .flatten()
+            .filter(|card| card.is_pending())
+            .map(|card| card.session_id.clone())
+            .collect();
+        waiting.extend(
+            self.pending_questions_by_session
+                .values()
+                .flatten()
+                .filter(|question| question.is_pending())
+                .map(|question| question.session_id.clone()),
+        );
+        for tile in &self.open_tiles {
+            for item in &tile.items {
+                match item.as_ref() {
+                    ChatItem::Permission(card) if card.is_pending() => {
+                        waiting.insert(card.session_id.clone());
+                    }
+                    ChatItem::Question(question) if question.is_pending() => {
+                        waiting.insert(question.session_id.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
+        waiting
     }
 
     // ---- running/subagent tracking ----
+    //
+    // One authority answers "this session's agent is working": the running set.
+    // A chat and a subagent run both live in it, so a tile head, a sidebar row
+    // and a flyout row read one fact instead of three near-copies. The rows
+    // themselves are derived — [`Store::sync_run_rows`] rebuilds them from the
+    // running set, the parent map and the pending asks, never from mutation
+    // history, so no path can leave a row disagreeing with the state.
 
+    /// Records a session's turn state. Any known session takes it — a chat, a
+    /// tracked subagent, or a child the stream named before any list did — so
+    /// the run rows and the chat rows cannot disagree about who is working.
     pub(super) fn set_running(&mut self, session_id: Option<&str>, running: bool) {
         let Some(session_id) = session_id else { return };
-        if !self.is_app_session(session_id) {
-            return;
-        }
         let changed = if running {
             self.begin_running(session_id);
             self.running_by_session.insert(session_id.to_string())
         } else {
             self.running_by_session.remove(session_id)
         };
-        if changed && !running {
-            self.end_running(session_id);
-        }
         if !changed {
             return;
         }
-        let existing_index = self
-            .running_agents
-            .iter()
-            .position(|r| r.session_id == session_id);
-        if running {
-            // a background door run stays off the visible agents rail — its
-            // client watches it over the door, and a row would be churn
-            let background = self
-                .tile_for_session(session_id)
-                .is_some_and(|tile| tile.background);
-            if !background && existing_index.is_none() {
-                self.running_agents.push(RunningAgentItem {
-                    session_id: session_id.to_string(),
-                    parent_session_id: None,
-                    workspace: self.workspace_name_for(session_id),
-                    title: self.title_for(session_id),
-                    is_subagent: false,
-                    is_running: true,
-                    needs_attention: self.pending_by_session.contains_key(session_id),
-                });
-            }
-        } else if let Some(index) = existing_index {
-            self.running_agents.remove(index);
+        if !running {
+            self.end_running(session_id);
         }
+        self.sync_run_rows();
         self.update_sidebar_running();
         self.refresh_tile_agents();
         self.ipc_push_status();
     }
 
+    /// The subagent entry point, kept so the stream arms name their intent.
+    pub(super) fn set_subagent_running(&mut self, child_id: &str, running: bool) {
+        self.set_running(Some(child_id), running);
+    }
+
     fn update_sidebar_running(&mut self) {
-        let running: HashSet<String> = self.running_by_session.clone();
+        // a chat spins while it, or any run beneath it, works: the row is the
+        // one pointer to a run whose chat closed, so it must not go quiet
+        let running: HashSet<String> = self.live_chats().into_iter().collect();
         // both mirrors must move together: sync_workspace_chats copies
         // self.sessions over ws.chats (e.g. on the mid-turn auto-rename), so a
         // stale flag there would kill the spinner while the chat still runs
@@ -156,10 +223,54 @@ impl Store {
         session_id: Option<&str>,
         parent_id: Option<&str>,
         agent: Option<&str>,
+        origin: Option<&str>,
+    ) -> bool {
+        self.track_session_parent(session_id, parent_id, false, agent, origin)
+    }
+
+    /// The full form: `parent_known` says whether the event actually spoke
+    /// about the parent at all. A `session/title` update carries no parent,
+    /// which is not the same as "this session has no parent" — reading the two
+    /// as one is what let any title event wipe a subagent's mapping and row.
+    pub(super) fn track_session_parent(
+        &mut self,
+        session_id: Option<&str>,
+        parent_id: Option<&str>,
+        parent_known: bool,
+        agent: Option<&str>,
+        origin: Option<&str>,
     ) -> bool {
         let Some(session_id) = session_id else {
             return false;
         };
+        // An origin-marked row with no parent cannot be placed: the sidebar
+        // already keeps it out of the chat list, and without a lineage there is
+        // no tree to hang it under. It keeps whatever mapping a list gave it.
+        let origin_is_subagent = origin == Some("subagent");
+        if parent_id.is_none() && origin_is_subagent {
+            return false;
+        }
+        if parent_id.is_none() && !parent_known {
+            // the event said nothing about lineage: keep whatever is known,
+            // and only refine the agent label of an already-tracked child
+            let Some(known) = self.subagent_by_session.get(session_id).cloned() else {
+                return false;
+            };
+            let Some(agent) = agent.filter(|a| !a.trim().is_empty()) else {
+                return false;
+            };
+            if known.agent == agent {
+                return false;
+            }
+            self.subagent_by_session.insert(
+                session_id.to_string(),
+                SubagentInfo {
+                    parent_session_id: known.parent_session_id,
+                    agent: agent.to_string(),
+                },
+            );
+            return true;
+        }
         match parent_id {
             // no parent (or a session naming itself): not a subagent
             None => self.clear_subagent(session_id),
@@ -168,6 +279,13 @@ impl Store {
                 let agent_label = agent
                     .filter(|a| !a.trim().is_empty())
                     .map(String::from)
+                    .or_else(|| {
+                        // an additive update may omit the agent; keep the name
+                        // the earlier event published instead of resetting it
+                        self.subagent_by_session
+                            .get(session_id)
+                            .map(|known| known.agent.clone())
+                    })
                     .unwrap_or_else(|| "subagent".into());
                 let info = SubagentInfo {
                     parent_session_id: parent_id.to_string(),
@@ -176,82 +294,230 @@ impl Store {
                 let prior = self
                     .subagent_by_session
                     .insert(session_id.to_string(), info);
-                let info_changed = prior
-                    .is_none_or(|p| p.parent_session_id != parent_id || p.agent != agent_label);
-                // a running row's label follows the parent's title; compute it
-                // only for sessions that actually have a row
-                let mut label_changed = false;
-                if self.running_subagents.contains(session_id) {
-                    let fresh_label = format!("{} → {}", agent_label, self.title_for(parent_id));
-                    if let Some(row) = self
-                        .running_agents
-                        .iter_mut()
-                        .find(|r| r.session_id == session_id)
-                        && row.title != fresh_label
-                    {
-                        row.title = fresh_label;
-                        label_changed = true;
-                    }
-                }
-                info_changed || label_changed
+                prior.is_none_or(|p| p.parent_session_id != parent_id || p.agent != agent_label)
             }
         }
     }
 
-    /// Drops the subagent row/mapping for a session that became a parent (or
-    /// lost its parent); reports whether anything changed.
+    /// Drops the subagent mapping for a session that became a parent (or lost
+    /// its parent); reports whether anything changed. The running set is left
+    /// alone: whether a session is working is a separate fact from whether it
+    /// is somebody's child.
     fn clear_subagent(&mut self, session_id: &str) -> bool {
-        if self.subagent_by_session.remove(session_id).is_some() {
-            self.set_subagent_running(session_id, false);
-            return true;
-        }
-        false
+        self.subagent_by_session.remove(session_id).is_some()
     }
 
-    pub(super) fn set_subagent_running(&mut self, child_id: &str, running: bool) {
-        if !self.subagent_by_session.contains_key(child_id) {
-            return;
-        }
-        let changed = if running {
-            self.running_subagents.insert(child_id.to_string())
-        } else {
-            self.running_subagents.remove(child_id)
-        };
-        if !changed {
-            return;
-        }
-        let existing_index = self
-            .running_agents
-            .iter()
-            .position(|r| r.session_id == child_id);
-        if running {
-            if existing_index.is_none() {
-                let info = self.subagent_by_session.get(child_id).unwrap();
-                let title = format!(
-                    "{} → {}",
-                    info.agent,
-                    self.title_for(&info.parent_session_id)
-                );
-                self.running_agents.push(RunningAgentItem {
-                    session_id: child_id.to_string(),
-                    parent_session_id: Some(info.parent_session_id.clone()),
-                    workspace: self.workspace_name_for(child_id),
-                    title,
-                    is_subagent: true,
-                    is_running: true,
-                    needs_attention: false,
-                });
+    /// The lineage walk every row needs: `session → … → root`, nearest first.
+    /// A cycle is broken by the depth cap rather than trusted.
+    pub(super) fn lineage(&self, session_id: &str) -> Vec<String> {
+        let mut walked = vec![session_id.to_string()];
+        let mut current = session_id;
+        for _ in 0..MAX_LINEAGE_DEPTH {
+            match self.subagent_by_session.get(current) {
+                Some(sub) if sub.parent_session_id.as_str() != current => {
+                    current = sub.parent_session_id.as_str();
+                    if walked.iter().any(|seen| seen == current) {
+                        break;
+                    }
+                    walked.push(current.to_string());
+                }
+                _ => break,
             }
-        } else if let Some(index) = existing_index {
-            self.running_agents.remove(index);
         }
-        self.refresh_tile_agents();
+        walked
     }
 
-    /// Mirrors the owner's running set and its listed subagent chats into each
-    /// chat's flyout: only rows whose parent is that session. A finished child
-    /// keeps a row so its transcript stays reachable from the parent now that
-    /// the sidebar lists top-level chats only.
+    /// The title a subtree row shows: the agent name, then what it works on.
+    fn run_title(&self, session_id: &str) -> String {
+        match self.subagent_by_session.get(session_id) {
+            // "Explore → Fix the login bug": the agent, then what it works on.
+            // A nested parent has no chat title of its own, so its agent name
+            // stands in — "Build → Explore" — instead of a raw session id.
+            Some(info) => format!(
+                "{} → {}",
+                info.agent,
+                self.run_parent_name(&info.parent_session_id)
+            ),
+            None => self.job_title(session_id),
+        }
+    }
+
+    /// What a run's parent is called on a row: the chat's visible title, or
+    /// the parent run's agent name when the parent is itself a subagent.
+    fn run_parent_name(&self, parent_id: &str) -> String {
+        match self.subagent_by_session.get(parent_id) {
+            Some(info) => info.agent.clone(),
+            None => self.job_title(parent_id),
+        }
+    }
+
+    /// Rebuilds [`Store::running_agents`] from the state that owns the truth:
+    /// the one running set, the parent map, the listed children and the pending
+    /// asks. Every live run and every child the listing named gets exactly one
+    /// row, in pre-order under the chat that spawned it, so the title bar's
+    /// panel and every flyout read one forest.
+    pub(super) fn sync_run_rows(&mut self) {
+        let waiting = self.pending_ask_sessions();
+        let mut rows: Vec<RunningAgentItem> = Vec::new();
+        for root in self.run_roots() {
+            rows.push(RunningAgentItem {
+                session_id: root.clone(),
+                parent_session_id: None,
+                workspace: self.workspace_name_for(&root),
+                title: self.title_for(&root),
+                is_subagent: false,
+                is_running: self.running_by_session.contains(&root),
+                needs_attention: waiting.contains(&root),
+                depth: 0,
+                parent_title: String::new(),
+            });
+            self.push_children(&root, 0, &mut rows, &waiting);
+        }
+        // a child whose lineage root is not a chat the sidebar lists (an older
+        // build's leftover, or a tree whose parent was deleted) still gets a
+        // row: losing it would make the transcript unreachable
+        for (child, info) in self.subagent_by_session.clone() {
+            if rows.iter().any(|row| row.session_id == child) {
+                continue;
+            }
+            rows.push(RunningAgentItem {
+                session_id: child,
+                parent_session_id: Some(info.parent_session_id.clone()),
+                workspace: String::new(),
+                title: String::new(),
+                is_subagent: true,
+                is_running: false,
+                needs_attention: false,
+                depth: 1,
+                parent_title: self.title_for(&info.parent_session_id),
+            });
+        }
+        for row in &mut rows {
+            if row.title.is_empty() {
+                row.title = self.run_title(&row.session_id);
+            }
+            if row.workspace.is_empty() {
+                row.workspace = self.workspace_name_for(&row.session_id);
+            }
+            row.needs_attention = waiting.contains(&row.session_id);
+            row.is_running = self.running_by_session.contains(&row.session_id);
+        }
+        let order: Vec<(u64, Vec<u64>, usize, String)> =
+            rows.iter().map(|row| self.run_order_key(row)).collect();
+        let mut keyed: Vec<(_, RunningAgentItem)> = order.into_iter().zip(rows).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        self.running_agents = keyed.into_iter().map(|(_, row)| row).collect();
+    }
+
+    /// The chats that own a run tree: every app session with a live turn or a
+    /// listed child, plus the root of any run whose own workspace entry a
+    /// stopped runtime took with it. A background door run stays off the
+    /// visible rails — its client watches it over the door, and a row for it
+    /// would be churn.
+    fn run_roots(&self) -> Vec<String> {
+        let mut roots: Vec<String> = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.state.sessions.iter().cloned())
+            .filter(|id| {
+                self.running_by_session.contains(id) || self.subagent_chats.contains_key(id)
+            })
+            .filter(|id| !self.is_background(id))
+            .collect();
+        for live in self.running_by_session.clone() {
+            if roots.contains(&live) {
+                continue;
+            }
+            let Some(root) = self.lineage(&live).last().cloned() else {
+                continue;
+            };
+            if root != live && self.is_app_session(&root) && !self.is_background(&root) {
+                roots.push(root);
+            }
+        }
+        roots.sort_by_key(|id| {
+            (
+                self.running_order.get(id).copied().unwrap_or(u64::MAX),
+                id.clone(),
+            )
+        });
+        roots.dedup();
+        roots
+    }
+
+    fn is_background(&self, session_id: &str) -> bool {
+        self.tile_for_session(session_id)
+            .is_some_and(|tile| tile.background)
+    }
+
+    /// Appends every child of `parent` into `rows`, depth-first pre-order.
+    /// Children come from the parent map (live runs) and from the listing
+    /// (finished ones), de-duplicated by session id, so a child that already
+    /// finished keeps its row after its status settles.
+    fn push_children(
+        &self,
+        parent: &str,
+        depth: usize,
+        rows: &mut Vec<RunningAgentItem>,
+        waiting: &HashSet<String>,
+    ) {
+        let mut children: Vec<String> = self
+            .subagent_by_session
+            .iter()
+            .filter(|(id, info)| info.parent_session_id == parent && id.as_str() != parent)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for child in self.subagent_chats.get(parent).into_iter().flatten() {
+            if !children.contains(&child.session_id) {
+                children.push(child.session_id.clone());
+            }
+        }
+        // live runs before finished ones, then by start order
+        children.sort_by_key(|id| {
+            (
+                !self.running_by_session.contains(id),
+                self.running_order.get(id).copied().unwrap_or(u64::MAX),
+                self.title_for(id),
+            )
+        });
+        for child in children {
+            if rows.iter().any(|row| row.session_id == child) {
+                continue;
+            }
+            rows.push(RunningAgentItem {
+                session_id: child.clone(),
+                parent_session_id: Some(parent.to_string()),
+                workspace: self.workspace_name_for(&child),
+                title: self.run_title(&child),
+                is_subagent: true,
+                is_running: self.running_by_session.contains(&child),
+                needs_attention: waiting.contains(&child),
+                depth: depth + 1,
+                parent_title: self.run_parent_name(parent),
+            });
+            self.push_children(&child, depth + 1, rows, waiting);
+        }
+    }
+
+    /// Order for one row: a root first, then its whole subtree, each level by
+    /// start order. The key is the root's start sequence followed by every
+    /// ancestor's own sequence down to this row, so a child can never sort
+    /// beside its parent's next sibling — that is what makes the list
+    /// pre-order rather than merely grouped.
+    fn run_order_key(&self, row: &RunningAgentItem) -> (u64, Vec<u64>, usize, String) {
+        let mut chain = self.lineage(&row.session_id);
+        chain.reverse();
+        let path: Vec<u64> = chain
+            .iter()
+            .map(|id| self.running_order.get(id).copied().unwrap_or(u64::MAX))
+            .collect();
+        let root_seq = path.first().copied().unwrap_or(u64::MAX);
+        (root_seq, path, row.depth, row.title.clone())
+    }
+
+    /// Mirrors the tree into each open chat's flyout. A tile's rows are its
+    /// whole live subtree in pre-order, so a depth ≥ 2 run appears under the
+    /// chat that started it, not only under its direct parent.
     pub(super) fn refresh_tile_agents(&mut self) {
         let rows: Vec<Vec<RunningAgentItem>> = self
             .open_tiles
@@ -263,71 +529,69 @@ impl Store {
         }
     }
 
-    /// The flyout rows of one chat: live subagent runs first (they carry the
-    /// attention and stop state), then the finished children the session
-    /// listing named, newest first.
-    fn tile_agent_rows(&self, parent: Option<&str>) -> Vec<RunningAgentItem> {
-        let Some(parent) = parent else {
+    /// The flyout rows of one chat: its subtree, re-rooted at the chat itself
+    /// (a direct child reads depth 0), so indentation starts inside the card
+    /// rather than repeating the chat that owns it.
+    fn tile_agent_rows(&self, owner: Option<&str>) -> Vec<RunningAgentItem> {
+        let Some(owner) = owner else {
             return Vec::new();
         };
         let mut rows: Vec<RunningAgentItem> = self
             .running_agents
             .iter()
-            .filter(|row| row.parent_session_id.as_deref() == Some(parent))
-            .cloned()
+            .filter(|row| row.session_id != owner)
+            .filter(|row| self.lineage(&row.session_id).iter().any(|id| id == owner))
+            .map(|row| {
+                let mut row = row.clone();
+                row.depth = row.depth.saturating_sub(1);
+                row
+            })
             .collect();
-        let known = self.subagent_chats.get(parent).cloned().unwrap_or_default();
-        for child in known {
-            if rows.iter().any(|row| row.session_id == child.session_id) {
-                continue;
-            }
-            rows.push(RunningAgentItem {
-                session_id: child.session_id.clone(),
-                parent_session_id: Some(child.parent_session_id.clone()),
-                workspace: self.workspace_name_for(&child.session_id),
-                title: self.title_for(&child.session_id),
-                is_subagent: true,
-                is_running: false,
-                needs_attention: false,
-            });
+        // the flyout is indented from its own chat, so re-base the levels: the
+        // shallowest row in the card is a direct child whatever its absolute
+        // depth was
+        let base = rows.iter().map(|row| row.depth).min().unwrap_or(0);
+        for row in &mut rows {
+            row.depth -= base;
         }
         rows
     }
 
     pub(super) fn drop_subagent_rows(&mut self, folder_path: &str) {
         let children: Vec<String> = self
-            .running_subagents
-            .iter()
+            .subagent_by_session
+            .keys()
             .filter(|id| {
                 self.effective_workspace_path(id)
-                    .map(|p| p == folder_path)
+                    .map(|path| path == folder_path)
                     .unwrap_or(false)
             })
             .cloned()
             .collect();
         for child_id in children {
-            self.set_subagent_running(&child_id, false);
+            self.running_by_session.remove(&child_id);
+            self.end_running(&child_id);
             // the mapping only describes live runs; keep it from growing forever
             self.subagent_by_session.remove(&child_id);
+            // the listing named it under a parent that is going away: the row
+            // would have nothing left to reopen it from
+            for children in self.subagent_chats.values_mut() {
+                children.retain(|child| child.session_id != child_id);
+            }
         }
+        self.sync_run_rows();
+        self.refresh_tile_agents();
     }
 
-    /// Opens a chat from the running-agents panel straight into the grid; a
-    /// subagent row opens the chat that spawned it.
+    /// Opens a chat from the running panel straight into the grid.
     pub fn open_running(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let target = self
-            .subagent_by_session
-            .get(session_id)
-            .map(|s| s.parent_session_id.clone())
-            .unwrap_or_else(|| session_id.to_string());
-        let Some(path) = self.workspace_by_session.get(&target).cloned() else {
-            return;
-        };
-        self.open_session_into_grid(&path, &target, cx);
+        self.open_subagent_session(session_id, cx);
     }
 
-    /// Opens a subagent child chat into the grid: focuses its tile when one is
-    /// already open, otherwise loads it through its parent's workspace server.
+    /// Opens any session's chat into the grid: focuses its tile when one is
+    /// already open, otherwise loads it through its owner's workspace server.
+    /// A depth ≥ 2 child has no workspace entry of its own, so the walk to the
+    /// root is what makes its transcript reachable at all.
     pub fn open_subagent_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(tile_key) = self.tile_by_session.get(session_id).cloned() {
             self.focus_tile(&tile_key, cx);

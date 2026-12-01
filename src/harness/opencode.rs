@@ -193,6 +193,8 @@ impl OpenCodeV1Harness {
             directory: self.config.directory.clone(),
             updated_ms: info.updated_ms,
             created_ms: info.created_ms,
+            running: info.running,
+            origin: info.origin,
         }
     }
 

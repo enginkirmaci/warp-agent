@@ -659,7 +659,16 @@ pub struct SessionSummary {
     pub updated_ms: i64,
     /// Creation time when the harness reports one; 0 when it does not.
     pub created_ms: i64,
+    /// The Agent holds a live turn. A list row carries this so a subagent
+    /// that started and finished inside one parent turn is still seen.
+    pub running: bool,
+    /// The harness says this session exists because a subagent owns it.
+    pub origin: Option<SessionOrigin>,
 }
+
+/// Why a session exists, when the harness says so: the store's one word for
+/// it, shared with the list rows it fills.
+pub use crate::oc::SessionOrigin;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {

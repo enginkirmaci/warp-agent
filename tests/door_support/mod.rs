@@ -223,6 +223,8 @@ impl DoorEnv {
                         updated_ms: create as i64,
                         created_ms: create as i64,
                         parent_id: None,
+                        running: false,
+                        origin: None,
                     };
                     store.update(cx, |store, cx| {
                         store.on_net_event(

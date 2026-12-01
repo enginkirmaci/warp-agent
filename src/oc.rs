@@ -45,6 +45,19 @@ pub struct SessionInfo {
     pub updated_ms: i64,
     pub created_ms: i64,
     pub parent_id: Option<String>,
+    /// The Agent holds a live turn. A list row seed this, so a child that was
+    /// created and finished inside one parent turn still shows its state.
+    pub running: bool,
+    /// Set when the harness marks the row as a subagent's own session, even
+    /// if a list forgot the parent reference.
+    pub origin: Option<SessionOrigin>,
+}
+
+/// Why a session exists at all. The plan's wire model keeps the harness's own
+/// word for it rather than inferring everything from the parent link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOrigin {
+    Subagent,
 }
 
 #[derive(Clone, Debug)]
@@ -1225,6 +1238,12 @@ fn read_session(s: &Value) -> SessionInfo {
             .and_then(Value::as_i64)
             .unwrap_or(0),
         parent_id: s.get("parentID").and_then(Value::as_str).map(String::from),
+        running: false,
+        origin: s
+            .get("origin")
+            .and_then(Value::as_str)
+            .filter(|origin| *origin == "subagent")
+            .map(|_| SessionOrigin::Subagent),
     }
 }
 
@@ -2482,6 +2501,8 @@ fn dispatch_request(
                 updated_ms: now_ms(),
                 created_ms: 0,
                 parent_id: None,
+                running: false,
+                origin: None,
             });
             Some(UiEvent::SessionRenamed { session_id, result })
         }
@@ -2719,6 +2740,8 @@ mod tests {
             directory: folder.map(std::path::PathBuf::from),
             updated_ms: 7,
             created_ms: 3,
+            running: false,
+            origin: None,
         }
     }
 

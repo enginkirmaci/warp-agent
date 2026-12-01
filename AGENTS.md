@@ -73,12 +73,58 @@ the two adapters that translate each wire format into the typed
 - All network work is on a dedicated OS thread with its own tokio runtime.
   Never do file IO, HTTP or process work on the GPUI main thread.
 
+## Runs and their tree
+
+A subagent is a session with a parent, and one running set answers "is this
+session's agent working" for chats and runs alike.
+
+- The rows are derived, never accumulated: `sync_run_rows` rebuilds
+  `running_agents` from the running set, the parent map (`subagent_by_session`),
+  the listed children (`subagent_chats`) and the pending cards, so no path can
+  leave a row disagreeing with the state. Change the state, then call it.
+- The parent link is additive. A `session/title` fold carries no `parentID`,
+  and "the event did not mention a parent" is not "this session has no parent":
+  pass `parent_known` and the mapping survives. Only an explicit no-parent row
+  detaches a child.
+- dsh's `api-session/added` is the live source of a child's parent, origin and
+  running flag, so a subagent that starts and finishes inside one parent turn
+  is seen without waiting for a list. `api-session/removed` clears the row.
+- One tree, three readers: the flyout (`tile_agents`, re-based so a direct
+  child reads depth 0), the title bar's panel (`panel_rows`), and the door's
+  status. The chip and the OS title count **chats**, never runs.
+- A subagent is never a sidebar chat, even when a list row forgot its parent:
+  `origin: subagent` is enough.
+- Every ask lands in the **root chat** of its lineage; a subagent's own chat
+  shows *Needs you* on its row but draws no card. Closing a chat re-parks its
+  pending cards (`repark_pending_cards`), because dsh has no pull that could
+  restore one.
+- Stop routes by depth: a child goes through `subagents/interruptByUser`,
+  a chat through `session/cancel` (`harness/dsh.rs`'s `interrupt_call`).
+
 ## Worktrees
 
 A chat can run in a worktree of its repository; `warpui-kit-worktree` owns
 every rule (create, list, remove, prune, attach, branch naming) and this app
 never runs git itself. A worktree in `ui.json` is an ordinary workspace entry,
 so the settings contract did not change.
+
+## The patch folds
+
+A tool call's diff and a permission's diff both draw through
+`render_diff_with_scroll`, never the in-flow `render_diff`. The scrolling
+entry owns the vertical viewport and the horizontal offsets; the plain one has
+no viewport, so a fold drawn with it silently loses the pinned bar and lets a
+wheel step be read as transcript scrolling.
+
+- The handles live in `diff_scrolls`, keyed like `expanded`, because the
+  scrolling entry's handles must outlive a frame or the offsets reset. A fold
+  that closes drops its entry, so it reopens at the top.
+- The kit does not size the scrolling body; `fold_diff_body` gives it a bounded
+  band inside the family's `fold_body`, which is also what keeps a long patch
+  from growing its transcript row without limit.
+- `tests/diff_fold_probe.rs` asserts the mounted scroller, so a drift back to
+  `render_diff` fails in a drawn window. `plans/diff-view.md` phase 6 and the
+  kit's `diff_consumers_probe` name the same contract from the other side.
 
 ## Tests
 

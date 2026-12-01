@@ -51,10 +51,24 @@ impl Store {
                     {
                         self.adopt_session_title(id, title, cx);
                     }
-                    if self.track_session_info(tracked_id, parent_id, agent) {
+                    // the row's own running flag seeds the run tree: a child
+                    // that started inside this turn is live before any list
+                    // can say so, and a status flip may never arrive for it
+                    let running = info.get("running").and_then(serde_json::Value::as_bool);
+                    let origin = info.get("origin").and_then(serde_json::Value::as_str);
+                    // an event that carries no `parentID` says nothing about
+                    // lineage: dsh's `session/title` folds into one, and
+                    // treating that as "no parent" wiped the child's row
+                    let parent_known = info.get("parentID").is_some();
+                    if self.track_session_parent(tracked_id, parent_id, parent_known, agent, origin)
+                    {
                         // subagent tracking feeds the sidebar spinners too; rare
+                        self.sync_run_rows();
                         self.refresh_tile_agents();
                         self.repaint(cx);
+                    }
+                    if let (Some(id), Some(running)) = (tracked_id, running) {
+                        self.set_running(Some(id), running);
                     }
                 }
                 // metadata-only session pings changed nothing visible: the

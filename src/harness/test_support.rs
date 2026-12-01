@@ -339,6 +339,8 @@ impl SurfaceHarness {
             directory: None,
             updated_ms: 10,
             created_ms: 5,
+            running: false,
+            origin: None,
         }
     }
 }

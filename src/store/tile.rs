@@ -17,6 +17,27 @@ pub struct RunningAgentItem {
     /// chat stays reachable from the parent's Agents section) but not this.
     pub is_running: bool,
     pub needs_attention: bool,
+    /// How far under the flyout's chat this run sits: 0 is the chat itself,
+    /// 1 its child. The row is indented by it, and a row's own children at
+    /// depth + 1 is how the tree reads downwards.
+    pub depth: usize,
+    /// The parent run's displayed title, for the row's accessible name. Empty
+    /// for a run whose parent is the chat the flyout belongs to.
+    pub parent_title: String,
+}
+
+impl RunningAgentItem {
+    /// The status word the row and its tooltip show, following the design's
+    /// rule that the word, not the spinner, carries the state.
+    pub fn status_word(&self) -> &'static str {
+        if self.needs_attention {
+            "Needs you"
+        } else if self.is_running {
+            "Running"
+        } else {
+            "Done"
+        }
+    }
 }
 
 /// A draft's worktree: where the checkout is, and the branch git named it.
@@ -261,17 +282,25 @@ impl ChatTile {
     pub fn has_tile_agents(&self) -> bool {
         !self.tile_agents.is_empty()
     }
+    /// The Agents header's summary: the live-row count, and how many of those
+    /// rows are waiting on a person. A finished run is not the header's news —
+    /// the rows themselves say "Done".
     pub fn tile_agents_summary(&self) -> String {
         let running = self
             .tile_agents
             .iter()
             .filter(|agent| agent.is_running)
             .count();
-        let done = self.tile_agents.len().saturating_sub(running);
-        match (running, done) {
-            (0, done) => format!("{done} done"),
+        let waiting = self
+            .tile_agents
+            .iter()
+            .filter(|agent| agent.needs_attention)
+            .count();
+        match (running, waiting) {
+            (0, 0) => format!("{} done", self.tile_agents.len()),
+            (1, 0) => "1 running".to_string(),
             (running, 0) => format!("{running} running"),
-            (running, done) => format!("{running} running · {done} done"),
+            (running, waiting) => format!("{running} running · {waiting} need you"),
         }
     }
     pub fn has_tasks_or_agents(&self) -> bool {

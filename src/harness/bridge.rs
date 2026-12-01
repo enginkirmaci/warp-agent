@@ -197,6 +197,8 @@ pub(crate) fn session_info(summary: SessionSummary) -> SessionInfo {
         updated_ms: summary.updated_ms,
         created_ms: summary.created_ms,
         parent_id: summary.parent.map(|parent| parent.as_str().to_string()),
+        running: summary.running,
+        origin: summary.origin,
     }
 }
 

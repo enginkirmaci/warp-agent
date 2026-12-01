@@ -40,6 +40,12 @@ integration surface for the other warp apps.
   / Remove), and it is sent when the session goes idle.
 - **Permission cards** with Allow / Always / Deny and an auto-allow countdown
   that is quick during working hours and long at lunch and off hours.
+- **Subagent runs at any depth**: a chat's `Tasks & agents` flyout shows its
+  whole run tree, indented, each row with its status. A running run shows
+  *Running* in the title bar's panel too, and Stop aborts that run alone. Every
+  approval and question stays in the root chat of the lineage, so there is one
+  place to answer; a card whose chat closes is re-parked and comes back when
+  the chat reopens.
 - **Worktree chats**: the composer's worktree toggle creates
   `<repo>/.worktrees/<branch>` on the first send and runs the chat there, so
   the main checkout stays where its owner left it.

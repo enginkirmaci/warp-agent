@@ -1217,14 +1217,16 @@ impl WarpWindow {
             return None;
         }
         let fonts = self.store.read(cx).fonts;
-        let jobs = self.store.read(cx).running_jobs();
-        if jobs.is_empty() {
+        let rows = self.store.read(cx).panel_rows();
+        if rows.is_empty() {
             // the last chat settled while the panel was open: close instead of
             // flashing an empty card
             self.running_open = false;
             return None;
         }
-        let count = jobs.len();
+        // the header counts chats, not runs: a chat and its whole tree are one
+        // thing to a person watching the title bar
+        let count = self.store.read(cx).running_chats();
         let mut panel = div()
             .id("running-panel")
             .debug_selector(|| "running-panel".into())
@@ -1274,14 +1276,17 @@ impl WarpWindow {
                     .text_color(theme::text_muted())
                     .child("In the order they started."),
             );
-        for (ix, job) in jobs.into_iter().enumerate() {
-            let key = job.key.clone();
+        for (ix, row) in rows.into_iter().enumerate() {
+            let key = row.key.clone();
+            let open_id = format!("running-open-{key}");
+            let store = self.store.clone();
             panel = panel.child(
                 div()
                     .id(("running-row", ix))
                     .debug_selector(move || format!("running-row-{key}"))
-                    .role(gpui::Role::Status)
-                    .aria_label(job.title.clone())
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!("{}, {}", row.title, row.status)))
+                    .cursor_pointer()
                     .flex()
                     .items_start()
                     .gap_2()
@@ -1289,12 +1294,38 @@ impl WarpWindow {
                     .rounded(px(6.))
                     .px_1()
                     .py_1()
-                    .child(warpui_kit_core::motion::spinner(
-                        SharedString::from(format!("running-row-spin-{ix}")),
-                        "icons/icon-spinner.svg",
-                        px(fonts.icon_tiny),
-                        theme::BEHIND,
-                    ))
+                    // runs hang under their chat by one step per level, so the
+                    // panel and the flyout read the same tree
+                    .pl(px(4. + fonts.font_meta * 0.9 * row.depth as f32))
+                    .hover(|s| s.bg(theme::HOVER))
+                    .on_click({
+                        let session = row
+                            .key
+                            .split_once(':')
+                            .map(|(_, id)| id.to_string())
+                            .unwrap_or_default();
+                        move |_, _, cx| {
+                            store.update(cx, |store, cx| store.open_subagent_session(&session, cx));
+                        }
+                    })
+                    .child(
+                        div()
+                            // the animated element carries its own name, so a
+                            // screen reader hears the state without the word
+                            // being the only carrier
+                            .id(("running-row-spin", ix))
+                            .role(gpui::Role::Status)
+                            .aria_label(SharedString::from(format!(
+                                "{} is {}",
+                                row.title, row.status
+                            )))
+                            .child(warpui_kit_core::motion::spinner(
+                                SharedString::from(format!("running-row-spin-{open_id}")),
+                                "icons/icon-spinner.svg",
+                                px(fonts.icon_tiny),
+                                theme::BEHIND,
+                            )),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1304,15 +1335,33 @@ impl WarpWindow {
                             .gap(px(1.))
                             .child(
                                 div()
-                                    .text_size(px(fonts.font_meta))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::text())
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(job.title),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_size(px(fonts.font_meta))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme::text())
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(row.title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(fonts.font_meta))
+                                            .text_color(if row.needs_attention {
+                                                theme::WARN
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .child(row.status),
+                                    ),
                             )
-                            .when_some(job.detail, |col, detail| {
+                            .when_some(row.detail, |col, detail| {
                                 col.child(
                                     div()
                                         .text_size(px(fonts.font_meta))
@@ -1606,6 +1655,57 @@ impl WarpWindow {
     #[doc(hidden)]
     pub fn tile_view_for_probe(&self, key: &str) -> Option<Entity<TileView>> {
         self.tile_views.get(key).cloned()
+    }
+
+    /// Opens the running panel, for a probe that reads its rows.
+    #[doc(hidden)]
+    pub fn open_running_for_probe(&mut self) {
+        self.running_open = true;
+    }
+
+    /// The running panel's rows as `(title, depth, status)`, so a probe can
+    /// assert the tree without reaching into the drawn elements.
+    #[doc(hidden)]
+    pub fn running_rows_for_probe(&self, cx: &App) -> Vec<(String, usize, String)> {
+        self.store
+            .read(cx)
+            .panel_rows()
+            .into_iter()
+            .map(|row| (row.title, row.depth, row.status))
+            .collect()
+    }
+
+    /// The first visible chat's flyout rows as `(title, depth, status)`.
+    #[doc(hidden)]
+    pub fn flyout_agent_rows_for_probe(&self, cx: &App) -> Vec<(String, usize, String)> {
+        let store = self.store.read(cx);
+        let Some(tile) = store.open_tiles.iter().find(|tile| !tile.background) else {
+            return Vec::new();
+        };
+        tile.tile_agents
+            .iter()
+            .map(|row| (row.title.clone(), row.depth, row.status_word().to_string()))
+            .collect()
+    }
+
+    /// Opens the focused tile's `Tasks & agents` flyout.
+    #[doc(hidden)]
+    pub fn open_flyout_for_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.store.read(cx).focused_tile_key() else {
+            return;
+        };
+        if let Some(tile) = self.tile_view_for_probe(&key) {
+            tile.update(cx, |tile, cx| {
+                tile.set_flyout_open_for_probe(true);
+                cx.notify();
+            });
+        }
+    }
+
+    /// The title bar's chip text, from the same list the panel draws.
+    #[doc(hidden)]
+    pub fn activity_for_probe(&self, cx: &App) -> Option<String> {
+        self.store.read(cx).activity()
     }
 
     /// The sidebar's row keys, dispatched by the focused list only. The

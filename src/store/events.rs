@@ -422,6 +422,10 @@ impl Store {
                     self.open_tiles.push(tile);
                     // a tile just opened: the restore banner has served its purpose
                     self.show_restore_prompt = false;
+                    // the tile's Agents section is built from the tree as it
+                    // stands now, not as it stood when the tile was created
+                    self.sync_run_rows();
+                    self.refresh_tile_agents();
                     self.flush_pending_permissions(&session_id, cx);
                     self.flush_pending_questions(&session_id, cx);
                     self.pull_pending_questions(&ws_key, &session_id);

@@ -100,20 +100,15 @@ impl Store {
                 self.countdowns.insert(id.clone(), seconds);
             }
         }
-        let auto_allow = self.auto_allow;
         if let Some(tile_key) = self.tile_by_session.get(&owner).cloned() {
             let tile = self.tile_by_key_mut(&tile_key).unwrap();
             tile.items.push(Arc::new(ChatItem::Permission(item)));
-            if !auto_allow {
-                self.mark_attention(&session_id, true);
-            }
-            self.repaint(cx);
-            return;
+        } else {
+            self.pending_by_session.entry(owner).or_default().push(item);
         }
-        self.pending_by_session.entry(owner).or_default().push(item);
-        if !auto_allow {
-            self.mark_attention(&session_id, true);
-        }
+        // wherever the card is drawn, `Needs you` is derived from it: the run
+        // that asked is blocked, and the row says so at any depth
+        self.mark_attention(&session_id, true);
         self.repaint(cx);
     }
 

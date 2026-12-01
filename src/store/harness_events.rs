@@ -97,7 +97,9 @@ impl Store {
                     info["agent"] = json!(agent);
                 }
                 // a title update must not detach a subagent: carry the parent
-                // the store already knows about when the event omits it
+                // the store already knows about when the event omits it. The
+                // presence of the resolved parent is what tells the store the
+                // lineage is settled rather than merely unmentioned.
                 let parent = parent.or_else(|| {
                     self.subagent_by_session
                         .get(session.as_str())

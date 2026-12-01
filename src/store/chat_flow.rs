@@ -204,6 +204,10 @@ impl Store {
             .find(|t| t.key == key)
             .and_then(|t| t.session_id.clone());
         if let Some(sid) = session {
+            // a pending card must survive its chat closing: dsh offers no pull
+            // that could restore one, so the ask would be lost and the run
+            // behind it would stay blocked with nothing to answer
+            self.repark_pending_cards(&sid);
             self.tile_by_session.remove(&sid);
             self.forget_saved_tile(&sid);
         }
@@ -1088,6 +1092,8 @@ impl Store {
             return;
         };
         self.retry_due_by_session.remove(session_id);
+        // a subagent's run is its own activation: the adapter routes it
+        // through the child's own endpoint, keyed by the lineage's net key
         self.net.send(NetCommand::Request {
             ws_key,
             request: ApiRequest::Abort {

@@ -1178,6 +1178,8 @@ fn session_summary(value: &Value) -> Option<SessionSummary> {
             .or_else(|| value.get("directory").and_then(Value::as_str))
             .map(PathBuf::from),
         updated_ms,
+        running: false,
+        origin: None,
     })
 }
 

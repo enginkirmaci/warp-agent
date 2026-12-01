@@ -268,6 +268,17 @@ impl DshHandle {
             .cloned()
     }
 
+    /// Whether the host knows this session as somebody's child. A subagent is
+    /// interrupted through its own endpoint: `session/cancel` against a child
+    /// is refused, and only the child's durable id is the caller's to send.
+    pub(crate) fn is_child(&self, session_id: &str) -> bool {
+        self.inner
+            .parents
+            .lock()
+            .expect("dsh parents")
+            .contains_key(session_id)
+    }
+
     /// Records an error frame for a follow stream, so `messages` can tell an
     /// address refusal from a slow snapshot.
     fn note_follow_error(&self, session_id: &str, code: &str) {
@@ -707,6 +718,8 @@ pub(crate) async fn create_session(
         updated_ms: now_ms(),
         created_ms: now_ms(),
         parent_id: None,
+        running: false,
+        origin: None,
     })
 }
 
@@ -747,6 +760,18 @@ pub(crate) async fn list_sessions(
                 .get("parentSessionId")
                 .and_then(Value::as_str)
                 .map(String::from),
+            // the list row is the live truth for a running child: a subagent
+            // that was created and finished inside one parent turn never
+            // emits a status flip this app could otherwise see
+            running: item
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            origin: item
+                .get("origin")
+                .and_then(Value::as_str)
+                .filter(|origin| *origin == "subagent")
+                .map(|_| crate::oc::SessionOrigin::Subagent),
         };
         if let Some(parent_id) = &info.parent_id {
             handle.note_parent(&info.id, parent_id);
@@ -1489,9 +1514,11 @@ fn upsert_part(message: &mut MessageAcc, part: Value) -> Option<Value> {
 }
 
 fn status_event(session_id: &str, status: &str) -> Value {
+    // opencode's own shape: `status` is an object with a `type`, the same one
+    // a v2 stream publishes, so the store reads one form from either adapter
     json!({
         "type": "session.status",
-        "properties": { "sessionID": session_id, "status": status },
+        "properties": { "sessionID": session_id, "status": { "type": status } },
     })
 }
 
@@ -1532,13 +1559,68 @@ fn fold_emit(frame: &Value) -> Vec<Value> {
             };
             let running = args.get(1).and_then(Value::as_bool).unwrap_or(false);
             if running {
-                vec![status_event(session, "busy")]
+                vec![json!({
+                    "type": "session.status",
+                    "properties": { "sessionID": session, "status": { "type": "busy" } },
+                })]
             } else {
                 vec![json!({
                     "type": "session.idle",
                     "properties": { "sessionID": session },
                 })]
             }
+        }
+        // args: [summary] — a session became visible, or its Agent was
+        // created or disposed. `session/list` is the only other source of a
+        // child's parent and running flag, and a child that starts and
+        // finishes inside one parent turn never waits for a list.
+        "api-session/added" => {
+            let Some(summary) = args.first() else {
+                return Vec::new();
+            };
+            let Some(session) = summary.get("sessionId").and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            let mut info = json!({ "id": session });
+            if let Some(parent) = summary.get("parentSessionId").and_then(Value::as_str) {
+                info["parentID"] = json!(parent);
+            }
+            if summary.get("origin").and_then(Value::as_str) == Some("subagent") {
+                info["origin"] = json!("subagent");
+            }
+            let running = summary
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut events = vec![json!({
+                "type": "session.updated",
+                "properties": { "info": info },
+            })];
+            // the row's own running flag: a status emit may already have
+            // carried the same fact, and the store de-duplicates a no-op
+            events.push(if running {
+                json!({
+                    "type": "session.status",
+                    "properties": { "sessionID": session, "status": { "type": "busy" } },
+                })
+            } else {
+                json!({
+                    "type": "session.idle",
+                    "properties": { "sessionID": session },
+                })
+            });
+            events
+        }
+        // args: [sessionId] — the session left the live registry. Its row goes;
+        // a running turn ends with it.
+        "api-session/removed" => {
+            let Some(session) = args.first().and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            vec![json!({
+                "type": "session.deleted",
+                "properties": { "sessionID": session },
+            })]
         }
         // args: [sessionId, message]
         "api-session/error" => {
@@ -2326,12 +2408,67 @@ mod tests {
         );
     }
 
+    /// `api-session/added` is the live source of a child's parent and running
+    /// state: a subagent created and finished inside one parent turn never
+    /// waits for a list refresh to be seen.
+    #[test]
+    fn an_added_session_summary_carries_parent_origin_and_running() {
+        let events = fold_remote_event(&json!({
+            "type": "emit",
+            "event": "api-session/added",
+            "args": [{
+                "sessionId": "child-1",
+                "parentSessionId": "session-root",
+                "origin": "subagent",
+                "running": true,
+                "blank": false,
+                "updatedAt": 5,
+                "agentAvailable": true,
+            }],
+        }));
+        assert_eq!(events.len(), 2, "the row and its running state");
+        assert_eq!(events[0].get("type"), Some(&json!("session.updated")));
+        assert_eq!(
+            events[0].pointer("/properties/info/parentID"),
+            Some(&json!("session-root"))
+        );
+        assert_eq!(
+            events[0].pointer("/properties/info/origin"),
+            Some(&json!("subagent"))
+        );
+        assert_eq!(
+            events[1].pointer("/properties/status/type"),
+            Some(&json!("busy"))
+        );
+
+        // a finished child arrives idle, so its row keeps no live turn
+        let done = fold_remote_event(&json!({
+            "type": "emit",
+            "event": "api-session/added",
+            "args": [{ "sessionId": "child-2", "running": false, "blank": false }],
+        }));
+        assert_eq!(done[1].get("type"), Some(&json!("session.idle")));
+
+        // a removed session leaves the registry
+        let removed = fold_remote_event(&json!({
+            "type": "emit", "event": "api-session/removed", "args": ["child-1"],
+        }));
+        assert_eq!(removed[0].get("type"), Some(&json!("session.deleted")));
+        assert_eq!(
+            removed[0].pointer("/properties/sessionID"),
+            Some(&json!("child-1"))
+        );
+    }
+
     #[test]
     fn remote_status_emit_maps_both_ways() {
         let busy = fold_remote_event(&json!({
             "type": "emit", "event": "api-session/status", "args": ["s1", true],
         }));
-        assert_eq!(busy[0].pointer("/properties/status"), Some(&json!("busy")));
+        assert_eq!(
+            busy[0].pointer("/properties/status/type"),
+            Some(&json!("busy"))
+        );
         let idle = fold_remote_event(&json!({
             "type": "emit", "event": "api-session/status", "args": ["s1", false],
         }));

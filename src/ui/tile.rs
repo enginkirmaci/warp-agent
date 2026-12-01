@@ -22,6 +22,9 @@ const TRANSCRIPT_GAP: f32 = 10.;
 const CARD_WIDTH: f32 = 640.;
 const PILL_HEIGHT: f32 = 28.;
 const SEND_SIZE: f32 = 30.;
+/// How many run rows the `Tasks & agents` flyout draws before it says how many
+/// more there are. A wide fan-out must not turn the card into a scroll wall.
+const FLYOUT_AGENT_CAP: usize = 12;
 
 /// How much of the tile's chrome fits its width. The window sets it: tiles are
 /// cached views, and a paint-time measure could not re-render them.
@@ -74,7 +77,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use warpui_kit_core::pane_nav::{self, PaneNav};
 use warpui_kit_core::{list_nav, motion, shell, text_menu};
-use warpui_kit_diff::{render_code, render_diff, sniff_lang};
+use warpui_kit_diff::{DiffScrollHandles, render_code, render_diff_with_scroll, sniff_lang};
 use warpui_kit_markdown::LiveEditorState;
 
 // composer-only key overrides, bound in the "Input" context after
@@ -248,6 +251,12 @@ pub struct TileView {
     /// [`warpui_kit_core::scroll`]); sharing one handle would tie two folds
     /// together.
     fold_scrolls: HashMap<String, ScrollHandle>,
+    /// One set of diff viewport handles per fold body that draws a patch, keyed
+    /// like `expanded`. A fold's diff owns its own vertical viewport and its
+    /// own horizontal position, so two folds never scroll together — and it
+    /// must outlive the frame, which is what makes the scrolling entry the
+    /// right one here.
+    diff_scrolls: HashMap<String, DiffScrollHandles>,
     /// Bumped on every fold toggle: `expanded` is unordered, so the cache-key
     /// fingerprint hashes this counter instead of the set.
     fold_rev: u64,
@@ -368,6 +377,70 @@ impl TileView {
             gpui::ElementId::NamedInteger("fold".into(), Self::hash(key)),
             &scroll,
         )
+    }
+
+    /// The body of the fold identified by `key` when it draws a patch: the
+    /// band a folded diff sits in, with a horizontal bar pinned under it.
+    ///
+    /// The scrolling entry owns the vertical viewport and the horizontal
+    /// offsets, which is what keeps a wheel step from being translated into
+    /// the transcript's axis by a parent scroller. It has no height of its
+    /// own, so the band gives it one: the same `max_h` the plain fold body
+    /// uses, so a long patch stays capped inside the transcript.
+    ///
+    /// The bar is the family's one scrollbar shape (`gpui_kit::base::
+    /// Scrollbar`), pinned outside the vertical scroller so it reflects the
+    /// offset instead of scrolling with it.
+    fn fold_diff_body(
+        &mut self,
+        key: &str,
+        patch: &str,
+        path_hint: Option<&str>,
+        fonts: theme::FontTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let handles = self.diff_scrolls.entry(key.to_string()).or_default();
+        let bar = gpui_kit::base::Scrollbar::horizontal(&handles.unified)
+            .id(gpui::ElementId::NamedInteger(
+                "fold-diff-bar".into(),
+                Self::hash(key),
+            ))
+            .mode(gpui_kit::base::ScrollbarMode::Always)
+            .viewport_from_layout();
+        let scroll = handles.clone();
+        let body = warpui_kit_core::fold_body(
+            gpui::ElementId::NamedInteger("fold-diff".into(), Self::hash(key)),
+            &self
+                .fold_scrolls
+                .entry(key.to_string())
+                .or_default()
+                .clone(),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(120.))
+                .child(render_diff_with_scroll(
+                    patch,
+                    path_hint,
+                    warpui_kit_diff::DiffOptions::default(),
+                    &scroll,
+                    fonts.font_meta,
+                    window,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(16.))
+                .px_1()
+                .flex()
+                .flex_row()
+                .child(div().flex_1().min_w_0().relative().child(bar)),
+        );
+        body.into_any_element()
     }
 
     /// Message text as a pointer-stable SharedString for the kit's text view,
@@ -530,6 +603,12 @@ impl TileView {
     #[doc(hidden)]
     pub fn composer_text_for_probe(&self) -> &str {
         &self.last_field_text
+    }
+
+    /// Opens or closes the `Tasks & agents` flyout, for the agents-tree probe.
+    #[doc(hidden)]
+    pub fn set_flyout_open_for_probe(&mut self, open: bool) {
+        self.flyout_open = open;
     }
 
     /// The composer's focus handle, so the pane probe proves a text field
@@ -867,6 +946,7 @@ impl TileView {
             last_font_body: 0.,
             expanded: HashSet::new(),
             fold_scrolls: HashMap::new(),
+            diff_scrolls: HashMap::new(),
             fold_rev: 0,
             live_keys: HashSet::new(),
             live_fingerprint: None,
@@ -1701,20 +1781,22 @@ impl TileView {
                     cx,
                 ))
                 .when(open_diff, |d| {
-                    d.child(self.fold_body(&diff_key).child(text_menu::attach(
+                    let body = self.fold_diff_body(
+                        &diff_key,
+                        tool.diff.as_deref().unwrap_or(""),
+                        Some(&tool.file_path),
+                        fonts,
+                        window,
+                        cx,
+                    );
+                    d.child(text_menu::attach(
                         gpui::ElementId::Name(format!("tool-diff-menu-{item_id}").into()),
-                        render_diff(
-                            tool.diff.as_deref().unwrap_or(""),
-                            Some(&tool.file_path),
-                            fonts.font_meta,
-                            window,
-                            cx,
-                        ),
+                        body,
                         text_menu::focus(cx),
                         // the window answers Ctrl+C for the read-only
                         // selection, so the Copy row prints the key
                         Some("Ctrl C".into()),
-                    )))
+                    ))
                 })
             })
             .when(has_details, |d| {
@@ -1952,6 +2034,9 @@ impl TileView {
                     // a closed fold's body is gone; its offset would only
                     // reopen at a stale position, so the handle goes with it
                     this.fold_scrolls.remove(&key);
+                    // the patch's viewport state goes with the body: a folded
+                    // diff must reopen at the top, not at a stale offset
+                    this.diff_scrolls.remove(&key);
                 } else {
                     this.expanded.insert(key.clone());
                     // the body grows below the header — stop pinning to the
@@ -2068,20 +2153,22 @@ impl TileView {
                                     cx,
                                 ))
                                 .when(open_diff, |d| {
-                                    d.child(self.fold_body(&diff_key).child(text_menu::attach(
+                                    let body = self.fold_diff_body(
+                                        &diff_key,
+                                        perm.diff.as_deref().unwrap_or(""),
+                                        None,
+                                        fonts,
+                                        window,
+                                        cx,
+                                    );
+                                    d.child(text_menu::attach(
                                         gpui::ElementId::Name(
                                             format!("perm-diff-menu-{}", perm.id).into(),
                                         ),
-                                        render_diff(
-                                            perm.diff.as_deref().unwrap_or(""),
-                                            None,
-                                            fonts.font_meta,
-                                            window,
-                                            cx,
-                                        ),
+                                        body,
                                         text_menu::focus(cx),
                                         Some("Ctrl C".into()),
-                                    )))
+                                    ))
                                 })
                             })
                             .when(perm.is_pending(), |d| {
@@ -3701,7 +3788,8 @@ impl TileView {
                     )
                     .child({
                         let mut list = div().flex().flex_col();
-                        for agent in &snap.tile_agents {
+                        let shown = snap.tile_agents.len().min(FLYOUT_AGENT_CAP);
+                        for agent in snap.tile_agents.iter().take(shown) {
                             let store_handle = self.store.clone();
                             let sid_open = agent.session_id.clone();
                             let sid_stop = agent.session_id.clone();
@@ -3716,13 +3804,23 @@ impl TileView {
                                     ))
                                     .role(Role::Button)
                                     .aria_label(SharedString::from(format!(
-                                        "Open agent {}",
-                                        agent.title
+                                        "Open agent {}, {}, under {}",
+                                        agent.title,
+                                        agent.status_word(),
+                                        if agent.parent_title.is_empty() {
+                                            "this chat"
+                                        } else {
+                                            agent.parent_title.as_str()
+                                        },
                                     )))
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .py_1()
+                                    // the row is indented by its depth: a whole
+                                    // step per level so a two-level run reads as
+                                    // a tree rather than one flat list
+                                    .pl(px(fonts.font_meta * 0.9 * agent.depth as f32))
                                     .rounded_md()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::HOVER))
@@ -3738,13 +3836,28 @@ impl TileView {
                                             });
                                         }
                                     })
-                                    .child(div().size(px(5.)).rounded_full().bg(
-                                        if agent.is_running {
-                                            accent
-                                        } else {
-                                            theme::text_muted()
-                                        },
-                                    ))
+                                    .child(
+                                        div()
+                                            .id(gpui::ElementId::NamedInteger(
+                                                "agent-status".into(),
+                                                TileView::hash(agent.title.as_str()),
+                                            ))
+                                            // the animated dot names the state
+                                            // it stands for when it blinks
+                                            .role(Role::Status)
+                                            .aria_label(SharedString::from(format!(
+                                                "{} is {}",
+                                                agent.title,
+                                                agent.status_word()
+                                            )))
+                                            .size(px(5.))
+                                            .rounded_full()
+                                            .bg(if agent.is_running {
+                                                accent
+                                            } else {
+                                                theme::text_muted()
+                                            }),
+                                    )
                                     .when(agent.is_subagent, |d| {
                                         d.child(crate::ui::icon(
                                             "icons/icon-play.svg",
@@ -3774,6 +3887,22 @@ impl TileView {
                                                     .text_color(theme::text())
                                                     .truncate()
                                                     .child(SharedString::from(agent.title.clone())),
+                                            )
+                                            // the design's motion rule: the word
+                                            // carries the state, the spinner only
+                                            // sits beside it, and reduced motion
+                                            // keeps the same word
+                                            .child(
+                                                div()
+                                                    .text_size(px(fonts.font_meta))
+                                                    .text_color(if agent.needs_attention {
+                                                        theme::WARN
+                                                    } else if agent.is_running {
+                                                        accent
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .child(SharedString::from(agent.status_word())),
                                             )
                                             .when(snap.multiple_workspaces, |d| {
                                                 d.child(
@@ -3824,6 +3953,17 @@ impl TileView {
                                                 )),
                                         )
                                     }),
+                            );
+                        }
+                        if snap.tile_agents.len() > shown {
+                            list = list.child(
+                                div()
+                                    .text_size(px(fonts.font_meta))
+                                    .text_color(theme::text_muted())
+                                    .child(SharedString::from(format!(
+                                        "+{} more",
+                                        snap.tile_agents.len() - shown
+                                    ))),
                             );
                         }
                         list

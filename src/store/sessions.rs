@@ -29,9 +29,14 @@ impl Store {
                 );
             }
         }
+        // A row the harness marks `origin: subagent` is a child even when its
+        // parent link is missing: the sidebar must not grow a chat row for a
+        // run, and the only place such a row stays reachable is the tree.
         let children: HashSet<String> = sessions
             .iter()
-            .filter(|s| s.parent_id.is_some())
+            .filter(|s| {
+                s.parent_id.is_some() || s.origin == Some(crate::oc::SessionOrigin::Subagent)
+            })
             .map(|s| s.id.clone())
             .collect();
         if !children.is_empty() {
@@ -46,16 +51,31 @@ impl Store {
                 ws.state.sessions.retain(|id| !children.contains(id));
             }
         }
-        // keep the subagent→parent map warm from the listing too
+        // keep the subagent→parent map warm from the listing too, and seed the
+        // running set from each row's own flag: a child created and finished
+        // inside one parent turn would otherwise never be seen
         for s in &sessions {
-            if let Some(parent_id) = &s.parent_id {
-                self.track_session_info(Some(&s.id), Some(parent_id), None);
+            if !children.contains(&s.id) {
+                continue;
             }
+            self.track_session_info(
+                Some(&s.id),
+                s.parent_id.as_deref(),
+                None,
+                (s.origin == Some(crate::oc::SessionOrigin::Subagent)).then_some("subagent"),
+            );
         }
+        for s in sessions.iter().filter(|s| s.running) {
+            // a row's own flag seeds the tree: a child created and finished
+            // inside one parent turn never emits a flip this app could see
+            self.begin_running(&s.id);
+            self.running_by_session.insert(s.id.clone());
+        }
+        self.sync_run_rows();
         self.refresh_tile_agents();
         let sessions: Vec<SessionInfo> = sessions
             .into_iter()
-            .filter(|s| s.parent_id.is_none())
+            .filter(|s| !children.contains(&s.id))
             .collect();
         // a shared-server list's entries are its chats by definition: mark them and
         // track the ones this workspace doesn't know yet (revealed here by
@@ -105,20 +125,9 @@ impl Store {
                     tile.title = s.title.clone();
                 }
             }
-            let fresh_labels: Vec<(String, String)> = self
-                .running_agents
-                .iter()
-                .filter(|r| known.contains(&r.session_id))
-                .map(|r| (r.session_id.clone(), self.title_for(&r.session_id)))
-                .collect();
-            for running in &mut self.running_agents {
-                if let Some((_, title)) = fresh_labels
-                    .iter()
-                    .find(|(sid, _)| sid == &running.session_id)
-                {
-                    running.title = title.clone();
-                }
-            }
+            // the run rows are derived from the maps, so a title that just
+            // landed in one of them reaches the panel by rebuilding them
+            self.sync_run_rows();
             let pins = &self.ui.pins;
             let mut chats: Vec<SessionItem> = sessions
                 .iter()
@@ -276,17 +285,7 @@ impl Store {
             return;
         }
         self.sessions = items;
-        let titles: Vec<(String, String)> = self
-            .running_agents
-            .iter()
-            .filter(|r| alive.contains(&r.session_id))
-            .map(|r| (r.session_id.clone(), self.title_for(&r.session_id)))
-            .collect();
-        for running in &mut self.running_agents {
-            if let Some((_, title)) = titles.iter().find(|(sid, _)| sid == &running.session_id) {
-                running.title = title.clone();
-            }
-        }
+        self.sync_run_rows();
         self.update_sidebar_selection();
         self.sync_workspace_chats(cx);
         self.save_state();
@@ -379,15 +378,14 @@ impl Store {
                 changed = true;
             }
         }
-        for running in self
+        if self
             .running_agents
-            .iter_mut()
-            .filter(|running| running.session_id == session_id)
+            .iter()
+            .any(|running| running.session_id == session_id)
         {
-            if running.title != title {
-                running.title = title.to_string();
-                changed = true;
-            }
+            // a subagent's Agents row carries its title through `run_title`;
+            // rebuilding the rows is what moves it
+            changed = true;
         }
         let path = self.workspace_by_session.get(session_id).cloned();
         if let Some(path) = path.as_deref()
@@ -406,6 +404,7 @@ impl Store {
         // a subagent's Agents row carries its title; a rename of the child
         // must reach the parent's flyout
         if self.subagent_by_session.contains_key(session_id) {
+            self.sync_run_rows();
             self.refresh_tile_agents();
         }
         let selected = path
@@ -596,6 +595,9 @@ impl Store {
             children.retain(|child| child.session_id != id);
         }
         self.subagent_by_session.remove(id);
+        self.running_by_session.remove(id);
+        self.end_running(id);
+        self.sync_run_rows();
         self.refresh_tile_agents();
         // dsh's `session/list` keeps naming archived chats after a restart;
         // remembering the id here is what keeps a deleted chat deleted

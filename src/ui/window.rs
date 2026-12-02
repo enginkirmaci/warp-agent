@@ -29,7 +29,22 @@ use warpui_kit_picker::{
 };
 
 /// The grid's gap, and its margin to the pane: the design's 12 gutter.
-const GRID_GAP: f32 = 12.;
+///
+/// `pub` only so `tests/grid_columns_probe.rs` gives the store rule the exact
+/// gutter the grid node draws with, instead of a copy of the number.
+#[doc(hidden)]
+pub const GRID_GAP: f32 = 12.;
+
+/// One folder workspace the section draws: the row, the chats the filter and
+/// the scope kept, its worktree groups, and whether a chat title match has to
+/// override the folder's own folded state (a match must never hide behind a
+/// closed folder; a name match keeps the folder's state as it is).
+struct SectionWorkspace<'a> {
+    ws: &'a crate::store::WorkspaceItem,
+    matched: Vec<crate::store::SessionItem>,
+    groups: Vec<(crate::store::WorktreeEntry, Vec<crate::store::SessionItem>)>,
+    bypass_collapsed: bool,
+}
 
 /// One sidebar row's pitch: a workspace or a chat, both one fixed line, so the
 /// virtualized list can size itself without measuring.
@@ -38,11 +53,32 @@ const SIDEBAR_ROW_HEIGHT: f32 = 40.;
 /// The chats the All list renders under one workspace or worktree: the store's
 /// pinned-then-recent order, capped at the Settings page's limit. Scoped lists
 /// (Needs attention, Running) keep every match.
-fn visible_chats(
-    chats: &[crate::store::SessionItem],
+///
+/// `filter` is the already-lowercased sidebar query. While it is typing the
+/// cap lifts: a chat whose title matches may be older than the cap, and a
+/// capped list would hide the exact row the filter was typed to find.
+fn visible_chats<'a>(
+    chats: &'a [crate::store::SessionItem],
     limit: usize,
-) -> &[crate::store::SessionItem] {
-    &chats[..chats.len().min(limit.max(1))]
+    filter: &str,
+) -> &'a [crate::store::SessionItem] {
+    if filter.is_empty() {
+        &chats[..chats.len().min(limit.max(1))]
+    } else {
+        chats
+    }
+}
+
+/// Whether one chat's title answers the filter (already lowercased). The empty
+/// filter matches nothing by title: it keeps every row by name instead.
+fn title_matches(chat: &crate::store::SessionItem, filter: &str) -> bool {
+    !filter.is_empty() && chat.title.to_lowercase().contains(filter)
+}
+
+/// Whether a row's title draws at the selected row's weight: the filter
+/// highlights the chat it found, and a selected row is already semibold.
+fn emphasize_title(chat: &crate::store::SessionItem, filter: &str) -> bool {
+    !chat.is_selected && title_matches(chat, &filter.to_lowercase())
 }
 
 /// One flattened sidebar row: the virtualized list renders these by index.
@@ -248,8 +284,27 @@ fn harness_choices(
         .collect()
 }
 
-/// One track of the grid inside `grid_width`.
-fn tile_track_width(grid_width: f32, columns: usize) -> f32 {
+/// The narrowest a tile track may get before the grid gives up a column.
+///
+/// `TileDensity::for_width` turns anything strictly under its
+/// `COMPACT_WIDTH` (560) into `Compact`, and Compact hides the composer's
+/// locked harness and its context numbers exactly when the grid is busiest.
+/// The floor is that threshold plus one gutter of slack, so a track that
+/// lands on the floor has real headroom above the strict `<` test instead of
+/// depending on a float that happens to equal 560. `TileDensity` measures
+/// against its *scaled* thresholds, so the caller multiplies this by the
+/// same text scale (see the call site in `render_main`).
+/// `pub` only so the probe asserts the layout promise against the real value.
+#[doc(hidden)]
+pub const MIN_TRACK_WIDTH: f32 = TileDensity::COMPACT_WIDTH + GRID_GAP;
+
+/// One track of the grid inside `grid_width`: one gutter at each edge plus
+/// one between every pair of columns, exactly the `gap(px(GRID_GAP))` and
+/// `p(px(GRID_GAP))` the grid node draws with.
+/// `pub` only for `tests/grid_columns_probe.rs`, which pins the promise that
+/// a returned column count keeps this track at or above [`MIN_TRACK_WIDTH`].
+#[doc(hidden)]
+pub fn tile_track_width(grid_width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
     (grid_width - GRID_GAP * (columns + 1.)) / columns
 }
@@ -489,6 +544,12 @@ pub struct WarpWindow {
     /// id. First click arms (the icon turns red), the second deletes — the
     /// same arm-then-run dance the ⋯ menu's Delete row plays.
     delete_armed: Option<String>,
+    /// The note the store could not place in a tile (no chat was open), held
+    /// here so the strip under the title bar can draw it. `(text, is_error)`.
+    /// The store hands it over once; the strip stays until it is dismissed,
+    /// because a message that vanishes on the next repaint is a message nobody
+    /// read — the same reason a tile's own note is not a toast.
+    banner: Option<(String, bool)>,
     /// The sidebar's keyboard cursor and focus, and the offset that keeps a
     /// stepped row in view.
     sidebar_cursor: Option<SidebarCursor>,
@@ -600,6 +661,7 @@ impl WarpWindow {
             sidebar_labels_minute: -1,
             splitter_drag: std::rc::Rc::new(std::cell::Cell::new(None)),
             delete_armed: None,
+            banner: None,
             sidebar_cursor: None,
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: UniformListScrollHandle::default(),
@@ -615,6 +677,25 @@ impl WarpWindow {
             flow,
             open_flow_on_first_render: open_flow,
         }
+    }
+}
+
+/// The sentence an empty grid says, chosen from the store's four workspace
+/// facts. One function so the frame and the probe's accessor can only agree:
+/// a branch added here is a branch both of them read.
+fn empty_state_hint(
+    has_no_ws: bool,
+    has_idle_ws: bool,
+    has_running_ws: bool,
+) -> Option<&'static str> {
+    if has_no_ws {
+        Some("Add a workspace folder to begin.")
+    } else if has_idle_ws {
+        Some("Start the server to load your chats.")
+    } else if has_running_ws {
+        Some("Open a chat from the sidebar, or start a new one with the + next to a workspace.")
+    } else {
+        None
     }
 }
 
@@ -717,6 +798,15 @@ impl Render for WarpWindow {
         };
         self.sync_rename_field(editing, draft, window, cx);
 
+        // A note the store could not place in a tile (no chat was open) waits
+        // there; take it once and hold it here until it is dismissed, so the
+        // strip does not blink out on the next repaint.
+        if self.banner.is_none()
+            && let Some(taken) = self.store.update(cx, |store, _| store.take_banner())
+        {
+            self.banner = Some(taken);
+        }
+
         let fonts = self.store.read(cx).fonts;
         let sidebar_visible = self.store.read(cx).sidebar_visible;
         // Settings brings its own section list; the chat tree steps aside
@@ -742,9 +832,11 @@ impl Render for WarpWindow {
             .text_color(theme::text())
             .font_family(theme::ui_font())
             // the window root answers the chords no list owns: `?`/Ctrl+/ for
-            // the shortcut sheet, Ctrl+\ for the list and Ctrl+C for a
-            // read-only selection. The sheet is modal: while it is up only
-            // Escape and the help chord answer.
+            // the shortcut sheet, Ctrl+\ for the list, Ctrl+C for a read-only
+            // selection, Ctrl+W for the focused chat (Shift: every open chat)
+            // and Ctrl+N for a new chat (Shift: in the focused chat's
+            // workspace). The sheet is modal: while it is up only Escape and
+            // the help chord answer.
             .track_focus(&self.root_focus)
             // any press outside the running panel takes it down; the chip and
             // the panel itself stop the press from reaching this handler
@@ -833,6 +925,68 @@ impl Render for WarpWindow {
                         .update(cx, |s, cx| s.set_sidebar_visible(!visible, cx));
                     cx.stop_propagation();
                     cx.notify();
+                }
+                // Closing a chat: the focused one, or every open one with
+                // Shift. The store owns the close (it re-parks pending cards,
+                // re-focuses and persists), so the chord only names the keys —
+                // and it keeps its hands off while a field owns them, so a
+                // Ctrl+W typed in the composer stays the editor's word-delete.
+                if modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && key == "w"
+                    && !in_field
+                {
+                    let keys: Vec<String> = if modifiers.shift {
+                        // collected before the loop: a close re-focuses as it
+                        // goes, and `open_tiles` is borrowed for the walk
+                        this.store
+                            .read(cx)
+                            .open_tiles
+                            .iter()
+                            .filter(|tile| !tile.background)
+                            .map(|tile| tile.key.clone())
+                            .collect()
+                    } else {
+                        this.store.read(cx).focused_tile_key().into_iter().collect()
+                    };
+                    for key in keys {
+                        this.store.update(cx, |s, cx| s.close_tile(&key, cx));
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                // A new chat in the selected workspace, or in the focused
+                // chat's own workspace with Shift. `tile_ws_key` is the
+                // store's one answer to "which workspace does this tile talk
+                // to": the session's workspace, and the selected one for an
+                // unsent draft (a draft has no session to map yet) — so a
+                // focused draft lands where plain Ctrl+N would, instead of
+                // inventing a workspace it could not name.
+                if modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && key == "n"
+                    && !in_field
+                {
+                    let target = {
+                        let store = this.store.read(cx);
+                        if modifiers.shift {
+                            store
+                                .focused_tile_key()
+                                .and_then(|key| store.tile_ws_key(&key))
+                        } else {
+                            None
+                        }
+                    };
+                    match target {
+                        Some(path) => this
+                            .store
+                            .update(cx, |s, cx| s.new_chat_for_workspace(&path, cx)),
+                        None => this.store.update(cx, |s, cx| s.new_chat(cx)),
+                    }
+                    cx.stop_propagation();
+                    return;
                 }
             }))
             // mounts the window's selection machinery: the diff bodies and
@@ -1641,6 +1795,110 @@ impl WarpWindow {
             .collect()
     }
 
+    /// The filter text the sidebar holds, so a probe proves the field's own
+    /// string moved and not only the rows.
+    #[doc(hidden)]
+    pub fn sidebar_filter_for_probe(&self) -> String {
+        self.sidebar_filter.clone()
+    }
+
+    /// The strip under the title bar, so a probe proves a note the store could
+    /// not place in a tile reached the window and can be dismissed there.
+    #[doc(hidden)]
+    pub fn window_banner_for_probe(&self) -> Option<(String, bool)> {
+        self.banner.clone()
+    }
+
+    /// Dismisses the strip the way its own button does.
+    #[doc(hidden)]
+    pub fn dismiss_window_banner_for_probe(&mut self, cx: &mut Context<Self>) {
+        self.banner = None;
+        cx.notify();
+    }
+
+    /// What the empty state offers a person who has a workspace folder but no
+    /// open chat: the hint it draws and, when the hint names the verb, the
+    /// workspace whose server its "Start the server" control starts.
+    ///
+    /// It recomputes the render branch's own predicate (`has_tiles`,
+    /// `has_no_workspace`, `has_idle_workspace`, `has_running_workspace`) from
+    /// the store, so a probe can only see this answer when the drawn frame and
+    /// the accessor agree. It cannot see the button itself: this headless
+    /// platform builds no accessibility tree (`debug_a11y_tree_json` is `None`,
+    /// as `title_probe` documents) and a `debug_selector` is a no-op outside a
+    /// test-support build of the app's own render — what the accessor proves
+    /// is the branch and its target, not the pixels.
+    #[doc(hidden)]
+    pub fn empty_state_start_for_probe(&self, cx: &App) -> Option<(String, Option<String>)> {
+        let store = self.store.read(cx);
+        if store.has_tiles() {
+            return None;
+        }
+        // the frame's own chooser, not a copy of its strings
+        let hint = empty_state_hint(
+            store.has_no_workspace(),
+            store.has_idle_workspace(),
+            store.has_running_workspace(),
+        )?;
+        // the control is the idle branch's alone, and it names the selected
+        // workspace exactly as the button's own click handler reads it
+        let target = if store.has_idle_workspace() {
+            store.selected_workspace.clone()
+        } else {
+            None
+        };
+        Some((hint.to_string(), target))
+    }
+
+    /// The scope chip the list is on, by its key, so a probe can read a scoped
+    /// list without reaching into the private scope enum.
+    #[doc(hidden)]
+    pub fn sidebar_scope_for_probe(&self) -> &'static str {
+        self.sidebar_scope.key()
+    }
+
+    /// Clicks the scope chip with this key, the way a person does, so a probe
+    /// proves a scoped list through the real control.
+    #[doc(hidden)]
+    pub fn click_sidebar_scope_for_probe(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.sidebar_scope = match key {
+            "needs-you" => SidebarScope::NeedsYou,
+            "favorites" => SidebarScope::Favorites,
+            "running" => SidebarScope::Running,
+            _ => SidebarScope::All,
+        };
+        cx.notify();
+    }
+
+    /// Sets the sidebar filter text and returns the rows it leaves, so a probe
+    /// proves the filter against the real window instead of its own copy of
+    /// the rule. The field's own `Change` event fills the same string.
+    #[doc(hidden)]
+    pub fn set_sidebar_filter_for_probe(
+        &mut self,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        self.sidebar_filter = text.to_string();
+        cx.notify();
+        self.sidebar_rows_for_probe(cx)
+    }
+
+    /// Whether the row for `id` draws its title at the selected weight under
+    /// the current filter, from the same rule the row's render reads.
+    #[doc(hidden)]
+    pub fn sidebar_title_is_bold_for_probe(&self, id: &str, cx: &App) -> bool {
+        self.store
+            .read(cx)
+            .workspaces
+            .iter()
+            .flat_map(|workspace| workspace.chats.iter())
+            .find(|chat| chat.id == id)
+            .is_some_and(|chat| {
+                chat.is_selected || emphasize_title(chat, &self.sidebar_filter.to_lowercase())
+            })
+    }
+
     /// The sidebar filter's focus handle, so the probe can prove the list
     /// cursor stays put while a field owns the keys.
     #[doc(hidden)]
@@ -1827,7 +2085,8 @@ impl WarpWindow {
         // the leaf, a Change event copies the text out and nudges the window
         // to refilter the list
         if self.sidebar_filter_leaf.is_none() {
-            let state = cx.new(|cx| InputState::new(window, cx).placeholder("Filter workspaces"));
+            let state =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and workspaces"));
             cx.subscribe(&state, |this: &mut Self, field, event: &InputEvent, cx| {
                 if let InputEvent::Change = event {
                     this.sidebar_filter = field.read(cx).value().to_string();
@@ -1911,8 +2170,8 @@ impl WarpWindow {
                         div()
                             .id("sidebar-filter")
                             .role(Role::SearchInput)
-                            .aria_label("Filter workspaces")
-                            .aria_placeholder("Filter workspaces")
+                            .aria_label("Search chats and workspaces")
+                            .aria_placeholder("Search chats and workspaces")
                             .aria_value(self.sidebar_filter.clone())
                             .w_full()
                             .min_w_0()
@@ -2046,44 +2305,88 @@ impl WarpWindow {
     /// an empty one, and its chats. Flattening keeps the virtualized list
     /// indexable while the filter still hides whole workspaces and a scope
     /// keeps only the rows it matches.
+    ///
+    /// The filter reads the workspace **name** and its **chats' titles**: a
+    /// title match keeps the workspace in the list even when the name says
+    /// nothing about it. In the All scope that workspace reads open and carries
+    /// only its matching chats, so a match can never hide behind a folded
+    /// folder; a name match keeps the folder's normal rows and its own folded
+    /// state. A scoped list still narrows by `chat_in_scope` first, and the
+    /// title match only narrows further.
     fn sidebar_rows(&self, filter: &str, scope: SidebarScope, cx: &App) -> Vec<SidebarRow> {
+        // every path (a keystroke, the keyboard's rows, a probe) reads the same
+        // case-insensitive match, so the fold happens here and not per caller
+        let lowered = filter.to_lowercase();
+        let filter = lowered.as_str();
         let store = self.store.read(cx);
         let mut rows = Vec::new();
-        let mut section = Vec::new();
+        let mut section: Vec<SectionWorkspace> = Vec::new();
+        // a chat title or a workspace name matched inside the scope: when no
+        // workspace row ends up drawn the hint has to name the chats, not the
+        // workspaces
+        let mut any_match = false;
         for ws in &store.workspaces {
             // a worktree's chats render under its repository, never as a row
             // of their own
             if store.is_worktree_workspace(ws.folder_path()) {
                 continue;
             }
-            if !filter.is_empty() && !ws.name.to_lowercase().contains(filter) {
-                continue;
-            }
-            if scope == SidebarScope::All {
-                if ws.is_general() {
-                    Self::push_workspace_rows(&mut rows, ws, store);
-                } else {
-                    section.push((ws, Vec::new(), Vec::new()));
-                }
-                continue;
-            }
+            // the name match is the workspace's own; the title match only ever
+            // keeps chats its scope already keeps, so a scoped list never grows
+            // a row for a chat that scope excludes
+            let name_matches = filter.is_empty() || ws.name.to_lowercase().contains(filter);
+            let groups = Self::worktree_groups(ws, store, scope, filter);
             let matched: Vec<crate::store::SessionItem> = ws
                 .chats
                 .iter()
-                .filter(|chat| chat_in_scope(chat, scope, store.session_waiting(&chat.id)))
+                .filter(|chat| {
+                    scope == SidebarScope::All
+                        || chat_in_scope(chat, scope, store.session_waiting(&chat.id))
+                })
+                .filter(|chat| name_matches || title_matches(chat, filter))
                 .cloned()
                 .collect();
-            let groups = Self::worktree_groups(ws, store, scope);
-            // a worktree's matches keep the repository's row in view
+            let tree_match = groups.iter().any(|(_, chats)| !chats.is_empty());
+            any_match |= name_matches || !matched.is_empty() || tree_match;
+            if scope == SidebarScope::All {
+                if ws.is_general() {
+                    // a title-only match on Tasks reads open with its matches,
+                    // the same way a folder does
+                    if name_matches {
+                        Self::push_workspace_rows(&mut rows, ws, store, filter);
+                    } else {
+                        Self::push_scoped_workspace(&mut rows, ws, &matched, &groups);
+                    }
+                } else if name_matches || !matched.is_empty() || tree_match {
+                    // a title match opens the folder; a match that only the
+                    // name made keeps the folder's own folded state
+                    section.push(SectionWorkspace {
+                        ws,
+                        matched: if name_matches { Vec::new() } else { matched },
+                        groups,
+                        bypass_collapsed: !name_matches,
+                    });
+                }
+                continue;
+            }
+            // a worktree's matches keep the repository's row in view; a title
+            // match with nothing left in the scope does not, or a scoped list
+            // would grow an empty row for every workspace whose name said
+            // nothing
             let in_scope =
                 matched.len() + groups.iter().map(|(_, chats)| chats.len()).sum::<usize>();
-            if !workspace_in_scope(ws, scope, in_scope) {
+            if !workspace_in_scope(ws, scope, in_scope) || (!name_matches && in_scope == 0) {
                 continue;
             }
             if ws.is_general() {
                 Self::push_scoped_workspace(&mut rows, ws, &matched, &groups);
             } else {
-                section.push((ws, matched, groups));
+                section.push(SectionWorkspace {
+                    ws,
+                    matched,
+                    groups,
+                    bypass_collapsed: false,
+                });
             }
         }
         let tasks_shown = !rows.is_empty();
@@ -2091,36 +2394,54 @@ impl WarpWindow {
         // affordance now, so a fresh install (no folder workspaces yet)
         // still shows it, with the hint under it
         rows.push(SidebarRow::SectionLabel("Workspaces"));
-        if section.is_empty() {
-            rows.push(SidebarRow::Placeholder(if scope != SidebarScope::All {
+        for row in &section {
+            if scope == SidebarScope::All {
+                Self::push_section_workspace(&mut rows, row, store, filter);
+            } else {
+                Self::push_scoped_workspace(&mut rows, row.ws, &row.matched, &row.groups);
+            }
+        }
+        // One hint under the label. A workspace (or a checkout) matched but no
+        // chat row the scope keeps ended up drawn — a folder whose own name
+        // matched while it is folded, say — so the hint names the chats and a
+        // person knows which half of the query came up dry. A filter that
+        // matched nothing keeps the hint the list already had.
+        let chats_shown = rows.iter().any(|row| matches!(row, SidebarRow::Chat(_)));
+        let hint = if !filter.is_empty() && any_match && !chats_shown {
+            Some("No matching chats")
+        } else if section.is_empty() {
+            Some(if filter.is_empty() {
+                if scope == SidebarScope::All {
+                    "No workspaces yet"
+                } else {
+                    scope.empty_hint()
+                }
+            } else if scope != SidebarScope::All {
                 if tasks_shown {
                     "No matching workspaces"
                 } else {
                     scope.empty_hint()
                 }
-            } else if filter.is_empty() {
-                "No workspaces yet"
             } else {
                 "No matching workspace"
-            }));
+            })
         } else {
-            for (ws, matched, groups) in &section {
-                if scope == SidebarScope::All {
-                    Self::push_workspace_rows(&mut rows, ws, store);
-                } else {
-                    Self::push_scoped_workspace(&mut rows, ws, matched, groups);
-                }
-            }
+            None
+        };
+        if let Some(hint) = hint {
+            rows.push(SidebarRow::Placeholder(hint));
         }
         rows
     }
 
     /// A repository's worktree groups: the branch header over that checkout's
-    /// chats, filtered to the scope's matches.
+    /// chats, filtered to the scope's matches and, while the filter is typing,
+    /// to the titles it matches.
     fn worktree_groups(
         ws: &crate::store::WorkspaceItem,
         store: &Store,
         scope: SidebarScope,
+        filter: &str,
     ) -> Vec<(crate::store::WorktreeEntry, Vec<crate::store::SessionItem>)> {
         let mut groups = Vec::new();
         for entry in store.worktrees_of(ws.folder_path()) {
@@ -2136,6 +2457,7 @@ impl WarpWindow {
                             scope == SidebarScope::All
                                 || chat_in_scope(chat, scope, store.session_waiting(&chat.id))
                         })
+                        .filter(|chat| filter.is_empty() || title_matches(chat, filter))
                         .cloned()
                         .collect()
                 })
@@ -2151,11 +2473,15 @@ impl WarpWindow {
     }
 
     /// A workspace row, the hint under an empty one, then its chats, then its
-    /// worktrees' groups.
+    /// worktrees' groups: the folder's normal rows, its own folded state still
+    /// deciding, never narrowed to the chats that matched. Only `visible_chats`
+    /// changes while a filter is typing — the cap lifts, so no match is out of
+    /// reach.
     fn push_workspace_rows(
         rows: &mut Vec<SidebarRow>,
         ws: &crate::store::WorkspaceItem,
         store: &Store,
+        filter: &str,
     ) {
         rows.push(SidebarRow::Workspace(ws.clone()));
         if !ws.is_expanded() {
@@ -2165,17 +2491,35 @@ impl WarpWindow {
             rows.push(SidebarRow::Placeholder("No chats yet"));
         }
         let limit = store.settings.sidebar_chats_per_workspace.max(1) as usize;
-        for chat in visible_chats(&ws.chats, limit) {
+        for chat in visible_chats(&ws.chats, limit, filter) {
             rows.push(SidebarRow::Chat(chat.clone()));
         }
-        for (entry, chats) in Self::worktree_groups(ws, store, SidebarScope::All) {
+        for (entry, chats) in Self::worktree_groups(ws, store, SidebarScope::All, "") {
             rows.push(SidebarRow::WorktreeHeader {
                 folder: entry.folder,
                 branch: entry.branch,
             });
-            for chat in visible_chats(&chats, limit) {
+            for chat in visible_chats(&chats, limit, filter) {
                 rows.push(SidebarRow::Chat(chat.clone()));
             }
+        }
+    }
+
+    /// The `All` scope's section row. A title-only match reads open and carries
+    /// exactly the chats that matched (uncapped, so a match older than the limit
+    /// still draws) — a match must never hide behind a closed folder. A name
+    /// match keeps the folder's own rows and folded state; only the cap lifts
+    /// while a filter is typing.
+    fn push_section_workspace(
+        rows: &mut Vec<SidebarRow>,
+        row: &SectionWorkspace,
+        store: &Store,
+        filter: &str,
+    ) {
+        if row.bypass_collapsed {
+            Self::push_scoped_workspace(rows, row.ws, &row.matched, &row.groups);
+        } else {
+            Self::push_workspace_rows(rows, row.ws, store, filter);
         }
     }
 
@@ -2667,7 +3011,13 @@ impl WarpWindow {
         // The harness label is the row's optional metadata: as soon as the
         // title no longer fits beside it, drop the harness and give its room
         // to the title (the age stays — it is the row's timing signal).
-        let title_weight = if chat.is_selected {
+        //
+        // A filtered row whose title answers the filter is drawn at the weight
+        // below, so the match is findable without moving anything. The
+        // measurement reads that same weight, so dropping the harness label
+        // still happens exactly where it used to.
+        let emphasise = emphasize_title(chat, &self.sidebar_filter);
+        let title_weight = if chat.is_selected || emphasise {
             gpui::FontWeight::SEMIBOLD
         } else {
             gpui::FontWeight::NORMAL
@@ -2858,8 +3208,8 @@ impl WarpWindow {
                         .flex_1()
                         .min_w_0()
                         .text_size(px(fonts.font_body))
-                        .when(chat.is_selected, |d| {
-                            d.font_weight(gpui::FontWeight::SEMIBOLD)
+                        .when(chat.is_selected || emphasise, |d| {
+                            d.font_weight(title_weight)
                         })
                         .text_color(theme::text())
                         .truncate()
@@ -3300,10 +3650,6 @@ impl WarpWindow {
             false
         });
 
-        let tile_columns = self.store.read(cx).tile_columns().max(1);
-        // explicit equal rows: implicit grid rows are content-sized (auto),
-        // which let a second-row tile end up shorter than the first-row pair
-        let tile_rows = keys.len().div_ceil(tile_columns).max(1) as u16;
         // tiles are cached views: the window measures them, and a density change
         // repaints the one tile it touches
         let list_width = if list_shown {
@@ -3311,8 +3657,22 @@ impl WarpWindow {
         } else {
             0.
         };
+        // The width the grid node actually gets: the viewport minus the rail
+        // and, when it is shown, the list and its splitter. Nothing else takes
+        // width from it, so the rule below sees the same number the tracks
+        // are measured in.
         let grid_width =
             window.viewport_size().width.as_f32() - shell::scaled(shell::RAIL_WIDTH) - list_width;
+        // The floor scales with the text the way `TileDensity::for_width`'s
+        // own threshold does, or large text would bring Compact back.
+        let min_track = MIN_TRACK_WIDTH * shell::scaled(1.);
+        let tile_columns = self
+            .store
+            .read(cx)
+            .tile_columns(grid_width, min_track, GRID_GAP);
+        // explicit equal rows: implicit grid rows are content-sized (auto),
+        // which let a second-row tile end up shorter than the first-row pair
+        let tile_rows = keys.len().div_ceil(tile_columns).max(1) as u16;
         let tile_width = tile_track_width(grid_width, tile_columns);
         let density = TileDensity::for_width(tile_width, shell::scaled(1.));
         for view in self.tile_views.values() {
@@ -3366,33 +3726,56 @@ impl WarpWindow {
             )
         };
         if !has_tiles {
-            let hint = if has_no_ws {
-                Some("Add a workspace folder to begin.")
-            } else if has_idle_ws {
-                Some("Start the server to load your chats.")
-            } else if has_running_ws {
-                Some(
-                    "Open a chat from the sidebar, or start a new one with the + next to a workspace.",
-                )
-            } else {
-                None
-            };
+            let hint = empty_state_hint(has_no_ws, has_idle_ws, has_running_ws);
             if let Some(hint) = hint {
-                main = main.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(fonts.font_body))
-                                .text_color(theme::text_muted())
-                                .child(hint),
-                        ),
-                );
+                // The idle branch names the verb, so it carries the verb's
+                // control: a person told to "start the server" had no way to
+                // do it from here. `connect_expanded_workspace` is the call the
+                // sidebar's folder row makes when it opens (it starts the
+                // workspace's server, and refreshes the shared harness's
+                // folder list when that one is already up); the row's
+                // `select_workspace` is skipped, because this button already
+                // targets the selected workspace.
+                let mut empty = div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_body))
+                            .text_color(theme::text_muted())
+                            .child(hint),
+                    );
+                if has_idle_ws {
+                    let store = self.store.clone();
+                    // the kit's button takes no debug selector of its own; the
+                    // wrapper names the control so a probe can click the real
+                    // one rather than a copy of its handler
+                    empty =
+                        empty.child(div().debug_selector(|| "empty-start-server".into()).child(
+                            crate::ui::button(
+                                "empty-start-server",
+                                "Start the server",
+                                BtnKind::Outline,
+                                self.store.read(cx).accent.accent,
+                                fonts.font_control,
+                                true,
+                                move |_, _, cx| {
+                                    let path = store.read(cx).selected_workspace.clone();
+                                    if let Some(path) = path {
+                                        store.update(cx, |store, cx| {
+                                            store.connect_expanded_workspace(&path, cx);
+                                        });
+                                    }
+                                },
+                            ),
+                        ));
+                }
+                main = main.child(empty);
             }
         }
 
@@ -3400,6 +3783,60 @@ impl WarpWindow {
             let store = self.store.read(cx);
             (store.show_restore_prompt, store.restore_prompt_text.clone())
         };
+        // The no-tile note: a folder that does not exist, an MCP switch with
+        // nowhere to land. It outranks the restore strip because it answers
+        // what the person just tried to do; the restore prompt will still be
+        // there on the next frame.
+        if let Some((text, is_error)) = self.banner.clone() {
+            let ink = if is_error {
+                theme::DANGER
+            } else {
+                theme::text()
+            };
+            main = main.child(
+                div()
+                    .id("window-banner")
+                    .debug_selector(|| "window-banner".into())
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(text.clone()))
+                    .flex_shrink_0()
+                    .mx(px(GRID_GAP))
+                    .mt(px(GRID_GAP))
+                    .mr_auto()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .bg(theme::surface())
+                    .px_3()
+                    .py_2()
+                    .child(crate::ui::icon(
+                        "icons/icon-warn.svg",
+                        px(fonts.icon_small),
+                        ink,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_body))
+                            .text_color(ink)
+                            .child(SharedString::from(text)),
+                    )
+                    .child(crate::ui::button(
+                        "window-banner-dismiss",
+                        "Dismiss",
+                        BtnKind::Outline,
+                        self.store.read(cx).accent.accent,
+                        fonts.font_control,
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.banner = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
         if show_restore {
             let store_handle = self.store.clone();
             let accent = self.store.read(cx).accent.accent;
@@ -3810,6 +4247,10 @@ impl WarpWindow {
                     let key = format!("executable-{id}");
                     let entity = entity.clone();
                     let store = store.clone();
+                    // the switch below moves its own handles into the toggle
+                    // closure; the server row needs its own pair
+                    let entity_server = entity.clone();
+                    let store_server = store.clone();
                     let toggle_id = id.clone();
                     let armed = self.harness_disable_arm.as_deref() == Some(id.as_str());
                     let attached_state = if crate::harness::attached(&descriptor.id) {
@@ -3876,6 +4317,105 @@ impl WarpWindow {
                         },
                     ));
                     field!(field_label, &key, None::<&str>);
+                    // Enabling a harness only makes it available; the attach
+                    // itself had no control anywhere, so a stopped adapter
+                    // could not be started (or stopped) from the page that
+                    // reports it. The row is the attached harness's own
+                    // start/stop, and its state word sits under the label.
+                    if let Some(attached_state) = attached_state {
+                        let server_id = descriptor.id.clone();
+                        let server_key = id.clone();
+                        let live = store_server.read(cx).attached(&server_id).is_some();
+                        // The arm's own status word, which is what the
+                        // harness's row already reads: `attached_status` holds
+                        // a failure detail when the attach could not connect,
+                        // and is absent once it did — so "started" is the
+                        // adapter's presence, not a string it writes.
+                        let state_word = if live {
+                            "started".to_string()
+                        } else {
+                            attached_state
+                        };
+                        let stop_armed = live && armed;
+                        let label = if stop_armed {
+                            "Confirm stop"
+                        } else if live {
+                            "Stop"
+                        } else {
+                            "Start"
+                        };
+                        let entity = entity_server.clone();
+                        let store = store_server.clone();
+                        let mut verb = div().flex().items_center();
+                        verb = verb.child(crate::ui::button(
+                            format!("settings-{id}-server"),
+                            label,
+                            BtnKind::Outline,
+                            store.read(cx).accent.accent,
+                            fonts.font_control,
+                            true,
+                            move |_, _, cx| {
+                                let live = store.read(cx).attached(&server_id).is_some();
+                                if !live {
+                                    // the composer's own attach path: connects
+                                    // the adapter and records why it failed
+                                    store.update(cx, |store, cx| {
+                                        store.ensure_attached(&server_id, cx)
+                                    });
+                                    entity.update(cx, |_, cx| cx.notify());
+                                    return;
+                                }
+                                // A running turn must not be killed by one
+                                // click: the same arm the disable switch uses
+                                // asks a second time, then stops.
+                                if store.read(cx).harness_has_running_turn(server_key.as_str())
+                                    && entity.read(cx).harness_disable_arm.as_deref()
+                                        != Some(server_key.as_str())
+                                {
+                                    entity.update(cx, |this, cx| {
+                                        this.harness_disable_arm = Some(server_key.clone());
+                                        cx.notify();
+                                    });
+                                    return;
+                                }
+                                entity.update(cx, |this, _| this.harness_disable_arm = None);
+                                // the door's own stop: detach the adapter, end
+                                // its pump and record "disconnected"
+                                store.update(cx, |store, cx| {
+                                    let (reply, mut answer) = tokio::sync::oneshot::channel();
+                                    store.handle_ipc(
+                                        crate::ipc::IpcCommand::Harness {
+                                            method: "stop".into(),
+                                            params: serde_json::json!({
+                                                "harness": server_id.as_str(),
+                                            }),
+                                            reply,
+                                        },
+                                        cx,
+                                    );
+                                    if let Ok(Err(err)) = answer.try_recv() {
+                                        tracing::warn!("harness stop failed: {err}");
+                                    }
+                                });
+                                entity.update(cx, |_, cx| cx.notify());
+                            },
+                        ));
+                        let description = if stop_armed {
+                            "A turn is running — click again to stop this harness's server"
+                                .to_string()
+                        } else {
+                            // the word the arm already reads, on the page
+                            // rather than in a tooltip
+                            format!("Harness state: {state_word}")
+                        };
+                        rows.push(kit::row_with_desc(
+                            format!("settings-row-{id_label} server"),
+                            format!("{id_label} server"),
+                            description,
+                            verb,
+                            rows.is_empty(),
+                        ));
+                    }
                 }
                 let control = div()
                     .flex()
@@ -4470,7 +5010,7 @@ mod scope_tests {
             .map(|ix| chat(&format!("chat-{ix}"), false))
             .collect();
 
-        let shown = visible_chats(&chats, limit);
+        let shown = visible_chats(&chats, limit, "");
 
         let expected_last = format!("chat-{}", limit - 1);
         assert_eq!(shown.len(), limit);
@@ -4479,6 +5019,25 @@ mod scope_tests {
             shown.last().map(|c| c.id.as_str()),
             Some(expected_last.as_str()),
             "the store's pinned-then-recent order is kept, truncated"
+        );
+    }
+
+    /// A filter that is typing lifts the cap: a matching title older than the
+    /// twenty newest has to be reachable, which is the failure this pins.
+    #[test]
+    fn a_typed_filter_lifts_the_cap() {
+        let limit = DEFAULT_SIDEBAR_CHATS_PER_WORKSPACE as usize;
+        let chats: Vec<SessionItem> = (0..limit + 5)
+            .map(|ix| chat(&format!("chat-{ix}"), false))
+            .collect();
+
+        let shown = visible_chats(&chats, limit, "chat-");
+
+        assert_eq!(shown.len(), chats.len(), "the filter shows every chat");
+        assert_eq!(
+            shown.last().map(|c| c.id.as_str()),
+            Some(format!("chat-{}", limit + 4).as_str()),
+            "the oldest chat is reachable"
         );
     }
 

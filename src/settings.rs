@@ -397,6 +397,13 @@ pub struct UiState {
     /// chat still rides `session/list` after the app restarts; these ids keep
     /// it out of every list instead of letting it reappear.
     pub deleted_sessions: Vec<String>,
+    /// The composer's ↑ prompt history, oldest first — the newest prompt is the
+    /// last element, which is what the composer's recall reads. One global
+    /// list for every chat and workspace. Written on every send (not at quit,
+    /// so a crash keeps the last prompt), capped at the newest 100 entries and
+    /// truncated on load, so a hand-edited file cannot outgrow the memory copy.
+    #[serde(default)]
+    pub prompt_history: Vec<String>,
 }
 
 impl UiState {

@@ -128,37 +128,62 @@ impl Store {
         self.sync_run_rows();
     }
 
+    /// Every ask that is still waiting on a person, as `(asking session, owner
+    /// chat)`: parked under its owner first, then drawn in an open tile. This
+    /// is the one place that decides an ask is pending, so the run rows and the
+    /// sidebar cannot disagree about who needs a person.
+    fn pending_asks(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.pending_by_session
+            .iter()
+            .flat_map(|(owner, cards)| {
+                cards
+                    .iter()
+                    .filter(|card| card.is_pending())
+                    .map(move |card| (card.session_id.as_str(), owner.as_str()))
+            })
+            .chain(
+                self.pending_questions_by_session
+                    .iter()
+                    .flat_map(|(owner, questions)| {
+                        questions
+                            .iter()
+                            .filter(|question| question.is_pending())
+                            .map(move |question| (question.session_id.as_str(), owner.as_str()))
+                    }),
+            )
+            .chain(self.open_tiles.iter().flat_map(|tile| {
+                // a draft tile holds no ask; an ask always names its session
+                let owner = tile.session_id.as_deref().unwrap_or_default();
+                tile.items
+                    .iter()
+                    .filter_map(move |item| match item.as_ref() {
+                        ChatItem::Permission(card) if card.is_pending() => {
+                            Some((card.session_id.as_str(), owner))
+                        }
+                        ChatItem::Question(question) if question.is_pending() => {
+                            Some((question.session_id.as_str(), owner))
+                        }
+                        _ => None,
+                    })
+            }))
+    }
+
     /// Every session whose own ask is still waiting on a person, whether the
     /// card is drawn in a tile or parked for later.
-    fn pending_ask_sessions(&self) -> HashSet<String> {
-        let mut waiting: HashSet<String> = self
-            .pending_by_session
-            .values()
-            .flatten()
-            .filter(|card| card.is_pending())
-            .map(|card| card.session_id.clone())
-            .collect();
-        waiting.extend(
-            self.pending_questions_by_session
-                .values()
-                .flatten()
-                .filter(|question| question.is_pending())
-                .map(|question| question.session_id.clone()),
-        );
-        for tile in &self.open_tiles {
-            for item in &tile.items {
-                match item.as_ref() {
-                    ChatItem::Permission(card) if card.is_pending() => {
-                        waiting.insert(card.session_id.clone());
-                    }
-                    ChatItem::Question(question) if question.is_pending() => {
-                        waiting.insert(question.session_id.clone());
-                    }
-                    _ => {}
-                }
-            }
-        }
-        waiting
+    pub(crate) fn pending_ask_sessions(&self) -> HashSet<String> {
+        self.pending_asks()
+            .map(|(asking, _)| asking.to_string())
+            .collect()
+    }
+
+    /// Whether `session_id` has an ask still waiting on a person, either as the
+    /// chat that drew/owns the card or as the session that asked. It exists
+    /// beside [`Store::pending_ask_sessions`] because the sidebar asks this per
+    /// row per frame: building the whole set would allocate every other chat's
+    /// id on each of those rows, and the walk below stops at the first match.
+    pub(crate) fn session_has_pending_ask(&self, session_id: &str) -> bool {
+        self.pending_asks()
+            .any(|(asking, owner)| asking == session_id || owner == session_id)
     }
 
     // ---- running/subagent tracking ----

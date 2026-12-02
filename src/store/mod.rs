@@ -431,6 +431,8 @@ pub struct Store {
     subagent_chats: HashMap<String, Vec<SubagentChat>>,
     /// auto-allow countdowns keyed by permission id
     countdowns: HashMap<String, i64>,
+    /// The composer's ↑ history, oldest first; one global list seeded from
+    /// `ui.prompt_history` and mirrored back there on every send.
     prompt_history: Vec<String>,
     /// draft tiles whose session creation is in flight, with the send payload
     /// (text + attachments) stashed until the reply lands
@@ -506,6 +508,10 @@ pub struct Store {
     /// reused checkout dummy for `with_tile` — hot stream events would
     /// otherwise build a throwaway ChatTile each
     tile_placeholder: Option<ChatTile>,
+    /// A message with no tile to land in (a launch-time error, a note for a
+    /// workspace whose chat never opened), held for the window to draw as a
+    /// banner. `(text, is_error)`; the window takes and clears it.
+    pending_banner: Option<(String, bool)>,
 
     // ---- composer suggestions (/commands, @files) ----
     /// The workspace's server commands + skills, keyed by workspace folder
@@ -662,7 +668,10 @@ impl Store {
             subagent_by_session: HashMap::new(),
             subagent_chats: HashMap::new(),
             countdowns: HashMap::new(),
-            prompt_history: Vec::new(),
+            prompt_history: chat_flow::seed_prompt_history(
+                ui.prompt_history.clone(),
+                chat_flow::PROMPT_HISTORY_CAP,
+            ),
             pending_sends: Vec::new(),
             pending_create_harness: std::collections::VecDeque::new(),
             pending_shared_drafts: Vec::new(),
@@ -680,6 +689,7 @@ impl Store {
             stream_repaint_scheduled: false,
             stream_dirty: Vec::new(),
             tile_placeholder: None,
+            pending_banner: None,
             ipc_runs: HashMap::new(),
             ipc_cancel_pending: HashMap::new(),
             hidden_sessions: HashSet::new(),
@@ -1790,9 +1800,30 @@ impl Store {
         self.running_order.remove(session_id);
     }
 
-    pub fn tile_columns(&self) -> usize {
+    /// The grid's column count for the visible tiles in `grid_width` pixels.
+    ///
+    /// `ceil(sqrt(n))` stays the upper bound: the layout never draws more
+    /// columns than the count alone would, so a wide window gains room per
+    /// tile instead of another track. `min_track` is the hard floor and
+    /// `gap` the grid's own gutter, so the answer is the exact inverse of
+    /// the track width the view draws with
+    /// (`(grid_width - gap) / (min_track + gap)`, floored: one gutter
+    /// between every pair of columns plus one at each edge).
+    ///
+    /// Degenerate inputs answer one column, never zero: 0 or 1 visible
+    /// tiles, a width at or below zero, a non-positive minimum, NaN.
+    pub fn tile_columns(&self, grid_width: f32, min_track: f32, gap: f32) -> usize {
         let visible = self.open_tiles.iter().filter(|t| !t.background).count();
-        ((visible as f64).sqrt().ceil() as usize).max(1)
+        let by_count = ((visible as f64).sqrt().ceil() as usize).max(1);
+        if visible <= 1 || !(grid_width > 0.) || !(min_track > 0.) {
+            return 1;
+        }
+        let gap = gap.max(0.);
+        let by_width = ((grid_width - gap) / (min_track + gap)).floor();
+        if !by_width.is_finite() || by_width < 1. {
+            return 1;
+        }
+        (by_width as usize).clamp(1, by_count)
     }
 
     pub fn has_tiles(&self) -> bool {
@@ -1833,11 +1864,10 @@ impl Store {
             .count()
     }
 
-    /// Whether this chat's open tile is waiting on a person.
+    /// Whether this chat is waiting on a person: it has a pending permission
+    /// or question card, drawn in an open tile or parked for its closed chat.
     pub fn session_waiting(&self, session_id: &str) -> bool {
-        self.open_tiles
-            .iter()
-            .any(|tile| tile.session_id.as_deref() == Some(session_id) && tile.is_waiting())
+        self.session_has_pending_ask(session_id)
     }
 
     fn effective_workspace_path(&self, session_id: &str) -> Option<String> {

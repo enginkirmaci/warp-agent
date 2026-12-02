@@ -24,6 +24,10 @@ pub fn groups() -> Vec<Group> {
             row("Ctrl Shift F", "Show or hide the Flow sheet"),
             row("Ctrl \\", "Show or hide the sidebar"),
             row("Ctrl C", "Copy the selected read-only text"),
+            row("Ctrl W", "Close the focused chat"),
+            row("Ctrl Shift W", "Close every open chat"),
+            row("Ctrl N", "New chat"),
+            row("Ctrl Shift N", "New chat in this chat's workspace"),
             row("Esc", "Close this shortcut sheet"),
         ],
     );
@@ -137,9 +141,31 @@ mod tests {
 
     #[test]
     fn the_window_chords_are_listed() {
-        let window = keys(&groups(), "Window");
-        for key in ["? / Ctrl /", "Ctrl Shift F", "Ctrl \\", "Ctrl C", "Esc"] {
+        let groups = groups();
+        let window = keys(&groups, "Window");
+        for key in [
+            "? / Ctrl /",
+            "Ctrl Shift F",
+            "Ctrl \\",
+            "Ctrl C",
+            "Ctrl W",
+            "Ctrl Shift W",
+            "Ctrl N",
+            "Ctrl Shift N",
+            "Esc",
+        ] {
             assert!(window.iter().any(|row| row == key), "{key} is missing");
+        }
+        // every window row reads in plain ASCII, like the chords it names
+        let group = groups
+            .iter()
+            .find(|group| group.title == "Window")
+            .expect("the sheet has a Window group");
+        for (keys, label) in &group.rows {
+            assert!(
+                keys.is_ascii() && label.is_ascii(),
+                "the Window row {keys:?} / {label:?} is not plain ASCII"
+            );
         }
     }
 

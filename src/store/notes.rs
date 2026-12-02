@@ -11,7 +11,20 @@ impl Store {
             .or_else(|| self.open_tiles.first().map(|t| t.key.clone()));
         if let Some(target) = target {
             self.tile_note(&target, text, error, cx);
+            return;
         }
+        // no tile to land in — a launch-time or folder-level error would
+        // otherwise be dropped on the floor with nothing drawn and nothing to
+        // read; the window draws this as a banner when it gets a frame
+        self.pending_banner = Some((text.to_string(), error));
+        self.repaint(cx);
+    }
+
+    /// Takes the window-level banner a note became when it had no tile to land
+    /// in — `(text, is_error)` — clearing it, so a redraw cannot show the same
+    /// message twice.
+    pub fn take_banner(&mut self) -> Option<(String, bool)> {
+        self.pending_banner.take()
     }
 
     /// Same note, but only into a tile that actually talks to `ws_key` — a

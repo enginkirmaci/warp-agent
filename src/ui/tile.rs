@@ -12,16 +12,33 @@ use warpui_kit_picker::{
     model_provider,
 };
 
-/// The tile head, one row of the shell's rhythm.
-const TILE_HEAD_HEIGHT: f32 = 44.;
-/// A message's measure: a tile can be far wider than a line should read.
-const MESSAGE_WIDTH: f32 = 760.;
+/// The tile head, one row of the shell's rhythm: concept 1's 52 px head, so
+/// the title and its state word sit on the same line whatever the tile's
+/// width.
+const TILE_HEAD_HEIGHT: f32 = 52.;
+/// A message's measure: the centred column concept 1 draws inside every tile,
+/// so a wide tile is used for more tiles rather than for longer lines.
+const MESSAGE_WIDTH: f32 = 600.;
 /// Space below one transcript row. The flex column this replaced supplied it
 /// with `gap_2p5`; a list lays rows out flush, so each row carries its own.
 const TRANSCRIPT_GAP: f32 = 10.;
 const CARD_WIDTH: f32 = 640.;
 const PILL_HEIGHT: f32 = 28.;
-const SEND_SIZE: f32 = 30.;
+const SEND_SIZE: f32 = 40.;
+/// The tile's own air, from concept 1: the transcript is 16/20, the composer
+/// 10/20/16, and the head keeps the same 20 at each edge.
+const TILE_PAD_X: f32 = 20.;
+const TRANSCRIPT_PAD_Y: f32 = 16.;
+/// A message bubble's radius and padding, concept 1's `14` and `14/16`. The
+/// prompt is narrower than the answer on purpose: the answer is the reading
+/// surface, the prompt is what was asked.
+const BUBBLE_RADIUS: f32 = 14.;
+const BUBBLE_PAD_X: f32 = 16.;
+const BUBBLE_PAD_Y: f32 = 14.;
+const USER_BUBBLE_FRACTION: f32 = 0.84;
+/// The card inside a tile (approval, question): concept 1's 12 against the
+/// bubble's 14.
+const OFFER_RADIUS: f32 = 12.;
 /// How many run rows the `Tasks & agents` flyout draws before it says how many
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
@@ -308,6 +325,10 @@ pub struct TileView {
     /// must not also move the list under it.
     flyout_scroll: ScrollHandle,
     density: TileDensity,
+    /// Whether the pointer is over this tile. Concept 1 draws the hover edge
+    /// as an inset ring rather than a border, because a border on a flush
+    /// tile moves its neighbour by a pixel.
+    hovered: bool,
     last_spring_seen: bool,
     /// item id whose copy button is flashing its "copied" state right now
     copied_flash: Option<String>,
@@ -568,6 +589,14 @@ impl TileView {
         self.list_state.scroll_px_offset_for_scrollbar().y
     }
 
+    /// The tile's painted window bounds `(x, y, w, h)`, captured at paint by
+    /// the same canvas that anchors the context menu. The grid probe reads it
+    /// to prove two tiles are flush and that a tile is square.
+    #[doc(hidden)]
+    pub fn bounds_for_probe(&self) -> (f32, f32, f32, f32) {
+        self.origin.get()
+    }
+
     /// The text currently held by a markdown surface's editor, for the
     /// streaming probe.
     #[doc(hidden)]
@@ -679,6 +708,26 @@ fn host_action(
 ) -> PopupMenuItem {
     PopupMenuItem::element(move |_, _| div().debug_selector(move || selector.into()).child(label))
         .on_click(on_click)
+}
+
+/// The tile's one state edge, drawn *inside* its bounds: concept 1's 1 px ring.
+///
+/// It is an overlay child rather than the tile's own border, for two reasons.
+/// A border on a flush tile would move its neighbour by a pixel every time a
+/// state turned on. And gpui paints an element's border *after* its children,
+/// so a ring drawn as the tile's border (or as an inset shadow, which paints
+/// even earlier — the inset shadow draws before the children and the border)
+/// loses its right and bottom sides under the tile's own seam. A child painted
+/// last covers all four edges, which is exactly what the concept draws.
+fn state_ring(color: gpui::Rgba) -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "tile-state-ring".into())
+        .absolute()
+        .inset_0()
+        .rounded(px(0.))
+        .border_1()
+        .border_color(color)
+        .into_any_element()
 }
 
 /// Miniature context-usage gauge: a ring of dots whose arc fills clockwise
@@ -967,6 +1016,7 @@ impl TileView {
             flyout_open: false,
             flyout_scroll: ScrollHandle::default(),
             density: TileDensity::default(),
+            hovered: false,
             last_spring_seen: false,
             copied_flash: None,
             md_cache: HashMap::new(),
@@ -1183,10 +1233,21 @@ impl TileView {
                 self.render_tool_group(&run, key, *open, fonts, accent, window, cx)
             }
         };
+        // Concept 1 centres one 600 column inside the tile: the row is the
+        // column, and both horizontal airs are the tile's own padding. A
+        // narrow tile simply takes the full width the column is allowed.
         div()
             .w_full()
             .pb(px(TRANSCRIPT_GAP))
-            .child(body)
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(MESSAGE_WIDTH))
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -1305,13 +1366,16 @@ impl TileView {
                         div()
                             .group("umsg")
                             .debug_selector(|| "bubble-user".into())
-                            .w_full()
+                            // Concept 1: the prompt is the 84% the concept
+                            // draws, not the answer's full measure. The
+                            // `bubble_layout_probe` still reads the same
+                            // padded content box on both.
+                            .w(relative(USER_BUBBLE_FRACTION))
                             .min_w_0()
-                            .max_w(px(MESSAGE_WIDTH))
-                            .rounded(px(8.))
+                            .rounded(px(BUBBLE_RADIUS))
                             .bg(theme::raised())
-                            .p_2()
-                            .px_3()
+                            .py(px(BUBBLE_PAD_Y))
+                            .px(px(BUBBLE_PAD_X))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -1425,15 +1489,17 @@ impl TileView {
                     .justify_start()
                     .child(
                         div()
+                            // Concept 1's answer bubble: the full reading
+                            // column, `base` on the tile it sits on, a 14
+                            // radius and 14/16 air.
                             .w_full()
                             .debug_selector(|| "bubble-assistant".into())
                             .min_w_0()
-                            .max_w(px(MESSAGE_WIDTH))
                             .group("amsg")
-                            .rounded(px(8.))
+                            .rounded(px(BUBBLE_RADIUS))
                             .bg(theme::panel())
-                            .p_2()
-                            .px_3()
+                            .py(px(BUBBLE_PAD_Y))
+                            .px(px(BUBBLE_PAD_X))
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -1619,7 +1685,7 @@ impl TileView {
                             div()
                                 .min_w_0()
                                 .max_w(px(MESSAGE_WIDTH))
-                                .rounded(px(8.))
+                                .rounded(px(OFFER_RADIUS))
                                 .border_1()
                                 .border_color(theme::DANGER)
                                 .bg(theme::tint(theme::DANGER))
@@ -2102,7 +2168,7 @@ impl TileView {
                     .debug_selector(|| "permission-card".into())
                     .min_w_0()
                     .max_w(px(CARD_WIDTH))
-                    .rounded(px(8.))
+                    .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(theme::CHANGES)
                     .bg(theme::panel())
@@ -2414,7 +2480,7 @@ impl TileView {
                     .debug_selector(|| "question-card".into())
                     .min_w_0()
                     .max_w(px(CARD_WIDTH))
-                    .rounded(px(8.))
+                    .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(if pending {
                         theme::CHANGES
@@ -2897,9 +2963,11 @@ impl TileView {
             .h(px(shell::scaled(TILE_HEAD_HEIGHT)))
             .flex()
             .items_center()
-            .gap_1p5()
-            .pl_2()
-            .pr_1p5()
+            // Concept 1's head: the close button leads at the tile's own 20,
+            // the title follows on the same line, and the state word and
+            // readout sit at the far edge.
+            .gap_2()
+            .px(px(shell::scaled(TILE_PAD_X)))
             .border_b_1()
             // the head's hairline is the quiet one (line-soft)
             .border_color(theme::border_light())
@@ -2911,7 +2979,7 @@ impl TileView {
                         .aria_label(SharedString::from(format!("Close chat {}", snap.title)))
                         .flex_shrink_0()
                         .cursor_pointer()
-                        .p_1()
+                        .p_1p5()
                         .rounded(px(4.))
                         .hover(|s| s.bg(theme::raised()))
                         .on_click(move |_, _, cx| {
@@ -2928,6 +2996,7 @@ impl TileView {
             .child(
                 div()
                     .min_w_0()
+                    .flex_1()
                     .text_size(px(fonts.font_name))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme::text())
@@ -2986,7 +3055,6 @@ impl TileView {
                 }
                 d.child(stat.child(word))
             })
-            .child(div().flex_1())
             .child(header_right)
             .into_any_element()
     }
@@ -3591,7 +3659,11 @@ impl TileView {
     /// Send mutes out while the workspace is disconnected.
     fn render_send_button(&self, snap: &TileSnap) -> gpui::AnyElement {
         let fonts = snap.fonts;
-        let accent_text = snap.accent_text;
+        let accent = snap.accent;
+        // Concept 1's control pair: a 40 square with an 11 radius. Send is the
+        // one filled control in the tile — the accent, the accent's own ink —
+        // and Stop is its quiet sibling in `raised`, so the two never look
+        // like the same button.
         let square = |id: &'static str| {
             div()
                 .id(id)
@@ -3599,10 +3671,7 @@ impl TileView {
                 .role(Role::Button)
                 .flex_shrink_0()
                 .size(px(SEND_SIZE))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme::line_strong())
-                .bg(theme::panel())
+                .rounded(px(11.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3618,7 +3687,9 @@ impl TileView {
                 tip(
                     square("stop")
                         .aria_label("Stop")
-                        .hover(|s| s.bg(theme::raised()))
+                        .bg(theme::raised())
+                        .text_color(theme::text())
+                        .hover(|s| s.bg(theme::line_strong()))
                         .on_click(move |_, _, cx| {
                             store.update(cx, |s, cx| s.abort_tile(&key, cx));
                         })
@@ -3629,8 +3700,8 @@ impl TileView {
                 )
                 .child(crate::ui::icon(
                     "icons/icon-stop.svg",
-                    px(fonts.icon_small),
-                    theme::text_dim(),
+                    px(fonts.icon_medium),
+                    theme::text(),
                 )),
             );
         }
@@ -3642,8 +3713,10 @@ impl TileView {
             tip(
                 square("send")
                     .aria_label("Send")
+                    .bg(accent)
+                    .text_color(snap.accent_text)
                     .when(snap.is_connected, |d| {
-                        d.hover(|s| s.bg(theme::raised()).text_color(accent_text))
+                        d.hover(|s| s.bg(theme::accent_hover()))
                     })
                     .when(!snap.is_connected, |d| d.opacity(0.4))
                     .on_click(move |_, _, cx| {
@@ -3656,8 +3729,8 @@ impl TileView {
             )
             .child(crate::ui::icon(
                 "icons/icon-arrow-up.svg",
-                px(fonts.icon_small),
-                theme::text(),
+                px(fonts.icon_medium),
+                snap.accent_text,
             )),
         )
         .into_any_element()
@@ -4482,9 +4555,12 @@ impl TileView {
             .relative()
             .key_context("Composer")
             .flex_shrink_0()
-            .px_3()
-            .pt_2()
-            .pb_2p5()
+            // Concept 1's composer is the tile's foot, not a box inside it:
+            // the tile's own 20 sides, 10 above the field and 16 below the
+            // pill row.
+            .px(px(shell::scaled(TILE_PAD_X)))
+            .pt(px(shell::scaled(10.)))
+            .pb(px(shell::scaled(16.)))
             .border_t_1()
             .border_color(theme::border_light())
             .flex()
@@ -4493,16 +4569,18 @@ impl TileView {
             .child(attachments_el)
             .child(
                 div()
-                    .rounded(px(6.))
+                    // Concept 1's field: 42 tall, a 10 radius, the accent ink
+                    // while it holds focus.
+                    .min_h(px(shell::scaled(42.)))
+                    .rounded(px(10.))
                     .border_1()
                     // the design's `textarea.area`: the default `line`, the
                     // accent ink while it holds focus
                     .when(composer_focus_is, |d| d.border_color(accent_text))
                     .when(!composer_focus_is, |d| d.border_color(theme::hairline()))
                     .bg(theme::well())
-                    .pt(px(warpui_kit_core::shell::scaled(9.)))
-                    .pb(px(warpui_kit_core::shell::scaled(9.)))
-                    .px(px(warpui_kit_core::shell::scaled(10.)))
+                    .py(px(shell::scaled(9.)))
+                    .px(px(shell::scaled(12.)))
                     .flex()
                     // files dragged from the file manager land here as attachments
                     .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
@@ -4898,10 +4976,10 @@ impl Render for TileView {
         self.question_inputs
             .retain(|k, _| self.question_keys.contains(k));
 
-        // the transcript fills the tile: bubbles keep their 760 measure at
-        // the edges (the reply left, the prompt right), so a wide tile is
-        // used instead of reading as a narrow centred column. The list builds
-        // only the rows its viewport (plus overdraw) covers
+        // Concept 1's transcript: the list scrolls the tile's full width, and
+        // every row keeps the 600 reading column centred inside it, so a wide
+        // tile is used for more tiles rather than for longer lines. The list
+        // builds only the rows its viewport (plus overdraw) covers.
         let rows = self.rows.clone();
         let tile = cx.entity().downgrade();
         let transcript = div()
@@ -4943,7 +5021,8 @@ impl Render for TileView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_3()
+            .px(px(shell::scaled(TILE_PAD_X)))
+            .py(px(shell::scaled(TRANSCRIPT_PAD_Y)))
             .flex()
             .flex_col()
             .child(
@@ -5030,27 +5109,28 @@ impl Render for TileView {
                         store.update(cx, |s, cx| s.focus_tile(&key, cx));
                     }
                 }))
+                // Concept 1's edge is drawn inside the tile: a hover ring, the
+                // waiting amber, the focused copper — one inset box shadow, so
+                // no state of the tile ever moves its neighbours.
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    if this.hovered != *hovered {
+                        this.hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
                 .relative()
                 .size_full()
                 // let the grid track shrink below long-word min-content
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .rounded(px(8.))
-                .border_1()
-                // the focus edge wins: the state word still says what it waits on
-                .border_color(if snap.is_focused {
-                    accent
-                } else if snap.waiting.is_some() {
-                    theme::CHANGES
-                } else {
-                    theme::hairline()
-                })
-                // the edge answers the pointer; the focused and waiting tiles
-                // already say something stronger in colour
-                .when(!snap.is_focused && snap.waiting.is_none(), |d| {
-                    d.hover(|s| s.border_color(theme::line_strong()))
-                })
+                // Concept 1: a tile is square and flush with its neighbours.
+                // Its own edge is not a border, because gpui paints a border
+                // *after* the children — a border here would sit on top of the
+                // state ring and cut two of its sides. The seam and the ring
+                // are overlays painted last instead (see the two children at
+                // the end of this node).
+                .rounded(px(0.))
                 .bg(theme::surface())
                 .overflow_hidden()
                 // composer-only key overrides (bound over the kit's "Input" context)
@@ -5152,7 +5232,34 @@ impl Render for TileView {
                 .child(composer_frame)
                 .child(flyout)
                 .child(picker_el)
-                .child(menu_el);
+                .child(menu_el)
+                // The tile's two edges, painted last so nothing in the tile
+                // (and no border of its own) can cover them.
+                //
+                // The seam first: a flush tile's right/bottom hairline is the
+                // line the grid's top/left edge completes, so the pair draws
+                // one shared line instead of a gap. Then the state ring: the
+                // focused tile takes copper, a waiting one amber, a hovered one
+                // `line-strong`. Both are overlays inside the bounds, so no
+                // state of a tile ever moves its neighbour.
+                .child(
+                    div()
+                        .debug_selector(|| "tile-seam".into())
+                        .absolute()
+                        .inset_0()
+                        .border_r_1()
+                        .border_b_1()
+                        .border_color(theme::hairline()),
+                )
+                .child(state_ring(if snap.is_focused {
+                    accent
+                } else if snap.waiting.is_some() {
+                    theme::CHANGES
+                } else if self.hovered {
+                    theme::line_strong()
+                } else {
+                    theme::hairline().opacity(0.)
+                }));
 
         root.into_any_element()
     }

@@ -1,7 +1,8 @@
-//! The transcript's two message bubbles share one measure: the prompt is not
-//! a shrink-wrapped sliver, both boxes are the same width, and the markdown
-//! fills the bubble's padded content box instead of the editor's own centered
-//! column. The probe renders the real window and reads its laid-out bounds.
+//! The transcript's two message bubbles draw on one centred column: the answer
+//! takes the whole measure, the prompt the 84% the design gives it, neither is
+//! a shrink-wrapped sliver, and the markdown fills the bubble's padded content
+//! box instead of the editor's own centered column. The probe renders the real
+//! window and reads its laid-out bounds.
 
 use gpui::{TestAppContext, VisualTestContext, px};
 use std::ffi::OsString;
@@ -136,41 +137,53 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
     let assistant = cx
         .debug_bounds("bubble-assistant")
         .expect("the assistant bubble draws");
+    // Concept 1: the answer is the reading column, the prompt is narrower by
+    // design. What the probe still pins is that they share one left-hand
+    // column and that the prompt is a proportional, readable box rather than
+    // a sliver hugging its text.
+    assert!(
+        assistant.size.width > user.size.width,
+        "the answer takes the full column, the prompt its 84% \
+         (answer {}, prompt {})",
+        assistant.size.width,
+        user.size.width,
+    );
     assert_near(
         user.size.width.as_f32(),
-        assistant.size.width.as_f32(),
-        "the prompt bubble is the answer bubble's width",
+        assistant.size.width.as_f32() * 0.84,
+        "the prompt bubble is the answer column's 84%",
     );
     assert!(
-        user.size.width > px(320.),
+        user.size.width > px(300.),
         "the prompt bubble is not a shrink-wrapped sliver, got {}px",
         user.size.width
     );
 
-    // Both markdown surfaces start at the bubble's 12px horizontal padding:
-    // the editor's own 2em side margin and readable-column centering are gone.
+    // Both markdown surfaces start at the bubble's 16px horizontal padding
+    // (concept 1's 14/16 bubble): the editor's own 2em side margin and
+    // readable-column centering are gone.
     let user_text = cx.debug_bounds("text-user").expect("the user text draws");
     let assistant_text = cx
         .debug_bounds("text-assistant")
         .expect("the assistant text draws");
     assert_near(
         (user_text.left() - user.left()).as_f32(),
-        12.0,
+        16.0,
         "the prompt's text starts at the bubble padding",
     );
     assert_near(
         (assistant_text.left() - assistant.left()).as_f32(),
-        12.0,
+        16.0,
         "the answer's text starts at the bubble padding",
     );
     assert_near(
         user_text.size.width.as_f32(),
-        user.size.width.as_f32() - 24.0,
+        user.size.width.as_f32() - 32.0,
         "the prompt's text fills the padded box",
     );
     assert_near(
         assistant_text.size.width.as_f32(),
-        assistant.size.width.as_f32() - 24.0,
+        assistant.size.width.as_f32() - 32.0,
         "the answer's text fills the padded box",
     );
 }

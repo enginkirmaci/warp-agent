@@ -28,10 +28,17 @@ use warpui_kit_picker::{
     PickerRow, PickerSpec, PickerTarget, Selection, TriggerScale, model_name, model_provider,
 };
 
-/// The grid's gap, and its margin to the pane: the design's 12 gutter.
+/// The gutter the tile grid's column rule leaves between tracks.
 ///
-/// `pub` only so `tests/grid_columns_probe.rs` gives the store rule the exact
-/// gutter the grid node draws with, instead of a copy of the number.
+/// The grid itself draws flush (concept 1: tiles touch, one hairline between
+/// them), but the *column rule* still budgets a gutter per track so a track
+/// never lands under [`MIN_TRACK_WIDTH`] with the seams counted twice. Keeping
+/// the number here — rather than at 0 — is what keeps the density promise in
+/// `tests/grid_columns_probe.rs` meaningful: the tracks are the pane minus
+/// these gutters, and the tiles then spend that same room on their own edges.
+///
+/// `pub` only so the probe gives the store rule the exact gutter this node
+/// budgets, instead of a copy of the number.
 #[doc(hidden)]
 pub const GRID_GAP: f32 = 12.;
 
@@ -299,14 +306,27 @@ fn harness_choices(
 pub const MIN_TRACK_WIDTH: f32 = TileDensity::COMPACT_WIDTH + GRID_GAP;
 
 /// One track of the grid inside `grid_width`: one gutter at each edge plus
-/// one between every pair of columns, exactly the `gap(px(GRID_GAP))` and
-/// `p(px(GRID_GAP))` the grid node draws with.
+/// one between every pair of columns, exactly the budget the grid node keeps
+/// when it draws its tracks flush.
 /// `pub` only for `tests/grid_columns_probe.rs`, which pins the promise that
 /// a returned column count keeps this track at or above [`MIN_TRACK_WIDTH`].
 #[doc(hidden)]
 pub fn tile_track_width(grid_width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
     (grid_width - GRID_GAP * (columns + 1.)) / columns
+}
+
+/// The width a tile actually draws at in a flush grid of `columns`: the whole
+/// pane, split evenly, minus the grid's own leading hairline.
+///
+/// [`tile_track_width`] is the *budget* the column rule spends (it still
+/// reserves a gutter per track, which is what keeps the rule's floor honest);
+/// this is the room the tiles then get, because concept 1's grid draws no
+/// gutters. Density is measured here: a tile must never be called Compact for
+/// room the grid does not take from it.
+fn tile_drawn_width(grid_width: f32, columns: usize) -> f32 {
+    let columns = columns.max(1) as f32;
+    (grid_width - 1.) / columns
 }
 
 #[derive(Clone)]
@@ -3673,23 +3693,33 @@ impl WarpWindow {
         // explicit equal rows: implicit grid rows are content-sized (auto),
         // which let a second-row tile end up shorter than the first-row pair
         let tile_rows = keys.len().div_ceil(tile_columns).max(1) as u16;
-        let tile_width = tile_track_width(grid_width, tile_columns);
+        // Density reads the width a tile actually draws at, not the rule's
+        // guttered budget: a flush grid gives the tiles the gutter back, and
+        // calling one Compact for room it never lost would hide the composer's
+        // harness and context numbers for nothing.
+        let tile_width = tile_drawn_width(grid_width, tile_columns);
         let density = TileDensity::for_width(tile_width, shell::scaled(1.));
         for view in self.tile_views.values() {
             view.update(cx, |tile, cx| tile.set_density(density, cx));
         }
 
+        // Concept 1's flush grid: no gutter, no padding, no rounding. The
+        // tiles touch, and one hairline separates them — the grid draws the
+        // top/left seam, each tile its own right/bottom edge, so two
+        // neighbours share a single 1 px line instead of showing a gap.
         let mut grid = div()
             .debug_selector(|| "tile-grid".into())
             .grid()
             .grid_cols(tile_columns as u16)
             .grid_rows(tile_rows)
-            .gap(px(GRID_GAP))
+            .gap_0()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .p(px(GRID_GAP));
+            .border_t_1()
+            .border_l_1()
+            .border_color(theme::hairline());
         for key in &keys {
             if let Some(view) = self.tile_views.get(key) {
                 // The grid lays the tiles out row-major in `open_tiles`

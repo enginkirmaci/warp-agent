@@ -47,8 +47,8 @@ pub const SPLITTER_WIDTH: f32 = 4.0;
 // readers themselves are the kit's, re-exported.
 
 pub use warpui_kit_core::palette::{
-    border_light, hairline, line_strong, panel, popup, raised, surface, text, text_dim, text_muted,
-    well, window_chrome,
+    accent_hover, border_light, hairline, line_strong, panel, popup, raised, surface, text,
+    text_dim, text_muted, well, window_chrome,
 };
 
 // ---- layout constants ------------------------------------------------------

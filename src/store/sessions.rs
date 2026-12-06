@@ -65,11 +65,20 @@ impl Store {
                 (s.origin == Some(crate::oc::SessionOrigin::Subagent)).then_some("subagent"),
             );
         }
-        for s in sessions.iter().filter(|s| s.running) {
-            // a row's own flag seeds the tree: a child created and finished
-            // inside one parent turn never emits a flip this app could see
-            self.begin_running(&s.id);
-            self.running_by_session.insert(s.id.clone());
+        // A row's own flag seeds the tree: a child created and finished inside
+        // one parent turn never emits a flip this app could see. The same flag
+        // must also CLEAR the set — the list is the authority, and seeding only
+        // additions meant a turn that finished while the stream was down (no
+        // `session.idle` reached the store) stayed "Running" forever: the chat
+        // spun, every send was queued against an idle that never came, and only
+        // a restart cleared it.
+        for s in &sessions {
+            // a row whose turn this store started after the list was asked for
+            // is newer than the list; it must not be cancelled by a stale read
+            if self.turn_start_by_session.contains_key(&s.id) {
+                continue;
+            }
+            self.set_running(Some(&s.id), s.running);
         }
         self.sync_run_rows();
         self.refresh_tile_agents();
@@ -703,5 +712,62 @@ impl Store {
             self.prune_untouched_drafts(cx);
         }
         self.repaint(cx);
+    }
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::super::test_support::HomeGuard;
+    use crate::store::Store;
+    use crate::store::test_support::lock_home;
+
+    /// A turn that finished while the event stream was down never delivers its
+    /// `session.idle`, so the running set has to be reconciled from the list's
+    /// own flag. Seeding only additions left such a chat "Running" forever:
+    /// it spun, and every send was queued against an idle that never came.
+    #[gpui_kit::gpui::test]
+    fn a_list_row_that_is_not_running_clears_a_stuck_run(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+            // a turn the stream reported as started…
+            store.set_running(Some("session-stuck"), true);
+            assert!(store.is_busy("session-stuck"));
+
+            // …whose row now says it is done (the idle was never delivered)
+            let idle = crate::oc::SessionInfo {
+                id: "session-stuck".into(),
+                title: "Stuck".into(),
+                updated_ms: 0,
+                created_ms: 0,
+                parent_id: None,
+                running: false,
+                origin: None,
+            };
+            store.apply_session_list(&folder, vec![idle], false, cx);
+            assert!(
+                !store.is_busy("session-stuck"),
+                "the list is the authority: a row that is not running clears the set"
+            );
+
+            // the running direction still seeds from the list, so a child that
+            // starts and finishes inside one parent turn is still seen
+            let busy = crate::oc::SessionInfo {
+                id: "session-busy".into(),
+                title: "Busy".into(),
+                updated_ms: 0,
+                created_ms: 0,
+                parent_id: None,
+                running: true,
+                origin: None,
+            };
+            store.apply_session_list(&folder, vec![busy], false, cx);
+            assert!(store.is_busy("session-busy"));
+        });
     }
 }

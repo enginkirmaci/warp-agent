@@ -177,8 +177,12 @@ impl Store {
                         .map(|(run, _)| *run)
                         .collect();
                     for run in done {
+                        // the latch exists only for a run that may still be
+                        // cancelled: a settled run must not leave one behind,
+                        // or the map grows with every completed door run
+                        self.ipc_forget_cancelled_run(run);
                         if let Some(entry) = self.ipc_runs.remove(&run) {
-                            let text = self.ipc_last_assistant_text(&entry.tile_key);
+                            let text = self.ipc_run_answer_text(&sid, &entry.tile_key);
                             let _ = entry.reply.send(Ok(serde_json::json!({"text": text})));
                             if entry.background {
                                 self.retire_background_run(&sid, cx);
@@ -252,6 +256,9 @@ impl Store {
                                 self.ipc_run_log(run, &format!("connection lost — retrying (attempt {attempt}/{MAX_AUTO_RETRY})"));
                             }
                             None => {
+                                // a failed run is settled too: drop its cancel
+                                // latch with it
+                                self.ipc_forget_cancelled_run(run);
                                 if let Some(entry) = self.ipc_runs.remove(&run) {
                                     let _ = entry.reply.send(Err(message.clone()));
                                     if entry.background

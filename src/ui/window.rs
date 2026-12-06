@@ -494,6 +494,10 @@ pub struct WarpWindow {
     /// The harness whose disable is waiting for the second click because a
     /// turn is running.
     harness_disable_arm: Option<String>,
+    /// The Start/Stop row's own confirmation. It is a second field on purpose:
+    /// sharing `harness_disable_arm` with the disable switch painted BOTH rows
+    /// as "Confirm …" from one click, so each row now owns the arm it draws.
+    harness_stop_arm: Option<String>,
     /// The Settings page's open section.
     settings_section: SettingsSection,
     /// About: which suite member the detail shows; the app you are in until
@@ -535,6 +539,9 @@ pub struct WarpWindow {
     /// the Variant field + its standalone picker component; scoped to the
     /// selected model's variants
     settings_variant_picker: Option<Entity<FilteredPicker>>,
+    /// The Chat defaults page's agent (preset) picker; present only while the
+    /// page is open, like the model and variant pickers.
+    settings_agent_picker: Option<Entity<FilteredPicker>>,
     /// session being renamed + its edit field (state for the Enter
     /// subscription, leaf for the per-keystroke renderer)
     rename: Option<(String, Entity<InputState>, Entity<InputLeaf>)>,
@@ -644,6 +651,7 @@ impl WarpWindow {
             add_folder_receiver: folder_rx,
             settings_buffers,
             harness_disable_arm: None,
+            harness_stop_arm: None,
             settings_section: SettingsSection::Appearance,
             about_selected: about::AppId::Agent,
             // the screen never renders empty: the running app needs no probe,
@@ -673,6 +681,7 @@ impl WarpWindow {
             settings_leafs: Vec::new(),
             settings_model_picker: None,
             settings_variant_picker: None,
+            settings_agent_picker: None,
             rename: None,
             sidebar_filter: String::new(),
             sidebar_scope: SidebarScope::All,
@@ -1158,6 +1167,7 @@ struct SettingsFields {
     leafs: Vec<(String, Entity<InputLeaf>)>,
     model_picker: Option<Entity<FilteredPicker>>,
     variant_picker: Option<Entity<FilteredPicker>>,
+    agent_picker: Option<Entity<FilteredPicker>>,
 }
 
 impl WarpWindow {
@@ -1242,6 +1252,7 @@ impl WarpWindow {
         self.settings_leafs = settings.leafs;
         self.settings_model_picker = settings.model_picker;
         self.settings_variant_picker = settings.variant_picker;
+        self.settings_agent_picker = settings.agent_picker;
         cx.notify();
     }
 
@@ -1862,7 +1873,7 @@ impl WarpWindow {
         )?;
         // the control is the idle branch's alone, and it names the selected
         // workspace exactly as the button's own click handler reads it
-        let target = if store.has_idle_workspace() {
+        let target = if store.selected_workspace_is_idle() {
             store.selected_workspace.clone()
         } else {
             None
@@ -3489,6 +3500,7 @@ impl WarpWindow {
         let mut model_picker = None;
         let mut model_state = None;
         let mut variant_state = None;
+        let mut agent_state = None;
         for (key, value) in rows {
             if key == "model" {
                 let state = cx.new(|cx| {
@@ -3526,6 +3538,22 @@ impl WarpWindow {
                 // the picked value into `commit_settings`
                 variant_state = Some(state.clone());
                 fields.push((key.clone(), state));
+            } else if key == "agent" {
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("")
+                        .default_value(value)
+                });
+                cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.schedule_settings_commit(cx);
+                    }
+                })
+                .detach();
+                // the presets the running harness reports; the field only
+                // carries the picked name into `commit_settings`
+                agent_state = Some(state.clone());
+                fields.push((key.clone(), state));
             } else {
                 let entity = cx.new(|cx| {
                     InputState::new(window, cx)
@@ -3561,11 +3589,14 @@ impl WarpWindow {
             )),
             _ => None,
         };
+        let agent_picker =
+            agent_state.map(|agent| settings_agent_picker(agent, self.store.clone(), window, cx));
         SettingsFields {
             fields,
             leafs,
             model_picker,
             variant_picker,
+            agent_picker,
         }
     }
 
@@ -3780,7 +3811,9 @@ impl WarpWindow {
                             .text_color(theme::text_muted())
                             .child(hint),
                     );
-                if has_idle_ws {
+                // the button acts on the selected workspace, so it is offered
+                // only when THAT workspace is the idle one the hint describes
+                if has_idle_ws && self.store.read(cx).selected_workspace_is_idle() {
                     let store = self.store.clone();
                     // the kit's button takes no debug selector of its own; the
                     // wrapper names the control so a probe can click the real
@@ -4204,7 +4237,18 @@ impl WarpWindow {
                     buffers.variant_highest,
                     variant_highest
                 );
-                field!("Agent", "agent", None::<&str>);
+                // the same preset list the composer's picker draws; the field
+                // stays behind it and carries the picked name into
+                // `commit_settings`
+                match self.settings_agent_picker.clone() {
+                    Some(picker) => rows.push(kit::row(
+                        "settings-row-Agent",
+                        "Agent",
+                        div().w(px(240.)).flex_shrink_0().child(picker),
+                        rows.is_empty(),
+                    )),
+                    None => field!("Agent", "agent", None::<&str>),
+                }
             }
             SettingsSection::Permissions => {
                 toggle!(
@@ -4257,6 +4301,27 @@ impl WarpWindow {
                                 .gap_2()
                                 .child(div().text_color(theme::text_muted()).child("→"))
                                 .child(self.settings_field_wrap("offstart", cx)),
+                            rows.is_empty(),
+                        ));
+                        // the workday start decides whether the windows above
+                        // are "working hours" at all; its field existed in the
+                        // save path and in the auto-allow maths but had no
+                        // control, so the one hour that frames the others could
+                        // never be changed
+                        rows.push(kit::row(
+                            "settings-row-Workday starts",
+                            "Workday starts",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(self.settings_field_wrap("workdaystart", cx))
+                                .child(
+                                    div()
+                                        .text_size(px(fonts.font_body))
+                                        .text_color(theme::text_muted())
+                                        .child("h"),
+                                ),
                             rows.is_empty(),
                         ));
                     }
@@ -4366,7 +4431,8 @@ impl WarpWindow {
                         } else {
                             attached_state
                         };
-                        let stop_armed = live && armed;
+                        let stop_armed =
+                            live && self.harness_stop_arm.as_deref() == Some(server_key.as_str());
                         let label = if stop_armed {
                             "Confirm stop"
                         } else if live {
@@ -4399,16 +4465,16 @@ impl WarpWindow {
                                 // click: the same arm the disable switch uses
                                 // asks a second time, then stops.
                                 if store.read(cx).harness_has_running_turn(server_key.as_str())
-                                    && entity.read(cx).harness_disable_arm.as_deref()
+                                    && entity.read(cx).harness_stop_arm.as_deref()
                                         != Some(server_key.as_str())
                                 {
                                     entity.update(cx, |this, cx| {
-                                        this.harness_disable_arm = Some(server_key.clone());
+                                        this.harness_stop_arm = Some(server_key.clone());
                                         cx.notify();
                                     });
                                     return;
                                 }
-                                entity.update(cx, |this, _| this.harness_disable_arm = None);
+                                entity.update(cx, |this, _| this.harness_stop_arm = None);
                                 // the door's own stop: detach the adapter, end
                                 // its pump and record "disconnected"
                                 store.update(cx, |store, cx| {
@@ -4535,6 +4601,16 @@ impl WarpWindow {
     /// disk without a Save press.
     fn commit_settings(&self, cx: &mut App) {
         let mut buffers = self.settings_buffers.clone();
+        // The buffers are a snapshot taken when the page opened, so a switch
+        // the composer flipped in the meantime (the auto-allow shield) would be
+        // written back from the stale copy on the next keystroke here. The live
+        // settings own these two switches; re-read them before saving, and only
+        // the page's own text fields come from the buffers.
+        {
+            let store = self.store.read(cx);
+            buffers.auto_allow = store.settings.auto_allow_always.unwrap_or(true);
+            buffers.auto_allow_instant = store.settings.auto_allow_instant;
+        }
         for (key, field) in &self.settings_fields {
             let text = field.read(cx).value().to_string();
             if let Some(id) = key.strip_prefix("executable-") {
@@ -4809,6 +4885,133 @@ fn model_data(
 
 /// The settings "variant" slot: the selected model's variants (as the
 /// catalog reports them), written straight into the hidden variant field.
+/// The settings "agent" slot: the presets the running harness reports, written
+/// into the hidden agent field.
+///
+/// The row used to be a bare text box while the composer offered a real picker
+/// over `store.agents`, so the one page that sets the *default* for every new
+/// chat made the user type a preset name from memory.
+fn settings_agent_picker(
+    state: Entity<InputState>,
+    store: Entity<Store>,
+    window: &mut Window,
+    cx: &mut Context<WarpWindow>,
+) -> Entity<FilteredPicker> {
+    let spec = PickerSpec {
+        key: "agent",
+        trigger_label: "Agent",
+        filter_placeholder: "Filter agents",
+        icons: PICKER_ICONS,
+        trigger_icon: None,
+        provider_badge: false,
+        // the preset list arrives with the harness catalog; without the
+        // refresh a cold start dead-ends on "no agents"
+        refresh: true,
+        refresh_label: "Refresh agents",
+        stop_trigger_mousedown: false,
+        visible_rows: 10,
+        selected_accent: false,
+        overlay: true,
+        anchor: OverlayAnchor::Field,
+        trigger_scale: TriggerScale::Regular,
+        trigger_rounded_lg: true,
+        trigger_min_h: Some(26.),
+        panel_chrome: PanelChrome::Cards,
+        trigger_id: Some("agent-dd-toggle"),
+        panel_id: None,
+        filter_selector: Some("agent-dd-filter"),
+        list_id: Some("agent-dd-list"),
+    };
+    let page = cx.entity().downgrade();
+    cx.new(|cx| {
+        let data = {
+            let state = state.clone();
+            let store = store.clone();
+            Box::new(move |filter: &str, _window: &Window, cx: &App| {
+                agent_data(&state, &store, filter, cx)
+            }) as Box<dyn Fn(&str, &Window, &App) -> PickerData>
+        };
+        let mut picker = FilteredPicker::new(
+            spec,
+            PickerTarget::Callback(Box::new({
+                let state = state.clone();
+                move |value, window, cx| {
+                    state.update(cx, |state, cx| state.set_value(value, window, cx));
+                    let Some(page) = page.upgrade() else {
+                        return;
+                    };
+                    page.update(cx, |this, cx| {
+                        this.commit_settings(cx);
+                        cx.notify();
+                    });
+                }
+            })),
+            data,
+            window,
+            cx,
+        );
+        let refresh_store = store.clone();
+        picker.set_on_refresh(Box::new(move |cx| {
+            // the preset list rides the harness catalog, so a refresh re-reads
+            // that harness's models
+            let harness = crate::harness::workspace_harness().unwrap_or_default();
+            refresh_store.update(cx, |store, cx| store.refresh_models(harness, cx));
+        }));
+        picker.observe_entity(&store, cx);
+        picker.observe_entity(&state, cx);
+        picker
+    })
+}
+
+/// One render's worth of the Agent picker: the "default build" sentinel, then
+/// every preset the running harness reports.
+fn agent_data(
+    state: &Entity<InputState>,
+    store: &Entity<Store>,
+    filter: &str,
+    cx: &App,
+) -> PickerData {
+    let selected = state.read(cx).value().trim().to_string();
+    let filter = filter.to_lowercase();
+    let store = store.read(cx);
+    let fonts = store.fonts;
+    let accent = store.accent;
+    let rows: Vec<PickerRow> = store
+        .agents
+        .iter()
+        .filter(|agent| filter.is_empty() || agent.to_lowercase().contains(&filter))
+        .map(|agent| {
+            PickerRow::Item(PickerItem {
+                id: format!("agent-{agent}"),
+                selector: format!("agent-{agent}"),
+                value: agent.clone(),
+                label: agent.clone(),
+                selected: agent.eq_ignore_ascii_case(&selected),
+                muted: agent.starts_with('('),
+                trailing_delete: None,
+            })
+        })
+        .collect();
+
+    PickerData {
+        body: PickerBody::Rows(rows),
+        selected: Selection {
+            badge: None,
+            label: if selected.is_empty() {
+                "Server default".to_string()
+            } else {
+                selected.clone()
+            },
+            value: selected,
+        },
+        footer: None,
+        fonts,
+        accent: accent.accent,
+        show_tooltips: false,
+        refreshing: store.models_refreshing.is_some(),
+    }
+}
+
 fn settings_variant_picker(
     state: Entity<InputState>,
     model: Entity<InputState>,

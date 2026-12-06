@@ -524,8 +524,26 @@ impl Harness for DshHarness {
         // dsh's own client cancels one through `subagents/interruptByUser`,
         // and `session/cancel` against a child is refused. The parent map the
         // list already fills is what tells the two apart.
-        let (method, args) = interrupt_call(handle.is_child(session.as_str()), session.as_str());
-        self.block_on(handle.rpc(method, args)).map(|_| ())
+        if handle.is_child(session.as_str()) {
+            let (method, args) = interrupt_call(true, session.as_str());
+            return self.block_on(handle.rpc(method, args)).map(|_| ());
+        }
+        // The map can be cold (a restored tile, or the first stop after
+        // launch), so do not trust it alone: dsh answers a child addressed as
+        // a plain session with exactly two codes, and either one means "this
+        // is a subagent, use its own endpoint". Retrying on them makes Stop
+        // work without waiting for a list refresh — the failure it replaces
+        // was a visible "session not found" while the child kept working.
+        let (method, args) = interrupt_call(false, session.as_str());
+        match self.block_on(handle.rpc(method, args)) {
+            Ok(_) => Ok(()),
+            Err(err) if is_subagent_refusal(&err) => {
+                handle.note_child(session.as_str());
+                let (method, args) = interrupt_call(true, session.as_str());
+                self.block_on(handle.rpc(method, args)).map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
@@ -712,6 +730,17 @@ fn interrupt_call(is_child: bool, session_id: &str) -> (&'static str, serde_json
     }
 }
 
+/// Whether a failed `session/cancel` means "this id is a subagent". dsh raises
+/// `session/agent-busy` (reason: subagent routing) for an owned child and
+/// `session/not-found` for one that is not attached as a plain agent; both are
+/// the cue to retry through `subagents/interruptByUser`. A genuine
+/// `session/not-found` for a deleted chat retries too and fails again, which
+/// costs one extra call and reports the same error.
+fn is_subagent_refusal(err: &HarnessError) -> bool {
+    let text = err.to_string();
+    text.contains("(session/agent-busy)") || text.contains("(session/not-found)")
+}
+
 impl Drop for DshHarness {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -720,7 +749,10 @@ impl Drop for DshHarness {
 
 #[cfg(test)]
 mod tests {
-    use super::{DshHarness, archive_request, filediffs, interrupt_call, translate_event};
+    use super::{
+        DshHarness, archive_request, filediffs, interrupt_call, is_subagent_refusal,
+        translate_event,
+    };
     use crate::harness::{
         FormFieldKind, Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState,
         MessageRole, PartPayload, PermissionDecision, SessionId,
@@ -754,6 +786,28 @@ mod tests {
             args.pointer("/request/sessionId"),
             Some(&json!("session-root"))
         );
+    }
+
+    /// Stop must still reach a subagent whose parent the list never named. dsh
+    /// refuses a child addressed as a plain session with exactly these codes,
+    /// and the reply is what turns "session not found" into the child endpoint
+    /// instead of a visible failure while the child keeps working.
+    #[test]
+    fn a_refused_cancel_is_recognised_as_a_subagent() {
+        let busy = HarnessError::Failed(
+            "dsh session/cancel: session \"c\" is owned by subagent routing (session/agent-busy)"
+                .into(),
+        );
+        assert!(is_subagent_refusal(&busy));
+
+        let missing = HarnessError::Failed(
+            "dsh session/cancel: session \"c\" not found (not attached) (session/not-found)".into(),
+        );
+        assert!(is_subagent_refusal(&missing));
+
+        // a real failure is not retried as a subagent
+        let other = HarnessError::Failed("dsh session/cancel: boom (gateway/internal)".into());
+        assert!(!is_subagent_refusal(&other));
     }
 
     #[test]

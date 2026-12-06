@@ -420,6 +420,18 @@ impl Store {
                     self.tile_by_session.insert(session_id.clone(), key.clone());
                     tile.rev = Some(cx.new(|_| ()));
                     self.open_tiles.push(tile);
+                    // dsh names its model's context window in the follow
+                    // snapshot, not in `session/modelCatalog`, so the catalog
+                    // read at connect cannot know it yet. Re-read it now that
+                    // this chat has taught us the window, or the readout stays
+                    // a bare token count for the whole session.
+                    let harness = self.session_harness(&session_id);
+                    if harness.as_str() == "dsh" && crate::harness::shared_server(&harness) {
+                        self.net.send(NetCommand::Request {
+                            ws_key: self.shared_key(),
+                            request: ApiRequest::ListModels,
+                        });
+                    }
                     // a tile just opened: the restore banner has served its purpose
                     self.show_restore_prompt = false;
                     // the tile's Agents section is built from the tree as it
@@ -561,6 +573,7 @@ impl Store {
                             .map(|(run, _)| *run)
                             .collect();
                         for run in doomed {
+                            self.ipc_forget_cancelled_run(run);
                             if let Some(entry) = self.ipc_runs.remove(&run) {
                                 let _ = entry
                                     .reply

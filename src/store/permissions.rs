@@ -363,6 +363,11 @@ impl Store {
             {
                 tile.items.push(Arc::new(ChatItem::Question(built)));
             }
+            // the row for the asking run is derived: without this the child
+            // keeps reading "Running" while it is actually blocked on the
+            // question — the permission path's `mark_attention` is what makes
+            // the two kinds of ask agree
+            self.mark_attention(&request.session_id, true);
             self.repaint(cx);
             return;
         }

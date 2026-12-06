@@ -139,14 +139,12 @@ impl Store {
                     ("stopped", false)
                 }
             } else if crate::harness::app_scope(&descriptor.id) {
-                (
-                    if self.runtimes.contains_key(id) {
-                        "ready"
-                    } else {
-                        "stopped"
-                    },
-                    true,
-                )
+                // `available` is whether the backend can answer right now, so
+                // it has to follow the runtime the way `state` does: reporting
+                // a stopped app-scope harness as available let a client enable
+                // its AI surface against a server that was not running.
+                let running = self.runtimes.contains_key(id);
+                (if running { "ready" } else { "stopped" }, running)
             } else {
                 (
                     if self.runtimes.keys().any(|key| !self.is_shared_key(key)) {
@@ -904,19 +902,34 @@ impl Store {
             }
         }
         if let Some(harness) = harness.clone().filter(crate::harness::attached) {
+            // a refresh has just dropped the live marker, and `ensure_attached`
+            // returns early once the adapter is attached — so the catalog has
+            // to be re-read here or the marker never comes back and every
+            // refresh answers `unavailable` out of a stale status
+            let attached = self.attached.contains_key(&harness);
             self.ensure_attached(&harness, cx);
-            if self.models_live.contains(&harness) {
-                let _ = reply.send(Ok(self.models_payload(Some(harness))));
-            } else {
-                let detail = self
-                    .attached_status
-                    .get(&harness)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!("{} did not list models", crate::harness::label(&harness))
-                    });
-                let _ = reply.send(Err(format!("unavailable: {detail}")));
+            if attached {
+                // an attached catalog loads synchronously: no ModelsLoaded
+                // event follows, so this reply cannot wait on the waiter list
+                self.load_attached_catalog(&harness, cx);
+                let answer = if self.models_live.contains(&harness) {
+                    Ok(self.models_payload(Some(harness)))
+                } else {
+                    let detail = self
+                        .attached_status
+                        .get(&harness)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            format!("{} did not list models", crate::harness::label(&harness))
+                        });
+                    Err(format!("unavailable: {detail}"))
+                };
+                let _ = reply.send(answer);
+                return;
             }
+            // a first attach starts the adapter and parks the answer until its
+            // catalog event lands
+            self.ipc_models_waiters.push((Some(harness.clone()), reply));
             return;
         }
         if harness.as_ref().is_some_and(crate::harness::shared_server) {
@@ -973,6 +986,26 @@ impl Store {
                     })
             })
             .unwrap_or_default()
+    }
+
+    /// The last assistant message of a run, resolved through its session.
+    ///
+    /// A door run records the *draft* tile's key before its session exists, and
+    /// that key does not follow the chat afterwards: a background run's tile is
+    /// retired, and "every ask lands in the root chat of its lineage", so a
+    /// prompt that spawns a child has its prose folded into the root chat's
+    /// tile. Looking the answer up by the draft key therefore missed the text
+    /// and the door answered `text: ""` — which a client reads as "the model
+    /// returned no text". The session is the stable identity, so resolve it
+    /// first and keep the tile key only as the fallback.
+    pub fn ipc_run_answer_text(&self, session_id: &str, tile_key: &str) -> String {
+        if let Some(key) = self.tile_by_session.get(session_id)
+            && let Some(text) = self.ipc_last_assistant_text(key).into()
+            && !text.is_empty()
+        {
+            return text;
+        }
+        self.ipc_last_assistant_text(tile_key)
     }
 
     fn ipc_status_workspaces(&self) -> Value {
@@ -1371,6 +1404,31 @@ fn models_payload(
 mod tests {
     use super::*;
     use crate::oc::ModelInfo;
+
+    /// A cancel that arrives after its run already answered leaves a latch
+    /// keyed by a run that is gone. Nothing would ever fire or clear it, so the
+    /// map grew with every completed door run; every settle path forgets now.
+    #[gpui_kit::gpui::test]
+    fn a_settled_run_leaves_no_cancel_latch(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let _home = crate::store::test_support::HomeGuard::new();
+        let store = cx.update(crate::store::Store::for_probe);
+        store.update(cx, |store, _| {
+            assert!(store.ipc_cancel_pending.is_empty());
+            store.ipc_cancel_pending.insert(
+                7,
+                super::CancelledRun {
+                    workspace: "/tmp/ws".into(),
+                    tile_key: "t0".into(),
+                },
+            );
+            store.ipc_forget_cancelled_run(7);
+            assert!(
+                store.ipc_cancel_pending.is_empty(),
+                "forgetting a settled run drops its latch"
+            );
+        });
+    }
 
     /// The ready half of a door answer; a parked answer panics.
     fn ready(answer: HarnessAnswer) -> Result<Value, String> {

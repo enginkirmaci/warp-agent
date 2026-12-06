@@ -33,6 +33,24 @@ const SNAPSHOT_WAIT: Duration = Duration::from_secs(10);
 /// endpoint; the WS pump's own connection state is the liveness signal).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// How much history one `session/follow` asks for. dsh's own web client opens
+/// a session with `maxMessages: 500` and a `turnWindow` floor, and a follow
+/// answers at most one such window: the app used to ask for 120 records and
+/// never page, so a long chat silently lost its beginning. Records are durable
+/// events (a tool call and its result are two), so 500 is roughly a dozen
+/// turns — the same opening window the reference client shows.
+const FOLLOW_WINDOW: i64 = 500;
+/// The user-message floor for that window, so a window opens on a turn
+/// boundary instead of mid-turn.
+const FOLLOW_MIN_MESSAGES: i64 = 50;
+/// How much history the one `session/page` call asks for. A follow stops at
+/// its opening window and only reports `hasMore`, so a chat longer than that
+/// window would open with its beginning missing. dsh's `session/page` answers
+/// "every record up to `throughSeq`" and honours this bound, so one generous
+/// page seeds the whole transcript; the reference client's own jump loop uses
+/// 500-record pages, and 8000 covers a very long session in one round trip.
+const HISTORY_PAGE: i64 = 8_000;
+
 // ---- spawn ---------------------------------------------------------------
 
 /// Waits for the `dsh web: http://…/?token=…` line and exchanges the token
@@ -96,6 +114,31 @@ pub struct DshSessionState {
     pub messages: Vec<MessageAcc>,
     /// dsh event seqs each message was built from (surfaceOp replace pruning).
     pub seqs_by_message: HashMap<String, Vec<i64>>,
+    /// The routed model's real context capacity, in tokens, from the
+    /// `contextPressure` projection. dsh's catalog lists no window of its own
+    /// (`session/modelCatalog` carries id/name/reasoning only), so the live
+    /// projection is the only place this number exists. `None` until a
+    /// snapshot names it, and `0` never stands in for "unknown": a missing
+    /// window must not read as a full one.
+    pub context_window: Option<i64>,
+    /// Tokens dsh itself meters against that window (`pressureTokens`). It is
+    /// the server's compaction figure, so it counts the conversation once —
+    /// unlike the per-step usage rows, whose cached-input totals repeat the
+    /// same prefix on every step and cannot be summed into one context size.
+    pub pressure_tokens: Option<i64>,
+    /// The model key that window belongs to (`provider/model` from the
+    /// projection's `modelSelection.lastUsed`), so a learned capacity can be
+    /// filed under the catalog row that needs it.
+    pub routed_model: Option<String>,
+    /// Whether more history exists before the window the follow delivered.
+    /// dsh reports this per snapshot and expects the client to page; ignoring
+    /// it opened long chats with their beginning silently missing.
+    pub has_more: bool,
+    /// The newest sequence the snapshot carries. `session/page` answers "every
+    /// record up to `throughSeq`", so this is the cursor that re-reads the
+    /// whole log; asking with the window's *oldest* sequence instead pages only
+    /// the few records before it, which is how a long chat stayed truncated.
+    pub newest_seq: Option<i64>,
 }
 
 #[derive(Default)]
@@ -176,6 +219,9 @@ struct Inner {
     /// `session/list` — the projection only drops them on compaction — and
     /// the list item carries no archive marker, so they are filtered here
     archived: Mutex<HashSet<String>>,
+    /// Whether `archived` has been seeded from the registry baseline yet. The
+    /// `archiveSession` reply alone only knows this process's own deletes.
+    archived_seeded: std::sync::atomic::AtomicBool,
     rpc_counter: std::sync::atomic::AtomicU64,
 }
 
@@ -202,6 +248,7 @@ impl DshHandle {
                 pending_questions: Mutex::new(HashMap::new()),
                 recent_errors: Mutex::new(HashMap::new()),
                 archived: Mutex::new(HashSet::new()),
+                archived_seeded: std::sync::atomic::AtomicBool::new(false),
                 rpc_counter: std::sync::atomic::AtomicU64::new(0),
             }),
         }
@@ -241,12 +288,66 @@ impl DshHandle {
         archived.extend(ids.iter().cloned());
     }
 
+    /// Replaces the archived set with the registry's own baseline.
+    ///
+    /// `workspace/archiveSession`'s reply only teaches this process the
+    /// archives it performed, so after a restart the set was empty and every
+    /// chat deleted in an earlier session rode `session/list` straight back
+    /// into the sidebar. dsh keeps the authoritative set and ships it in
+    /// `workspace/follow`'s baseline (`archivedSessionIds`, a required field),
+    /// so one read on connect seeds the real list. A failure leaves the set
+    /// as it was: an unreachable baseline must not resurrect the deletions a
+    /// later `archiveSession` reply already taught us.
+    /// Seeds the archive set on first use.
+    ///
+    /// The set matters because `session/list` keeps naming archived chats
+    /// forever (the projection only drops them on compaction), and an
+    /// `archiveSession` reply only teaches this process the archives it
+    /// performed — so after a restart every chat deleted in an earlier session
+    /// came straight back. The authoritative list is the `archivedSessionIds`
+    /// in `workspace/follow`'s baseline.
+    ///
+    /// It is read on the pump's own mux rather than a second socket: dsh
+    /// serves one Remote stream client per connection and answers a second
+    /// `/api/remote.mux` with 409 Conflict, which is how the separate-socket
+    /// attempt failed. The pump opens the stream on every (re)connect, and
+    /// `dispatch_frame` files the baseline here.
+    pub(crate) async fn ensure_archived_seeded(&self) {
+        if self
+            .inner
+            .archived_seeded
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        // the pump opens `workspace` on connect; a listing that races it
+        // waits a bounded moment rather than seeding from an empty set
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if self
+                .inner
+                .archived_seeded
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub(crate) fn is_archived(&self, session_id: &str) -> bool {
         self.inner
             .archived
             .lock()
             .expect("dsh archived")
             .contains(session_id)
+    }
+
+    /// Records that the baseline carrying the archive set has arrived.
+    pub(crate) fn mark_archived_seeded(&self) {
+        self.inner
+            .archived_seeded
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Remembers the parent a `session/list` row named, so this chat can be
@@ -257,6 +358,15 @@ impl DshHandle {
             .lock()
             .expect("dsh parents")
             .insert(session_id.to_string(), parent_id.to_string());
+    }
+
+    /// Marks a session as a subagent without naming its parent, learned from
+    /// dsh refusing to cancel it as a plain session. The parent id is unknown
+    /// here, so the follow address keeps the plain form; only the stop route
+    /// (which takes the child id alone) needs this.
+    pub(crate) fn note_child(&self, session_id: &str) {
+        let mut parents = self.inner.parents.lock().expect("dsh parents");
+        parents.entry(session_id.to_string()).or_default();
     }
 
     fn parent_of(&self, session_id: &str) -> Option<String> {
@@ -324,7 +434,13 @@ impl DshHandle {
     /// (`session/agent-busy: subagent Sessions require their durable parent
     /// address`), so the parent turns the address into the `subagent` kind.
     fn follow_address(&self, session_id: &str) -> Value {
-        match self.parent_of(session_id) {
+        // a blank parent is "known to be a child, parent unknown" (see
+        // `note_child`); it must not become a subagent address with an empty
+        // parent id, which the server would refuse
+        match self
+            .parent_of(session_id)
+            .filter(|parent| !parent.is_empty())
+        {
             Some(parent_session_id) => json!({
                 "kind": "subagent",
                 "parentSessionId": parent_session_id,
@@ -426,18 +542,43 @@ impl DshHandle {
         self.ensure_follow(session_id).await?;
         let deadline = std::time::Instant::now() + SNAPSHOT_WAIT;
         let mut retried = false;
+        let mut paged = false;
         loop {
-            {
+            // the follow answered one opening window; when it reports more,
+            // the rest is older than the window's first sequence and has to be
+            // paged in or a long chat opens with its beginning missing
+            let pending = {
                 let sessions = self.inner.sessions.lock().expect("dsh sessions");
-                if let Some(state) = sessions.get(session_id)
-                    && state.snapshot_seen
+                sessions.get(session_id).and_then(|state| {
+                    state
+                        .snapshot_seen
+                        .then(|| {
+                            state
+                                .has_more
+                                .then_some(state.newest_seq)
+                                .flatten()
+                                .filter(|seq| *seq > 0)
+                        })
+                        .map(|through| (through, state.messages.len()))
+                })
+            };
+            if let Some((through, _)) = pending {
+                if let Some(through) = through
+                    && !paged
                 {
-                    return Ok(state
-                        .messages
-                        .iter()
-                        .map(MessageAcc::opencode_message)
-                        .collect());
+                    paged = true;
+                    self.page_history(session_id, through).await;
+                    continue;
                 }
+                let sessions = self.inner.sessions.lock().expect("dsh sessions");
+                let Some(state) = sessions.get(session_id) else {
+                    return Ok(Vec::new());
+                };
+                return Ok(state
+                    .messages
+                    .iter()
+                    .map(MessageAcc::opencode_message)
+                    .collect());
             }
             // A restored child tile opens before its workspace list has named
             // the parent, so the first follow used the plain session address
@@ -455,6 +596,112 @@ impl DshHandle {
                 return Err(anyhow!("dsh history for this chat did not arrive in time"));
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    /// Every model key whose window a followed session has named, taken from
+    /// each session's own `modelSelection`. The catalog RPC carries no window,
+    /// so this is how the learned capacity reaches `session/modelCatalog`'s
+    /// rows; the most recent session to name a key wins.
+    pub fn learned_windows(&self) -> HashMap<String, i64> {
+        let sessions = self.inner.sessions.lock().expect("dsh sessions");
+        let mut windows = HashMap::new();
+        for state in sessions.values() {
+            let Some(window) = state.context_window else {
+                continue;
+            };
+            let Some(key) = state.routed_model.as_deref() else {
+                continue;
+            };
+            windows.insert(key.to_string(), window);
+        }
+        windows
+    }
+
+    /// Replaces a follow window's history with the session's full log.
+    ///
+    /// `session/follow` answers one opening window and reports `hasMore` for
+    /// the rest; the app used to ignore that flag, so a chat longer than the
+    /// window opened with its beginning silently missing. `session/page`
+    /// answers every record up to `throughSeq`, so one call re-reads the whole
+    /// log and the transcript is folded from that instead of the window. The
+    /// projections the follow carried (title, context window, routed model)
+    /// survive, because they describe the session rather than the window.
+    ///
+    /// A failure is not fatal: the window the follow already delivered is a
+    /// readable transcript, so the chat opens short rather than not at all.
+    async fn page_history(&self, session_id: &str, through_seq: i64) {
+        let mut through = through_seq;
+        let mut records = Vec::new();
+        // a page is bounded; keep walking back until it has `hasMore: false`
+        for _ in 0..16 {
+            let page = match self
+                .rpc(
+                    "session/page",
+                    json!({ "request": {
+                        "address": self.follow_address(session_id),
+                        "throughSeq": through,
+                        "maxMessages": HISTORY_PAGE,
+                    } }),
+                )
+                .await
+            {
+                Ok(page) => page,
+                Err(err) => {
+                    tracing::debug!("dsh session/page failed for {session_id}: {err:#}");
+                    return;
+                }
+            };
+            let mut batch: Vec<Value> = page
+                .get("records")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if batch.is_empty() {
+                break;
+            }
+            let oldest = batch
+                .iter()
+                .filter_map(|record| record.pointer("/event/seq").and_then(Value::as_i64))
+                .min();
+            batch.extend(records);
+            records = batch;
+            let more = page
+                .get("hasMore")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match oldest {
+                // no window can reach further back: stop rather than spin
+                Some(oldest) if more && oldest > 0 && oldest < through => through = oldest,
+                _ => break,
+            }
+        }
+        if records.is_empty() {
+            return;
+        }
+        // oldest first, so the fold appends the transcript in reading order
+        records.sort_by_key(|record| record.pointer("/event/seq").and_then(Value::as_i64));
+        let mut sessions = self.inner.sessions.lock().expect("dsh sessions");
+        let Some(state) = sessions.get_mut(session_id) else {
+            return;
+        };
+        let title = state.title.clone();
+        let context_window = state.context_window;
+        let pressure_tokens = state.pressure_tokens;
+        let routed_model = state.routed_model.clone();
+        *state = DshSessionState {
+            snapshot_seen: true,
+            title,
+            context_window,
+            pressure_tokens,
+            routed_model,
+            ..DshSessionState::default()
+        };
+        for record in &records {
+            let event = record.get("event").cloned().unwrap_or(Value::Null);
+            if !event.is_null() {
+                let _ = fold_event(state, session_id, &event);
+            }
         }
     }
 
@@ -476,15 +723,7 @@ impl DshHandle {
             .lock()
             .expect("dsh follow errors")
             .remove(session_id);
-        let frame = json!({
-            "type": "open",
-            "streamId": follow_stream_id(session_id),
-            "endpoint": "session/follow",
-            "payload": { "args": { "request": {
-                "address": self.follow_address(session_id),
-                "maxMessages": 120,
-            } } },
-        });
+        let frame = follow_frame(session_id, self.follow_address(session_id), None);
         self.send_ws_frame(&frame).await
     }
 
@@ -614,6 +853,12 @@ impl DshHandle {
                 }
             }
         }
+        // the archive set is re-read on the new generation's baseline, so a
+        // chat unarchived elsewhere does not stay hidden behind a stale id
+        self.inner.archived.lock().expect("dsh archived").clear();
+        self.inner
+            .archived_seeded
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         session_ids
     }
 
@@ -643,6 +888,33 @@ impl DshHandle {
 
 fn follow_stream_id(session_id: &str) -> String {
     format!("follow-{session_id}")
+}
+
+/// The one `workspace/follow` stream the pump keeps open: its baseline carries
+/// the registry's `archivedSessionIds`, the only authority on which chats the
+/// user deleted in an earlier session.
+const WORKSPACE_STREAM: &str = "workspace";
+
+/// The `session/follow` open frame for one session. `before` is the oldest
+/// sequence already held: dsh answers a follow with at most one window of
+/// records ending at (and including) that sequence, so a second request with
+/// the oldest held sequence walks one window further back. Without it the
+/// server returns its newest window, which is what a live follow wants.
+pub(crate) fn follow_frame(session_id: &str, address: Value, before: Option<i64>) -> Value {
+    let mut request = json!({
+        "address": address,
+        "maxMessages": FOLLOW_WINDOW,
+        "turnWindow": { "minMessages": FOLLOW_MIN_MESSAGES, "minTurns": 2 },
+    });
+    if let Some(before) = before {
+        request["beforeSeq"] = json!(before);
+    }
+    json!({
+        "type": "open",
+        "streamId": follow_stream_id(session_id),
+        "endpoint": "session/follow",
+        "payload": { "args": { "request": request } },
+    })
 }
 
 /// Stable key for a question (dsh questions carry their own id; fall back to
@@ -727,6 +999,10 @@ pub(crate) async fn list_sessions(
     handle: &DshHandle,
     folder: Option<&str>,
 ) -> Result<Vec<(SessionInfo, Option<String>)>> {
+    // the archive filter below is only as good as its set: the first listing
+    // of a launch seeds it from the registry's baseline, or every chat deleted
+    // in an earlier session comes straight back
+    handle.ensure_archived_seeded().await;
     let value = handle
         .rpc("session/list", json!({ "_request": {} }))
         .await?;
@@ -794,6 +1070,13 @@ pub(crate) fn projection_title(value: &Value) -> Option<&str> {
 
 pub(crate) async fn model_catalog(handle: &DshHandle) -> Result<Vec<ModelInfo>> {
     let value = handle.rpc("session/modelCatalog", json!({})).await?;
+    // `session/modelCatalog` lists id, name and reasoning efforts only — no
+    // window. The capacity a ticket needs comes from the `contextPressure`
+    // projection of a followed session, and the routed model is the one that
+    // session last used, so the window learned there is stamped on that key.
+    // Unlearned models keep 0, which the readout renders as a bare token
+    // count rather than inventing a percentage.
+    let learned = handle.learned_windows();
     let mut models = Vec::new();
     for group in value
         .get("groups")
@@ -828,7 +1111,10 @@ pub(crate) async fn model_catalog(handle: &DshHandle) -> Result<Vec<ModelInfo>> 
                 key: format!("{provider}/{name}"),
                 harness: harness_id(),
                 variants,
-                context_limit: 0,
+                context_limit: learned
+                    .get(&format!("{provider}/{name}"))
+                    .copied()
+                    .unwrap_or(0),
             });
         }
     }
@@ -1084,6 +1370,66 @@ fn now_ms() -> i64 {
 
 // ---- event translation (the fold) -----------------------------------------
 
+/// Rebuilds one session's state from a follow snapshot: the records fold into
+/// the message list, and the projections carry the facts the catalog cannot
+/// name (the title, the routed model's context window and the server's own
+/// metered conversation size).
+fn absorb_snapshot(state: &mut DshSessionState, value: &Value) {
+    let session_id = value
+        .pointer("/header/id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    *state = DshSessionState::default();
+    state.snapshot_seen = true;
+    for record in value
+        .get("records")
+        .and_then(Value::as_array)
+        .unwrap_or(&Vec::new())
+    {
+        let event = record.get("event").cloned().unwrap_or(Value::Null);
+        if !event.is_null() {
+            // history fold: builds state, emits nothing — GetMessages reads
+            // the result once snapshot_seen flips
+            let _ = fold_event(state, &session_id, &event);
+        }
+    }
+    if let Some(title) = projection_title(value) {
+        state.title = Some(title.to_string());
+    }
+    // the routed model's real capacity and the server's own metered
+    // conversation size: the catalog names neither, so this snapshot is the
+    // only source the context readout can trust
+    state.context_window = value
+        .pointer("/projections/values/contextPressure/contextWindow")
+        .and_then(Value::as_i64)
+        .filter(|window| *window > 0);
+    state.pressure_tokens = value
+        .pointer("/projections/values/contextPressure/pressureTokens")
+        .and_then(Value::as_i64)
+        .filter(|tokens| *tokens >= 0);
+    state.routed_model = value
+        .pointer("/projections/values/modelSelection/lastUsed")
+        .and_then(|used| {
+            let provider = used.get("provider").and_then(Value::as_str)?;
+            let model = used.get("model").and_then(Value::as_str)?;
+            (!provider.is_empty() && !model.is_empty()).then(|| format!("{provider}/{model}"))
+        });
+    state.has_more = value
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    state.newest_seq = value
+        .get("records")
+        .and_then(Value::as_array)
+        .and_then(|records| {
+            records
+                .iter()
+                .filter_map(|record| record.pointer("/event/seq").and_then(Value::as_i64))
+                .max()
+        });
+}
+
 /// Folds one dsh wire event (from a follow stream: `event` frames carry
 /// `{type, seq, time, data}`, snapshots carry records of the same shape) into
 /// the session state, returning the opencode events to emit live.
@@ -1094,14 +1440,21 @@ pub fn fold_event(state: &mut DshSessionState, session_id: &str, event: &Value) 
     let time = event.get("time").and_then(Value::as_i64).unwrap_or(0);
     let data = event.get("data").cloned().unwrap_or(Value::Null);
 
-    // compaction replaces an earlier surface range with this event
-    if let Some(op) = event.get("surfaceOp").and_then(Value::as_str)
-        && op == "replace"
-        && let (Some(start), Some(end)) = (
-            event.pointer("/surfaceOp/startSeq").and_then(Value::as_i64),
-            event.pointer("/surfaceOp/endSeq").and_then(Value::as_i64),
-        )
-    {
+    // Compaction replaces an earlier surface range with this event. The wire
+    // form is `'append' | {op:'replace', startSeq, endSeq}` (dsh's
+    // `DeepSeekSessionLogWireSurfaceOp`), so the replace case is an OBJECT:
+    // reading `surfaceOp` as a string missed it every time and left the
+    // pre-compaction turns in the transcript forever.
+    let replace_range = match event.get("surfaceOp") {
+        Some(Value::Object(op)) if op.get("op").and_then(Value::as_str) == Some("replace") => {
+            Some((
+                op.get("startSeq").and_then(Value::as_i64),
+                op.get("endSeq").and_then(Value::as_i64),
+            ))
+        }
+        _ => None,
+    };
+    if let Some((Some(start), Some(end))) = replace_range {
         prune_range(state, start, end);
     }
 
@@ -1848,17 +2201,17 @@ pub async fn run_pump(
         let frames = std::iter::once(json!({
             "type": "open", "streamId": "events", "endpoint": "$events", "payload": { "args": {} },
         }))
-        .chain(session_ids.iter().map(|id| {
-            json!({
-                "type": "open",
-                "streamId": follow_stream_id(id),
-                "endpoint": "session/follow",
-                "payload": { "args": { "request": {
-                    "address": handle.follow_address(id),
-                    "maxMessages": 120,
-                } } },
-            })
-        }));
+        .chain(std::iter::once(json!({
+            "type": "open",
+            "streamId": WORKSPACE_STREAM,
+            "endpoint": "workspace/follow",
+            "payload": { "args": {} },
+        })))
+        .chain(
+            session_ids
+                .iter()
+                .map(|id| follow_frame(id, handle.follow_address(id), None)),
+        );
         for frame in frames {
             if sink
                 .send(Message::Text(frame.to_string().into()))
@@ -2043,6 +2396,26 @@ fn dispatch_frame(
         return;
     };
 
+    // the archive set: `session/list` keeps naming archived chats, so the
+    // registry's own baseline is what keeps a deleted chat deleted
+    if stream_id == WORKSPACE_STREAM {
+        if let Some(ids) = value
+            .pointer("/value/archivedSessionIds")
+            .and_then(Value::as_array)
+        {
+            let ids: Vec<String> = ids
+                .iter()
+                .filter_map(|id| id.as_str().map(String::from))
+                .collect();
+            tracing::debug!("[{ws_key}] dsh archive baseline: {} ids", ids.len());
+            handle.note_archived(&ids);
+        }
+        // the baseline is the whole answer; later `replace` frames keep it
+        // current, and both carry the same field
+        handle.mark_archived_seeded();
+        return;
+    }
+
     if stream_id == "events" {
         if value.get("type").and_then(Value::as_str) == Some("ready") {
             if let Some(client_id) = value.get("clientId").and_then(Value::as_str) {
@@ -2088,23 +2461,7 @@ fn dispatch_frame(
             let Some(state) = sessions.get_mut(session_id) else {
                 return;
             };
-            *state = DshSessionState::default();
-            state.snapshot_seen = true;
-            for record in value
-                .get("records")
-                .and_then(Value::as_array)
-                .unwrap_or(&Vec::new())
-            {
-                let event = record.get("event").cloned().unwrap_or(Value::Null);
-                if !event.is_null() {
-                    // history fold: builds state, emits nothing — GetMessages
-                    // reads the result once snapshot_seen flips
-                    let _ = fold_event(state, session_id, &event);
-                }
-            }
-            if let Some(title) = projection_title(value) {
-                state.title = Some(title.to_string());
-            }
+            absorb_snapshot(state, value);
             drop(sessions);
         }
         "event" => {
@@ -2406,6 +2763,85 @@ mod tests {
             projection_title(&json!({ "projections": { "values": { "title": null } } })),
             None
         );
+    }
+
+    /// `session/modelCatalog` lists no context window, so a dsh chat's readout
+    /// used to collapse to a bare token count. The follow snapshot's
+    /// `contextPressure` names the window and the routed model; both must be
+    /// kept, and a window of 0 must never be reported as a real one.
+    #[test]
+    fn a_snapshot_teaches_the_context_window_and_its_model() {
+        let snapshot = |window: Value| {
+            json!({
+                "type": "snapshot",
+                "projections": { "values": {
+                    "contextPressure": { "pressureTokens": 81_837, "contextWindow": window },
+                    "modelSelection": { "lastUsed": {
+                        "provider": "commandcode",
+                        "model": "deepseek/deepseek-v4.1-flash",
+                        "reasoningEffort": "max",
+                    } },
+                } },
+                "records": [],
+            })
+        };
+        let mut state = DshSessionState::default();
+        absorb_snapshot(&mut state, &snapshot(json!(1_000_000)));
+        assert_eq!(state.context_window, Some(1_000_000));
+        assert_eq!(state.pressure_tokens, Some(81_837));
+        assert_eq!(
+            state.routed_model.as_deref(),
+            Some("commandcode/deepseek/deepseek-v4.1-flash")
+        );
+
+        // a zero window is "unknown", never a division by zero and never a
+        // readout that claims the whole window is used
+        let mut zero = DshSessionState::default();
+        absorb_snapshot(&mut zero, &snapshot(json!(0)));
+        assert_eq!(zero.context_window, None);
+
+        // a snapshot with no contextPressure at all leaves both unset
+        let mut missing = DshSessionState::default();
+        absorb_snapshot(
+            &mut missing,
+            &json!({ "projections": { "values": {} }, "records": [] }),
+        );
+        assert_eq!(missing.context_window, None);
+        assert_eq!(missing.routed_model, None);
+    }
+
+    /// A follow answers one opening window and reports `hasMore`; the cursor
+    /// that re-reads the whole log with `session/page` is the window's NEWEST
+    /// sequence (that call answers "everything up to here"). Using the oldest
+    /// sequence asked for the few records before the window and left a long
+    /// chat truncated, which is exactly the bug this guards.
+    #[test]
+    fn a_truncated_window_names_the_cursor_that_reloads_the_whole_log() {
+        let snapshot = |seqs: &[i64], has_more: bool| {
+            json!({
+                "type": "snapshot",
+                "hasMore": has_more,
+                "records": seqs
+                    .iter()
+                    .map(|seq| json!({ "event": { "type": "step/start", "seq": seq, "data": {} } }))
+                    .collect::<Vec<_>>(),
+            })
+        };
+
+        let mut truncated = DshSessionState::default();
+        absorb_snapshot(&mut truncated, &snapshot(&[409, 410, 494], true));
+        assert!(truncated.has_more);
+        assert_eq!(truncated.newest_seq, Some(494), "page from the newest seq");
+
+        // a complete window needs no page at all
+        let mut whole = DshSessionState::default();
+        absorb_snapshot(&mut whole, &snapshot(&[0, 1, 494], false));
+        assert!(!whole.has_more);
+
+        // an empty window names no cursor, so nothing asks for a page
+        let mut empty = DshSessionState::default();
+        absorb_snapshot(&mut empty, &snapshot(&[], true));
+        assert_eq!(empty.newest_seq, None);
     }
 
     /// `api-session/added` is the live source of a child's parent and running

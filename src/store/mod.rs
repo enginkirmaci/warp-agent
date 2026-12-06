@@ -750,6 +750,31 @@ impl Store {
 
         sort_workspaces(&mut store.ui.workspaces, &store.ui.favorites);
 
+        // A chat whose harness is disabled can never be listed again: the
+        // server that would report it dead never starts, so the prune in
+        // `apply_session_list` that drops vanished chats never runs for it and
+        // the row survives every restart forever. A workspace that switched
+        // from opencode v1 to dsh kept four such ghost chats in its sidebar.
+        let disabled: Vec<String> = store
+            .ui
+            .harness_by_session
+            .iter()
+            .filter(|(_, harness)| !store.settings.harness_enabled(harness.as_str()))
+            .map(|(session, _)| session.clone())
+            .collect();
+        if !disabled.is_empty() {
+            for ws in &mut store.ui.workspaces {
+                ws.sessions.retain(|id| !disabled.contains(id));
+                ws.open_sessions.retain(|id| !disabled.contains(id));
+            }
+            store.deleted_sessions.extend(disabled.iter().cloned());
+            for id in &disabled {
+                store.ui.harness_by_session.remove(id);
+                store.title_by_session.remove(id);
+                store.workspace_by_session.remove(id);
+            }
+        }
+
         // saved open-tile ids of chats that no longer exist could never restore
         for ws in &mut store.ui.workspaces {
             ws.open_sessions.retain(|id| ws.sessions.contains(id));
@@ -915,7 +940,14 @@ impl Store {
     }
 
     pub fn seed_variant(&self) -> Option<String> {
-        self.settings.default_variant.clone()
+        // the composer's last pick outranks the Settings default, exactly as
+        // `seed_agent` below works: writing `ui.variant` on every pick and
+        // never reading it meant the chosen tier silently reverted to the
+        // Settings default on the next launch
+        self.ui
+            .variant
+            .clone()
+            .or_else(|| self.settings.default_variant.clone())
     }
     pub fn seed_agent(&self) -> Option<String> {
         self.ui
@@ -1836,6 +1868,22 @@ impl Store {
 
     pub fn has_idle_workspace(&self) -> bool {
         !self.workspaces.is_empty() && !self.is_server_running
+    }
+
+    /// Whether the workspace the empty state's Start button would target is
+    /// itself waiting for a server.
+    ///
+    /// The hint above the button is chosen from a store-wide "any workspace is
+    /// idle" test, while the button's click reads the *selected* workspace. With
+    /// one workspace running and another idle and selected, the hint said "start
+    /// the server" and the button then started the one already up, so the
+    /// control never did what its own sentence promised.
+    pub fn selected_workspace_is_idle(&self) -> bool {
+        self.selected_workspace.as_deref().is_some_and(|path| {
+            self.workspaces
+                .iter()
+                .any(|ws| ws.folder_path() == path && !self.runtimes.contains_key(path))
+        })
     }
 
     pub fn has_running_workspace(&self) -> bool {

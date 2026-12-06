@@ -2,7 +2,7 @@
 //! transcripts, queues, permissions, questions and subagent tracking. A 1:1
 //! port of MainViewModel + ChatTileViewModel + the ChatItems model.
 
-use crate::harness::{Harness, HarnessConfig, HarnessId, ToolStatus};
+use crate::harness::{Harness, HarnessConfig, HarnessId, TaskStatus, ToolStatus};
 use crate::oc::{self, ApiRequest, CommandInfo, ModelInfo, NetCommand, SessionInfo, StoredMessage};
 // the store's event intake is public, so its event type is reachable from here
 pub use crate::oc::UiEvent;
@@ -370,7 +370,22 @@ pub struct Store {
     /// never run here. The entry is inserted before the work is sent and
     /// removed when its result lands, and its presence is what makes a second
     /// click during the boot a no-op instead of a second attach.
-    attaching: HashSet<HarnessId>,
+    ///
+    /// The value is when the attach started, and it is what makes the entry
+    /// **self-expiring**: [`Self::is_attaching`] reads a deadline off it, so
+    /// the row stops saying "Connecting…" even if every timer that drains the
+    /// answer lane was dropped. [`Store::expire_attaches`] turns such an entry
+    /// into the same named failure a real `Err` produces.
+    attaching: BTreeMap<HarnessId, AttachStamp>,
+    /// The serial of the last attach any harness started; each start stamps
+    /// its id with it, and an answer whose serial no longer matches is stale.
+    attach_attempt: u64,
+    /// How long one attach may stay in `attaching`. The longest boot the
+    /// adapters can honestly run is opencode v1's 25 s launch timeout (or
+    /// opencode v2's 12.5 s poll ladder after its `service start`); the
+    /// deadline is set well past that so a slow but genuine boot is never cut
+    /// off, and bounded so the row can never say "Connecting…" forever.
+    attach_deadline: Duration,
     /// The lane a background attach answers on. Its sender is cloned into the
     /// background task; the store drains the receiver once a boot is in flight
     /// ([`Self::drain_attaches`]) and never blocks on it.
@@ -562,19 +577,45 @@ pub struct Store {
 /// that is the only way a `Box<dyn Harness>` moves from a background thread
 /// into the store — and [`Store::attached`] is filled from it, never before
 /// it. A failure carries the reason the settings row and the door report.
+///
+/// `attempt` is the serial of the attach that produced this answer. The store
+/// records the serial with the start, so an answer from an attach that already
+/// expired (or that a newer click superseded) is recognised and dropped instead
+/// of installing an adapter the current state did not ask for.
 enum AttachOutcome {
     Ready {
         harness: HarnessId,
+        attempt: u64,
         adapter: Box<dyn Harness>,
     },
     Failed {
         harness: HarnessId,
+        attempt: u64,
         detail: String,
     },
 }
 
 /// How often a foreground attach drain wakes to look for an answer.
 const ATTACH_POLL: Duration = Duration::from_millis(50);
+
+/// One attach in flight: when it started and which serial it carries.
+#[derive(Clone, Copy, Debug)]
+struct AttachStamp {
+    started: Instant,
+    attempt: u64,
+}
+
+/// How long one attach may stay in flight before the store retires it as
+/// unanswered.
+///
+/// The longest honest boot is opencode v1's 25 s launch timeout, and opencode
+/// v2's `service start` plus its 12.5 s poll ladder; 60 s is past all of them
+/// with room for a machine under load, so no genuine boot is cut off. It is
+/// deliberately not unlimited: both timers that read the answer lane are
+/// best-effort (this gpui rev does not service cross-thread channel wakeups on
+/// foreground tasks), and a row that says "Connecting…" forever is a lie the
+/// settings page cannot correct from anywhere else.
+const ATTACH_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Posts one attach outcome onto the store's lane.
 ///
@@ -677,7 +718,9 @@ impl Store {
             auto_allow,
             harness_ingest: true,
             attached: BTreeMap::new(),
-            attaching: HashSet::new(),
+            attaching: BTreeMap::new(),
+            attach_attempt: 0,
+            attach_deadline: ATTACH_DEADLINE,
             attach_tx,
             attach_rx,
             attached_status: BTreeMap::new(),
@@ -2077,11 +2120,80 @@ impl Store {
         self.attached_status.get(id)
     }
 
-    /// Whether an attach for this harness is running on the background
+    /// Whether an attach for this harness is still running on the background
     /// executor. The settings row reads it to say "Connecting…" instead of
     /// offering a Start that would be a no-op.
+    ///
+    /// This expires: once the deadline passes, the entry no longer counts as
+    /// an attach in flight, so the row cannot lie indefinitely even if the
+    /// lane's drain task was dropped. [`Self::expire_attaches`] is the writer
+    /// that turns the expired entry into a named failure; the two read the
+    /// same deadline, so they cannot disagree.
     pub fn is_attaching(&self, id: &HarnessId) -> bool {
-        self.attaching.contains(id)
+        self.attaching
+            .get(id)
+            .is_some_and(|stamp| stamp.started.elapsed() < self.attach_deadline)
+    }
+
+    /// Retires an attach whose boot never answered.
+    ///
+    /// The 50 ms foreground drain and the 1 Hz tick are both best-effort: this
+    /// gpui rev does not service a cross-thread channel wakeup on a foreground
+    /// task, so an attach is only *read* when one of those two timers fires.
+    /// If both were ever dropped (a detached task the runtime cancels, a
+    /// window that stops ticking), the id would stay in `attaching` forever
+    /// and the settings row would read "Connecting…" forever.
+    ///
+    /// The deadline is recorded here, at attach start, and this method is what
+    /// closes the loop: past it the id leaves `attaching` with the same named
+    /// failure a real `Err` writes, `attached_status` says "the connect did
+    /// not answer", and every waiter (the door's `start`, the parked prompts,
+    /// the settings spinner) is released rather than stranded. A late answer
+    /// is recognised by its serial ([`AttachOutcome`]) and dropped, so it
+    /// cannot install an adapter behind this failure.
+    pub fn expire_attaches(&mut self, cx: &mut Context<Self>) -> bool {
+        let expired: Vec<HarnessId> = self
+            .attaching
+            .iter()
+            .filter(|(_, stamp)| stamp.started.elapsed() >= self.attach_deadline)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if expired.is_empty() {
+            return false;
+        }
+        for harness in expired {
+            self.attaching.remove(&harness);
+            let detail = format!(
+                "the connect did not answer within {} s, so {} is not attached",
+                self.attach_deadline.as_secs(),
+                crate::harness::label(&harness),
+            );
+            tracing::warn!("{harness} attach timed out: {detail}");
+            self.set_attached_status(&harness, detail.clone());
+            if self.models_refreshing.as_ref() == Some(&harness) {
+                self.models_refreshing = None;
+            }
+            self.answer_attached_model_waiters(&harness, Some(detail.clone()));
+            let parked: Vec<String> = self
+                .pending_attached_sends
+                .extract_if(.., |(_, waiting)| waiting == &harness)
+                .map(|(tile_key, _)| tile_key)
+                .collect();
+            for tile_key in parked {
+                self.tile_note(
+                    &tile_key,
+                    &format!(
+                        "{} is unavailable: {detail}",
+                        crate::harness::label(&harness)
+                    ),
+                    true,
+                    cx,
+                );
+            }
+            self.answer_attached_start(&harness, Some(detail));
+        }
+        self.repaint(cx);
+        true
     }
 
     fn set_attached_status(&mut self, id: &HarnessId, detail: impl Into<String>) {
@@ -2111,7 +2223,7 @@ impl Store {
             self.set_attached_status(id, format!("{} is disabled", crate::harness::label(id)));
             return;
         }
-        if self.attached.contains_key(id) || self.attaching.contains(id) {
+        if self.attached.contains_key(id) || self.is_attaching(id) {
             return;
         }
         let Some(descriptor) = crate::harness::registry().get(id) else {
@@ -2123,7 +2235,19 @@ impl Store {
             return;
         };
         let executable = self.settings.harness_executable(id.as_str());
-        self.attaching.insert(id.clone());
+        // the deadline and the serial live beside the id from the start: every
+        // reader of `attaching` asks the same clock, so a dropped timer can
+        // never leave the row connecting past it, and the serial lets a late
+        // answer tell "mine" from "a boot the store already gave up on"
+        self.attach_attempt = self.attach_attempt.wrapping_add(1);
+        let attempt = self.attach_attempt;
+        self.attaching.insert(
+            id.clone(),
+            AttachStamp {
+                started: Instant::now(),
+                attempt,
+            },
+        );
         let started = id.clone();
         // The result comes back through the store's one attach channel, which
         // the store's pump drains like every other background lane: this gpui
@@ -2137,10 +2261,12 @@ impl Store {
                 let outcome = match adapter.start() {
                     Ok(()) => AttachOutcome::Ready {
                         harness: started,
+                        attempt,
                         adapter,
                     },
                     Err(err) => AttachOutcome::Failed {
                         harness: started,
+                        attempt,
                         detail: err.to_string(),
                     },
                 };
@@ -2158,6 +2284,10 @@ impl Store {
                 let done = store
                     .update(cx, |store, cx| {
                         store.drain_attaches(cx);
+                        // expires as well as drains: a boot whose answer never
+                        // lands retires on its own deadline, and this loop
+                        // stops rather than spinning on a stale entry
+                        store.expire_attaches(cx);
                         store.attaching.is_empty()
                     })
                     .unwrap_or(true);
@@ -2178,6 +2308,9 @@ impl Store {
         while let Ok(outcome) = self.attach_rx.try_recv() {
             self.on_attach_outcome(outcome, cx);
         }
+        // the tick and the attach's drain both land here, so the deadline is
+        // checked on every path that could notice a boot that never answered
+        self.expire_attaches(cx);
     }
 
     /// Installs a started adapter, or records why it did not start.
@@ -2186,9 +2319,37 @@ impl Store {
     /// is in the map because its `start()` returned `Ok`, never because a
     /// click asked for one. The failure arm keeps the last detail where the
     /// settings row and the door's `health` read it.
+    ///
+    /// An answer is only acted on while its serial is still the one recorded
+    /// for that harness: an attach the deadline already retired has had its
+    /// failure written and its waiters released, so installing the adapter now
+    /// would report a success the row no longer asked for; a newer attempt's
+    /// serial means this answer is an older boot the store has moved past. Both
+    /// are dropped, and a ready adapter is stopped so a child process cannot
+    /// outlive it.
     fn on_attach_outcome(&mut self, outcome: AttachOutcome, cx: &mut Context<Self>) {
+        let (harness, attempt) = match &outcome {
+            AttachOutcome::Ready {
+                harness, attempt, ..
+            }
+            | AttachOutcome::Failed {
+                harness, attempt, ..
+            } => (harness.clone(), *attempt),
+        };
+        let current = self.attaching.get(&harness).map(|stamp| stamp.attempt);
+        if current != Some(attempt) {
+            tracing::debug!(
+                "dropping a stale {harness} attach answer (attempt {attempt}, current {current:?})"
+            );
+            if let AttachOutcome::Ready { mut adapter, .. } = outcome {
+                let _ = adapter.stop();
+            }
+            return;
+        }
         match outcome {
-            AttachOutcome::Ready { harness, adapter } => {
+            AttachOutcome::Ready {
+                harness, adapter, ..
+            } => {
                 self.attaching.remove(&harness);
                 // a disable that landed while the boot ran wins: the adapter
                 // must not install itself behind the switch, and it is a live
@@ -2239,7 +2400,9 @@ impl Store {
                 }
                 self.repaint(cx);
             }
-            AttachOutcome::Failed { harness, detail } => {
+            AttachOutcome::Failed {
+                harness, detail, ..
+            } => {
                 self.attaching.remove(&harness);
                 tracing::warn!("{harness} attach failed: {detail}");
                 self.set_attached_status(&harness, detail.clone());
@@ -4857,6 +5020,7 @@ mod stream_state_tests {
 #[cfg(test)]
 mod harness_settings_tests {
     use super::*;
+    use crate::harness::test_support::FakeHarness;
     use crate::store::test_support::{HomeGuard, lock_home};
 
     #[gpui_kit::gpui::test]
@@ -5007,6 +5171,142 @@ mod harness_settings_tests {
                  the row blank: {detail:?}"
             );
         });
+    }
+
+    /// B: an attach whose answer never lands expires on its own deadline.
+    ///
+    /// Both timers that read the answer lane (the 50 ms foreground drain and
+    /// the store's 1 Hz tick) are best-effort — this gpui rev does not service
+    /// cross-thread channel wakeups on foreground tasks. If both were ever
+    /// dropped, the id would sit in `attaching` and the settings row would say
+    /// "Connecting…" forever. The deadline is recorded at attach start and the
+    /// store checks it from every drain, so the row turns into a named failure
+    /// even when no answer ever arrives.
+    ///
+    /// The fake CLI here sleeps far past the deadline and never prints a
+    /// status: nothing but the deadline can end this attach.
+    #[gpui_kit::gpui::test]
+    fn an_attach_that_never_answers_expires_with_a_named_failure(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        // `service status` never finishes: the attach cannot answer at all.
+        let cli = home.home.join("silent-opencode");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\n\
+             sleep 300\n\
+             echo stopped\n",
+        )
+        .expect("silent CLI");
+        let mut permissions = std::fs::metadata(&cli).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cli, permissions).expect("permissions");
+
+        let store = cx.update(Store::for_probe);
+        let harness = HarnessId::new("opencode-v2");
+        store.update(cx, |store, _| {
+            store.settings.harnesses.insert(
+                "opencode-v2".into(),
+                crate::settings::HarnessEntry::new(true, cli.to_string_lossy().into_owned()),
+            );
+            // the real deadline is 60 s; the escape is what is under test, so
+            // the probe reads it at a length a test can wait out
+            store.attach_deadline = std::time::Duration::from_millis(200);
+        });
+
+        store.update(cx, |store, cx| {
+            store.ensure_attached(&harness, cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.is_attaching(&harness),
+                "the silent boot is in flight to begin with"
+            );
+        });
+
+        // No answer will ever arrive. Let the deadline pass, then let the store
+        // notice it the way a tick would; the row must stop connecting.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let expired = store.update(cx, |store, cx| store.expire_attaches(cx));
+        assert!(expired, "the deadline retires the silent attach");
+        store.read_with(cx, |store, _| {
+            assert!(
+                !store.is_attaching(&harness),
+                "the id leaves `attaching` once the deadline passes, so the row \
+                 cannot say Connecting… forever"
+            );
+            assert!(
+                store.attached(&harness).is_none(),
+                "nothing was installed for a boot that never answered"
+            );
+            let detail = store.attached_status(&harness).cloned().unwrap_or_default();
+            assert!(
+                detail.contains("did not answer"),
+                "the escape is a named failure, not a blank row: {detail:?}"
+            );
+        });
+        assert!(
+            !store.update(cx, |store, cx| store.expire_attaches(cx)),
+            "a second pass finds nothing left to retire"
+        );
+    }
+
+    /// B: a late answer to an attach the deadline already retired is dropped.
+    ///
+    /// The serial is what makes the escape safe. Without it, the adapter the
+    /// silent boot finally produced would install itself after the row said
+    /// the connect did not answer — reporting a success nobody asked for, and
+    /// leaving a live child behind if the next click had already started a
+    /// second boot.
+    #[gpui_kit::gpui::test]
+    fn a_late_attach_answer_is_dropped_after_its_deadline(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let store = cx.update(Store::for_probe);
+        let harness = HarnessId::new("opencode-v2");
+
+        store.update(cx, |store, _| {
+            store.attach_deadline = std::time::Duration::from_millis(0);
+            store.attaching.insert(
+                harness.clone(),
+                AttachStamp {
+                    started: Instant::now(),
+                    attempt: 7,
+                },
+            );
+        });
+        // the deadline is zero: the entry is already past it
+        store.update(cx, |store, cx| {
+            assert!(store.expire_attaches(cx));
+        });
+
+        // the boot that would have answered attempt 7 now answers, late
+        let flags_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flags_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let adapter =
+            FakeHarness::with_flags("opencode-v2", flags_started.clone(), flags_stopped.clone());
+        store.update(cx, |store, cx| {
+            store.on_attach_outcome(
+                AttachOutcome::Ready {
+                    harness: harness.clone(),
+                    attempt: 7,
+                    adapter: Box::new(adapter),
+                },
+                cx,
+            );
+        });
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.attached(&harness).is_none(),
+                "a retired attempt must not install its adapter on a late answer"
+            );
+        });
+        assert!(
+            flags_stopped.load(std::sync::atomic::Ordering::SeqCst),
+            "the dropped adapter is stopped, so its child cannot outlive the drop"
+        );
     }
 
     #[gpui_kit::gpui::test]

@@ -196,7 +196,7 @@ impl Store {
                     .map(|todo| {
                         let mut item = json!({
                             "content": todo.content,
-                            "status": todo.status,
+                            "status": todo.status.as_wire(),
                         });
                         if let Some(priority) = todo.priority {
                             item["priority"] = json!(priority);
@@ -484,8 +484,8 @@ mod tests {
     use crate::harness::{
         Command, FormField, FormFieldKind, FormRequest, Harness, HarnessError, HarnessEvent,
         HarnessHealth, HarnessId, MessageRole, MessageSnapshot, Model, PartPayload, PartSnapshot,
-        PermissionRequest, Prompt, SessionId, SessionState, Skill, TokenUsage, ToolSnapshot,
-        ToolState,
+        PermissionRequest, Prompt, SessionId, SessionState, Skill, TaskStatus, TokenUsage,
+        ToolSnapshot, ToolState,
     };
     use crate::oc::UiEvent;
     use crate::store::ChatItem;
@@ -635,7 +635,7 @@ mod tests {
                 session: session.clone(),
                 todos: vec![crate::harness::Todo {
                     content: "ship the typed path".into(),
-                    status: "in_progress".into(),
+                    status: TaskStatus::InProgress,
                     priority: Some("high".into()),
                 }],
             },
@@ -760,7 +760,7 @@ mod tests {
                 tile.tasks
                     .iter()
                     .any(|task| task.content == "ship the typed path"
-                        && task.status == "in_progress")
+                        && task.status == TaskStatus::InProgress)
             );
             assert!(!store.running_by_session.contains("s1"));
 

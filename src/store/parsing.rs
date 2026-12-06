@@ -319,13 +319,14 @@ pub(super) fn todos_from_part(part: &serde_json::Value) -> Option<Vec<TaskItem>>
         if content.is_empty() {
             continue;
         }
-        let status = todo
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("pending");
+        let status = TaskStatus::from_wire(
+            todo.get("status")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pending"),
+        );
         result.push(TaskItem {
             content: content.into(),
-            status: status.into(),
+            status,
         });
     }
     Some(result)
@@ -548,5 +549,36 @@ mod tests {
             &mut tool,
         );
         assert_eq!(tool.title, "apply_patch");
+    }
+
+    /// A restored transcript's task list is typed too: the same four wire
+    /// words parse through the one parser, and an unknown spelling cannot
+    /// invent progress.
+    #[test]
+    fn a_restored_task_list_is_typed_not_carried_as_strings() {
+        use crate::harness::TaskStatus;
+        let tasks = todos_from_part(&json!({
+            "state": { "input": { "todos": [
+                { "content": "one", "status": "pending" },
+                { "content": "two", "status": "in_progress" },
+                { "content": "three", "status": "completed" },
+                { "content": "four", "status": "cancelled" },
+                { "content": "five", "status": "blocked" },
+            ] } },
+        }))
+        .expect("the part carries a task list");
+        let statuses: Vec<TaskStatus> = tasks.iter().map(|task| task.status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                TaskStatus::Pending,
+                TaskStatus::InProgress,
+                TaskStatus::Completed,
+                TaskStatus::Cancelled,
+                TaskStatus::Pending,
+            ]
+        );
+        assert!(tasks[2].completed() && tasks[3].cancelled() && tasks[1].in_progress());
+        assert!(tasks[2].done() && tasks[3].done() && !tasks[0].done());
     }
 }

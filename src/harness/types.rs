@@ -469,11 +469,67 @@ pub struct ToolSnapshot {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// A task list entry's status word, typed.
+///
+/// The carriers all speak the same vocabulary: opencode v1 and v2 emit
+/// `pending`/`in_progress`/`completed`/`cancelled` (opencode's own todo
+/// schema, which it spells with `cancelled`), dsh emits
+/// `pending`/`in_progress`/`completed`, and the dsh bridge passes the list
+/// through verbatim. The app's transcript used to carry the raw string: a
+/// consumer comparing it to `"in_progress"` to decide the spinner silently
+/// lost that decision the day a harness spelled it `"running"`. This enum is
+/// the one place the vocabulary lives; [`TaskStatus::as_wire`] is the single
+/// serializer and [`TaskStatus::from_wire`] the single parser, so an unknown
+/// harness word has exactly one landing place instead of a silent default in
+/// each consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// The word the app's transcript JSON and both harness wires use.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Read one status word. An unrecognized spelling is `Pending`: it is the
+    /// only answer that cannot invent progress or a cancellation for a task
+    /// the harness has not described.
+    ///
+    /// `"running"` is accepted as progress too: it is the spelling the app's
+    /// own tool vocabulary uses for the same idea, and a harness that reaches
+    /// for it must not lose the spinner.
+    pub fn from_wire(word: &str) -> Self {
+        match word {
+            "in_progress" | "running" => Self::InProgress,
+            "completed" => Self::Completed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+}
+
+impl std::fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
 /// One item of a harness's task list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Todo {
     pub content: String,
-    pub status: String,
+    pub status: TaskStatus,
     /// The harness's own priority word, passed through verbatim.
     pub priority: Option<String>,
 }

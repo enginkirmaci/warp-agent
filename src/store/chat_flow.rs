@@ -517,7 +517,7 @@ impl Store {
         // adapter lands on a background executor rather than here. The prompt
         // stays in the tile (attachments included) and the outcome's handler
         // resumes it — dropping the send would lose what the person typed.
-        if self.attaching.contains(&harness) && !self.attached.contains_key(&harness) {
+        if self.is_attaching(&harness) && !self.attached.contains_key(&harness) {
             if !self
                 .pending_attached_sends
                 .iter()

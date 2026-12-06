@@ -374,7 +374,7 @@ impl Store {
             self.ensure_attached(&harness, cx);
             // a pre-flight refusal (disabled, unknown id, no factory) is known
             // here already and must not park a reply nothing will answer
-            if !self.attaching.contains(&harness) && !self.attached.contains_key(&harness) {
+            if !self.is_attaching(&harness) && !self.attached.contains_key(&harness) {
                 let detail = self
                     .attached_status
                     .get(&harness)
@@ -1245,7 +1245,7 @@ fn harness_event_wire(harness: &HarnessId, event: &HarnessEvent) -> Value {
                     .iter()
                     .map(|todo| json!({
                         "content": todo.content,
-                        "status": todo.status,
+                        "status": todo.status.as_wire(),
                         "priority": todo.priority,
                     }))
                     .collect::<Vec<_>>(),

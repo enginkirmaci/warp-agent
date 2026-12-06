@@ -659,13 +659,14 @@ impl ChatTile {
             if content.is_empty() {
                 continue;
             }
-            let status = todo
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("pending");
+            let status = TaskStatus::from_wire(
+                todo.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending"),
+            );
             self.tasks.push(TaskItem {
                 content: content.into(),
-                status: status.into(),
+                status,
             });
         }
         !self.tasks.is_empty()
@@ -893,6 +894,38 @@ mod tool_part_tests {
         assert_eq!(
             tool.title, "src/a.rs",
             "the row titles itself from the call"
+        );
+    }
+
+    /// The live `todo.updated` frame writes typed task rows, so the flyout's
+    /// progress count and spinner read the enum the harness's word parsed into.
+    #[test]
+    fn a_live_todo_batch_writes_typed_task_rows() {
+        let mut tile = ChatTile::new("tile".into(), None, None, None);
+        let spring = tile.on_todos_updated(&json!({
+            "todos": [
+                { "content": "write the test", "status": "in_progress" },
+                { "content": "land the change", "status": "completed" },
+                { "content": "drop the stale plan", "status": "cancelled" },
+                { "content": "read the diff", "status": "blocked" },
+            ],
+        }));
+        assert!(spring, "a non-empty live batch springs the flyout");
+        let statuses: Vec<TaskStatus> = tile.tasks.iter().map(|task| task.status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                TaskStatus::InProgress,
+                TaskStatus::Completed,
+                TaskStatus::Cancelled,
+                TaskStatus::Pending,
+            ],
+            "every wire word lands on its typed variant, unknown ones as pending"
+        );
+        assert_eq!(
+            tile.tasks_progress(),
+            "2/4",
+            "the header counts the completed and the cancelled task as done"
         );
     }
 }

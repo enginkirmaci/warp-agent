@@ -133,18 +133,21 @@ impl ToolItem {
 #[derive(Clone, Debug)]
 pub struct TaskItem {
     pub content: String,
-    pub status: String,
+    /// Typed, so the flyout's icon and brightness are chosen exhaustively: a
+    /// new harness spelling has one landing place ([`TaskStatus::from_wire`])
+    /// instead of a string this struct never noticed.
+    pub status: TaskStatus,
 }
 
 impl TaskItem {
     pub fn completed(&self) -> bool {
-        self.status == "completed"
+        self.status == TaskStatus::Completed
     }
     pub fn in_progress(&self) -> bool {
-        self.status == "in_progress"
+        self.status == TaskStatus::InProgress
     }
     pub fn cancelled(&self) -> bool {
-        self.status == "cancelled"
+        self.status == TaskStatus::Cancelled
     }
     pub fn done(&self) -> bool {
         self.completed() || self.cancelled()

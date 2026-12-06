@@ -938,11 +938,12 @@ pub(super) fn translate_event(event: &Value) -> Option<HarnessEvent> {
                         .filter_map(|todo| {
                             Some(Todo {
                                 content: todo.get("content").and_then(Value::as_str)?.to_string(),
-                                status: todo
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("pending")
-                                    .to_string(),
+                                // the task status has one parser, like a tool's
+                                status: crate::harness::TaskStatus::from_wire(
+                                    todo.get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("pending"),
+                                ),
                                 priority: todo
                                     .get("priority")
                                     .and_then(Value::as_str)
@@ -1299,7 +1300,7 @@ mod tests {
     use super::{LadderStep, OpenCodeV1Harness, translate_event};
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessId, HealthState, MessageRole,
-        PartPayload, PermissionDecision, SessionId, SessionState, Todo, ToolState,
+        PartPayload, PermissionDecision, SessionId, SessionState, TaskStatus, Todo, ToolState,
     };
     use crate::oc::{
         RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
@@ -1539,6 +1540,7 @@ mod tests {
                 "todos": [
                     { "content": "write the test", "status": "completed", "priority": "high" },
                     { "content": "land the change", "status": "in_progress" },
+                    { "content": "drop the stale plan", "status": "cancelled" },
                 ],
             },
         }))
@@ -1550,17 +1552,65 @@ mod tests {
                 todos: vec![
                     Todo {
                         content: "write the test".into(),
-                        status: "completed".into(),
+                        status: TaskStatus::Completed,
                         priority: Some("high".into()),
                     },
                     Todo {
                         content: "land the change".into(),
-                        status: "in_progress".into(),
+                        status: TaskStatus::InProgress,
+                        priority: None,
+                    },
+                    Todo {
+                        content: "drop the stale plan".into(),
+                        status: TaskStatus::Cancelled,
                         priority: None,
                     },
                 ],
             }
         );
+    }
+
+    /// B: a task's status word has one parser, and an unknown spelling cannot
+    /// invent progress or a cancellation.
+    #[test]
+    fn a_task_status_word_is_typed_not_carried_as_a_string() {
+        for (wire, expected) in [
+            ("pending", TaskStatus::Pending),
+            ("in_progress", TaskStatus::InProgress),
+            ("completed", TaskStatus::Completed),
+            ("cancelled", TaskStatus::Cancelled),
+        ] {
+            let event = translate_event(&json!({
+                "type": "todo.updated",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "todos": [{ "content": "one task", "status": wire }],
+                },
+            }))
+            .expect("todos translate");
+            let HarnessEvent::Todos { todos, .. } = event else {
+                panic!("a todo.updated translates to Todos");
+            };
+            assert_eq!(todos[0].status, expected, "the word {wire} parses");
+            assert_eq!(
+                todos[0].status.as_wire(),
+                wire,
+                "the typed status serializes back to its own word"
+            );
+        }
+        // a spelling the app does not know is a pending task, never progress
+        let event = translate_event(&json!({
+            "type": "todo.updated",
+            "properties": {
+                "sessionID": "ses_1",
+                "todos": [{ "content": "one task", "status": "blocked" }],
+            },
+        }))
+        .expect("todos translate");
+        let HarnessEvent::Todos { todos, .. } = event else {
+            panic!("a todo.updated translates to Todos");
+        };
+        assert_eq!(todos[0].status, TaskStatus::Pending);
     }
 
     #[test]

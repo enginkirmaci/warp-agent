@@ -1,7 +1,7 @@
 //! One chat tile in the grid: transcript, composer and stream state for a
 //! single session — the ChatTile view port.
 
-use crate::harness::{HarnessId, ToolStatus};
+use crate::harness::{HarnessId, TaskStatus, ToolStatus};
 use crate::oc::CommandInfo;
 use crate::store::{ChatItem, DEFAULT_MODEL_ENTRY, QuestionEntry, Store, ToolItem, at_token_start};
 use crate::theme;
@@ -3769,8 +3769,11 @@ impl TileView {
                         for (task_ix, task) in snap.tasks.iter().enumerate() {
                             // all-gray rows; status reads from brightness:
                             // active row brightest, finished dimmest
-                            let (icon, text) = if task.completed() {
-                                (
+                            // The status is typed, so every word the harnesses
+                            // can send has an arm here: a new one is a compile
+                            // error, not a row silently drawn as "pending".
+                            let (icon, text) = match task.status {
+                                TaskStatus::Completed => (
                                     crate::ui::icon(
                                         "icons/icon-circle-check.svg",
                                         px(fonts.icon_small),
@@ -3778,9 +3781,8 @@ impl TileView {
                                     )
                                     .into_any_element(),
                                     theme::text_dim(),
-                                )
-                            } else if task.in_progress() {
-                                (
+                                ),
+                                TaskStatus::InProgress => (
                                     tip(
                                         div()
                                             .id(SharedString::from(format!(
@@ -3800,9 +3802,8 @@ impl TileView {
                                     )
                                     .into_any_element(),
                                     theme::text(),
-                                )
-                            } else if task.cancelled() {
-                                (
+                                ),
+                                TaskStatus::Cancelled => (
                                     crate::ui::icon(
                                         "icons/icon-dash.svg",
                                         px(fonts.icon_small),
@@ -3810,9 +3811,8 @@ impl TileView {
                                     )
                                     .into_any_element(),
                                     theme::text_muted(),
-                                )
-                            } else {
-                                (
+                                ),
+                                TaskStatus::Pending => (
                                     crate::ui::icon(
                                         "icons/icon-clock.svg",
                                         px(fonts.icon_small),
@@ -3820,7 +3820,7 @@ impl TileView {
                                     )
                                     .into_any_element(),
                                     theme::text_dim(),
-                                )
+                                ),
                             };
                             list = list.child(
                                 div().flex().items_start().gap_2().py_1().child(icon).child(

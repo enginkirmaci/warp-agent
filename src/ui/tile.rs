@@ -1,7 +1,7 @@
 //! One chat tile in the grid: transcript, composer and stream state for a
 //! single session — the ChatTile view port.
 
-use crate::harness::HarnessId;
+use crate::harness::{HarnessId, ToolStatus};
 use crate::oc::CommandInfo;
 use crate::store::{ChatItem, DEFAULT_MODEL_ENTRY, QuestionEntry, Store, ToolItem, at_token_start};
 use crate::theme;
@@ -1801,7 +1801,7 @@ impl TileView {
                             })
                             // a running tool carries the family's spinner; the
                             // word beside it stays when motion is off
-                            .when(tool.status == "running", |d| {
+                            .when(tool.status == ToolStatus::Running, |d| {
                                 d.child(tip(
                                     div()
                                         .id(format!("tool-spin-status-{item_id}"))
@@ -1820,7 +1820,7 @@ impl TileView {
                                     "Running tool",
                                 ))
                             })
-                            .child(SharedString::from(tool.status.clone())),
+                            .child(SharedString::from(tool.status.as_wire())),
                     ),
             )
             .when(tool.is_error && !tool.error_preview.is_empty(), |d| {
@@ -2007,7 +2007,7 @@ impl TileView {
             };
             if tool.is_running() {
                 running += 1;
-            } else if tool.status == "pending" {
+            } else if tool.status == ToolStatus::Pending {
                 pending += 1;
             }
             if tool.is_error {

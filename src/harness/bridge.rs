@@ -86,14 +86,13 @@ fn payload_fields(payload: &mut Value, part: &PartPayload) {
     }
 }
 
+/// The one serializer for a tool call's status word.
+///
+/// The store's transcript, the restored history and the door all read this
+/// JSON, so the vocabulary is spelled here once. [`super::types::ToolStatus`]
+/// owns the words; this function only places them.
 fn tool_state_json(tool: &ToolSnapshot) -> Value {
-    let status = match &tool.state {
-        ToolState::Pending => "pending",
-        ToolState::Running => "running",
-        ToolState::Completed { .. } => "completed",
-        ToolState::Failed { .. } => "error",
-    };
-    let mut state = json!({ "status": status });
+    let mut state = json!({ "status": tool.state.status().as_wire() });
     if let Some(input) = &tool.input {
         state["input"] = input.clone();
     }

@@ -261,6 +261,17 @@ impl Store {
                     ws_key: ws_key.clone(),
                 });
                 self.teardown_runtime(&ws_key);
+                // Every door run on this key loses its backend here, whether
+                // or not its session already existed: neither the restart nor
+                // the give-up below can idle the dead turn's parked reply, and
+                // `run-prompt` has no timeout on the door — so a run left in
+                // the map would park its connection task for the lifetime of
+                // the process. This one sweep covers both branches.
+                self.ipc_fail_parked_runs(
+                    &ws_key,
+                    &format!("{name}: the server crashed before the run finished"),
+                    cx,
+                );
                 if crashes > MAX_CRASH_RESTARTS {
                     tracing::error!(
                         "server for {name} keeps crashing — giving up after {MAX_CRASH_RESTARTS} restarts"

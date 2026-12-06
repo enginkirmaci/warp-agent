@@ -115,8 +115,7 @@ fn drain(net: &async_channel::Receiver<NetCommand>) -> Vec<NetCommand> {
 fn install_workspace(home: &Path) -> String {
     let folder = home.join("workspace");
     std::fs::create_dir_all(&folder).expect("workspace folder");
-    let folder = folder.to_string_lossy().into_owned();
-    folder
+    folder.to_string_lossy().into_owned()
 }
 
 /// `VisualTestContext::debug_bounds` takes a `&'static str`, and the settings

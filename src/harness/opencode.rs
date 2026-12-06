@@ -1066,24 +1066,26 @@ fn part_event(properties: &Value) -> Option<HarnessEvent> {
         Some("tool") => {
             let state = part.get("state")?;
             let status = state.get("status").and_then(Value::as_str).unwrap_or("");
-            let tool_state = match status {
-                "pending" => ToolState::Pending,
-                "running" => ToolState::Running,
-                "completed" => ToolState::Completed {
+            // the status word has one parser; only the payload this state
+            // adds (a completed call's output, a failed one's message) is
+            // read per variant here
+            let tool_state = match ToolStatus::from_wire(status) {
+                ToolStatus::Running => ToolState::Running,
+                ToolStatus::Completed => ToolState::Completed {
                     output: state
                         .get("output")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
                 },
-                "error" => ToolState::Failed {
+                ToolStatus::Failed => ToolState::Failed {
                     message: state
                         .get("error")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
                 },
-                _ => ToolState::Pending,
+                ToolStatus::Pending => ToolState::Pending,
             };
             PartPayload::Tool(ToolSnapshot {
                 name: part

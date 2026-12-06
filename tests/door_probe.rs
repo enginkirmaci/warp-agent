@@ -299,3 +299,67 @@ fn a_push_between_the_bytes_of_a_request_does_not_lose_it(cx: &mut TestAppContex
         "the push was delivered instead of being dropped with the frame"
     );
 }
+
+/// The C regression: a server that dies after the run's session exists must
+/// still answer the run.
+///
+/// The sweep used to name only runs with `session_id.is_none()`, the parked
+/// drafts. Once the session existed the run's reply was parked on the turn's
+/// idle, and a dead server can never idle a turn — so the `oneshot` sender sat
+/// in the store for the process lifetime and the client, which reads
+/// `run-prompt` without a timeout, waited forever. `ServerCrashed` now fails
+/// every run the key owns.
+#[gpui_kit::gpui::test]
+fn a_crashed_server_answers_a_run_that_already_has_its_session(cx: &mut TestAppContext) {
+    let _turn = DoorEnv::lock_home();
+    let env = DoorEnv::start("crash-session");
+    let store = env.store(cx);
+    let mut client = env.connect();
+    send_prompt(&env, &mut client, 1);
+    // the fake backend hands the run its session and holds the turn open, so
+    // the run is in exactly the state the old predicate skipped
+    let live = env.wait_for_runs(cx, &store, 1, PATIENCE);
+    let run = live[0];
+    let deadline = Instant::now() + PATIENCE;
+    let session = loop {
+        env.pump(cx, &store);
+        if let Some(session) = store.read_with(cx, |store, _| store.probe_session_for_run(run)) {
+            break session;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run binds its session within {PATIENCE:?}"
+        );
+    };
+    assert!(
+        store.read_with(cx, |store, _| store.probe_ipc_runs().contains(&run)),
+        "the run is still live while its turn is open"
+    );
+
+    // the workspace's server dies under it
+    store.update(cx, |store, cx| {
+        store.on_net_event(
+            warp_agent::oc::UiEvent::ServerCrashed {
+                ws_key: env.workspace.clone(),
+            },
+            cx,
+        );
+    });
+
+    let answer = client.expect_frame(&env, cx, &store, PATIENCE, "the crashed run answers");
+    assert_eq!(answer["id"], 1, "the answer names the client's request");
+    assert_eq!(
+        answer["ok"], false,
+        "a run with no server is an error, not a forever wait: {answer}"
+    );
+    assert!(
+        answer["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("crashed")),
+        "the error says why the run ended: {answer}"
+    );
+    assert!(
+        !store.read_with(cx, |store, _| store.probe_ipc_runs().contains(&run)),
+        "the failed run leaves the map instead of parking its sender: session {session}"
+    );
+}

@@ -31,7 +31,10 @@ pub struct ToolItem {
     /// on_part_updated or every stream snapshot re-pushes the row
     pub part_id: String,
     pub tool: String,
-    pub status: String,
+    /// Typed, so the spinner and the status word are chosen exhaustively: a
+    /// new harness spelling has one landing place ([`ToolStatus::from_wire`])
+    /// instead of a string this struct never noticed.
+    pub status: ToolStatus,
     pub title: String,
     pub file_path: String,
     pub diff: Option<String>,
@@ -84,7 +87,7 @@ impl ToolItem {
         ToolItem {
             part_id: part_id.into(),
             tool: "read".into(),
-            status: "completed".into(),
+            status: ToolStatus::Completed,
             title: String::new(),
             file_path: String::new(),
             diff: None,
@@ -104,7 +107,7 @@ impl ToolItem {
         Self {
             part_id: part_id.into(),
             tool: tool.into(),
-            status: "completed".into(),
+            status: ToolStatus::Completed,
             title: title.into(),
             file_path: String::new(),
             diff: None,
@@ -117,7 +120,7 @@ impl ToolItem {
     }
 
     pub fn is_running(&self) -> bool {
-        self.status == "running"
+        self.status == ToolStatus::Running
     }
     pub fn has_diff(&self) -> bool {
         self.diff.as_deref().is_some_and(|d| !d.is_empty())

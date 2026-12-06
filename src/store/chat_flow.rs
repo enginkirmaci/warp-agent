@@ -512,8 +512,24 @@ impl Store {
         if text.is_empty() {
             return;
         }
-        let attachments = std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
         self.ensure_attached(&harness, cx);
+        // The attach may be in flight: `start` blocks on the service, so the
+        // adapter lands on a background executor rather than here. The prompt
+        // stays in the tile (attachments included) and the outcome's handler
+        // resumes it — dropping the send would lose what the person typed.
+        if self.attaching.contains(&harness) && !self.attached.contains_key(&harness) {
+            if !self
+                .pending_attached_sends
+                .iter()
+                .any(|(key, waiting)| key == tile_key && waiting == &harness)
+            {
+                self.pending_attached_sends
+                    .push((tile_key.to_string(), harness.clone()));
+            }
+            self.tile_note(tile_key, &format!("Connecting to {label}…"), false, cx);
+            self.repaint(cx);
+            return;
+        }
         if !self.attached.contains_key(&harness) {
             let detail = self
                 .attached_status
@@ -529,6 +545,7 @@ impl Store {
             self.repaint(cx);
             return;
         }
+        let attachments = std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
         if !attachments.is_empty() {
             self.tile_note(
                 tile_key,

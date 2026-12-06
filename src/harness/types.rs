@@ -399,6 +399,66 @@ pub enum ToolState {
     Failed { message: String },
 }
 
+impl ToolState {
+    /// This state's status word, the payload dropped.
+    pub fn status(&self) -> ToolStatus {
+        match self {
+            Self::Pending => ToolStatus::Pending,
+            Self::Running => ToolStatus::Running,
+            Self::Completed { .. } => ToolStatus::Completed,
+            Self::Failed { .. } => ToolStatus::Failed,
+        }
+    }
+}
+
+/// A tool call's status word, typed.
+///
+/// The wire spells four words ("pending", "running", "completed", "error"),
+/// and the app's transcript used to carry the raw string: a caller comparing
+/// it to `"running"` to decide the spinner silently lost that decision the day
+/// a harness spelled it `"in_progress"`. The enum is the one place the
+/// vocabulary lives; [`ToolStatus::as_wire`] is the single serializer and
+/// [`ToolStatus::from_wire`] the single parser, so an unknown harness word has
+/// exactly one landing place instead of a silent default in each consumer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolStatus {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+impl ToolStatus {
+    /// The word the app's transcript JSON and the harness wire use.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "error",
+        }
+    }
+
+    /// Read one status word. An unrecognized spelling is `Pending`: it is the
+    /// only answer that cannot invent a spinner or an error for a tool the
+    /// harness has not described yet.
+    pub fn from_wire(word: &str) -> Self {
+        match word {
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "error" | "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+impl std::fmt::Display for ToolStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
 /// One tool call carried by a part snapshot.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSnapshot {

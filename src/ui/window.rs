@@ -1015,7 +1015,6 @@ impl Render for WarpWindow {
                         None => this.store.update(cx, |s, cx| s.new_chat(cx)),
                     }
                     cx.stop_propagation();
-                    return;
                 }
             }))
             // mounts the window's selection machinery: the diff bodies and
@@ -4421,6 +4420,10 @@ impl WarpWindow {
                         let server_id = descriptor.id.clone();
                         let server_key = id.clone();
                         let live = store_server.read(cx).attached(&server_id).is_some();
+                        // an attach on the background executor: the row must
+                        // say so, because the adapter is not there yet and a
+                        // second Start would be a no-op
+                        let connecting = store_server.read(cx).is_attaching(&server_id);
                         // The arm's own status word, which is what the
                         // harness's row already reads: `attached_status` holds
                         // a failure detail when the attach could not connect,
@@ -4428,12 +4431,16 @@ impl WarpWindow {
                         // adapter's presence, not a string it writes.
                         let state_word = if live {
                             "started".to_string()
+                        } else if connecting {
+                            "connecting…".to_string()
                         } else {
                             attached_state
                         };
                         let stop_armed =
                             live && self.harness_stop_arm.as_deref() == Some(server_key.as_str());
-                        let label = if stop_armed {
+                        let label = if connecting {
+                            "Connecting…"
+                        } else if stop_armed {
                             "Confirm stop"
                         } else if live {
                             "Stop"

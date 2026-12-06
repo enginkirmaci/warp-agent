@@ -133,6 +133,9 @@ impl Store {
 
     /// Called once per second by the countdown tick; answers "always" for due asks.
     pub fn tick_countdowns(&mut self, cx: &mut Context<Self>) {
+        // a background attach answers on its own lane; the 1 Hz tick is a
+        // backstop for the drain task, so a missed wake never strands a boot
+        self.drain_attaches(cx);
         // the idle-server sweep piggybacks on the 1 Hz tick at a slower cadence
         if self
             .last_idle_sweep

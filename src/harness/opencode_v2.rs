@@ -1226,7 +1226,13 @@ async fn event_pump(
                     break;
                 }
                 let mut stream = response.bytes_stream();
-                let mut buffer = String::new();
+                // Bytes, not a String: a socket read can split a multi-byte
+                // character (or a `\r\n` pair) down the middle, and decoding
+                // each chunk on its own turned half a character into a
+                // permanent `\u{FFFD}`. The delimiter is found on bytes and
+                // only a whole frame is decoded, the shape `oc::stream_events`
+                // already uses.
+                let mut buffer: Vec<u8> = Vec::new();
                 while let Some(chunk) = stream.next().await {
                     if stop.load(Ordering::SeqCst) {
                         break;
@@ -1234,10 +1240,9 @@ async fn event_pump(
                     let Ok(bytes) = chunk else {
                         break;
                     };
-                    buffer.push_str(&String::from_utf8_lossy(&bytes).replace("\r\n", "\n"));
-                    while let Some(position) = buffer.find("\n\n") {
-                        let frame = buffer[..position].to_string();
-                        buffer.drain(..position + 2);
+                    buffer.extend_from_slice(&bytes);
+                    while let Some((frame, consumed)) = next_sse_frame(&buffer) {
+                        buffer.drain(..consumed);
                         let Some(value) = sse_data(&frame) else {
                             continue;
                         };
@@ -1265,6 +1270,31 @@ async fn event_pump(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+/// The first complete SSE frame in `buffer`, as `(frame text, bytes consumed)`.
+///
+/// A frame ends at a blank line, which SSE spells `\n\n` — and, because the
+/// service on the wire may use CRLF, also `\r\n\r\n`. Both are matched in one
+/// scan so a `\r` at the end of one read and its `\n` at the start of the next
+/// still separate the frames instead of gluing two events together. The bytes
+/// are decoded only here, once the whole frame has arrived.
+fn next_sse_frame(buffer: &[u8]) -> Option<(String, usize)> {
+    for index in 0..buffer.len() {
+        let rest = &buffer[index..];
+        let consumed = if rest.starts_with(b"\n\n") {
+            2
+        } else if rest.starts_with(b"\r\n\r\n") {
+            4
+        } else {
+            continue;
+        };
+        // `sse_data` splits on `lines()`, which already drops a line's
+        // trailing `\r`, so a CRLF frame needs no rewrite here.
+        let frame = String::from_utf8_lossy(&buffer[..index]).into_owned();
+        return Some((frame, index + consumed));
+    }
+    None
 }
 
 fn sse_data(frame: &str) -> Option<Value> {
@@ -1298,7 +1328,12 @@ fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<Harnes
             let state = match status {
                 "idle" => SessionState::Idle,
                 "busy" => SessionState::Busy,
-                _ => SessionState::Retry,
+                // A status this adapter does not know is not news: mapping it
+                // to `Retry` pinned the chat "Running" with no idle event to
+                // clear it, so any new or misspelled server word froze the
+                // tile. Unknown frames are dropped, the way `oc.rs`'s
+                // `translate_event` drops unknown event types.
+                _ => return None,
             };
             Some(HarnessEvent::SessionStatus { session, state })
         }
@@ -2434,6 +2469,122 @@ mod tests {
             requests
                 .iter()
                 .any(|request| { request.contains("DELETE /api/experimental/mcp/files") })
+        );
+    }
+
+    /// D: a frame split mid-character must decode to the character, not to
+    /// `\u{FFFD}`. The old decoder ran `from_utf8_lossy` on each socket read,
+    /// so a UTF-8 sequence straddling two reads was destroyed for good.
+    #[test]
+    fn a_frame_split_mid_character_survives_the_socket_boundary() {
+        let payload = json!({
+            "type": "session.text.delta",
+            "data": {
+                "sessionID": "s1",
+                "assistantMessageID": "m1",
+                "ordinal": 1,
+                "delta": "İstanbul 🚀",
+            }
+        });
+        let frame = format!("data: {payload}\n\n");
+        // split inside the two-byte "İ" (0xC4 0xB0) so neither chunk is valid
+        // UTF-8 on its own, exactly what a socket read can produce
+        let split = frame.find('İ').expect("the character is present") + 1;
+        assert!(frame.is_char_boundary(split - 1) && !frame.is_char_boundary(split));
+        let mut buffer: Vec<u8> = Vec::new();
+
+        buffer.extend_from_slice(&frame.as_bytes()[..split]);
+        assert!(
+            next_sse_frame(&buffer).is_none(),
+            "half a frame is not a frame"
+        );
+        buffer.extend_from_slice(&frame.as_bytes()[split..]);
+
+        let (complete, consumed) = next_sse_frame(&buffer).expect("the whole frame arrives");
+        assert_eq!(consumed, frame.len());
+        let value = sse_data(&complete).expect("the frame is JSON");
+        let mut state = V2StreamState::default();
+        let event = translate_v2_event(&value, &mut state).expect("the delta translates");
+        let HarnessEvent::PartSnapshot { part } = event else {
+            panic!("a text delta is a part snapshot: {event:?}");
+        };
+        let PartPayload::Text(text) = part.payload else {
+            panic!("a text delta is text");
+        };
+        assert_eq!(text, "İstanbul 🚀", "the split character is intact");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "no replacement character: {text}"
+        );
+    }
+
+    /// D: the delimiter is found on bytes, so a `\r` at the end of one read
+    /// and its `\n` at the start of the next still separate two frames.
+    #[test]
+    fn a_crlf_split_across_reads_still_separates_frames() {
+        let first = json!({"type": "session.idle", "data": {"sessionID": "s1"}});
+        let second = json!({"type": "session.idle", "data": {"sessionID": "s2"}});
+        let wire = format!("data: {first}\r\n\r\ndata: {second}\r\n\r\n");
+        // the split lands between the `\r` and the `\n` of the blank line
+        // that ends the first frame
+        let split = wire.find("\r\n\r\n").expect("a CRLF blank line") + 1;
+        let mut buffer: Vec<u8> = Vec::new();
+        buffer.extend_from_slice(&wire.as_bytes()[..split]);
+        assert!(
+            next_sse_frame(&buffer).is_none(),
+            "a lone `\r` is not the end of a frame"
+        );
+
+        buffer.extend_from_slice(&wire.as_bytes()[split..]);
+        let (frame, consumed) = next_sse_frame(&buffer).expect("the first frame is whole");
+        assert_eq!(
+            sse_data(&frame).expect("the first frame is JSON")["data"]["sessionID"],
+            "s1"
+        );
+        buffer.drain(..consumed);
+        let (frame, _) = next_sse_frame(&buffer).expect("the second frame is whole");
+        assert_eq!(
+            sse_data(&frame).expect("the second frame is JSON")["data"]["sessionID"],
+            "s2"
+        );
+    }
+
+    /// E: an unknown `session.status` word is not news. Mapping it to `Retry`
+    /// pinned the chat "Running" forever, because no idle event follows a
+    /// status the adapter never understood.
+    #[test]
+    fn an_unknown_session_status_is_dropped_not_read_as_busy() {
+        let mut state = V2StreamState::default();
+        let known = json!({
+            "type": "session.status",
+            "data": { "sessionID": "s1", "status": { "type": "busy" } }
+        });
+        assert_eq!(
+            translate_v2_event(&known, &mut state),
+            Some(HarnessEvent::SessionStatus {
+                session: SessionId::new("s1"),
+                state: SessionState::Busy,
+            })
+        );
+        let idle = json!({
+            "type": "session.status",
+            "data": { "sessionID": "s1", "status": { "type": "idle" } }
+        });
+        assert_eq!(
+            translate_v2_event(&idle, &mut state),
+            Some(HarnessEvent::SessionStatus {
+                session: SessionId::new("s1"),
+                state: SessionState::Idle,
+            })
+        );
+        let unknown = json!({
+            "type": "session.status",
+            "data": { "sessionID": "s1", "status": { "type": "hibernating" } }
+        });
+        assert_eq!(
+            translate_v2_event(&unknown, &mut state),
+            None,
+            "an unknown status is not news and must not pin a spinner"
         );
     }
 

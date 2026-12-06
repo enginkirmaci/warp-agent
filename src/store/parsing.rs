@@ -189,8 +189,10 @@ fn tool_label_from_input(state: &serde_json::Value) -> Option<String> {
 
 pub(super) fn apply_tool_state(state: &serde_json::Value, tool: &mut ToolItem) {
     if let Some(status) = state.get("status").and_then(serde_json::Value::as_str) {
-        tool.status = status.into();
-        tool.is_error = status.eq_ignore_ascii_case("error");
+        // one parser for the whole vocabulary: an unknown harness word lands
+        // as Pending and never as an accidental spinner or error row
+        tool.status = crate::harness::ToolStatus::from_wire(status);
+        tool.is_error = tool.status == crate::harness::ToolStatus::Failed;
     }
     if let Some(title) = state.get("title").and_then(serde_json::Value::as_str) {
         if !title.is_empty() {
@@ -504,6 +506,33 @@ mod tests {
             &mut tool,
         );
         assert_eq!(tool.title, "cargo test -p warp-agent");
+    }
+
+    /// F: the four wire words round-trip through the typed status, and an
+    /// unknown one lands as pending instead of silently losing the spinner.
+    #[test]
+    fn a_tool_status_word_is_typed_not_carried_as_a_string() {
+        use crate::harness::ToolStatus;
+        for (wire, expected) in [
+            ("pending", ToolStatus::Pending),
+            ("running", ToolStatus::Running),
+            ("completed", ToolStatus::Completed),
+            ("error", ToolStatus::Failed),
+        ] {
+            let tool = tool_after(&json!({ "status": wire }));
+            assert_eq!(tool.status, expected, "the word {wire} parses");
+            assert_eq!(
+                tool.status.as_wire(),
+                wire,
+                "the typed status serializes back to its own word"
+            );
+        }
+        // a spelling the app does not know is a pending call, never a spinner
+        // and never an error row
+        let unknown = tool_after(&json!({ "status": "in_progress" }));
+        assert_eq!(unknown.status, ToolStatus::Pending);
+        assert!(!unknown.is_running());
+        assert!(!unknown.is_error);
     }
 
     #[test]

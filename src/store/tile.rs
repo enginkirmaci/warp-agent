@@ -563,7 +563,7 @@ impl ChatTile {
                         self.items.push(Arc::new(ChatItem::Tool(ToolItem {
                             part_id: id.to_string(),
                             tool: tool_name.into(),
-                            status: "pending".into(),
+                            status: crate::harness::ToolStatus::Pending,
                             title: tool_name.into(),
                             file_path: String::new(),
                             diff: None,
@@ -760,7 +760,7 @@ impl ChatTile {
                         let mut tool = ToolItem {
                             part_id: id.into(),
                             tool: tool_name.into(),
-                            status: "pending".into(),
+                            status: crate::harness::ToolStatus::Pending,
                             title: tool_name.into(),
                             file_path: String::new(),
                             diff: None,

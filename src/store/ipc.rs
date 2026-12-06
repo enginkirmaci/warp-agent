@@ -361,18 +361,29 @@ impl Store {
         cx: &mut Context<Self>,
     ) -> HarnessAnswer {
         if crate::harness::attached(&harness) {
+            if self.attached.contains_key(&harness) {
+                return HarnessAnswer::Ready(Ok(json!({ "ok": true })));
+            }
+            // the attach itself is on a background executor (its `start` may
+            // block for 12.5 s), so this reply parks on the same lane a
+            // managed server's boot parks on and answers from
+            // `answer_attached_start`
+            let call_id = self.ipc_harness_call_id();
+            self.ipc_harness_start_calls
+                .push((harness.clone(), call_id));
             self.ensure_attached(&harness, cx);
-            return match self.attached.get(&harness) {
-                Some(_) => HarnessAnswer::Ready(Ok(json!({ "ok": true }))),
-                None => {
-                    let detail = self
-                        .attached_status
-                        .get(&harness)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{} did not attach", harness.label()));
-                    HarnessAnswer::Ready(Err(format!("unavailable: {detail}")))
-                }
-            };
+            // a pre-flight refusal (disabled, unknown id, no factory) is known
+            // here already and must not park a reply nothing will answer
+            if !self.attaching.contains(&harness) && !self.attached.contains_key(&harness) {
+                let detail = self
+                    .attached_status
+                    .get(&harness)
+                    .cloned()
+                    .unwrap_or_else(|| "the adapter did not start".into());
+                self.fail_harness_start_calls(&harness, &detail);
+                return HarnessAnswer::Ready(Err(format!("unavailable: {detail}")));
+            }
+            return HarnessAnswer::Pending(call_id);
         }
         let key = if crate::harness::shared_server(&harness) {
             self.shared_key()
@@ -475,6 +486,48 @@ impl Store {
     fn ipc_harness_timeout(&mut self, call_id: u64) {
         if let Some(reply) = self.ipc_harness_calls.remove(&call_id) {
             let _ = reply.send(Err("timed out".into()));
+        }
+    }
+
+    /// Answers the door `harness start` calls parked on one attach: `error` is
+    /// the failure detail, or `None` when the adapter really started.
+    pub(super) fn answer_attached_start(&mut self, harness: &HarnessId, error: Option<String>) {
+        let (answered, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.ipc_harness_start_calls)
+                .into_iter()
+                .partition(|(id, _)| id == harness);
+        self.ipc_harness_start_calls = waiting;
+        for (_, call_id) in answered {
+            let result = match &error {
+                Some(error) => Err(format!("unavailable: {error}")),
+                None => Ok(json!({ "ok": true })),
+            };
+            self.ipc_harness_result(call_id, result);
+        }
+    }
+
+    /// Answers the door `models` calls parked on an attached harness's attach.
+    ///
+    /// The attached catalog loads synchronously once the adapter is in
+    /// (`load_attached_catalog`), so unlike a managed server there is no
+    /// `ModelsLoaded` event to fan these out — without this, `models` for a
+    /// harness whose first attach is still booting would wait out the whole
+    /// `ANSWER_TIMEOUT` with its answer already available.
+    pub(super) fn answer_attached_model_waiters(
+        &mut self,
+        harness: &HarnessId,
+        error: Option<String>,
+    ) {
+        let (answered, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ipc_models_waiters)
+            .into_iter()
+            .partition(|(requested, _)| requested.as_ref() == Some(harness));
+        self.ipc_models_waiters = waiting;
+        for (requested, reply) in answered {
+            let answer = match &error {
+                Some(detail) => Err(format!("unavailable: {detail}")),
+                None => Ok(self.models_payload(requested.clone())),
+            };
+            let _ = reply.send(answer);
         }
     }
 
@@ -1038,14 +1091,19 @@ impl Store {
         Value::Array(workspaces)
     }
 
-    /// Fails every run still parked on a workspace whose server just died
-    /// before their session ever existed. A background run's parked tile
+    /// Fails every run still owned by a workspace whose server just died.
+    ///
+    /// The sweep is by `workspace`, not by "has no session yet": a run whose
+    /// session already exists parks its reply on the turn's idle, and a dead
+    /// server can never idle it. Skipping those runs left the `oneshot` sender
+    /// parked for the process lifetime, and `run-prompt` has no timeout on the
+    /// door, so the client waited forever too. A background run's parked tile
     /// leaves with it — nothing visible should linger behind a dead run.
     pub fn ipc_fail_parked_runs(&mut self, workspace: &str, error: &str, cx: &mut Context<Self>) {
         let doomed: Vec<u64> = self
             .ipc_runs
             .iter()
-            .filter(|(_, run)| run.workspace == workspace && run.session_id.is_none())
+            .filter(|(_, run)| run.workspace == workspace)
             .map(|(run, _)| *run)
             .collect();
         for run in doomed {
@@ -1904,6 +1962,63 @@ mod tests {
         assert_eq!(
             received.try_recv().expect("the reply fires").unwrap(),
             json!({"ok": true})
+        );
+    }
+
+    /// B: `harness start` on an attached harness parks until the background
+    /// attach answers.
+    ///
+    /// It used to answer straight from `ensure_attached`, which was honest
+    /// only while `start()` ran inline. Now the boot is on the background
+    /// executor, so the reply must park on the same lane a managed server's
+    /// boot parks on — answering `Ready(Ok)` at click time would report a
+    /// service that had not started yet.
+    #[gpui_kit::gpui::test]
+    fn an_attached_start_parks_until_the_attach_answers(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let _home = crate::store::test_support::HomeGuard::new();
+        let store = cx.update(Store::for_probe);
+        store.update(cx, |store, cx| {
+            store
+                .set_harness_enabled("opencode-v2", true, cx)
+                .expect("opencode-v2 on");
+        });
+
+        let (reply, mut received) = tokio::sync::oneshot::channel();
+        store.update(cx, |store, cx| {
+            store.handle_ipc(
+                IpcCommand::Harness {
+                    method: "start".into(),
+                    params: json!({ "harness": "opencode-v2" }),
+                    reply,
+                },
+                cx,
+            );
+            assert!(
+                store.is_attaching(&HarnessId::new("opencode-v2")),
+                "the attach is in flight, not done"
+            );
+            assert!(
+                !store.attached.contains_key(&HarnessId::new("opencode-v2")),
+                "nothing is attached yet, so the reply cannot say ok"
+            );
+            assert!(
+                received.try_recv().is_err(),
+                "the reply is parked instead of claiming a service that is \
+                 still booting"
+            );
+        });
+
+        // the attach fails: the parked reply learns the reason
+        store.update(cx, |store, _| {
+            store.answer_attached_start(&HarnessId::new("opencode-v2"), Some("no service".into()));
+        });
+        assert_eq!(
+            received
+                .try_recv()
+                .expect("the parked reply fires")
+                .unwrap_err(),
+            "unavailable: no service"
         );
     }
 

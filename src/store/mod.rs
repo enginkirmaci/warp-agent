@@ -2,7 +2,7 @@
 //! transcripts, queues, permissions, questions and subagent tracking. A 1:1
 //! port of MainViewModel + ChatTileViewModel + the ChatItems model.
 
-use crate::harness::{Harness, HarnessConfig, HarnessId};
+use crate::harness::{Harness, HarnessConfig, HarnessId, ToolStatus};
 use crate::oc::{self, ApiRequest, CommandInfo, ModelInfo, NetCommand, SessionInfo, StoredMessage};
 // the store's event intake is public, so its event type is reachable from here
 pub use crate::oc::UiEvent;
@@ -363,6 +363,19 @@ pub struct Store {
     /// event stream is pumped into the typed store path by a spawned task.
     /// Managed harnesses live on the net thread's host instead.
     attached: BTreeMap<HarnessId, Box<dyn Harness>>,
+    /// Attached harnesses whose `start()` is running on a background executor.
+    ///
+    /// `Harness::start` blocks — opencode v2 shells out to `service status`
+    /// and polls up to 12.5 s, opencode v1 waits on `block_on` — so it must
+    /// never run here. The entry is inserted before the work is sent and
+    /// removed when its result lands, and its presence is what makes a second
+    /// click during the boot a no-op instead of a second attach.
+    attaching: HashSet<HarnessId>,
+    /// The lane a background attach answers on. Its sender is cloned into the
+    /// background task; the store drains the receiver once a boot is in flight
+    /// ([`Self::drain_attaches`]) and never blocks on it.
+    attach_tx: async_channel::Sender<AttachOutcome>,
+    attach_rx: async_channel::Receiver<AttachOutcome>,
     /// Last attach failure per attached harness, surfaced by settings/door.
     pub attached_status: BTreeMap<HarnessId, String>,
     pub is_settings_open: bool,
@@ -444,6 +457,10 @@ pub struct Store {
     /// attachments, workspace folder). ServerStarted converts them into
     /// pending_sends + CreateSessionIn pairs.
     pending_shared_drafts: Vec<(String, String, Vec<AttachmentItem>, String)>,
+    /// chat tiles whose send is parked on an attached harness's boot: `start`
+    /// runs on a background executor, so the prompt stays in the tile until
+    /// the adapter lands. The successful attach resumes it.
+    pending_attached_sends: Vec<(String, HarnessId)>,
     /// workspaces started by Restore whose open-tile lists reload on ServerStarted
     pending_restores: Vec<(String, Vec<String>)>,
     /// chats requested while their workspace server was still starting
@@ -538,6 +555,37 @@ pub struct Store {
     pub file_results: Option<FileSuggest>,
 }
 
+/// The answer one background attach sends back to the store.
+///
+/// `Harness::start` blocks (opencode v2 shells out and polls up to 12.5 s), so
+/// the store never calls it inline. The adapter travels back here on success —
+/// that is the only way a `Box<dyn Harness>` moves from a background thread
+/// into the store — and [`Store::attached`] is filled from it, never before
+/// it. A failure carries the reason the settings row and the door report.
+enum AttachOutcome {
+    Ready {
+        harness: HarnessId,
+        adapter: Box<dyn Harness>,
+    },
+    Failed {
+        harness: HarnessId,
+        detail: String,
+    },
+}
+
+/// How often a foreground attach drain wakes to look for an answer.
+const ATTACH_POLL: Duration = Duration::from_millis(50);
+
+/// Posts one attach outcome onto the store's lane.
+///
+/// A closure, not an `await`: the background task ends here, and the lane is
+/// unbounded and drained every [`ATTACH_POLL`], so there is nothing to wait on.
+fn send_attach(tx: &async_channel::Sender<AttachOutcome>, outcome: AttachOutcome) {
+    if let Err(err) = tx.send_blocking(outcome) {
+        tracing::warn!("attach lane closed: {err}");
+    }
+}
+
 /// A /find/file answer as delivered to the @ mention menu.
 pub struct FileSuggest {
     pub ws_key: String,
@@ -580,6 +628,10 @@ impl Store {
 
         let mut startup_models = vec![DEFAULT_MODEL_ENTRY.to_string()];
         let mut model_infos = Vec::new();
+        // one lane for every contested attach's answer: bounded only by how
+        // many attached harnesses the registry has, and the store removes an
+        // id from `attaching` the moment its answer lands
+        let (attach_tx, attach_rx) = async_channel::unbounded();
         let mut variants_by_model = HashMap::new();
         let mut context_limit_by_model = HashMap::new();
         for model in crate::settings::load_models_cache() {
@@ -625,6 +677,9 @@ impl Store {
             auto_allow,
             harness_ingest: true,
             attached: BTreeMap::new(),
+            attaching: HashSet::new(),
+            attach_tx,
+            attach_rx,
             attached_status: BTreeMap::new(),
             is_settings_open: false,
             is_about_open: false,
@@ -675,6 +730,7 @@ impl Store {
             pending_sends: Vec::new(),
             pending_create_harness: std::collections::VecDeque::new(),
             pending_shared_drafts: Vec::new(),
+            pending_attached_sends: Vec::new(),
             pending_restores: Vec::new(),
             pending_opens: Vec::new(),
             pending_session_sends: Vec::new(),
@@ -1847,7 +1903,10 @@ impl Store {
     pub fn tile_columns(&self, grid_width: f32, min_track: f32, gap: f32) -> usize {
         let visible = self.open_tiles.iter().filter(|t| !t.background).count();
         let by_count = ((visible as f64).sqrt().ceil() as usize).max(1);
-        if visible <= 1 || !(grid_width > 0.) || !(min_track > 0.) {
+        // A non-finite or non-positive input is degenerate, and NaN must take
+        // this path: `value <= 0.` would be false for NaN and let it through.
+        let usable = |value: f32| value.is_finite() && value > 0.;
+        if visible <= 1 || !usable(grid_width) || !usable(min_track) {
             return 1;
         }
         let gap = gap.max(0.);
@@ -2018,6 +2077,13 @@ impl Store {
         self.attached_status.get(id)
     }
 
+    /// Whether an attach for this harness is running on the background
+    /// executor. The settings row reads it to say "Connecting…" instead of
+    /// offering a Start that would be a no-op.
+    pub fn is_attaching(&self, id: &HarnessId) -> bool {
+        self.attaching.contains(id)
+    }
+
     fn set_attached_status(&mut self, id: &HarnessId, detail: impl Into<String>) {
         self.attached_status.insert(id.clone(), detail.into());
     }
@@ -2026,12 +2092,26 @@ impl Store {
     /// use and pumps its typed event stream into the store. The adapter stays
     /// connected until the harness is disabled; it never stops the shared
     /// service.
+    ///
+    /// The call is asynchronous by design. `Harness::start` blocks — opencode
+    /// v2 shells out to `service status`/`service start` and then polls up to
+    /// 12.5 s, and opencode v1 waits on its runtime — and this method is
+    /// reached from click handlers (`create_tile`, the settings Start row, the
+    /// door's `start`). Running it here froze the window for the whole boot,
+    /// so the attach is spawned on the background executor and its result
+    /// arrives on [`Self::attach_rx`], drained by [`Self::drain_attaches`].
+    /// `attached` therefore never holds an adapter that did not actually
+    /// connect: [`Self::on_attach_outcome`]'s success arm is the only writer
+    /// of a successful attach.
+    ///
+    /// A call while a boot is already in flight is a no-op ([`Self::attaching`]),
+    /// which is what keeps a double click from starting the service twice.
     pub fn ensure_attached(&mut self, id: &HarnessId, cx: &mut Context<Self>) {
         if !self.settings.harness_enabled(id.as_str()) {
             self.set_attached_status(id, format!("{} is disabled", crate::harness::label(id)));
             return;
         }
-        if self.attached.contains_key(id) {
+        if self.attached.contains_key(id) || self.attaching.contains(id) {
             return;
         }
         let Some(descriptor) = crate::harness::registry().get(id) else {
@@ -2043,15 +2123,99 @@ impl Store {
             return;
         };
         let executable = self.settings.harness_executable(id.as_str());
-        let mut adapter = factory(HarnessConfig::new(executable));
-        match adapter.start() {
-            Ok(()) => {
+        self.attaching.insert(id.clone());
+        let started = id.clone();
+        // The result comes back through the store's one attach channel, which
+        // the store's pump drains like every other background lane: this gpui
+        // rev does not service cross-thread channel wakeups on foreground
+        // tasks, so the drain is a `select!` against a short timer, the shape
+        // `warpui_kit_core::pump` documents for the app's net channel.
+        let tx = self.attach_tx.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut adapter = factory(HarnessConfig::new(executable));
+                let outcome = match adapter.start() {
+                    Ok(()) => AttachOutcome::Ready {
+                        harness: started,
+                        adapter,
+                    },
+                    Err(err) => AttachOutcome::Failed {
+                        harness: started,
+                        detail: err.to_string(),
+                    },
+                };
+                // bounded by the registry's attached-harness count: the store
+                // removes the id from `attaching` as each answer lands
+                crate::store::send_attach(&tx, outcome);
+            })
+            .detach();
+        // a foreground drain so the row, the parked prompt and the door reply
+        // follow the boot within a tick without any of them waiting on it;
+        // the 1 Hz store tick is the backstop if this task is ever dropped
+        cx.spawn(async move |store, cx| {
+            loop {
+                cx.background_executor().timer(ATTACH_POLL).await;
+                let done = store
+                    .update(cx, |store, cx| {
+                        store.drain_attaches(cx);
+                        store.attaching.is_empty()
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Takes whatever one background attach has answered, if anything.
+    ///
+    /// Called from the store's 1 Hz tick and from the attach's own drain task:
+    /// the answer is cheap to check and idempotent, so any number of callers
+    /// is fine, and a boot that takes 12 s is not waited on by any of them.
+    pub fn drain_attaches(&mut self, cx: &mut Context<Self>) {
+        while let Ok(outcome) = self.attach_rx.try_recv() {
+            self.on_attach_outcome(outcome, cx);
+        }
+    }
+
+    /// Installs a started adapter, or records why it did not start.
+    ///
+    /// The success arm is the **only** writer of `self.attached`: an adapter
+    /// is in the map because its `start()` returned `Ok`, never because a
+    /// click asked for one. The failure arm keeps the last detail where the
+    /// settings row and the door's `health` read it.
+    fn on_attach_outcome(&mut self, outcome: AttachOutcome, cx: &mut Context<Self>) {
+        match outcome {
+            AttachOutcome::Ready { harness, adapter } => {
+                self.attaching.remove(&harness);
+                // a disable that landed while the boot ran wins: the adapter
+                // must not install itself behind the switch, and it is a live
+                // adapter by now, so it has to be stopped rather than dropped
+                if !self.settings.harness_enabled(harness.as_str()) {
+                    let mut adapter = adapter;
+                    let _ = adapter.stop();
+                    self.attached_status.insert(
+                        harness.clone(),
+                        format!("{} is disabled", crate::harness::label(&harness)),
+                    );
+                    self.answer_attached_start(
+                        &harness,
+                        Some(format!(
+                            "{} was disabled while connecting",
+                            crate::harness::label(&harness)
+                        )),
+                    );
+                    self.repaint(cx);
+                    return;
+                }
                 self.harness_ingest = true;
                 let events = adapter.events();
-                self.attached.insert(id.clone(), adapter);
-                self.attached_status.remove(id);
-                self.load_attached_catalog(id, cx);
-                let id = id.clone();
+                self.attached.insert(harness.clone(), adapter);
+                self.attached_status.remove(&harness);
+                self.load_attached_catalog(&harness, cx);
+                let id = harness.clone();
                 cx.spawn(async move |store, cx| {
                     while let Ok(event) = events.recv().await {
                         let id = id.clone();
@@ -2061,19 +2225,63 @@ impl Store {
                     }
                 })
                 .detach();
+                // a door `harness start` parked on this attach answers now
+                self.answer_attached_start(&harness, None);
+                // prompts that arrived while the service booted: the tile
+                // still holds its text, so the send runs now
+                let parked: Vec<String> = self
+                    .pending_attached_sends
+                    .extract_if(.., |(_, waiting)| waiting == &harness)
+                    .map(|(tile_key, _)| tile_key)
+                    .collect();
+                for tile_key in parked {
+                    self.send_from_tile(&tile_key, cx);
+                }
+                self.repaint(cx);
             }
-            Err(err) => {
-                let detail = err.to_string();
-                tracing::warn!("{id} attach failed: {detail}");
-                self.set_attached_status(id, detail.clone());
-                if let Some(tile) = self.focused_tile.clone() {
+            AttachOutcome::Failed { harness, detail } => {
+                self.attaching.remove(&harness);
+                tracing::warn!("{harness} attach failed: {detail}");
+                self.set_attached_status(&harness, detail.clone());
+                // the settings refresh spinner is parked on this attach
+                if self.models_refreshing.as_ref() == Some(&harness) {
+                    self.models_refreshing = None;
+                }
+                // and so is any door `models` call: it parked because the
+                // catalog could not be read without an adapter, and there is
+                // no `ModelsLoaded` coming to answer it
+                self.answer_attached_model_waiters(&harness, Some(detail.clone()));
+                // the boot failed: the parked prompts are not sent, and each
+                // tile says why instead of waiting for a service that is not
+                // coming
+                let parked: Vec<String> = self
+                    .pending_attached_sends
+                    .extract_if(.., |(_, waiting)| waiting == &harness)
+                    .map(|(tile_key, _)| tile_key)
+                    .collect();
+                for tile_key in parked {
                     self.tile_note(
-                        &tile,
-                        &format!("{} is unavailable: {detail}", crate::harness::label(id)),
+                        &tile_key,
+                        &format!(
+                            "{} is unavailable: {detail}",
+                            crate::harness::label(&harness)
+                        ),
                         true,
                         cx,
                     );
                 }
+                if let Some(tile) = self.focused_tile.clone() {
+                    self.tile_note(
+                        &tile,
+                        &format!(
+                            "{} is unavailable: {detail}",
+                            crate::harness::label(&harness)
+                        ),
+                        true,
+                        cx,
+                    );
+                }
+                self.answer_attached_start(&harness, Some(detail));
                 self.repaint(cx);
             }
         }
@@ -2120,12 +2328,18 @@ impl Store {
                 self.models_refreshing = None;
                 self.attached_status.remove(id);
                 self.load_attached_commands(id, cx);
+                // An attached catalog loads here, synchronously: no
+                // `ModelsLoaded` event follows, so the door `models` replies
+                // parked on this harness would otherwise time out even though
+                // their answer is in hand.
+                self.answer_attached_model_waiters(id, None);
                 self.repaint(cx);
             }
             Err(err) => {
                 let detail = err.to_string();
-                self.set_attached_status(id, detail);
+                self.set_attached_status(id, detail.clone());
                 self.models_refreshing = None;
+                self.answer_attached_model_waiters(id, Some(detail));
                 self.repaint(cx);
             }
         }
@@ -2241,6 +2455,11 @@ impl Store {
         if !enabled {
             let harness = HarnessId::from(id);
             if crate::harness::attached(&harness) {
+                // a boot still on the background executor is not cancelled
+                // here: `attaching` stays until its answer lands, so a
+                // re-enable cannot start a second attach behind it. The
+                // outcome sees the switch is off and drops (stops) the
+                // adapter it built instead of installing it.
                 if let Some(mut adapter) = self.attached.remove(&harness) {
                     let _ = adapter.stop();
                 }
@@ -4660,6 +4879,133 @@ mod harness_settings_tests {
         store.update(cx, |store, cx| {
             assert!(store.set_harness_enabled("dsh", false, cx).is_err());
             assert!(store.harness_id_enabled("dsh"));
+        });
+    }
+
+    /// B: the attach must not run on the GPUI thread.
+    ///
+    /// `Harness::start` for an attached harness shells out to `service status`
+    /// and polls until the service answers — seconds of wall clock. Running
+    /// that here froze the window: the settings row, the tile and the door all
+    /// went silent for the whole boot. The store now hands the boot to the
+    /// background executor and installs the adapter when its answer lands, so
+    /// the click returns immediately and `attached` still only ever holds an
+    /// adapter whose `start()` really returned `Ok`.
+    /// B: the attach must not run on the GPUI thread.
+    ///
+    /// `Harness::start` for an attached harness shells out to `service status`
+    /// and polls until the service answers — seconds of wall clock in the real
+    /// CLI. Running that inline froze the window: the settings row, the tile
+    /// and the door all went silent for the whole boot. The store now hands
+    /// the boot to the background executor and installs the adapter when its
+    /// answer lands, so the click returns at once while `attached` still only
+    /// ever holds an adapter whose `start()` really returned `Ok`.
+    #[gpui_kit::gpui::test]
+    fn the_attach_boots_off_the_ui_thread_and_installs_only_on_success(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        // A CLI whose `service status` costs measurable wall clock and whose
+        // `service start` fails at once: the boot takes ~700 ms and ends in a
+        // typed failure, so the test proves the *shape* (off-thread, install
+        // only on Ok) without waiting out the real 12.5 s poll ladder.
+        let cli = home.home.join("slow-opencode");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"service\" ] && [ \"$2\" = \"status\" ]; then\n\
+               sleep 0.7\n\
+               echo stopped\n\
+             else\n\
+               echo 'no service here' >&2\n\
+               exit 1\n\
+             fi\n",
+        )
+        .expect("slow CLI");
+        let mut permissions = std::fs::metadata(&cli).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cli, permissions).expect("permissions");
+
+        let store = cx.update(Store::for_probe);
+        store.update(cx, |store, _| {
+            store.settings.harnesses.insert(
+                "opencode-v2".into(),
+                crate::settings::HarnessEntry::new(true, cli.to_string_lossy().into_owned()),
+            );
+        });
+
+        // the click: it must return well before the boot it started finishes
+        let started = std::time::Instant::now();
+        store.update(cx, |store, cx| {
+            store.ensure_attached(&HarnessId::new("opencode-v2"), cx);
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "the attach call returns at once instead of blocking the UI thread \
+             for the whole boot, which the fake costs 700 ms of (took {elapsed:?})"
+        );
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.is_attaching(&HarnessId::new("opencode-v2")),
+                "the boot is recorded as in flight"
+            );
+            assert!(
+                store.attached(&HarnessId::new("opencode-v2")).is_none(),
+                "nothing is installed before the adapter really started"
+            );
+        });
+
+        // a second click during the boot must not start a second attach
+        store.update(cx, |store, cx| {
+            store.ensure_attached(&HarnessId::new("opencode-v2"), cx);
+        });
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.is_attaching(&HarnessId::new("opencode-v2")),
+                "the in-flight marker survives a second click, so the boot is \
+                 not doubled and the service is not started twice"
+            );
+            assert!(
+                store.attached(&HarnessId::new("opencode-v2")).is_none(),
+                "and the second click installed nothing either"
+            );
+        });
+
+        // the boot runs on real threads against a real child process: wait for
+        // its answer the way a person would, by letting the executor turn
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            store.update(cx, |store, cx| store.drain_attaches(cx));
+            if !store.read_with(cx, |store, _| {
+                store.is_attaching(&HarnessId::new("opencode-v2"))
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the boot answers instead of leaving the row connecting forever"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        store.read_with(cx, |store, _| {
+            let detail = store
+                .attached_status(&HarnessId::new("opencode-v2"))
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                store.attached(&HarnessId::new("opencode-v2")).is_none(),
+                "the fake CLI never brings a service up, so no adapter is installed"
+            );
+            assert!(
+                detail.contains("no service here"),
+                "the failure carries the CLI's own reason instead of leaving \
+                 the row blank: {detail:?}"
+            );
         });
     }
 

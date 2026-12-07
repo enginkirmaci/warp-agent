@@ -728,22 +728,25 @@ impl WarpWindow {
     }
 }
 
-/// The sentence an empty grid says, chosen from the store's four workspace
-/// facts. One function so the frame and the probe's accessor can only agree:
-/// a branch added here is a branch both of them read.
-fn empty_state_hint(
-    has_no_ws: bool,
-    has_idle_ws: bool,
-    has_running_ws: bool,
-) -> Option<&'static str> {
+/// The sentence an empty grid says, chosen from the store's workspace facts.
+/// One function so the frame and the probe's accessor can only agree: a branch
+/// added here is a branch both of them read.
+///
+/// There is no "start the server" branch. Starting a server is not a job the
+/// window asks a person to do: opening a chat starts its workspace's server,
+/// opening a folder starts it (to fill the list), and the restore banner starts
+/// it for the chats it reopens. A sentence telling someone to start one and a
+/// button under it were the app asking for a step it performs itself on the
+/// next click it already offers — so the empty state names that click instead.
+fn empty_state_hint(has_no_ws: bool) -> Option<&'static str> {
     if has_no_ws {
         Some("Add a workspace folder to begin.")
-    } else if has_idle_ws {
-        Some("Start the server to load your chats.")
-    } else if has_running_ws {
-        Some("Open a chat from the sidebar, or start a new one with the + next to a workspace.")
     } else {
-        None
+        // A workspace exists and nothing is open. Its server may be down: that
+        // is why the sidebar can read "No chats yet" over a folder that has
+        // chats. Both the + and the folder row start it, which is what the
+        // sentence points at rather than asking for a separate step.
+        Some("Open a chat from the sidebar, or start a new one with the + next to a workspace.")
     }
 }
 
@@ -1987,38 +1990,24 @@ impl WarpWindow {
         cx.notify();
     }
 
-    /// What the empty state offers a person who has a workspace folder but no
-    /// open chat: the hint it draws and, when the hint names the verb, the
-    /// workspace whose server its "Start the server" control starts.
+    /// The sentence the empty state draws for a person who has no open chat,
+    /// or `None` when the state draws no sentence at all.
     ///
     /// It recomputes the render branch's own predicate (`has_tiles`,
-    /// `has_no_workspace`, `has_idle_workspace`, `has_running_workspace`) from
-    /// the store, so a probe can only see this answer when the drawn frame and
-    /// the accessor agree. It cannot see the button itself: this headless
-    /// platform builds no accessibility tree (`debug_a11y_tree_json` is `None`,
-    /// as `title_probe` documents) and a `debug_selector` is a no-op outside a
-    /// test-support build of the app's own render — what the accessor proves
-    /// is the branch and its target, not the pixels.
+    /// `has_no_workspace`) through the frame's own chooser, so a probe can only
+    /// see this answer when the drawn frame and the accessor agree. There is no
+    /// control to report: the window starts a workspace's server itself — on
+    /// the +, on the folder row, and behind the restore banner — so the empty
+    /// state names one of those clicks instead of asking for a separate
+    /// "start the server" step.
     #[doc(hidden)]
-    pub fn empty_state_start_for_probe(&self, cx: &App) -> Option<(String, Option<String>)> {
+    pub fn empty_state_hint_for_probe(&self, cx: &App) -> Option<String> {
         let store = self.store.read(cx);
         if store.has_tiles() {
             return None;
         }
         // the frame's own chooser, not a copy of its strings
-        let hint = empty_state_hint(
-            store.has_no_workspace(),
-            store.has_idle_workspace(),
-            store.has_running_workspace(),
-        )?;
-        // the control is the idle branch's alone, and it names the selected
-        // workspace exactly as the button's own click handler reads it
-        let target = if store.selected_workspace_is_idle() {
-            store.selected_workspace.clone()
-        } else {
-            None
-        };
-        Some((hint.to_string(), target))
+        empty_state_hint(store.has_no_workspace()).map(str::to_string)
     }
 
     /// The scope chip the list is on, by its key, so a probe can read a scoped
@@ -3950,69 +3939,29 @@ impl WarpWindow {
             .overflow_hidden()
             .relative();
 
-        let (has_tiles, has_no_ws, has_idle_ws, has_running_ws) = {
+        let (has_tiles, has_no_ws) = {
             let store = self.store.read(cx);
-            (
-                store.has_tiles(),
-                store.has_no_workspace(),
-                store.has_idle_workspace(),
-                store.has_running_workspace(),
-            )
+            (store.has_tiles(), store.has_no_workspace())
         };
-        if !has_tiles {
-            let hint = empty_state_hint(has_no_ws, has_idle_ws, has_running_ws);
-            if let Some(hint) = hint {
-                // The idle branch names the verb, so it carries the verb's
-                // control: a person told to "start the server" had no way to
-                // do it from here. `connect_expanded_workspace` is the call the
-                // sidebar's folder row makes when it opens (it starts the
-                // workspace's server, and refreshes the shared harness's
-                // folder list when that one is already up); the row's
-                // `select_workspace` is skipped, because this button already
-                // targets the selected workspace.
-                let mut empty = div()
+        if !has_tiles && let Some(hint) = empty_state_hint(has_no_ws) {
+            // A sentence, and no verb under it: every step it names is a click
+            // the window already offers (the sidebar's folder row or its +),
+            // and each of those starts the workspace's server on the way.
+            main = main.child(
+                div()
                     .absolute()
                     .inset_0()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_2()
                     .child(
                         div()
                             .text_size(px(fonts.font_body))
                             .text_color(theme::text_muted())
                             .child(hint),
-                    );
-                // the button acts on the selected workspace, so it is offered
-                // only when THAT workspace is the idle one the hint describes
-                if has_idle_ws && self.store.read(cx).selected_workspace_is_idle() {
-                    let store = self.store.clone();
-                    // the kit's button takes no debug selector of its own; the
-                    // wrapper names the control so a probe can click the real
-                    // one rather than a copy of its handler
-                    empty =
-                        empty.child(div().debug_selector(|| "empty-start-server".into()).child(
-                            crate::ui::button(
-                                "empty-start-server",
-                                "Start the server",
-                                BtnKind::Outline,
-                                self.store.read(cx).accent.accent,
-                                fonts.font_control,
-                                true,
-                                move |_, _, cx| {
-                                    let path = store.read(cx).selected_workspace.clone();
-                                    if let Some(path) = path {
-                                        store.update(cx, |store, cx| {
-                                            store.connect_expanded_workspace(&path, cx);
-                                        });
-                                    }
-                                },
-                            ),
-                        ));
-                }
-                main = main.child(empty);
-            }
+                    ),
+            );
         }
 
         let (show_restore, restore_text) = {

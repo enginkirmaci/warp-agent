@@ -1968,30 +1968,6 @@ impl Store {
         self.workspaces.is_empty()
     }
 
-    pub fn has_idle_workspace(&self) -> bool {
-        !self.workspaces.is_empty() && !self.is_server_running
-    }
-
-    /// Whether the workspace the empty state's Start button would target is
-    /// itself waiting for a server.
-    ///
-    /// The hint above the button is chosen from a store-wide "any workspace is
-    /// idle" test, while the button's click reads the *selected* workspace. With
-    /// one workspace running and another idle and selected, the hint said "start
-    /// the server" and the button then started the one already up, so the
-    /// control never did what its own sentence promised.
-    pub fn selected_workspace_is_idle(&self) -> bool {
-        self.selected_workspace.as_deref().is_some_and(|path| {
-            self.workspaces
-                .iter()
-                .any(|ws| ws.folder_path() == path && !self.runtimes.contains_key(path))
-        })
-    }
-
-    pub fn has_running_workspace(&self) -> bool {
-        !self.workspaces.is_empty() && self.is_server_running
-    }
-
     pub fn multiple_workspaces(&self) -> bool {
         self.workspaces.len() > 1
     }

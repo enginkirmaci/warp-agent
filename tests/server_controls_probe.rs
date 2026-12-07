@@ -1,17 +1,22 @@
-//! The server's two controls: the empty state's "Start the server" button and
-//! the per-harness start/stop row in Settings → Server.
+//! The server's controls: the per-harness start/stop row in Settings → Server,
+//! and the absence of a start button in the empty state.
 //!
-//! The regression this pins: a person who had a workspace folder and nothing
-//! open was told to "start the server" with no control that did it, and the
-//! page that lists every harness could enable one but never attach or stop it.
+//! The empty state used to say "Start the server to load your chats" and draw a
+//! button under it. It no longer does, because the window starts a server by
+//! itself: opening a chat starts its workspace's server (`new_chat`'s own
+//! `start_workspace`), opening a folder starts it to fill the list
+//! (`connect_expanded_workspace`), and the restore banner starts it for the
+//! chats it reopens. Telling a person to start one — and offering a button for a
+//! step the next click already performs — was the app asking for work it does
+//! itself.
 //!
 //! Every assertion says what it can see. This platform builds no accessibility
 //! tree (`title_probe` documents `debug_a11y_tree_json` returning `None`), so
-//! the empty state is proven through the window's own predicate accessor, the
-//! control's footprint in the drawn frame, and the click's effect on the store
-//! — never through a screen-reader surface.
+//! the empty state is proven through the window's own predicate accessor and
+//! the drawn frame's selectors, and a server start through the command the
+//! store puts on its net lane — never through a screen-reader surface.
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -127,7 +132,7 @@ fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> Option<Bounds<Pixels
 }
 
 #[gpui::test]
-fn server_empty_state_offers_a_start_control_for_the_selected_workspace(cx: &mut TestAppContext) {
+fn server_empty_state_asks_for_a_click_it_already_offers(cx: &mut TestAppContext) {
     let _lock = HOME_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -142,58 +147,39 @@ fn server_empty_state_offers_a_start_control_for_the_selected_workspace(cx: &mut
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store_for_window, cx));
     draw(cx);
 
-    // The window's own predicate, not a copy of the frame's: with a workspace,
-    // no open chat and no runtime the hint is the idle sentence, and the
-    // control it draws targets the selected workspace.
-    let (hint, target) = window
-        .read_with(cx, |window, cx| window.empty_state_start_for_probe(cx))
-        .expect("the empty state draws a hint with a workspace and no tiles");
+    // A workspace, no open chat, no runtime: the empty state names the click
+    // that starts the server, and draws no control of its own.
     assert_eq!(
-        hint, "Start the server to load your chats.",
-        "the idle branch keeps its existing sentence"
+        window.read_with(cx, |window, cx| window.empty_state_hint_for_probe(cx)),
+        Some(
+            "Open a chat from the sidebar, or start a new one with the + next to a workspace."
+                .to_string()
+        ),
+        "the empty state points at the + instead of asking for a start step"
     );
-    assert_eq!(
-        target.as_deref(),
-        Some(folder.as_str()),
-        "the start control targets the selected workspace — the folder the \
-         sidebar's own folder row connects"
+    assert!(
+        bounds_of(cx, "empty-start-server").is_none(),
+        "no start button is drawn in the empty state"
     );
 
-    // The control is a laid-out node in the drawn frame, not merely a bool:
-    // its selector resolves to bounds only when the element was painted.
-    let bounds = bounds_of(cx, "empty-start-server")
-        .expect("the Start the server control is drawn in the empty state");
-
-    // A real click runs the real handler; what it asks the net lane for is the
-    // observable trace, and the store's starting path is that request. The
-    // setup's own commands (a selection asks for a chat list) are drained
-    // first so the assertion below can only see the click's.
+    // The + is that click, and it starts the server on its way: the trace is
+    // the store's own StartServer command on the lane.
     let before = drain(&net).len();
-    cx.simulate_click(bounds.center(), Modifiers::default());
-    cx.run_until_parked();
+    store.update(cx, |store, cx| store.new_chat_for_workspace(&folder, cx));
     let commands = drain(&net);
     assert!(
         commands.iter().any(|command| matches!(
             command,
             NetCommand::StartServer { ws_key, .. } if ws_key == &folder
         )),
-        "the control started the selected workspace's server ({} command(s) \
-         followed the click, {before} before it)",
+        "opening a chat starts the selected workspace's server ({} command(s) \
+         followed the +, {before} before it)",
         commands.len()
-    );
-    // No net thread answers a dead lane, so the frame keeps the same branch.
-    assert_eq!(
-        window.read_with(cx, |window, cx| window.empty_state_start_for_probe(cx)),
-        Some((
-            "Start the server to load your chats.".to_string(),
-            Some(folder.clone())
-        )),
-        "an unanswered start keeps the idle branch, and its control"
     );
 }
 
 #[gpui::test]
-fn server_empty_state_start_moves_the_store_into_its_starting_path(cx: &mut TestAppContext) {
+fn server_empty_state_running_branch_says_the_same_thing(cx: &mut TestAppContext) {
     let _lock = HOME_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -208,9 +194,8 @@ fn server_empty_state_start_moves_the_store_into_its_starting_path(cx: &mut Test
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store_for_window, cx));
     draw(cx);
 
-    // The click's own call, through the store: `connect_expanded_workspace`
-    // starts the server when the workspace has no runtime (and refreshes the
-    // shared harness's folder list when it does).
+    // The folder row's own call: it starts the server when the workspace has
+    // no runtime, which is the other click the empty state names.
     store.update(cx, |store, cx| {
         store.connect_expanded_workspace(&folder, cx)
     });
@@ -225,22 +210,9 @@ fn server_empty_state_start_moves_the_store_into_its_starting_path(cx: &mut Test
         commands.len()
     );
 
-    // Nothing answers a dead lane, so the store stays in the idle branch: the
-    // start was requested, not completed.
-    assert!(
-        store.read_with(cx, |store, _| store.has_idle_workspace()),
-        "a requested start is not a running server"
-    );
-    draw(cx);
-    assert!(
-        window
-            .read_with(cx, |window, cx| window.empty_state_start_for_probe(cx))
-            .is_some_and(|(_, target)| target.as_deref() == Some(folder.as_str())),
-        "the control is still offered while the start is unanswered"
-    );
-
-    // The reply the net thread would send is what moves the store on; from
-    // there the running branch owns the pane and drops the idle control.
+    // The reply the net thread would send moves the store on. The sentence does
+    // not change with it: one branch, so a person reading the pane cannot be
+    // told two different things about a state they cannot see.
     store.update(cx, |store, cx| {
         store.on_net_event(
             UiEvent::ServerStarted {
@@ -251,20 +223,17 @@ fn server_empty_state_start_moves_the_store_into_its_starting_path(cx: &mut Test
         );
     });
     draw(cx);
-    let after = window
-        .read_with(cx, |window, cx| window.empty_state_start_for_probe(cx))
-        .expect("the running branch still says something");
     assert_eq!(
-        after.0, "Open a chat from the sidebar, or start a new one with the + next to a workspace.",
-        "ServerStarted moved the pane to the running branch"
-    );
-    assert_eq!(
-        after.1, None,
-        "the running branch offers no start control: there is nothing left to start"
+        window.read_with(cx, |window, cx| window.empty_state_hint_for_probe(cx)),
+        Some(
+            "Open a chat from the sidebar, or start a new one with the + next to a workspace."
+                .to_string()
+        ),
+        "a running server keeps the same sentence: there is no start step to drop"
     );
     assert!(
         bounds_of(cx, "empty-start-server").is_none(),
-        "the start control is gone from the drawn frame once the server is up"
+        "and still draws no start control"
     );
     let _: Entity<Store> = store;
 }

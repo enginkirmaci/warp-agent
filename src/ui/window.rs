@@ -57,6 +57,19 @@ struct SectionWorkspace<'a> {
 /// virtualized list can size itself without measuring.
 const SIDEBAR_ROW_HEIGHT: f32 = 40.;
 
+/// The sidebar filter's placeholder, and the accessible name of its field.
+///
+/// The field sits on the title bar, over the list it searches — the family's
+/// one search — so the same sentence names it for a person, a screen reader
+/// and the chord that focuses it.
+const SIDEBAR_FILTER_PLACEHOLDER: &str = "Search chats and workspaces";
+
+/// The weight the title bar's field takes: the family draws its title-bar
+/// fields 460 wide with a 160 floor, so a narrow window shrinks the field
+/// before it pushes the brand or the window controls off the bar.
+const TITLEBAR_FIELD_WIDTH: f32 = 460.;
+const TITLEBAR_FIELD_MIN_WIDTH: f32 = 160.;
+
 /// The chats the All list renders under one workspace or worktree: the store's
 /// pinned-then-recent order, capped at the Settings page's limit. Scoped lists
 /// (Needs attention, Running) keep every match.
@@ -585,6 +598,11 @@ pub struct WarpWindow {
     /// The OS title the last frame set: the same activity line as the
     /// titlebar chip, written only when it changes.
     window_title: String,
+    /// A left press landed on the title bar and no motion has started the
+    /// window move yet. Linux starts the move on the first motion (a plain
+    /// click never drags), Windows answers the same press through the bar's
+    /// `HTCAPTION` hitbox, so this flag is only read on the move path.
+    titlebar_should_move: bool,
     /// A retry frame was asked for while the answer is unknown.
     zoom_retry: bool,
     /// The title-bar running panel is open: every live chat, in the order it
@@ -695,6 +713,7 @@ impl WarpWindow {
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: UniformListScrollHandle::default(),
             window_title: String::new(),
+            titlebar_should_move: false,
             zoom_retry: false,
             running_open: false,
             root_focus,
@@ -955,6 +974,36 @@ impl Render for WarpWindow {
                     cx.stop_propagation();
                     cx.notify();
                 }
+                // The title bar carries one search over the list under it, so
+                // the family's chord for it applies here too: `Ctrl K` focuses
+                // the filter and selects the previous term, so typing starts a
+                // new one instead of appending. `Ctrl F` is the same verb — a
+                // person who learned search as "find" should not have to learn
+                // this window spells it `K`.
+                if modifiers.control
+                    && !modifiers.shift
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && matches!(key, "k" | "f")
+                    && !in_field
+                {
+                    // A hidden list has no field to focus, and searching a
+                    // list nobody can see is not the verb: bring the tree
+                    // back first, the way opening a search implies.
+                    if !this.store.read(cx).sidebar_visible {
+                        this.store
+                            .update(cx, |s, cx| s.set_sidebar_visible(true, cx));
+                    }
+                    if this.store.read(cx).is_settings_open {
+                        this.close_settings(cx);
+                    }
+                    this.close_about(cx);
+                    // `Ctrl F` inside a field stays the field's own chord — a
+                    // focused input keeps both, as it keeps `Ctrl W`.
+                    this.focus_sidebar_filter(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 // Closing a chat: the focused one, or every open one with
                 // Shift. The store owns the close (it re-parks pending cards,
                 // re-focuses and persists), so the chord only names the keys —
@@ -1205,6 +1254,7 @@ impl WarpWindow {
                     state: entity.clone(),
                     mono: false,
                     icon: None,
+                    titlebar: false,
                 });
                 // editing starts focused: the row's ⋯ -> Rename should put the
                 // caret in the title, not ask for a second click
@@ -1590,12 +1640,81 @@ impl WarpWindow {
         // the chip reads the same job list the running panel draws, so it
         // keeps naming work whose tile was closed
         let activity = self.store.read(cx).activity();
+        // The field is one control island inside the bar's drag region: it
+        // occludes the bar's press for the Windows hit test, and stops it on
+        // Linux so pressing into the text never starts a window move.
+        //
+        // It is drawn only over a list that is: a rail page or a compact width
+        // hides the chat tree, and a search over nothing would be a control
+        // that promises a list it cannot narrow. `filter_slot` keeps the bar's
+        // middle occupied either way, so hiding it cannot pull the field off
+        // the window's centre when it comes back.
+        let filter_shown = self.titlebar_filter_shown(window, cx);
+        let filter_field = {
+            self.ensure_sidebar_filter(window, cx);
+            let leaf = self
+                .sidebar_filter_leaf
+                .clone()
+                .expect("the filter leaf was just created");
+            div()
+                .id("sidebar-filter")
+                .debug_selector(|| "sidebar-filter".into())
+                .role(Role::SearchInput)
+                .aria_label(SIDEBAR_FILTER_PLACEHOLDER)
+                .aria_placeholder(SIDEBAR_FILTER_PLACEHOLDER)
+                .aria_value(self.sidebar_filter.clone())
+                .occlude()
+                .flex_shrink_1()
+                .w(px(TITLEBAR_FIELD_WIDTH))
+                .min_w(px(TITLEBAR_FIELD_MIN_WIDTH))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(leaf)
+        };
+        let filter_slot = div()
+            .debug_selector(|| "titlebar-filter-slot".into())
+            .flex_shrink_1()
+            .w(px(TITLEBAR_FIELD_WIDTH))
+            .min_w(px(TITLEBAR_FIELD_MIN_WIDTH))
+            .when(filter_shown, |slot| slot.child(filter_field));
+        // The bar is the window's one drag region, as in the rest of the
+        // family. Windows turns its hitbox into HTCAPTION; every control on
+        // the bar occludes it and stops the press so it stays clickable.
+        // Linux has no such hit test, so a left press only arms the move and
+        // the first motion with the button still down starts it — a plain
+        // click never drags.
         shell::title_bar()
+            .debug_selector(|| "titlebar".into())
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    gpui_kit::base::GlobalState::suppress_text_selection(cx);
+                    this.titlebar_should_move = true;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.titlebar_should_move = false),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, _| {
+                    if this.titlebar_should_move {
+                        this.titlebar_should_move = false;
+                        // a missed mouse-up (the OS move loop swallowed it)
+                        // must not turn a later hover into a drag
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            window.start_window_move();
+                        }
+                    }
+                }),
+            )
+            .on_mouse_down_out(cx.listener(|this, _, _, _| this.titlebar_should_move = false))
             // the app's own mark, bare in the accent, then the family's
             // two-voice wordmark — both from `AppId::Agent`, so the bar cannot
             // name an app this is not
             .child(
                 shell::title_bar_left()
+                    .debug_selector(|| "titlebar-left".into())
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1628,146 +1747,168 @@ impl WarpWindow {
                         )),
                     ),
             )
+            // The search sits between the brand column and the controls, on
+            // the window's centre line: two flexible columns either side of it
+            // split the free space evenly, which is the only arrangement where
+            // a fixed-width field also lands on the centre. It is the list's
+            // filter, not a second search — one field, one behaviour, and the
+            // list it narrows is right under it.
+            .child(filter_slot)
+            // the right column mirrors the left one: flexible, and justified
+            // to the window's edge, so the field between them is centred and
+            // the window cluster still meets that edge
             .child(
                 div()
-                    .id("titlebar-drag")
+                    .debug_selector(|| "titlebar-right".into())
                     .flex_1()
-                    .h_full()
-                    // Windows drags via the hit-test path (this hitbox answers
-                    // HTCAPTION); start_window_move is a no-op there. Linux
-                    // keeps the explicit move call.
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    }),
-            )
-            .when_some(activity, |d, label| {
-                d.child(tip(
-                    div()
-                        .id("activity-chip")
-                        .debug_selector(|| "activity-chip".into())
-                        .a11y_button(format!("{label} — show every running chat"))
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .h(px(28.))
-                        .px_2p5()
-                        .rounded_full()
-                        .bg(theme::panel())
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .text_size(px(fonts.font_meta))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::BEHIND)
-                        .whitespace_nowrap()
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.running_open = !this.running_open;
-                            cx.notify();
-                        }))
-                        .child(warpui_kit_core::motion::spinner(
-                            "activity-spinner",
-                            "icons/icon-spinner.svg",
-                            px(fonts.icon_tiny),
-                            theme::BEHIND,
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .when_some(activity, |d, label| {
+                        d.child(tip(
+                            div()
+                                .id("activity-chip")
+                                .debug_selector(|| "activity-chip".into())
+                                .a11y_button(format!("{label} — show every running chat"))
+                                // the bar is one drag region: a control on it
+                                // occludes the Windows HTCAPTION hitbox, or a
+                                // press on the chip would move the window
+                                // instead of opening the panel
+                                .occlude()
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded_full()
+                                .bg(theme::panel())
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .text_size(px(fonts.font_meta))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme::BEHIND)
+                                .whitespace_nowrap()
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.running_open = !this.running_open;
+                                    cx.notify();
+                                }))
+                                .child(warpui_kit_core::motion::spinner(
+                                    "activity-spinner",
+                                    "icons/icon-spinner.svg",
+                                    px(fonts.icon_tiny),
+                                    theme::BEHIND,
+                                ))
+                                .child(label.clone()),
+                            format!("{label} — show every running chat"),
                         ))
-                        .child(label.clone()),
-                    format!("{label} — show every running chat"),
-                ))
-            })
-            .child(
-                tip(
-                    div()
-                        .id("toggle-sidebar")
-                        .role(Role::Button)
-                        .aria_label(if visible {
-                            "Hide sidebar"
-                        } else {
-                            "Show sidebar"
-                        })
-                        .cursor_pointer()
-                        .w(px(36.))
-                        .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme::raised()))
-                        .on_click(move |_, _, cx| {
-                            store_handle
-                                .update(cx, |s, cx| s.set_sidebar_visible(!s.sidebar_visible, cx));
-                        }),
-                    if visible {
-                        "Hide sidebar"
-                    } else {
-                        "Show sidebar"
-                    },
-                )
-                .child(if visible {
-                    crate::ui::icon(
-                        "icons/icon-panel-left-on.svg",
-                        px(fonts.icon_medium),
-                        theme::text_muted(),
-                    )
-                } else {
-                    crate::ui::icon(
-                        "icons/icon-panel-left-off.svg",
-                        px(fonts.icon_medium),
-                        theme::text_muted(),
-                    )
-                }),
-            )
-            .child(shell::bar_separator())
-            // The window controls go through the kit helpers: Agent was the
-            // last app copying their 36px geometry line by line, so its
-            // cluster could drift from the other four without anything
-            // noticing. The gauge colour still rides in as the zoom glyph's
-            // stroke — that is the one thing here the kit does not own.
-            .child(
-                shell::window_cluster()
-                    .when(shell::minimize_control_visible(), |row| {
-                        row.child(shell::window_button(
-                            "minimize-window",
-                            "Minimize",
-                            true,
+                    })
+                    .child(
+                        tip(
+                            div()
+                                .id("toggle-sidebar")
+                                .debug_selector(|| "toggle-sidebar".into())
+                                .role(Role::Button)
+                                .aria_label(if visible {
+                                    "Hide sidebar"
+                                } else {
+                                    "Show sidebar"
+                                })
+                                // a control island in the bar's drag region
+                                .occlude()
+                                .cursor_pointer()
+                                .w(px(36.))
+                                .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::raised()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    store_handle.update(cx, |s, cx| {
+                                        s.set_sidebar_visible(!s.sidebar_visible, cx)
+                                    });
+                                }),
+                            if visible {
+                                "Hide sidebar"
+                            } else {
+                                "Show sidebar"
+                            },
+                        )
+                        .child(if visible {
                             crate::ui::icon(
-                                "icons/icon-dash.svg",
+                                "icons/icon-panel-left-on.svg",
                                 px(fonts.icon_medium),
                                 theme::text_muted(),
                             )
-                            .into_any_element(),
-                            |_, window, _| window.minimize_window(),
-                        ))
-                    })
-                    .when(zoom_available, |row| {
-                        row.child(shell::window_button(
-                            "zoom",
-                            "Zoom · server health",
-                            true,
-                            // the family's window-state glyph; its stroke
-                            // doubles as the server-health gauge: amber
-                            // reconnecting, salmon unhealthy, neutral otherwise
-                            shell::zoom_glyph(shell::is_window_maximized(window, cx), gauge_color),
-                            cx.listener(|_, _, window, cx| {
-                                window.zoom_window();
-                                // the compositor toggles asynchronously —
-                                // nudge a re-render so the maximize/restore
-                                // glyph keeps up
-                                cx.notify();
-                            }),
-                        ))
-                    })
-                    .child(shell::window_close_button(
-                        "close-window",
-                        true,
-                        crate::ui::icon(
-                            "icons/icon-close.svg",
-                            px(fonts.icon_medium),
-                            theme::text_muted(),
-                        )
-                        .into_any_element(),
-                        |_, window, _| window.remove_window(),
-                    )),
+                        } else {
+                            crate::ui::icon(
+                                "icons/icon-panel-left-off.svg",
+                                px(fonts.icon_medium),
+                                theme::text_muted(),
+                            )
+                        }),
+                    )
+                    .child(shell::bar_separator())
+                    // The window controls go through the kit helpers: Agent was
+                    // the last app copying their 36px geometry line by line, so
+                    // its cluster could drift from the other four without
+                    // anything noticing. The gauge colour still rides in as the
+                    // zoom glyph's stroke — that is the one thing here the kit
+                    // does not own.
+                    .child(
+                        shell::window_cluster()
+                            .when(shell::minimize_control_visible(), |row| {
+                                row.child(shell::window_button(
+                                    "minimize-window",
+                                    "Minimize",
+                                    true,
+                                    crate::ui::icon(
+                                        "icons/icon-dash.svg",
+                                        px(fonts.icon_medium),
+                                        theme::text_muted(),
+                                    )
+                                    .into_any_element(),
+                                    |_, window, _| window.minimize_window(),
+                                ))
+                            })
+                            .when(zoom_available, |row| {
+                                row.child(shell::window_button(
+                                    "zoom",
+                                    "Zoom · server health",
+                                    true,
+                                    // the family's window-state glyph; its
+                                    // stroke doubles as the server-health gauge:
+                                    // amber reconnecting, salmon unhealthy,
+                                    // neutral otherwise
+                                    shell::zoom_glyph(
+                                        shell::is_window_maximized(window, cx),
+                                        gauge_color,
+                                    ),
+                                    cx.listener(|_, _, window, cx| {
+                                        window.zoom_window();
+                                        // the compositor toggles asynchronously
+                                        // — nudge a re-render so the
+                                        // maximize/restore glyph keeps up
+                                        cx.notify();
+                                    }),
+                                ))
+                            })
+                            .child(shell::window_close_button(
+                                "close-window",
+                                true,
+                                crate::ui::icon(
+                                    "icons/icon-close.svg",
+                                    px(fonts.icon_medium),
+                                    theme::text_muted(),
+                                )
+                                .into_any_element(),
+                                |_, window, _| window.remove_window(),
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -1937,6 +2078,72 @@ impl WarpWindow {
             let leaf = leaf.read(cx);
             leaf.state.read(cx).focus_handle(cx)
         })
+    }
+
+    /// Whether the bar's own press handler armed a window move. The platform's
+    /// `HTCAPTION` answer is Windows-only and unreachable from a headless
+    /// probe, so this reads the app's half of the contract: a press on the bar
+    /// arms, and only a control island inside it stops the press first.
+    #[doc(hidden)]
+    pub fn titlebar_should_move_for_probe(&self) -> bool {
+        self.titlebar_should_move
+    }
+
+    /// Builds the sidebar filter's `InputState` and leaf on first use.
+    ///
+    /// `InputState` needs a `Window`, so the field is created from the first
+    /// frame that draws the title bar; after that the state outlives every
+    /// repaint and the leaf is only the renderer. Keystrokes repaint the leaf
+    /// alone, and a `Change` event copies the text out and nudges the window
+    /// to refilter the list — that is why the field is a leaf and not part of
+    /// this view's own render.
+    fn ensure_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_filter_leaf.is_some() {
+            return;
+        }
+        let state =
+            cx.new(|cx| InputState::new(window, cx).placeholder(SIDEBAR_FILTER_PLACEHOLDER));
+        cx.subscribe(&state, |this: &mut Self, field, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                this.sidebar_filter = field.read(cx).value().to_string();
+                cx.notify();
+            }
+        })
+        .detach();
+        self.sidebar_filter_leaf = Some(cx.new(|_| InputLeaf {
+            state,
+            // the prototype's filter is prose with a search icon, not a
+            // mono value field
+            mono: false,
+            icon: Some("icons/icon-search.svg"),
+            titlebar: true,
+        }));
+    }
+
+    /// Focuses the sidebar filter the way its `Ctrl K` chord does: the caret
+    /// goes in and the previous term is selected, so typing replaces it
+    /// instead of appending to it.
+    fn focus_sidebar_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(leaf) = self.sidebar_filter_leaf.clone() else {
+            return;
+        };
+        let state = leaf.read(cx).state.clone();
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+    }
+
+    /// Whether the title bar draws the list's search: only over a list that is
+    /// actually drawn. The filter narrows the chat tree, so a rail page or a
+    /// compact width that hides that tree must not leave a field over nothing
+    /// — and a hidden sidebar hides the search with the list it belongs to.
+    fn titlebar_filter_shown(&self, window: &Window, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        store.sidebar_visible
+            && !store.is_settings_open
+            && !store.is_about_open
+            && !self.grid_takes_the_list(window, cx)
     }
 
     /// The live tile view for a chat key, for real-view probes.
@@ -2110,30 +2317,10 @@ impl WarpWindow {
             let store = self.store.read(cx);
             (store.fonts, store.sidebar_shown_width)
         };
-        // the filter input is created on first sidebar render (InputState
-        // needs the window) and renders from a leaf: keystrokes repaint only
-        // the leaf, a Change event copies the text out and nudges the window
-        // to refilter the list
-        if self.sidebar_filter_leaf.is_none() {
-            let state =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Search chats and workspaces"));
-            cx.subscribe(&state, |this: &mut Self, field, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    this.sidebar_filter = field.read(cx).value().to_string();
-                    cx.notify();
-                }
-            })
-            .detach();
-            self.sidebar_filter_leaf = Some(cx.new(|_| InputLeaf {
-                state,
-                // the prototype's filter is prose with a search icon, not a
-                // mono value field
-                mono: false,
-                icon: Some("icons/icon-search.svg"),
-            }));
-        }
+        // The field itself lives on the title bar (see `render_titlebar`); the
+        // list only reads the text it wrote.
+        self.ensure_sidebar_filter(window, cx);
         let filter = self.sidebar_filter.to_lowercase();
-        let filter_leaf = self.sidebar_filter_leaf.clone().unwrap();
 
         // The sidebar flattened to its rows and virtualized: a workspace can
         // hold hundreds of chats and every row here is one fixed line, so the
@@ -2192,20 +2379,6 @@ impl WarpWindow {
                         // own "Tasks" and "Workspaces" labels name the groups,
                         // and add-folder lives on the Workspaces label row
                         summary,
-                    )
-                    .child(
-                        // the field box owns the focus/a11y node; this wrapper
-                        // only names the filter — tracking the same handle here
-                        // made two nodes claim a11y focus in one frame
-                        div()
-                            .id("sidebar-filter")
-                            .role(Role::SearchInput)
-                            .aria_label("Search chats and workspaces")
-                            .aria_placeholder("Search chats and workspaces")
-                            .aria_value(self.sidebar_filter.clone())
-                            .w_full()
-                            .min_w_0()
-                            .child(filter_leaf),
                     )
                     // the design's repo filter strip, here over the chat tree:
                     // one trough, a chip and count per scope
@@ -3570,6 +3743,7 @@ impl WarpWindow {
                     // a settings value is the prototype's `.field text`
                     mono: true,
                     icon: None,
+                    titlebar: false,
                 });
                 fields.push((key.clone(), entity));
                 leafs.push((key, leaf));
@@ -4657,6 +4831,10 @@ pub(crate) struct InputLeaf {
     mono: bool,
     /// A leading icon inside the box — the sidebar filter's search.
     icon: Option<&'static str>,
+    /// The field sits on the title bar, so it takes the family's 32-high
+    /// title-bar box (`field::title_height`) instead of a page field's 36,
+    /// and carries the `Ctrl K` chip that names its chord.
+    titlebar: bool,
 }
 
 impl Render for InputLeaf {
@@ -4664,12 +4842,22 @@ impl Render for InputLeaf {
         // the family's one field; the wrapper around this leaf owns the width
         let handle = self.state.read(cx).focus_handle(cx);
         let mono = self.mono;
+        let titlebar = self.titlebar;
         let input = warpui_kit_core::field::input(&self.state);
+        let input = if titlebar {
+            input.cleanable(true)
+        } else {
+            input
+        };
         let field = warpui_kit_core::field::boxed(
             "input-leaf",
             &handle,
             window,
-            warpui_kit_core::shell::field_height(),
+            if titlebar {
+                warpui_kit_core::field::title_height()
+            } else {
+                warpui_kit_core::shell::field_height()
+            },
         )
         .when_some(self.icon, |field, path| {
             field.child(crate::ui::icon(
@@ -4683,6 +4871,11 @@ impl Render for InputLeaf {
         } else {
             input
         });
+        let field = if titlebar {
+            field.child(warpui_kit_core::field::kbd("Ctrl K"))
+        } else {
+            field
+        };
         // a disabled field keeps the box's edge and its fill (the widget
         // already dims its own value), so it still reads as a field
         field

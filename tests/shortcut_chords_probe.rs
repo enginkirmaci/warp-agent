@@ -388,6 +388,7 @@ fn chords_the_shortcut_sheet_lists_the_window_chords(cx: &mut TestAppContext) {
         .map(|(keys, label)| (keys.to_string(), label.to_string()))
         .collect();
     for (keys, label) in [
+        ("Ctrl K", "Search chats and workspaces"),
         ("Ctrl W", "Close the focused chat"),
         ("Ctrl Shift W", "Close every open chat"),
         ("Ctrl N", "New chat"),

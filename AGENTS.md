@@ -134,6 +134,24 @@ wheel step be read as transcript scrolling.
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
 
+## The title bar
+
+One drag region, as in every sibling app: the bar carries
+`WindowControlArea::Drag` as a whole, and every control on it occludes that
+hitbox and stops the press. A control added to the bar without `.occlude()`
+opens a dead zone where the window will not move on Windows and where the
+press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
+
+- Windows answers the press through the bar's `HTCAPTION` hitbox, so
+  `start_window_move` is a no-op there. Linux has no such hit test: a left
+  press arms `titlebar_should_move`, and the first motion with the button
+  still down starts the move, so a plain click never drags.
+- The search is the sidebar's **filter**, drawn on the bar over the list it
+  narrows: one field, one behaviour, `Ctrl K`. It is hidden with its list and
+  keeps its slot, so the field stays centred when it comes back. The family's
+  flex rule pays for that — two flexible columns either side of a fixed-width
+  field, never padding on one side alone, or the field drifts off centre.
+
 ## Platform notes
 
 - The packaged Windows exe uses `windows_subsystem = "windows"`; debug builds

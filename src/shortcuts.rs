@@ -22,6 +22,7 @@ pub fn groups() -> Vec<Group> {
         vec![
             row("? / Ctrl /", "Show or hide this shortcut sheet"),
             row("Ctrl Shift F", "Show or hide the Flow sheet"),
+            row("Ctrl K", "Search chats and workspaces"),
             row("Ctrl \\", "Show or hide the sidebar"),
             row("Ctrl C", "Copy the selected read-only text"),
             row("Ctrl W", "Close the focused chat"),

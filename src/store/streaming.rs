@@ -132,7 +132,11 @@ impl Store {
                 if let Some(sid) = idle_session {
                     self.set_running(Some(sid), false);
                     self.set_subagent_running(sid, false);
-                    self.note_turn_duration(sid, cx);
+                    // one read of the turn for both surfaces: the transcript's
+                    // "done in …" line and the alert a person elsewhere gets
+                    if let Some((stopped, elapsed)) = self.note_turn_duration(sid, cx) {
+                        self.alert_turn_finished(sid, stopped, elapsed, cx);
+                    }
                     // a background run's turn settling must not pull its
                     // (about to be deleted) session into the sidebar lists
                     let background = self
@@ -362,15 +366,24 @@ impl Store {
 
     /// Turn finished: drop a muted note telling how long the prompt took, send to final answer.
     /// A user-aborted turn says "stopped in" instead — it didn't finish.
-    fn note_turn_duration(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    ///
+    /// Returns what the turn was, so the alert hook can read the same facts: the
+    /// note is the transcript's line about the turn and the alert is the one a
+    /// person elsewhere gets, and both must agree on whether the person stopped
+    /// it and how long it took. `None` when no turn was running (a status flip
+    /// for a session this app never prompted).
+    fn note_turn_duration(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, std::time::Duration)> {
         let stopped = self.user_stopped_by_session.remove(session_id);
-        let Some(start) = self.turn_start_by_session.remove(session_id) else {
-            return;
-        };
+        let start = self.turn_start_by_session.remove(session_id)?;
+        let elapsed = start.elapsed();
+        let duration = format_duration(elapsed);
         let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {
-            return;
+            return Some((stopped, elapsed));
         };
-        let duration = format_duration(start.elapsed());
         let text = format!(
             "{} in {}",
             if stopped { "stopped" } else { "done" },
@@ -386,5 +399,6 @@ impl Store {
             }));
         }
         let _ = cx;
+        Some((stopped, elapsed))
     }
 }

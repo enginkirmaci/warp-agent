@@ -9,6 +9,7 @@ pub mod flow;
 pub mod harness;
 pub mod ipc;
 mod logging;
+pub mod notices;
 #[doc(hidden)]
 pub mod oc;
 mod paths;

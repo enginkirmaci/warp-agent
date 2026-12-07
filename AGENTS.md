@@ -101,6 +101,28 @@ session's agent working" for chats and runs alike.
 - Stop routes by depth: a child goes through `subagents/interruptByUser`,
   a chat through `session/cancel` (`harness/dsh.rs`'s `interrupt_call`).
 
+## The silent-agent alerts
+
+Three outlets, one decision. `notices.rs` is the service (the toast stack, the
+desktop copy, the chime) and `store/alerts.rs` is the policy (what an event is).
+The gate — categories, focus, the 5 s dedup — is
+`warpui_kit_platform::desktop_notify`, shared with Warp Station and Warp Flow,
+and the player is `warpui_kit_platform::alert`; neither grows here.
+
+- The chime rides the **same** answer the desktop copy got, so a bell never
+  arrives without the notice that explains it. Turning sound off silences the
+  bell only, never the bubble.
+- `only_when_unfocused` is the family's rule and needs a focus poll. It rides
+  the existing 1 Hz countdown loop, **above** `tick_countdowns`'s early return —
+  a store with no auto-allow countdown has no tick at all otherwise.
+- Two filters are load-bearing: a subagent's `session.idle` is not its own
+  event (its parent is still working), and a permission the auto-allow
+  countdown armed is not an ask (the app is already answering it). Without them
+  every turn rings and a self-answered card says "Needs you".
+- `session.idle` hands its `(stopped, elapsed)` to both surfaces from one read
+  (`note_turn_duration`), so the transcript's "done in …" line and the alert
+  cannot disagree.
+
 ## Worktrees
 
 A chat can run in a worktree of its repository; `warpui-kit-worktree` owns

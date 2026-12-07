@@ -257,14 +257,16 @@ enum SettingsSection {
     Appearance,
     ChatDefaults,
     Permissions,
+    Notifications,
     Server,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 4] = [
+    const ALL: [SettingsSection; 5] = [
         SettingsSection::Appearance,
         SettingsSection::ChatDefaults,
         SettingsSection::Permissions,
+        SettingsSection::Notifications,
         SettingsSection::Server,
     ];
 
@@ -273,6 +275,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::ChatDefaults => "Chat defaults",
             SettingsSection::Permissions => "Permissions",
+            SettingsSection::Notifications => "Notifications",
             SettingsSection::Server => "Server",
         }
     }
@@ -282,6 +285,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "Palette, type and text size",
             SettingsSection::ChatDefaults => "Harness, model and variant",
             SettingsSection::Permissions => "Auto-allow and working hours",
+            SettingsSection::Notifications => "Alerts for a silent agent",
             SettingsSection::Server => "Executables and idle stop",
         }
     }
@@ -686,6 +690,7 @@ impl WarpWindow {
                 Ok("settings") => Some(SettingsSection::Appearance),
                 Ok("settings-chat") => Some(SettingsSection::ChatDefaults),
                 Ok("settings-permissions") => Some(SettingsSection::Permissions),
+                Ok("settings-notifications") => Some(SettingsSection::Notifications),
                 Ok("settings-server") => Some(SettingsSection::Server),
                 _ => None,
             },
@@ -1206,6 +1211,13 @@ impl Render for WarpWindow {
         // the Flow sheet hangs over the panes, under the tooltips
         root = root.child(self.flow.clone());
 
+        // the alert toasts sit in the corner above the panes and the Flow
+        // sheet: they report something that happened in a chat, so they must
+        // not be buried under a page that happens to be open
+        if let Some(toasts) = self.render_toasts(cx) {
+            root = root.child(toasts);
+        }
+
         // tooltips paint above everything, menus included
         root.child(self.tooltip_overlay.clone())
     }
@@ -1444,6 +1456,124 @@ impl WarpWindow {
                 .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
             .into_any_element()
+    }
+
+    /// The silent-agent alert toasts, bottom-right: the kind's glyph and tone,
+    /// the chat's name, the one line under it and a close button. Newest last,
+    /// so the stack grows up the screen and the newest card sits nearest the
+    /// corner.
+    ///
+    /// The stack always lands; the desktop copy and the chime are what the
+    /// settings gate (see [`crate::notices`]). That is why the card carries the
+    /// whole message: a person who looks back at the window must be able to
+    /// read what the bubble said.
+    fn render_toasts(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let notices = self.store.read(cx).notices.list().to_vec();
+        if notices.is_empty() {
+            return None;
+        }
+        let fonts = self.store.read(cx).fonts;
+        let mut stack = div()
+            .id("toast-stack")
+            .debug_selector(|| "toast-stack".into())
+            .absolute()
+            .bottom(px(12.))
+            .right(px(12.))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_2();
+        for notice in notices {
+            let (glyph, ink) = match notice.kind {
+                crate::notices::AlertKind::TurnFinished => {
+                    ("icons/icon-circle-check.svg", theme::SUCCESS_BRIGHT)
+                }
+                crate::notices::AlertKind::NeedsYou => ("icons/icon-warn.svg", theme::WARN),
+            };
+            let id = notice.id;
+            let card = div()
+                .id(("toast", id))
+                .debug_selector(move || format!("toast-{id}"))
+                // the card is a live region: a screen reader must read the
+                // text a person who was elsewhere already heard
+                .role(Role::Alert)
+                .aria_label(SharedString::from(format!(
+                    "{}: {} — {}",
+                    notice.kind.label(),
+                    notice.title,
+                    notice.text
+                )))
+                .occlude()
+                .max_w(px(380.))
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2p5()
+                .rounded_lg()
+                .border_1()
+                .border_color(theme::hairline())
+                .bg(theme::popup())
+                .shadow_lg()
+                .px_3()
+                .py_2()
+                .child(crate::ui::icon(glyph, px(fonts.icon_small), ink))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(fonts.font_label))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(notice.kind.label())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(fonts.font_body))
+                                .text_color(theme::text())
+                                .child(SharedString::from(notice.title.clone())),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(fonts.font_meta))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(notice.text.clone())),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(("toast-close", id))
+                        .debug_selector(move || format!("toast-close-{id}"))
+                        .role(Role::Button)
+                        .aria_label("Dismiss")
+                        .cursor_pointer()
+                        .rounded(px(4.))
+                        .hover(|style| style.bg(theme::HOVER))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                // the press is the card's own: it must not reach
+                                // the root's "close the running panel" handler
+                                cx.stop_propagation();
+                                this.store.update(cx, |store, cx| {
+                                    if store.notices.dismiss(id) {
+                                        cx.notify();
+                                    }
+                                });
+                            }),
+                        )
+                        .child(crate::ui::icon(
+                            "icons/icon-close.svg",
+                            px(fonts.icon_tiny),
+                            theme::text_muted(),
+                        )),
+                );
+            stack = stack.child(warpui_kit_core::motion::enter(("toast-enter", id), card));
+        }
+        Some(stack.into_any_element())
     }
 
     /// The running panel, hanging under the title bar's activity chip: every
@@ -3648,6 +3778,7 @@ impl WarpWindow {
                 ("awaymax", b.auto_allow_away_max),
                 ("idlemin", b.server_idle_min),
                 ("chatsperws", b.chats_per_workspace),
+                ("notifvolume", b.notifications_volume),
                 ("lunchstart", b.lunch_start),
                 ("lunchend", b.lunch_end),
                 ("offstart", b.off_hours_start),
@@ -4455,6 +4586,62 @@ impl WarpWindow {
                     mcp_disabled
                 );
             }
+            SettingsSection::Notifications => {
+                toggle!(
+                    "Alert me about a silent agent",
+                    Some(
+                        "A desktop notice and a chime when a chat needs you or a turn ends while you are elsewhere"
+                    ),
+                    buffers.notifications_enabled,
+                    notifications_enabled
+                );
+                if buffers.notifications_enabled {
+                    toggle!(
+                        "Only when Warp Agent is not focused",
+                        Some("Anything on screen already shows its own toast"),
+                        buffers.notifications_unfocused_only,
+                        notifications_unfocused_only
+                    );
+                    toggle!(
+                        "Needs you",
+                        Some("An agent stopped on a permission or a question"),
+                        buffers.notifications_needs_you,
+                        notifications_needs_you
+                    );
+                    toggle!(
+                        "Turn finished",
+                        Some("An agent's turn reached its end"),
+                        buffers.notifications_turn_finished,
+                        notifications_turn_finished
+                    );
+                    toggle!(
+                        "Play a chime",
+                        Some("Rings with the notice, never on its own"),
+                        buffers.notifications_sound,
+                        notifications_sound
+                    );
+                    if buffers.notifications_sound {
+                        let control = div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.settings_field_wrap("notifvolume", cx))
+                            .child(
+                                div()
+                                    .text_size(px(fonts.font_body))
+                                    .text_color(theme::text_muted())
+                                    .child("%"),
+                            );
+                        rows.push(kit::row_with_desc(
+                            "settings-row-Chime volume",
+                            "Chime volume",
+                            "0 is the mute",
+                            control,
+                            rows.is_empty(),
+                        ));
+                    }
+                }
+            }
             SettingsSection::Server => {
                 let store = self.store.clone();
                 for descriptor in crate::harness::HarnessRegistry::builtin().iter() {
@@ -4757,6 +4944,7 @@ impl WarpWindow {
                 "awaymax" => buffers.auto_allow_away_max = text,
                 "idlemin" => buffers.server_idle_min = text,
                 "chatsperws" => buffers.chats_per_workspace = text,
+                "notifvolume" => buffers.notifications_volume = text,
                 "lunchstart" => buffers.lunch_start = text,
                 "lunchend" => buffers.lunch_end = text,
                 "offstart" => buffers.off_hours_start = text,

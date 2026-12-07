@@ -26,6 +26,14 @@ pub struct SettingsBuffers {
     pub show_tooltips: bool,
     pub reduce_motion: bool,
     pub mcp_disabled: bool,
+    /// The silent-agent alerts (see [`crate::notices`]): the master switch, the
+    /// focus rule, the two event rows and the chime.
+    pub notifications_enabled: bool,
+    pub notifications_unfocused_only: bool,
+    pub notifications_needs_you: bool,
+    pub notifications_turn_finished: bool,
+    pub notifications_sound: bool,
+    pub notifications_volume: String,
     pub chats_per_workspace: String,
     pub auto_allow_default_min: String,
     pub auto_allow_default_max: String,
@@ -89,6 +97,12 @@ impl SettingsBuffers {
             show_tooltips: s.show_tooltips,
             reduce_motion: s.reduce_motion,
             mcp_disabled: s.mcp_disabled,
+            notifications_enabled: s.notifications.enabled,
+            notifications_unfocused_only: s.notifications.only_when_unfocused,
+            notifications_needs_you: s.notifications.needs_you,
+            notifications_turn_finished: s.notifications.turn_finished,
+            notifications_sound: s.notifications.sound,
+            notifications_volume: s.notifications.sound_volume.to_string(),
             chats_per_workspace: s.sidebar_chats_per_workspace.to_string(),
             auto_allow_default_min: s.auto_allow_default_min_seconds.to_string(),
             auto_allow_default_max: s.auto_allow_default_max_seconds.to_string(),
@@ -157,6 +171,17 @@ impl SettingsBuffers {
             set.show_tooltips = self.show_tooltips;
             set.reduce_motion = self.reduce_motion;
             set.mcp_disabled = self.mcp_disabled;
+            set.notifications.enabled = self.notifications_enabled;
+            set.notifications.only_when_unfocused = self.notifications_unfocused_only;
+            set.notifications.needs_you = self.notifications_needs_you;
+            set.notifications.turn_finished = self.notifications_turn_finished;
+            set.notifications.sound = self.notifications_sound;
+            set.notifications.sound_volume = Self::parse_int(
+                &self.notifications_volume,
+                set.notifications.sound_volume,
+                100,
+            )
+            .clamp(0, i64::from(warpui_kit_platform::alert::VOLUME_MAX));
             set.sidebar_chats_per_workspace = Self::parse_int(
                 &self.chats_per_workspace,
                 set.sidebar_chats_per_workspace,

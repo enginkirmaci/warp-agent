@@ -34,6 +34,49 @@ impl HarnessEntry {
 /// pinned rows lead, then the most recent.
 pub const DEFAULT_SIDEBAR_CHATS_PER_WORKSPACE: i64 = 20;
 
+/// What the silent-agent alerts may interrupt a desktop with.
+///
+/// The section is new (files before it carry no `notifications` key at all),
+/// so absence reads as every default: alerts on, mirrored to the desktop while
+/// Warp Agent is unfocused, both events allowed and the chime on. The wording
+/// follows warp-station's `NotificationsSettings` on purpose — the family's one
+/// gate decides "is this worth interrupting someone" and both apps speak its
+/// vocabulary.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", default)]
+pub struct NotificationSettings {
+    /// The master switch: off silences the desktop channel and the chime. The
+    /// in-app toasts are unaffected — they are the app's own visible feedback.
+    pub enabled: bool,
+    /// Only raise the desktop copy while no Warp Agent window has focus:
+    /// anything on screen already shows its own toast.
+    pub only_when_unfocused: bool,
+    /// "Needs you": an agent stopped on a permission or a question.
+    pub needs_you: bool,
+    /// "Turn finished": an agent's turn reached its end.
+    pub turn_finished: bool,
+    /// The chime, played through `warpui_kit_platform::alert` under the same
+    /// gate as the desktop copy: a bell never arrives without the notice that
+    /// explains it.
+    pub sound: bool,
+    /// The alert's level, as a percentage of the bundled chime's recorded one;
+    /// 0 is the mute.
+    pub sound_volume: i64,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            only_when_unfocused: true,
+            needs_you: true,
+            turn_finished: true,
+            sound: true,
+            sound_volume: 100,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case", default)]
 pub struct AppSettings {
@@ -42,6 +85,8 @@ pub struct AppSettings {
     /// type here.
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessEntry>,
+    /// The silent-agent alerts: which events reach the desktop and the chime.
+    pub notifications: NotificationSettings,
     #[serde(default = "default_executable")]
     pub opencode_executable: String,
     #[serde(default = "default_dsh_executable")]
@@ -154,6 +199,7 @@ impl Default for AppSettings {
             opencode_executable: default_executable(),
             dsh_executable: default_dsh_executable(),
             harnesses: default_harnesses(),
+            notifications: NotificationSettings::default(),
             default_harness: default_harness_id(),
             default_model: None,
             default_variant: None,
@@ -578,6 +624,43 @@ pub fn save_models_cache(models: &[crate::oc::ModelInfo]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The alert section is newer than every shipped settings file: a document
+    /// written before it existed carries no `notifications` key at all, and
+    /// must keep parsing with every alert on. The alternative — a required
+    /// field — would reset a person's whole settings page on upgrade.
+    #[test]
+    fn a_settings_file_from_before_the_alerts_parses_with_their_defaults() {
+        let legacy = r#"{
+            "opencode_executable": "opencode",
+            "dsh_executable": "dsh",
+            "default_harness": "dsh",
+            "show_tooltips": true,
+            "reduce_motion": false,
+            "mcp_disabled": false,
+            "sidebar_chats_per_workspace": 20,
+            "lunch_start_hour": 12,
+            "lunch_end_hour": 14,
+            "off_hours_start_hour": 18,
+            "workday_start_hour": 8
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("a legacy file parses");
+        assert_eq!(
+            parsed.notifications,
+            NotificationSettings::default(),
+            "every alert reads its default when the key is absent"
+        );
+        assert_eq!(
+            parsed.sidebar_chats_per_workspace, 20,
+            "the rest is untouched"
+        );
+
+        // and a file that does carry the section round-trips, so the new keys
+        // are stable names rather than something a save silently drops
+        let written = serde_json::to_string(&parsed).expect("it serializes");
+        let reread: AppSettings = serde_json::from_str(&written).expect("it reads back");
+        assert_eq!(reread.notifications, parsed.notifications);
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()

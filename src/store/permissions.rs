@@ -100,6 +100,13 @@ impl Store {
                 self.countdowns.insert(id.clone(), seconds);
             }
         }
+        // a countdown arm means the app already owns this ask and will answer
+        // it: the person is not being waited on, so no alert and no bell
+        let auto_answered = self.countdowns.contains_key(&id);
+        // the toast names what is being asked, in one line: a v2 ask's
+        // resources arrive newline-joined and a fold would make a card nobody
+        // can read at a glance
+        let alert_detail = item.detail.lines().next().unwrap_or("").to_string();
         if let Some(tile_key) = self.tile_by_session.get(&owner).cloned() {
             let tile = self.tile_by_key_mut(&tile_key).unwrap();
             tile.items.push(Arc::new(ChatItem::Permission(item)));
@@ -109,6 +116,7 @@ impl Store {
         // wherever the card is drawn, `Needs you` is derived from it: the run
         // that asked is blocked, and the row says so at any depth
         self.mark_attention(&session_id, true);
+        self.alert_needs_you(&session_id, &alert_detail, auto_answered, cx);
         self.repaint(cx);
     }
 
@@ -133,6 +141,10 @@ impl Store {
 
     /// Called once per second by the countdown tick; answers "always" for due asks.
     pub fn tick_countdowns(&mut self, cx: &mut Context<Self>) {
+        // the alert tick rides the same beat and must run first: its focus poll
+        // and the toast ttl are what the countdown's own early return (no
+        // pending countdown) would otherwise skip entirely
+        self.tick_notices(cx);
         // a background attach answers on its own lane; the 1 Hz tick is a
         // backstop for the drain task, so a missed wake never strands a boot
         self.drain_attaches(cx);
@@ -357,6 +369,14 @@ impl Store {
         let mut next_key = self.next_key;
         let built = build_question_item(&request, &mut next_key);
         self.next_key = next_key;
+        // a question is never auto-answered (the countdown path only ever
+        // answers permissions), so it always waits on the person; the toast
+        // names the first field's title, which is the question's own gist
+        let alert_detail = request
+            .questions
+            .first()
+            .map(|question| question.question.trim().to_string())
+            .unwrap_or_default();
         if let Some(tile_key) = self.tile_by_session.get(&owner).cloned() {
             if let Some(tile) = self.tile_by_key_mut(&tile_key)
                 && !tile
@@ -371,6 +391,7 @@ impl Store {
             // question — the permission path's `mark_attention` is what makes
             // the two kinds of ask agree
             self.mark_attention(&request.session_id, true);
+            self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
             self.repaint(cx);
             return;
         }
@@ -379,6 +400,7 @@ impl Store {
             pending.push(built);
         }
         self.mark_attention(&request.session_id, true);
+        self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
         self.repaint(cx);
     }
 

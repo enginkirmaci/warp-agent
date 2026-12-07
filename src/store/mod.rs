@@ -10,6 +10,7 @@ use crate::settings::{AppSettings, UiState, WorkspaceState};
 mod flow;
 pub mod ipc;
 // the impl Store continuation modules, one per section
+mod alerts;
 mod chat_flow;
 mod events;
 mod harness_events;
@@ -544,6 +545,14 @@ pub struct Store {
     /// workspace whose chat never opened), held for the window to draw as a
     /// banner. `(text, is_error)`; the window takes and clears it.
     pending_banner: Option<(String, bool)>,
+    /// The silent-agent alert service: the toast stack (newest last, capped;
+    /// the window overlay renders it and the per-second tick expires it) plus
+    /// the desktop/chime routing. `push_alert` calls into it.
+    pub notices: crate::notices::Notices,
+    /// Last focus state the 1 Hz tick observed, for the alert gate; `None`
+    /// before the first observation reads as focused, so a launch that starts
+    /// on screen does not open with bubbles and bells.
+    window_focused: Option<bool>,
 
     // ---- composer suggestions (/commands, @files) ----
     /// The workspace's server commands + skills, keyed by workspace folder
@@ -789,6 +798,8 @@ impl Store {
             stream_dirty: Vec::new(),
             tile_placeholder: None,
             pending_banner: None,
+            notices: crate::notices::Notices::default(),
+            window_focused: None,
             ipc_runs: HashMap::new(),
             ipc_cancel_pending: HashMap::new(),
             hidden_sessions: HashSet::new(),

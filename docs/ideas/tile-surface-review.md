@@ -522,3 +522,39 @@ Doğrusu: **iki ses karonun tamamına sahip**, detay satırı sütuna. Yanıt so
 
 `tests/transcript_columns_probe::the_prompt_keeps_the_tiles_right_edge` bunu
 pinliyor ve promptu sütuna geri sokunca kırmızı oluyor.
+
+### Dokuzuncu tur: composer satırının bütçesi
+
+Kullanıcı üç şey istedi; üçü de aynı satırın bütçesiyle ilgili.
+
+**1. `auto-allow` kelimesi kalktı.** Kalkan zaten durumu söylüyor: dolu ve
+WARN renginde armed, kontur değilse değil. Yanındaki 78 px'lik kelime, bir
+glifin söylediği şeyi tekrar ediyordu — ve dar karoda ilk düşen şey oydu.
+Artık her genişlikte yalnız glif.
+
+**2. Merdiven yanlış kelimeyi harcıyordu.** Ölçüm (364 px `Tight` satır):
+
+| | `Tight`'ta önce | şimdi |
+|---|---|---|
+| `pill-harness-word` | yok (26 px'e iniyor) | yok — doğru |
+| `pill-variant-word` | **yok** | **32 px, hep var** |
+| `pill-model` | 154 px | 120 px |
+
+Yani dar karoda kaybolan şey **efor** (variant) idi — bir yanıtın neyden
+yapıldığını söyleyen asıl bilgi. `pill_words` adı yanıltıcıydı: üç pill'i
+birlikte harcıyordu. Artık `harness_word` var ve yalnız harness düşüyor;
+model ve efor her genişlikte adını koruyor. Harness'ı glifi
+(`icon-spark.svg`) ve tooltip taşıyor, üstelik bağlı bir sohbet onu
+değiştiremiyor da.
+
+**3. Efor pill'i üzerinde scroll bir kademe oynatıyor.** `on_scroll_wheel` →
+`Store::step_tile_variant(step)`. `next_variant` saf fonksiyonu adım
+aritmetiğini tutuyor, store ve test aynı fonksiyonu çağırıyor. İki kural:
+seçim yoksa "ilk kademeden önce" sayılır (ileri `[0]`'a, geri sona), ve
+listede artık olmayan bir isim (model değişimi kalıntısı) seçim yokmuş gibi
+okunur.
+
+**Probe.** Scroll olayı gpui'nin test bağlamında simüle edilemiyor, bu yüzden
+adım mantığı `next_variant` üzerinden birim testiyle pinlendi (sarma, seçimsiz
+durum, tekli liste, sıfır adım) — kopya değil, store'un çağırdığı fonksiyonun
+kendisi. İkon ve kelime değişiklikleri `tile_width_probe`'ta.

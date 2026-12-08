@@ -145,11 +145,15 @@ impl TileDensity {
         matches!(self, TileDensity::Full | TileDensity::Compact)
     }
 
-    /// Whether a composer pill names its value. The model is the one pill that
-    /// already gives way; at `Tight` and below the harness and the variant do
-    /// too, because three named pills plus Send do not fit a pane that is
-    /// barely wider than the controls themselves.
-    pub fn pill_words(self) -> bool {
+    /// Whether **the harness** pill names itself.
+    ///
+    /// It is the only pill this ladder spends. A pane's foot has three
+    /// selectors, and they are not equally worth their words: the model and
+    /// the effort are what a reply is made of, while the harness is a fact
+    /// about where the chat runs — a `spark` glyph and a tooltip still say it,
+    /// and a bound chat cannot switch anyway. So the harness gives its word up
+    /// first, and the two that shape the answer never do.
+    pub fn harness_word(self) -> bool {
         matches!(self, TileDensity::Full | TileDensity::Compact)
     }
 
@@ -1099,12 +1103,16 @@ fn host_action(
 
 /// A composer toggle's word.
 ///
-/// The cluster is three icons — a shield, a plug and a branch — and an icon
-/// alone names nothing: a tooltip is not a word, and the family rule is that a
-/// state a person did not choose must say itself. So the word is drawn only
-/// while the toggle is **on**, and only when the composer's row can pay for it
-/// ([`TileDensity::toggle_words`]): three words on a 234 px pane push the
-/// controls they describe off the row, which is worse than the tooltip.
+/// Two toggles still take one — the plug and the branch — and neither is a
+/// state a person can read off its glyph alone: a lit plug says "on" but not
+/// "on *what*". So the word is drawn while the toggle is **on**, and only when
+/// the composer's row can pay for it ([`TileDensity::toggle_words`]): words on
+/// a 234 px pane push the controls they describe off the row, which is worse
+/// than the tooltip.
+///
+/// The auto-allow shield is not one of them. Its glyph *is* the state — filled
+/// and in WARN when armed, an outline when not — so its 78 px word was the
+/// first thing a narrow pane dropped and the right thing to drop everywhere.
 fn toggle_word(
     on: bool,
     label: &'static str,
@@ -4409,7 +4417,6 @@ impl TileView {
         // The pill row shares the composer's foot with the toggles, the pills
         // and Send, so its words are the ladder's to spend, not a lock's: a
         // bound chat and a draft give the same pane the same room.
-        let pill_words = snap.density.pill_words();
         // each pill reports its own window bounds, so a dropdown opens
         // against the pill that owns it instead of the tile's corner
         let agent_bounds = self.pill_bounds[PickerKind::Agent as usize].clone();
@@ -4474,7 +4481,7 @@ impl TileView {
                     theme::text_muted(),
                 ))
             })
-            .when(pill_words, |d| {
+            .when(snap.density.harness_word(), |d| {
                 d.child(
                     div()
                         .debug_selector(|| "pill-harness-word".into())
@@ -4597,6 +4604,7 @@ impl TileView {
                 tip(
                     div()
                         .id("pill-variant")
+                        .debug_selector(|| "pill-variant".into())
                         .flex_shrink_0()
                         .role(Role::ComboBox)
                         .aria_label("Response variant")
@@ -4622,21 +4630,41 @@ impl TileView {
                     AccessibleAction::Click,
                     TileView::a11y_activator(cx, TileView::toggle_variant_picker),
                 )
+                // A wheel over the effort pill steps one tier in the wheel's
+                // direction: the pill is what a pointer rests on between
+                // turns, and opening the picker to move one step is the long
+                // way round. A trackpad streams tiny deltas and a wheel sends
+                // one notch, so a step per sign keeps either from spinning
+                // through the list.
+                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                    let delta = match event.delta {
+                        gpui::ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+                        gpui::ScrollDelta::Lines(delta) => delta.y,
+                    };
+                    let step = if delta > 0. {
+                        -1
+                    } else if delta < 0. {
+                        1
+                    } else {
+                        return;
+                    };
+                    let key = this.key.clone();
+                    this.store
+                        .update(cx, |s, cx| s.step_tile_variant(&key, step, cx));
+                }))
                 .child(crate::ui::icon(
                     "icons/icon-gauge.svg",
                     px(fonts.icon_small),
                     theme::text_muted(),
                 ))
-                // the gauge survives every width; the word is what a tight
-                // pill gives up, so the gate is the other way round
-                .when(pill_words, |d| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "pill-variant-word".into())
-                            .text_size(px(fonts.font_meta))
-                            .child(SharedString::from(snap.selected_variant.clone())),
-                    )
-                })
+                // The effort is what a reply is made of, so it keeps its name
+                // at every width — the pane narrows the harness instead.
+                .child(
+                    div()
+                        .debug_selector(|| "pill-variant-word".into())
+                        .text_size(px(fonts.font_meta))
+                        .child(SharedString::from(snap.selected_variant.clone())),
+                )
                 .child(crate::ui::icon(
                     "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
@@ -5574,15 +5602,11 @@ impl TileView {
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )
-                        })
-                        // the shipped state is off; a lit shield is a promise
-                        // the app makes on the person's behalf, so it says so
-                        .child(toggle_word(
-                            snap.allow_on,
-                            "auto-allow",
-                            fonts,
-                            snap.density,
-                        )),
+                        }), // The shield says it alone: filled and in WARN when
+                            // auto-allow is armed, outline and muted when it is
+                            // not. The word beside it spent 78 px of the composer
+                            // row on a state the glyph already carries, and it was
+                            // the first thing a narrow pane had to drop anyway.
                     )
                     .child(
                         tip(

@@ -230,15 +230,11 @@ fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
             named,
             "the harness pill names itself only when a {expected:?} pane can pay",
         );
-        assert_eq!(
+        // The effort keeps its name at every width: it is what the reply is
+        // made of, and a ladder that spends it spends the wrong word.
+        assert!(
             has(cx, "pill-variant-word"),
-            named,
-            "the variant pill names itself only when a {expected:?} pane can pay",
-        );
-        assert_eq!(
-            has(cx, "toggle-word-auto-allow"),
-            named,
-            "a lit toggle names itself only when a {expected:?} pane can pay",
+            "the effort pill keeps its name at {expected:?}",
         );
         // A toggle without its word is still the control: the glyph stays, and
         // so does the accessible name it is pressed by.
@@ -318,4 +314,82 @@ fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
         has(cx, "answer-always"),
         "a full pane is not asked to choose between its answers",
     );
+}
+
+/// The composer's foot spends its words on what a reply is made of.
+///
+/// Three selectors share one row with three toggles and Send. At `Tight` the
+/// harness pill used to drop its word — and the effort pill dropped its own
+/// with it, so the one thing a person reads to know *what* will answer was the
+/// thing the width ladder spent. The word worth keeping is the model's and the
+/// effort's; the harness is where the chat runs, a bound chat cannot switch it
+/// anyway, and its `spark` glyph keeps saying so.
+#[gpui_kit::gpui::test]
+fn a_narrow_composer_names_the_model_and_the_effort(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("pills-narrow");
+
+    for width in [481f32, 391.] {
+        let (_window, cx) = mount(cx, &home, width);
+        assert!(
+            matches!(drawn_density(cx), TileDensity::Tight | TileDensity::Narrow),
+            "a {width} px window draws a pane below Compact",
+        );
+
+        // The two that shape the answer keep their names at every width.
+        assert!(
+            has(cx, "pill-model"),
+            "the model pill is drawn at {width} px",
+        );
+        assert!(
+            has(cx, "pill-variant-word"),
+            "the effort pill still says its tier at {width} px",
+        );
+        let variant = bounds(cx, "pill-variant-word").expect("the effort word draws");
+        assert!(
+            variant.size.width.as_f32() > 10.,
+            "the effort word is drawn, not a zero-width slot ({})",
+            variant.size.width,
+        );
+
+        // The harness gave its word up, and the glyph that replaces it is
+        // still there to carry the state.
+        assert!(
+            !has(cx, "pill-harness-word"),
+            "the harness pill spends its word at {width} px",
+        );
+        assert!(
+            has(cx, "pill-harness"),
+            "the harness pill itself survives at {width} px",
+        );
+    }
+}
+
+/// The auto-allow shield says its state alone.
+///
+/// It used to carry the word "auto-allow" beside it: 78 px of the composer row
+/// for a state the glyph already draws — filled and in WARN when armed, an
+/// outline when not — and the first thing a narrow pane had to drop anyway.
+#[gpui_kit::gpui::test]
+fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("pills-no-allow-word");
+
+    // Even a full pane: this is not the width ladder's call, it is the
+    // control's own — a lit glyph is a word.
+    for width in [981f32, 481.] {
+        let (_window, cx) = mount(cx, &home, width);
+        assert!(
+            has(cx, "allow-toggle"),
+            "the auto-allow toggle is drawn at {width} px",
+        );
+        assert!(
+            !has(cx, "toggle-word-auto-allow"),
+            "the shield names itself at {width} px",
+        );
+    }
 }

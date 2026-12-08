@@ -1312,6 +1312,30 @@ impl Store {
 
     /// Shift+Tab in the composer: next entry in the agent list, wrapping;
     /// the "(default build)" sentinel participates in the cycle like any other entry.
+    /// Step one variant up or down the tile's list, wrapping.
+    ///
+    /// `step` is the wheel's direction: a tick forward takes the next tier, a
+    /// tick back the previous one. It reads the model's own option list, which
+    /// the Variant picker already shows, so a wheel and a click can never land
+    /// on different tiers.
+    pub fn step_tile_variant(&mut self, tile_key: &str, step: i32, cx: &mut Context<Self>) {
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return;
+        };
+        let next = next_variant(&tile.variants, tile.selected_variant.as_deref(), step);
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(tile) = self.tile_by_key_mut(tile_key) {
+            if tile.selected_variant.as_deref() == Some(next.as_str()) {
+                return;
+            }
+            tile.selected_variant = Some(next);
+        }
+        self.persist_composer();
+        self.repaint(cx);
+    }
+
     pub fn cycle_agent(&mut self, tile_key: &str) {
         if !self.has_agents() {
             return;
@@ -1330,6 +1354,27 @@ impl Store {
         }
         self.persist_composer();
     }
+}
+
+/// The tier a wheel step lands on: one tier from `current`, wrapping, or
+/// `None` when the tile has nothing to step through.
+///
+/// No selection is "before the first tier", not "on it": stepping forward from
+/// there lands on `[0]`, and stepping back on the last one. Otherwise the first
+/// tick of a fresh chat would skip a tier. A tier the list no longer carries (a
+/// model switch leaves a stale name behind) reads the same as no selection.
+fn next_variant(variants: &[String], current: Option<&str>, step: i32) -> Option<String> {
+    if variants.len() < 2 || step == 0 {
+        return None;
+    }
+    let len = variants.len() as i32;
+    Some(
+        match current.and_then(|name| variants.iter().position(|v| v == name)) {
+            Some(index) => variants[(((index as i32 + step) % len + len) % len) as usize].clone(),
+            None if step > 0 => variants[0].clone(),
+            None => variants[len as usize - 1].clone(),
+        },
+    )
 }
 
 /// The most prompts the composer's ↑ history keeps, in memory and in
@@ -1439,5 +1484,42 @@ mod seed_tests {
                 .as_deref(),
             Some("opencode/a")
         );
+    }
+}
+
+#[cfg(test)]
+mod variant_step_tests {
+    use super::next_variant;
+
+    fn tiers() -> Vec<String> {
+        vec!["low".into(), "medium".into(), "high".into()]
+    }
+
+    /// A step moves exactly one tier, in the wheel's direction, and wraps.
+    #[test]
+    fn a_step_moves_one_tier_and_wraps() {
+        let list = tiers();
+        // Nothing picked is "before the first tier", not "on it": the first
+        // tick forward lands on `[0]` rather than skipping to `[1]`.
+        assert_eq!(next_variant(&list, None, 1), Some("low".into()));
+        assert_eq!(next_variant(&list, Some("low"), 1), Some("medium".into()));
+        assert_eq!(next_variant(&list, Some("medium"), 1), Some("high".into()));
+        // …and past the end it wraps rather than sticking.
+        assert_eq!(next_variant(&list, Some("high"), 1), Some("low".into()));
+        // Back the other way wraps at the front too.
+        assert_eq!(next_variant(&list, Some("low"), -1), Some("high".into()));
+        assert_eq!(next_variant(&list, Some("high"), -1), Some("medium".into()));
+        // A tier the list no longer carries (a model switch leaves one
+        // behind) reads as no selection rather than as "the last one".
+        assert_eq!(next_variant(&list, Some("gone"), 1), Some("low".into()));
+        assert_eq!(next_variant(&list, Some("gone"), -1), Some("high".into()));
+    }
+
+    /// One tier is not a list, and a zero step is not a step.
+    #[test]
+    fn a_step_needs_somewhere_to_go() {
+        assert_eq!(next_variant(&["only".into()], Some("only"), 1), None);
+        assert_eq!(next_variant(&[], None, 1), None);
+        assert_eq!(next_variant(&tiers(), Some("medium"), 0), None);
     }
 }

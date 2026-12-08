@@ -3804,6 +3804,14 @@ impl TileView {
                     ),
             )
             .when_some(state, |d, (word, pending, needs_you)| {
+                // The role is a value, not two branches: the node and the probe
+                // both read this binding, so the published fact cannot drift
+                // from the one the screen reader hears.
+                let role = if needs_you {
+                    Role::Button
+                } else {
+                    Role::Status
+                };
                 let ink = if needs_you {
                     theme::CHANGES
                 } else {
@@ -3822,14 +3830,31 @@ impl TileView {
                     // stateful builder, not on a bare div
                     .id("tile-state")
                     .debug_selector(|| "tile-state".into())
-                    .role(Role::Button)
+                    // Only a waiting chat's state is a control: it jumps to the
+                    // card. A running one is a statement, and a role that says
+                    // "button" for a node with no press is a lie a screen
+                    // reader would read out.
+                    .role(role)
                     .aria_label(SharedString::from(said.clone()))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .text_size(px(fonts.font_meta))
-                    .text_color(ink);
+                    .text_color(ink)
+                    // The role is published like the room and the density are:
+                    // gpui's test context reads painted boxes, not the
+                    // accessibility tree, so a probe cannot ask this node what
+                    // it says it is — and "a button that does nothing" is
+                    // exactly the kind of drift a probe should catch.
+                    .child(
+                        div()
+                            .debug_selector(|| match role {
+                                Role::Button => "tile-state-is-control".into(),
+                                _ => "tile-state-is-statement".into(),
+                            })
+                            .size(px(0.)),
+                    );
                 if needs_you {
                     stat = stat
                         .font_weight(gpui::FontWeight::MEDIUM)

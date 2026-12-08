@@ -365,3 +365,23 @@ yüzden yukarıdaki ölçüm `auto-allow` üzerinden.
 Yalnız **Retry** (yukarıdaki gerekçeyle) ve incelemenin "Yapılmayacaklar"
 listesi. `cargo test -p warp-agent`: **367 geçiyor, 0 düşüyor**;
 `cargo fmt --check` temiz; `cargo clippy` bu turdan uyarı bırakmadı.
+
+### Üçüncü tur: kendi denetimim
+
+"Kalan madde var mı" sorusunu kod okuyarak yanıtladım ve **bir yalan daha**
+buldum: `tile-state` düğümü her durumda `Role::Button` diyordu, ama `on_click`
+yalnız bekleyen dalda atanıyordu. Yani çalışan bir sohbetin durumu ekran
+okuyucuya "düğme" diye duyuruluyor ve basılınca hiçbir şey olmuyordu.
+`Role::Status` yapıldı (bekleyen sohbetin durumu gerçekten bir kontrol).
+
+**Dikkat çeken şey probe'un ilk hâli.** Rolü geri aldığımda test **geçiyordu**:
+probe, rolü değil yanına koyduğum seçiciyi ölçüyordu — yani kendi etiketimi
+doğruluyordu, asıl davranışı değil. Bu, "probe'u kırmızıya boya" disiplininin
+yakaladığı gerçek bir hata. Düzeltme: seçici artık rolü **yeniden yazmıyor**,
+aynı `role` binding'inden türetiliyor (`match role { Role::Button => …, _ => … }`),
+ve iki yön de ayrı ayrı kırmızıya boyandı (`role = Button` → çalışan sohbet
+düşüyor; `role = Status` → bekleyen sohbet düşüyor).
+
+**Kalan: yok.** Denetlenen diğer `Role::Button` düğümlerinin (15 tane) hepsi
+`on_click` alıyor; `offer_always` yalnız izin kartında, soru kartında zaten
+"Always" yok.

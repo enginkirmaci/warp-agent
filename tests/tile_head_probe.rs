@@ -220,6 +220,16 @@ fn a_busy_chat_beats_at_the_tail_and_the_head_keeps_its_word(cx: &mut TestAppCon
         "the head keeps its word ({})",
         state.size.width,
     );
+    // …and it says it as a statement, not a control: nothing happens when a
+    // person presses a running chat's state.
+    assert!(
+        cx.debug_bounds("tile-state-is-statement").is_some(),
+        "a running chat's state is a status, not a button",
+    );
+    assert!(
+        cx.debug_bounds("tile-state-is-control").is_none(),
+        "only a waiting chat's state is a control",
+    );
 }
 
 /// A chat blocked on a person is not working, even though its run is still
@@ -367,6 +377,12 @@ fn a_chat_waiting_on_two_cards_counts_them_and_jumps_to_one(cx: &mut TestAppCont
     assert!(
         cx.debug_bounds("tile-state-word").is_some(),
         "a waiting head still says its word",
+    );
+    // The other half of the role: a waiting chat's state *is* the press that
+    // jumps to the card, so a screen reader must hear a button.
+    assert!(
+        cx.debug_bounds("tile-state-is-control").is_some(),
+        "a waiting chat's state is the control that reveals the card",
     );
     let count = cx
         .debug_bounds("tile-state-count")

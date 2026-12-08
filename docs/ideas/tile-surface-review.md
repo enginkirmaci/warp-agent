@@ -582,3 +582,41 @@ damga artık balonun sağ dolgusunda satırı kapatıyor.
 17 px içeride (bubble'ın 16 px dolgusu) ve son eylemden sonra olduğunu ölçüyor;
 boşluğu kaldırınca 915 px farkla kırmızı. İkonlar
 `icon_geometry_probe`'ta (kalem dolu gövde, reprompt iki yol).
+
+### On birinci tur: arayüzde test
+
+Kullanıcı "arayüzde test et, hataları düzelt" dedi. Uygulamayı gerçekten
+çalıştırıp (kendi ajan çalışma alanımda) ölçtüm. Üç hata çıktı.
+
+**1. `auto-allow` kelimesi** — gerçekten gitmişti, kalkan tek başına duruyordu. ✓
+
+**2. Scroll ile effort değişimi** — gerçekten çalışıyordu: `max → high →
+medium → high`. ✓
+
+**3. Ama model ve effort dar karoda hâlâ kayboluyordu.** Kullanıcının şikâyeti
+tam da buydu ve benim probe'um bunu görmemişti, çünkü probe tek karoyla
+kuruluyordu. Gerçek pencerede iki karo yan yana, karo 490 px, composer satırı
+**301 px**:
+
+| pill | istek |
+|---|---|
+| harness | 26 |
+| agent | 114 |
+| model | 155 |
+| effort | 110 |
+| **toplam** | **405** |
+
+Yani satır 405 px istiyor, 301 px var. Model `flex_shrink_0` olmadığı için
+ilk kırpılan o oldu (`deepseek-v4.1-fla`) ve effort'u satırdan tamamen dışarı
+itti — bir yanıtın neyden yapıldığını söyleyen iki bilgi, satırın kaybettiği
+iki şeydi.
+
+**Yapılanlar:** model artık `flex_shrink_1` (taşanı tek başına absorbe eder),
+effort hiç sıkışmaz. 341 px'lik karoda ise satır 161 px kalıyor ve üç pill
+imkânsız: orada model ve harness glife iniyor, **kelime efor'a kalıyor**
+(glif + erişilebilir ad + tooltip duruyor). Model glif olunca 24 px'lik
+dolguşu ve chevron'u da bırakıyor — ölçüldü: 44 → **22 px**.
+
+**Probe.** `a_two_chat_row_truncates_the_model_before_the_effort`, dört
+sohbetle 341 px'lik karo kurup effort'un Send'in önünde bittiğini ölçüyor;
+dolguyu geri koyunca 0.5 px taşıp kırmızı oluyor.

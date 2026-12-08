@@ -154,7 +154,17 @@ impl TileDensity {
     /// and a bound chat cannot switch anyway. So the harness gives its word up
     /// first, and the two that shape the answer never do.
     pub fn harness_word(self) -> bool {
-        matches!(self, TileDensity::Full | TileDensity::Compact)
+        matches!(self, TileDensity::Full)
+    }
+
+    /// Whether the **agent** pill names itself.
+    ///
+    /// The last name to go and the first to come back, because it is the one
+    /// selector a person picks once for a fan-out — not the two facts every
+    /// reply is made of. A composer this narrow keeps the model's full name
+    /// and the effort's instead, which is what a person came to read.
+    pub fn agent_word(self) -> bool {
+        matches!(self, TileDensity::Full)
     }
 
     /// Whether the head draws its state as a word. A head that has to, says
@@ -4539,15 +4549,34 @@ impl TileView {
                     AccessibleAction::Click,
                     TileView::a11y_activator(cx, TileView::toggle_agent_picker),
                 )
-                .child(
-                    div()
-                        .text_size(px(fonts.font_meta))
-                        .child(SharedString::from(if snap.selected_agent.is_empty() {
-                            crate::store::DEFAULT_AGENT_ENTRY.to_string()
-                        } else {
-                            snap.selected_agent.clone()
-                        })),
-                )
+                // The last name to go in a tight row, and the first to come
+                // back: an agent choice is a fan-out a few chats make, while
+                // the model and the effort are what every reply is made of.
+                // Measured: the pill row has 302 px and three named pills ask
+                // for 405. The agent is the one that goes — its name is a
+                // fan-out a person picks once, while the model and the effort
+                // are what every reply is made of. The pill stays pressable
+                // and named for a screen reader, so the picker is still one
+                // press away.
+                .when(snap.density.agent_word(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "pill-agent-word".into())
+                            .text_size(px(fonts.font_meta))
+                            .child(SharedString::from(if snap.selected_agent.is_empty() {
+                                crate::store::DEFAULT_AGENT_ENTRY.to_string()
+                            } else {
+                                snap.selected_agent.clone()
+                            })),
+                    )
+                })
+                .when(!snap.density.agent_word(), |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-kebab.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                })
                 .child(crate::ui::icon(
                     "icons/icon-chevron-down.svg",
                     px(fonts.icon_tiny),
@@ -4561,7 +4590,20 @@ impl TileView {
                     div()
                         .id("pill-model")
                         .debug_selector(|| "pill-model".into())
-                        .min_w(px(56.))
+                        // **The one pill that gives way.** The model's label is
+                        // the longest thing on the row and it is a family name
+                        // a person reads once; the effort beside it is the fact
+                        // that changes per reply. So the model shrinks (down to
+                        // its own floor) and the effort never does — measured:
+                        // three unshrinkable pills ask for 405 px of a 302 px
+                        // row, and the two that must survive are here and in the
+                        // variant.
+                        .flex_shrink_1()
+                        // The floor is what keeps a bare glyph readable, and a
+                        // row of 301 px cannot pay it: the label is already a
+                        // glyph by now (`harness_word`), so it has nothing to
+                        // protect.
+                        .when(snap.density.harness_word(), |d| d.min_w(px(56.)))
                         .role(Role::ComboBox)
                         .aria_label("Model")
                         .aria_value(SharedString::from(
@@ -4574,9 +4616,13 @@ impl TileView {
                         .aria_expanded(matches!(self.picker, Some(PickerKind::Model)))
                         .flex()
                         .items_center()
-                        .gap_1()
+                        // A glyph needs neither the word's gap nor a pill's
+                        // padding: at this width the model is an icon, and 24
+                        // px of air around an icon is the width the effort
+                        // loses.
+                        .when(snap.density.harness_word(), |d| d.gap_1().px_1p5())
+                        .when(!snap.density.harness_word(), |d| d.px_1())
                         .h(px(PILL_HEIGHT))
-                        .px_1p5()
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_color(theme::text())
@@ -4589,24 +4635,44 @@ impl TileView {
                     AccessibleAction::Click,
                     TileView::a11y_activator(cx, TileView::toggle_model_picker),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(fonts.font_meta))
-                        .child(SharedString::from(
-                            if snap.selected_model_short.is_empty() {
-                                crate::store::DEFAULT_MODEL_ENTRY.to_string()
-                            } else {
-                                snap.selected_model_short.clone()
-                            },
-                        )),
-                )
-                .child(crate::ui::icon(
-                    "icons/icon-chevron-down.svg",
-                    px(fonts.icon_tiny),
-                    theme::text_muted(),
-                )),
+                // A row of 161 px cannot name three pills — measured, they ask
+                // for 271. So this width names **one**: the effort, the fact
+                // that changes per reply. The harness, the agent and the model
+                // keep their glyphs and their accessible names, and the effort
+                // is what the row spends its words on.
+                .when(snap.density.harness_word(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "pill-model-word".into())
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(fonts.font_meta))
+                            .child(SharedString::from(
+                                if snap.selected_model_short.is_empty() {
+                                    crate::store::DEFAULT_MODEL_ENTRY.to_string()
+                                } else {
+                                    snap.selected_model_short.clone()
+                                },
+                            )),
+                    )
+                })
+                .when(!snap.density.harness_word(), |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-bulb.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                })
+                // One glyph is enough for a pill this small: the chevron said
+                // "there is a list" where the icon already does, and it was the
+                // last 10 px the effort needed.
+                .when(snap.density.harness_word(), |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-chevron-down.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                }),
             )
             .child(
                 tip(
@@ -5542,7 +5608,11 @@ impl TileView {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_0p5()
+                    // A row this tight cannot pay for the air between four
+                    // glyph controls, and the pills beside them are what the
+                    // room is for: they close up rather than push the effort
+                    // out of the row.
+                    .when(snap.density.toggle_words(), |d| d.gap_0p5())
                     .child(
                         tip(
                             div()

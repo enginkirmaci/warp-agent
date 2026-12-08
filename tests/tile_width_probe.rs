@@ -222,19 +222,56 @@ fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
             "the token flow is the reading chrome a {expected:?} pane spends",
         );
 
-        // The naming chrome goes at `Tight`: three pill words and three toggle
-        // words do not fit a pane that is barely wider than the controls.
-        let named = matches!(expected, TileDensity::Full | TileDensity::Compact);
+        // The naming chrome goes as the row tightens, and it goes in this
+        // order: the agent's name first (a fan-out a person picks once), then
+        // the harness's (where the chat runs — its glyph still says so). The
+        // model and the effort never give theirs up; that is the ladder's
+        // whole rule.
         assert_eq!(
             has(cx, "pill-harness-word"),
-            named,
-            "the harness pill names itself only when a {expected:?} pane can pay",
+            expected == TileDensity::Full,
+            "the harness pill names itself only on a full pane",
         );
+        // The agent pill only exists when the app has more than one agent to
+        // choose from, which this probe's store does not; the gate is pinned
+        // by the row's budget instead (see `a_narrow_composer_names_the_model
+        // _and_the_effort`).
+        if has(cx, "pill-agent") {
+            assert_eq!(
+                has(cx, "pill-agent-word"),
+                expected == TileDensity::Full,
+                "the agent pill names itself only on a full pane",
+            );
+        }
         // The effort keeps its name at every width: it is what the reply is
         // made of, and a ladder that spends it spends the wrong word.
         assert!(
             has(cx, "pill-variant-word"),
             "the effort pill keeps its name at {expected:?}",
+        );
+        // …and the model is the only pill that shrinks to make room. Measured
+        // live: three unshrinkable pills ask for 405 px of a 302 px row, so
+        // whichever of them can flex decides which two survive — and the two
+        // that must are the model and the effort.
+        assert!(
+            has(cx, "pill-model"),
+            "the model pill is still drawn at {expected:?}",
+        );
+        let model = bounds(cx, "pill-model").expect("the model pill draws");
+        let variant = bounds(cx, "pill-variant-word").expect("the effort word draws");
+        // The model keeps its floor while the row still has a word for it; a
+        // pane below that draws it as a glyph and the floor goes with the word.
+        if has(cx, "pill-model-word") {
+            assert!(
+                model.size.width.as_f32() >= 56.,
+                "the model keeps its own floor rather than collapsing ({})",
+                model.size.width,
+            );
+        }
+        assert!(
+            variant.size.width.as_f32() > 10.,
+            "the effort is fully drawn, never a clipped sliver ({})",
+            variant.size.width,
         );
         // A toggle without its word is still the control: the glyph stays, and
         // so does the accessible name it is pressed by.
@@ -392,4 +429,117 @@ fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
             "the shield names itself at {width} px",
         );
     }
+}
+
+/// In a two-chat grid the composer row is ~300 px of pills, and three named
+/// pills ask for 405.
+///
+/// Measured live in the app: `harness(26) + agent(114) + model(155) +
+/// effort(110)` overflowed the row, the model truncated first (its label is the
+/// longest) and the **effort was pushed out of the row entirely** — the one
+/// fact that changes per reply was the one the layout lost. Only the model may
+/// flex; the effort keeps its whole word.
+#[gpui_kit::gpui::test]
+fn a_two_chat_row_truncates_the_model_before_the_effort(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("width-two-chat-row");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let folder = workspace.to_string_lossy().to_string();
+    let items = vec![ChatItem::UserMessage {
+        key: 0,
+        text: "A chat in a two-track grid.".into(),
+        created_ms: 1,
+    }];
+    let store = cx.update(Store::for_probe);
+    store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        store.settings.chat_layout = ChatLayout::Grid;
+        store.sidebar_visible = false;
+        // Four chats: a two-track grid of two rows, so each composer is half
+        // the stage and the row is the tight one a real fleet draws.
+        for i in 0..4 {
+            let key = store.seed_probe_tile(
+                &folder,
+                &format!("probe-chat-{i}"),
+                &format!("Probe chat {i}"),
+                items.clone(),
+                false,
+                cx,
+            );
+            if let Some(tile) = store.tile_by_key_mut(&key) {
+                tile.variants = vec!["default".into(), "high".into()];
+                tile.selected_variant = Some("default build".into());
+                tile.selected_model = Some("deepseek/deepseek-v4.1-flash".into());
+            }
+        }
+    });
+    let handle = cx.open_window(gpui::size(gpui::px(760.), gpui::px(760.)), |_, cx| {
+        WarpWindow::new(store.clone(), cx)
+    });
+    let _window = handle.root(cx).expect("the window has its root view");
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    draw(cx);
+
+    // The row is the two-track one: a half-stage composer.
+    let row = bounds(cx, "composer-row").expect("the composer row draws");
+    assert!(
+        row.size.width.as_f32() < 520.,
+        "a two-chat grid leaves a tight row ({} px)",
+        row.size.width,
+    );
+
+    // The effort is drawn whole: its word is a complete label, not a sliver.
+    let effort = bounds(cx, "pill-variant-word").expect("the effort word draws");
+    assert!(
+        effort.size.width.as_f32() > 60.,
+        "the effort names its tier in full ({} px)",
+        effort.size.width,
+    );
+    assert!(
+        effort.right() <= row.right(),
+        "the effort sits inside the row, not past it ({} vs {})",
+        effort.right(),
+        row.right(),
+    );
+
+    // And the model is the pill that paid for it — it is a glyph by now,
+    // because a row this narrow names the effort instead.
+    let model = bounds(cx, "pill-model").expect("the model pill draws");
+    assert!(
+        model.size.width.as_f32() < effort.size.width.as_f32(),
+        "the model gave way to the effort ({} vs {})",
+        model.size.width,
+        effort.size.width,
+    );
+    eprintln!(
+        "DBG row={:?} model={:?} effort={:?} send={:?} harness={:?} agent={:?}",
+        row.origin.x.as_f32().to_string() + ".." + &row.right().as_f32().to_string(),
+        model.size.width.as_f32(),
+        effort.size.width.as_f32(),
+        cx.debug_bounds("send")
+            .map(|b| (b.origin.x.as_f32(), b.right().as_f32()))
+            .unwrap_or_default(),
+        cx.debug_bounds("pill-harness")
+            .map(|b| (b.origin.x.as_f32(), b.size.width.as_f32()))
+            .unwrap_or_default(),
+        cx.debug_bounds("pill-agent")
+            .map(|b| (b.origin.x.as_f32(), b.size.width.as_f32()))
+            .unwrap_or_default()
+    );
+    // The row's order is the row's order: the effort closes before Send.
+    let send = bounds(cx, "send").expect("Send draws");
+    assert!(
+        effort.right() <= send.left(),
+        "the effort is before Send, not pushed past it ({} vs {})",
+        effort.right(),
+        send.left(),
+    );
 }

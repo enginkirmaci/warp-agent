@@ -256,6 +256,31 @@ pub fn message_time_label(created_ms: i64) -> String {
         .unwrap_or_default()
 }
 
+/// The local calendar day a stamp falls on, keyed for grouping: two stamps
+/// answer the same key exactly when they are the same day. A missing stamp (see
+/// [`ChatItem::created_ms`]) answers `None`, so it never opens a day.
+pub fn local_day(ms: i64) -> Option<String> {
+    from_ms(ms).map(|at| at.format("%Y-%m-%d").to_string())
+}
+
+/// The label a transcript's day rule draws: "Today", "Yesterday", or the date.
+pub fn day_label(ms: i64) -> String {
+    let Some(at) = from_ms(ms) else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    let day = at.date_naive();
+    if day == today {
+        "Today".into()
+    } else if today.pred_opt() == Some(day) {
+        "Yesterday".into()
+    } else if at.format("%Y").to_string() == Local::now().format("%Y").to_string() {
+        at.format("%-d %B").to_string()
+    } else {
+        at.format("%-d %B %Y").to_string()
+    }
+}
+
 pub fn relative_time_label(updated_ms: i64) -> String {
     let Some(at) = from_ms(updated_ms) else {
         return String::new();

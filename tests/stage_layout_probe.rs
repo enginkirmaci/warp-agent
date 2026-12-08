@@ -10,13 +10,18 @@
 //! the chat at every width, its width follows the published tiers, and it
 //! never takes the chat's whole column — which is what a stacking layout would
 //! look like from the outside.
+//!
+//! The last scenario draws the strip's order: the column used to repeat the
+//! chats' open order, so the one chat blocked on a person could sit under ten
+//! idle ones. A probe that read the sort's key list would not prove the window
+//! draws it, so this one reads the cards' painted y positions.
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use warp_agent::store::{ChatItem, ChatLayout, Store};
-use warp_agent::ui::window::{STRIP_TIERS, WarpWindow};
+use warp_agent::store::{ChatItem, ChatLayout, ChatState, PermissionItem, Store};
+use warp_agent::ui::window::{STRIP_TIERS, StripRow, WarpWindow, sort_strip_rows};
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -141,6 +146,31 @@ fn tile_box(cx: &mut VisualTestContext, window: &gpui::Entity<WarpWindow>, key: 
     view.read_with(cx, |tile, _| {
         let (x, y, w, h) = tile.bounds_for_probe();
         Box { x, y, w, h }
+    })
+}
+
+/// The box a strip card draws in, by the selector `strip_card` sets.
+///
+/// `debug_bounds` takes a `&'static str` and these keys are minted at run time;
+/// the leak is the probe's, a handful per process.
+fn strip_card_box(cx: &mut VisualTestContext, key: &str) -> Option<Bounds<Pixels>> {
+    let leaked: &'static str = std::boxed::Box::leak(format!("strip-card-{key}").into_boxed_str());
+    cx.debug_bounds(leaked)
+}
+
+/// One pending ask: the card that makes a chat wait on a person, shaped like
+/// the harness's.
+fn permission(id: &str, session_id: &str) -> ChatItem {
+    ChatItem::Permission(PermissionItem {
+        id: id.into(),
+        session_id: session_id.into(),
+        kind: "bash".into(),
+        detail: "cargo publish --dry-run".into(),
+        is_v2: true,
+        diff: None,
+        answer: None,
+        was_auto_answered: false,
+        auto_countdown: None,
     })
 }
 
@@ -320,5 +350,152 @@ fn switching_the_layout_moves_the_same_chats(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("focus-strip").is_none(),
         "the strip leaves on the way back"
+    );
+}
+
+/// The strip leads with what needs the person, then what is working, then
+/// history, and newest first inside each group.
+///
+/// The chats are seeded in open order so the defect draws them that way: an
+/// idle one, two running ones, an older idle one, and last of all the chat with
+/// a parked card — also the oldest of the five. Open order therefore buries the
+/// one row that is blocked on a person under every row that can wait, which is
+/// exactly what this probe reads back from the painted cards.
+#[gpui::test]
+fn the_strip_leads_with_the_chat_that_needs_a_person(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("stage-strip-order");
+    let (window, _, cx) = window_with(cx, &home, 0, ChatLayout::FocusStrip);
+
+    let workspace = home.home.join("workspace");
+    let folder = workspace.to_string_lossy().to_string();
+    // (session id, running, when it last moved). Open order, deliberately the
+    // wrong order to read: the waiting chat is seeded last and moved first.
+    let plan: [(&str, bool, i64); 5] = [
+        ("idle-newer", false, 4_000),
+        ("run-older", true, 2_000),
+        ("run-newer", true, 3_000),
+        ("idle-oldest", false, 1_000),
+        ("needs-you", false, 500),
+    ];
+    window.update(cx, |window, cx| {
+        window.store.update(cx, |store, cx| {
+            for (session_id, running, at) in plan {
+                let mut items = vec![ChatItem::UserMessage {
+                    key: 0,
+                    text: "One message, so the transcript has a row to lay out.".into(),
+                    created_ms: at,
+                }];
+                // a parked card outranks the running flag, so the waiting chat is
+                // seeded idle and the card is what makes it need a person
+                if session_id == "needs-you" {
+                    items.push(permission("perm-needs-you", session_id));
+                }
+                store.seed_probe_tile(
+                    &folder,
+                    session_id,
+                    &format!("Probe {session_id}"),
+                    items,
+                    running,
+                    cx,
+                );
+            }
+            // the focus pane takes the first chat; the other four are the strip
+            store.focus_tile("chat:idle-newer", cx);
+        })
+    });
+    draw(cx);
+
+    let rows: Vec<(String, ChatState, i64)> = window.read_with(cx, |window, cx| {
+        window.store.read_with(cx, |store, _| {
+            store
+                .open_tiles
+                .iter()
+                .filter(|tile| !tile.background && tile.key != "chat:idle-newer")
+                .map(|tile| {
+                    (
+                        tile.key.clone(),
+                        tile.strip_state(store),
+                        tile.last_activity_ms(),
+                    )
+                })
+                .collect()
+        })
+    });
+    assert_eq!(rows.len(), 4, "four chats draw in the strip: {rows:?}");
+    assert!(
+        rows.iter()
+            .any(|(_, state, _)| *state == ChatState::NeedsYou),
+        "the parked card really makes its chat wait on a person: {rows:?}"
+    );
+
+    // the drawn order, read off the cards' own y positions
+    let y_of = |cx: &mut VisualTestContext, key: &str| {
+        strip_card_box(cx, key)
+            .map(|bounds| bounds.origin.y.as_f32())
+            .unwrap_or_else(|| panic!("{key} draws a strip card"))
+    };
+    let waiting = y_of(cx, "chat:needs-you");
+    let newest_running = y_of(cx, "chat:run-newer");
+    let older_running = y_of(cx, "chat:run-older");
+    let idle = y_of(cx, "chat:idle-oldest");
+
+    assert!(
+        waiting < newest_running,
+        "the chat blocked on a person draws above every running one: {waiting} vs {newest_running}"
+    );
+    assert!(
+        newest_running.min(older_running) < idle,
+        "a running chat draws above an idle one: {newest_running}/{older_running} vs {idle}"
+    );
+    assert!(
+        newest_running < older_running,
+        "the newer run draws first inside its group: {newest_running} vs {older_running}"
+    );
+
+    // the same rule, read directly. The geometry proves the window asks for the
+    // order; this proves the order is total even on a full tie, which no pair of
+    // seeded stamps can show
+    let mut copy: Vec<StripRow> = rows
+        .iter()
+        .map(|(key, state, at)| {
+            (
+                key.clone(),
+                String::new(),
+                String::new(),
+                *state,
+                String::new(),
+                *at,
+            )
+        })
+        .collect();
+    sort_strip_rows(&mut copy);
+    assert_eq!(
+        copy.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        vec![
+            "chat:needs-you",
+            "chat:run-newer",
+            "chat:run-older",
+            "chat:idle-oldest"
+        ],
+        "needs you, then running, then idle; newest first inside each group"
+    );
+
+    let tied_row = |suffix: &str| {
+        (
+            format!("chat:tie-{suffix}"),
+            String::new(),
+            String::new(),
+            ChatState::Idle,
+            String::new(),
+            2_000,
+        )
+    };
+    let mut tied = vec![tied_row("b"), tied_row("a")];
+    sort_strip_rows(&mut tied);
+    assert_eq!(
+        tied.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(),
+        vec!["chat:tie-a", "chat:tie-b"],
+        "a full tie falls back to the tile key so the order cannot flip between frames"
     );
 }

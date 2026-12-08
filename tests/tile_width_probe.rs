@@ -1,0 +1,321 @@
+//! The tile's width ladder, as the real window draws it.
+//!
+//! `tests/tile_density_probe.rs` pins the *height* half of a pane's room and
+//! `tests/grid_columns_probe.rs` the rules above both halves. This probe is the
+//! one neither could be: a pane narrowed around one chat, and the chrome it
+//! really draws at each width.
+//!
+//! The ladder shipped as a comment. `TileDensity` named four steps, each with a
+//! doc-comment promising what the pane gives up, and two of them changed
+//! nothing: at 234 px the head drew its three-word state and the composer drew
+//! every toggle's word, its three pills and Send — the controls the words
+//! describe were the things that fell off the row. A ladder is a contract only
+//! if something reads it, so every step here is read back from painted boxes.
+//!
+//! Three promises, one per step below `Full`:
+//!
+//! - **Compact** spends the *reading* chrome: the context readout's percentage
+//!   and a message's token flow, never a control;
+//! - **Tight** spends the *naming* chrome: the pills and the composer's toggles
+//!   keep their glyphs and their tooltips, and give up their words;
+//! - **Narrow** spends the *head's* chrome: the state keeps its glyph and its
+//!   accessible name, and gives up the word beside it.
+
+use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use warp_agent::store::{ChatItem, ChatLayout, PermissionItem, Store};
+use warp_agent::ui::tile::TileDensity;
+use warp_agent::ui::window::WarpWindow;
+
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+struct HomeGuard {
+    home: PathBuf,
+    old_home: Option<OsString>,
+    old_profile: Option<OsString>,
+}
+
+impl HomeGuard {
+    fn new(name: &str) -> Self {
+        let home =
+            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("scratch home");
+        let old_home = std::env::var_os("HOME");
+        let old_profile = std::env::var_os("USERPROFILE");
+        // edition 2024 marks the process environment as unsafe to mutate
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+        }
+        Self {
+            home,
+            old_home,
+            old_profile,
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.old_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.old_profile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+}
+
+/// `debug_bounds` addresses a selector as a `&'static str` (the frame keeps
+/// them by reference), so every call site here names one literally.
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Option<Bounds<Pixels>> {
+    cx.debug_bounds(selector)
+}
+
+fn has(cx: &mut VisualTestContext, selector: &'static str) -> bool {
+    bounds(cx, selector).is_some()
+}
+
+/// The density the drawn head publishes: the ladder the window handed this
+/// pane, read back rather than re-derived, so the probe and the app cannot
+/// disagree about which pane this is.
+fn drawn_density(cx: &mut VisualTestContext) -> TileDensity {
+    for (selector, density) in [
+        ("tile-density-Full", TileDensity::Full),
+        ("tile-density-Compact", TileDensity::Compact),
+        ("tile-density-Tight", TileDensity::Tight),
+        ("tile-density-Narrow", TileDensity::Narrow),
+    ] {
+        if has(cx, selector) {
+            return density;
+        }
+    }
+    panic!("no tile published the density it drew at");
+}
+
+/// One chat — with a variant to name, a token flow to read and a pending
+/// permission to answer — drawn in a `width` px window.
+fn mount<'a>(
+    cx: &'a mut TestAppContext,
+    home: &HomeGuard,
+    width: f32,
+) -> (gpui::Entity<WarpWindow>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let folder = workspace.to_string_lossy().to_string();
+    let items = vec![
+        ChatItem::UserMessage {
+            key: 0,
+            text: "Add the bump gate script and prove it runs.".into(),
+            created_ms: 1,
+        },
+        ChatItem::AssistantText {
+            key: "1".into(),
+            text: "Step complete. Report below.".into(),
+            meta_label: "1.2k tokens".into(),
+            created_ms: 2,
+        },
+        ChatItem::Permission(PermissionItem {
+            id: "probe-perm".into(),
+            session_id: "probe-chat-0".into(),
+            kind: "bash".into(),
+            detail: "cargo publish --dry-run".into(),
+            is_v2: true,
+            diff: None,
+            answer: None,
+            was_auto_answered: false,
+            auto_countdown: None,
+        }),
+    ];
+    let store = cx.update(Store::for_probe);
+    store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        store.settings.chat_layout = ChatLayout::Grid;
+        // The list takes 300 px off the stage and this probe sweeps the pane,
+        // so the stage is the viewport less the rail alone.
+        store.sidebar_visible = false;
+        let key = store.seed_probe_tile(&folder, "probe-chat-0", "Probe chat 0", items, false, cx);
+        // The chrome the ladder is supposed to spend, all of it present: a
+        // ladder measured on an empty composer measures nothing.
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.variants = vec!["default".into(), "high".into()];
+            tile.selected_variant = Some("high".into());
+            tile.selected_agent = Some("build".into());
+        }
+        // a lit shield, so the toggle has a word to give up
+        store.auto_allow = true;
+        store.focus_tile(&key, cx);
+    });
+    let handle = cx.open_window(gpui::size(gpui::px(width), gpui::px(900.)), |_, cx| {
+        WarpWindow::new(store.clone(), cx)
+    });
+    let window = handle.root(cx).expect("the window has its root view");
+    let cx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    draw(cx);
+    (window, cx)
+}
+
+#[gpui_kit::gpui::test]
+fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("width-ladder");
+
+    // Each step once: a 981 px window hands a one-chat grid the whole stage
+    // (a full pane), and the widths below it walk the ladder down. Two windows
+    // land on `Narrow`, because it is the open end of the ladder.
+    for (width, expected) in [
+        (981f32, TileDensity::Full),
+        (601., TileDensity::Compact),
+        (481., TileDensity::Tight),
+        (391., TileDensity::Narrow),
+        (311., TileDensity::Narrow),
+    ] {
+        let (_window, cx) = mount(cx, &home, width);
+        assert_eq!(
+            drawn_density(cx),
+            expected,
+            "a {width} px window draws a {expected:?} pane",
+        );
+
+        // The transcript and the composer are what a tile is for: the ladder
+        // spends chrome, never either of them.
+        let transcript = bounds(cx, "transcript").expect("the transcript draws");
+        assert!(
+            transcript.size.height.as_f32() > 100.,
+            "a {expected:?} pane still draws a transcript ({} tall)",
+            transcript.size.height.as_f32(),
+        );
+        let send = bounds(cx, "send").expect("the composer draws Send");
+        let head = bounds(cx, "tile-head").expect("the head draws");
+        assert!(
+            send.bottom().as_f32()
+                <= head.bottom().as_f32() + transcript.size.height.as_f32() + 200.,
+            "Send stays inside a {expected:?} pane",
+        );
+
+        // The reading chrome is `Full`'s alone: below it the token flow goes.
+        assert_eq!(
+            has(cx, "meta-tokens"),
+            expected == TileDensity::Full,
+            "the token flow is the reading chrome a {expected:?} pane spends",
+        );
+
+        // The naming chrome goes at `Tight`: three pill words and three toggle
+        // words do not fit a pane that is barely wider than the controls.
+        let named = matches!(expected, TileDensity::Full | TileDensity::Compact);
+        assert_eq!(
+            has(cx, "pill-harness-word"),
+            named,
+            "the harness pill names itself only when a {expected:?} pane can pay",
+        );
+        assert_eq!(
+            has(cx, "pill-variant-word"),
+            named,
+            "the variant pill names itself only when a {expected:?} pane can pay",
+        );
+        assert_eq!(
+            has(cx, "toggle-word-auto-allow"),
+            named,
+            "a lit toggle names itself only when a {expected:?} pane can pay",
+        );
+        // A toggle without its word is still the control: the glyph stays, and
+        // so does the accessible name it is pressed by.
+        assert!(
+            has(cx, "mcp-toggle"),
+            "the MCP toggle keeps its glyph at {expected:?}",
+        );
+
+        // The head's chrome goes at `Narrow` — and only the word: the glyph
+        // above it is the state itself, and the accessible name still says it.
+        assert_eq!(
+            has(cx, "tile-state-word"),
+            expected != TileDensity::Narrow || !has(cx, "tile-state"),
+            "a {expected:?} head gives its state word up last",
+        );
+    }
+}
+
+#[gpui_kit::gpui::test]
+fn a_narrow_pane_still_names_the_chat(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("width-narrow-title");
+
+    // The reason the ladder exists: at 234 px the head spent its width on a
+    // three-word state, and the chat's own name was left one character.
+    let (_window, cx) = mount(cx, &home, 311.);
+    assert_eq!(drawn_density(cx), TileDensity::Narrow);
+
+    let title = bounds(cx, "tile-title").expect("the head still names the chat");
+    assert!(
+        title.size.width.as_f32() > 80.,
+        "a narrow head keeps room for the chat's name ({} wide)",
+        title.size.width.as_f32(),
+    );
+    let state = bounds(cx, "tile-state").expect("a waiting chat still says so");
+    assert!(
+        state.size.width.as_f32() <= 24.,
+        "the narrow state is its glyph alone ({} wide)",
+        state.size.width.as_f32(),
+    );
+    assert!(
+        !has(cx, "tile-state-word"),
+        "the word beside the glyph is what a narrow head gives up",
+    );
+    // The word is not the only place a state lives: the card inside the
+    // transcript says the whole sentence.
+    assert!(
+        has(cx, "permission-card"),
+        "the ask that put the state in the head is still on screen",
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("width-offer");
+
+    // Allow and Deny are the two answers the card exists to collect; Always is
+    // the convenience one, and it is a word on a row that has no room.
+    let (_window, cx) = mount(cx, &home, 311.);
+    assert!(
+        has(cx, "answer-allow"),
+        "a narrow offer still asks for Allow",
+    );
+    assert!(has(cx, "answer-deny"), "a narrow offer still asks for Deny");
+    assert!(
+        !has(cx, "answer-always"),
+        "the third answer is the one a narrow card gives up",
+    );
+
+    let (_window, cx) = mount(cx, &home, 981.);
+    assert!(
+        has(cx, "answer-always"),
+        "a full pane is not asked to choose between its answers",
+    );
+}

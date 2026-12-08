@@ -420,6 +420,10 @@ impl ToolState {
 /// vocabulary lives; [`ToolStatus::as_wire`] is the single serializer and
 /// [`ToolStatus::from_wire`] the single parser, so an unknown harness word has
 /// exactly one landing place instead of a silent default in each consumer.
+///
+/// The two spellings are deliberate: [`ToolStatus::as_wire`] is a contract with
+/// other apps, while [`ToolStatus::as_word`] is the word a person reads, because
+/// a tool row is prose and "completed" is a wire word.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolStatus {
     #[default]
@@ -437,6 +441,17 @@ impl ToolStatus {
             Self::Running => "running",
             Self::Completed => "completed",
             Self::Failed => "error",
+        }
+    }
+
+    /// The word a person reads in the transcript. `as_wire` stays the machine
+    /// spelling on the wire: a tool row is prose, and "completed" is a wire word.
+    pub fn as_word(self) -> &'static str {
+        match self {
+            Self::Pending => "waiting",
+            Self::Running => "running",
+            Self::Completed => "done",
+            Self::Failed => "failed",
         }
     }
 

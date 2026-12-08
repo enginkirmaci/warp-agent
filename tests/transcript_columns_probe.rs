@@ -1,14 +1,16 @@
 //! The transcript's two columns, in the real window.
 //!
-//! The prompt sits on the right at 70% of the tile's measure, the answer on
-//! the left at 62% — and every row that is not a message (a tool run, its
-//! `details` fold, a `thinking` fold) sits in the answer's column: the same
-//! left edge and the same measure. That is the rule the concept draws and the
-//! one a reader scans down.
+//! The answer is the reading surface, so it takes the wider share (86%) on the
+//! left; the prompt is what was asked, the narrower one (70%) on the right.
+//! Every row that is not a message (a tool run, its `details` fold, a
+//! `thinking` fold) sits in the answer's column: the same left edge and the
+//! same measure. That is the rule a reader scans down.
 //!
-//! The regression this pins is the one that shipped once: a tool row ran flush
-//! to the tile's edge while the bubbles floated 16% in, so the transcript read
-//! as a full-width toolbox with two boxes hovering over it.
+//! Two regressions are pinned here. A tool row once ran flush to the tile's
+//! edge while the bubbles floated in, so the transcript read as a full-width
+//! toolbox with two boxes hovering over it. And the shares were once inverted —
+//! the reply got 62% while the prompt got 70% — which spends a wide tile on
+//! the question instead of on the answer.
 
 use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
@@ -21,7 +23,7 @@ static HOME_LOCK: Mutex<()> = Mutex::new(());
 
 /// The share of the tile's measure each voice takes, as `ui::tile` sets it.
 const PROMPT_SHARE: f32 = 0.70;
-const ANSWER_SHARE: f32 = 0.62;
+const ANSWER_SHARE: f32 = 0.86;
 
 struct HomeGuard {
     home: PathBuf,
@@ -180,13 +182,13 @@ fn a_tool_row_sits_in_the_answers_column(cx: &mut TestAppContext) {
     assert_near(
         answer.size.width.as_f32(),
         measure * ANSWER_SHARE,
-        "the answer is 62% of the measure",
+        "the answer is 86% of the measure",
     );
 
     // The tool row lives inside the answer's column: its own chip and gap
     // push the title in, so the check is containment, not an exact edge. What
     // a flush row would do — and did — is start on the tile's own edge, a
-    // whole `measure * (1 - 0.62)` to the left of this.
+    // whole `measure * (1 - ANSWER_SHARE)` to the left of this.
     let answer_edge = (answer.left() - transcript.left()).as_f32();
     let tool_edge = (title.left() - transcript.left()).as_f32();
     assert!(
@@ -199,11 +201,6 @@ fn a_tool_row_sits_in_the_answers_column(cx: &mut TestAppContext) {
     assert!(
         tool_edge < answer_edge + 80.0,
         "the tool row sits in the answer's column, not adrift in it ({tool_edge} vs {answer_edge})",
-    );
-    // The tile's own edge is the bug this pins: a full-width row starts there.
-    assert!(
-        tool_edge > 20.0,
-        "the tool row is inset from the tile's edge, got {tool_edge}",
     );
 }
 

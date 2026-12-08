@@ -19,11 +19,16 @@ const TILE_HEAD_HEIGHT: f32 = 52.;
 /// How much of the tile's own width a message may take. The measure is no
 /// longer a fixed 600 column: a transcript fills the tile it sits in, and the
 /// two voices read apart by their share and their edge rather than by a narrow
-/// centred strip. The prompt takes the wider share and sits on the right
-/// (what was asked), the answer the narrower one and sits on the left (what
-/// was said) — the pair a reader scans down the left gutter.
+/// centred strip.
+///
+/// The answer is the reading surface, so it takes the wider share and sits on
+/// the left — the column every detail row (a tool call, its `details`, a
+/// `thinking` fold) also keeps, so work reads as part of the reply around it.
+/// The prompt is what was asked: the narrower box on the right. The two read
+/// apart by their share and their edge, and together they spend the tile's
+/// width.
 const PROMPT_FRACTION: f32 = 0.70;
-const ANSWER_FRACTION: f32 = 0.62;
+const ANSWER_FRACTION: f32 = 0.86;
 /// Space below one transcript row. The flex column this replaced supplied it
 /// with `gap_2p5`; a list lays rows out flush, so each row carries its own.
 const TRANSCRIPT_GAP: f32 = 10.;
@@ -34,14 +39,15 @@ const SEND_SIZE: f32 = 40.;
 const TILE_PAD_X: f32 = 20.;
 const TRANSCRIPT_PAD_Y: f32 = 16.;
 /// A message bubble's radius and padding, concept 1's `14` and `14/16`. The
-/// prompt is the wider box on the right, the answer the narrower one on the
+/// prompt is the narrower box on the right, the answer the wider one on the
 /// left: the prompt is what was asked, the answer what was said.
 const BUBBLE_RADIUS: f32 = 14.;
 const BUBBLE_PAD_X: f32 = 16.;
 const BUBBLE_PAD_Y: f32 = 14.;
-/// A card (approval, question) may be wider than a bubble — it carries
-/// buttons and a diff — but never wider than the tile.
-const CARD_FRACTION: f32 = 0.86;
+/// A card (an approval, a question, an error note) carries buttons and a diff,
+/// so it leans on the answer's measure but never past it: one left column, not
+/// a second one that happens to be wider than the reply above it.
+const CARD_FRACTION: f32 = ANSWER_FRACTION;
 /// The card inside a tile (approval, question): concept 1's 12 against the
 /// bubble's 14.
 const OFFER_RADIUS: f32 = 12.;
@@ -64,25 +70,37 @@ const DOTS_LAG: f32 = 0.125;
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
 
-/// How much of the pane's chrome fits its width. The window sets it: panes are
-/// cached views, and a paint-time measure could not re-render them.
+/// How much of a pane's chrome fits **its width**. The window sets it: panes
+/// are cached views, and a paint-time measure could not re-render them.
 ///
 /// The steps exist so a narrow window narrows a tile instead of taking a
 /// column away from it — the grid keeps its tracks at every width, and the
-/// pane gives up words, then detail, then labels. `Full` is the only step that
-/// draws the whole composer.
+/// pane gives up words before it gives up a track.
+///
+/// Width alone does not say whether a pane still has room for its transcript:
+/// the grid's rows split the stage's height, so twenty-four chats leave a pane
+/// 380 wide and 172 tall — a full-width composer that fits the width and not
+/// the height. [`TileRoom`] is the other half of that answer.
+///
+/// Each step is a promise the renderers keep, and every one of them is read
+/// through the helpers below rather than compared inline, so a probe can ask
+/// the ladder what a pane will draw instead of re-deriving it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TileDensity {
     #[default]
     Full,
-    /// Under 560: the context drops its percentage and the model loses the
-    /// long provider prefix.
+    /// Under 560: the context readout drops its percentage and keeps the
+    /// numbers; the message meta line drops the token flow and keeps the time.
     Compact,
-    /// Under 440: the state loses its word, the workspace its line, and the
-    /// pills their labels.
+    /// Under 440: the variant pill gives up its word and keeps the gauge, the
+    /// harness pill keeps only the spark, and the composer's toggles stop
+    /// naming themselves.
     Tight,
-    /// Under 350: the head gives its close button to the title, the composer
-    /// tightens, and an offer keeps only its primary action.
+    /// Under 350: the head's state word gives way to its glyph alone, the
+    /// composer's pill row drops the variant (a gauge with no word is a
+    /// mystery at this width), and an offer stops offering *Always* — Allow
+    /// and Deny are the two answers a person owes it, and the third is the
+    /// one a narrow card cannot pay for.
     Narrow,
 }
 
@@ -110,6 +128,125 @@ impl TileDensity {
             Self::Compact
         } else {
             Self::Full
+        }
+    }
+
+    /// Whether the composer's toggles say their word. Three of them share one
+    /// row with the attach glyph, the pills and Send, and a word is ~60 px:
+    /// on a 234 px pane the row cannot hold three words *and* the controls
+    /// they describe, so below `Compact` the icons carry the state alone
+    /// (a lit shield, a lit plug) and the tooltip keeps the name.
+    pub fn toggle_words(self) -> bool {
+        matches!(self, TileDensity::Full | TileDensity::Compact)
+    }
+
+    /// Whether a composer pill names its value. The model is the one pill that
+    /// already gives way; at `Tight` and below the harness and the variant do
+    /// too, because three named pills plus Send do not fit a pane that is
+    /// barely wider than the controls themselves.
+    pub fn pill_words(self) -> bool {
+        matches!(self, TileDensity::Full | TileDensity::Compact)
+    }
+
+    /// Whether the head draws its state as a word. A head that has to, says
+    /// the word; `Narrow` keeps the glyph (the shield, the chat outline) and
+    /// the accessible name, which is what a person reads from across the
+    /// screen anyway, and gives the title its line back.
+    pub fn head_state_word(self) -> bool {
+        self != TileDensity::Narrow
+    }
+
+    /// Whether an offer (a permission, a question) draws its quieter answer.
+    /// *Always* is a convenience; *Allow* and *Deny* are the two answers the
+    /// card exists to collect, and a card this narrow has to choose.
+    pub fn offer_always(self) -> bool {
+        self != TileDensity::Narrow
+    }
+}
+
+/// How much of a pane's chrome fits **its height**.
+///
+/// [`TileDensity`] spends width; this spends the other axis. A grid row is a
+/// share of the stage's height, so opening more chats makes each pane shorter
+/// without making it narrower: twelve chats are 380 wide (Tight) and 172 tall,
+/// where a 52 px head, a 116 px composer and a 150 px queue band leave the
+/// transcript four pixels and push the send button past the tile's own box.
+/// The head, the composer and the queue give way together, so the transcript
+/// keeps a screenful at every tile height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TileRoom {
+    /// The full head, the full composer, and a queue that may take its share.
+    #[default]
+    Tall,
+    /// Under 240: the head keeps one line (the workspace folds away with it)
+    /// and the composer closes up, because neither is the thing being read.
+    Short,
+    /// Under 150: the head keeps only its name, and the composer is a field
+    /// and a send button. A tile this short is a monitor of what runs.
+    Thin,
+}
+
+impl TileRoom {
+    pub const SHORT_HEIGHT: f32 = 240.;
+    pub const THIN_HEIGHT: f32 = 150.;
+
+    /// Every threshold, tallest first, so a probe can sweep them without the
+    /// ladder living in two places.
+    pub const STEPS: [(f32, TileRoom); 2] = [
+        (Self::SHORT_HEIGHT, TileRoom::Short),
+        (Self::THIN_HEIGHT, TileRoom::Thin),
+    ];
+
+    /// `scale` is the text size against the base ladder: larger text needs the
+    /// same room in fewer lines, so it steps down sooner.
+    pub fn for_height(height: f32, scale: f32) -> Self {
+        if height < Self::THIN_HEIGHT * scale {
+            Self::Thin
+        } else if height < Self::SHORT_HEIGHT * scale {
+            Self::Short
+        } else {
+            Self::Tall
+        }
+    }
+
+    /// Whether the head draws the workspace under the title. The second line
+    /// is what a short pane spends first: it names a folder, not the chat.
+    pub fn head_workspace(self) -> bool {
+        matches!(self, TileRoom::Tall)
+    }
+
+    /// The head's height. The room a pane has is a fact of its box, so the
+    /// head yields before the transcript does.
+    pub fn head_height(self) -> f32 {
+        match self {
+            TileRoom::Tall => TILE_HEAD_HEIGHT,
+            TileRoom::Short => 34.,
+            TileRoom::Thin => 26.,
+        }
+    }
+
+    /// The composer's share of the tile's foot. `Tall` is concept 1's 10/16
+    /// around a 42 px field with a 28 px pill row under it; the shorter rooms
+    /// close that air up and drop the field.
+    pub fn composer(self) -> (f32, f32, f32, f32) {
+        // (pad top, pad bottom, field min height, inner pad y)
+        match self {
+            TileRoom::Tall => (10., 16., 42., 9.),
+            TileRoom::Short => (6., 8., 30., 5.),
+            TileRoom::Thin => (4., 6., 24., 3.),
+        }
+    }
+
+    /// How much of the tile's height the queue strip may take when it is open.
+    /// It sits between the transcript and the composer, so its cap is a share
+    /// of the tile rather than a fixed band: a number that fits a tall tile
+    /// swallows a short one — a 172 px tile gave it 150 and had no transcript
+    /// left — and a thin one has nothing to give at all.
+    pub fn queue_share(self) -> f32 {
+        match self {
+            TileRoom::Tall => 0.28,
+            TileRoom::Short => 0.18,
+            TileRoom::Thin => 0.0,
         }
     }
 }
@@ -210,6 +347,14 @@ enum Row {
         members: Vec<(usize, String)>,
         open: bool,
     },
+    /// The start of a calendar day: a quiet rule under the date, so a long
+    /// chat does not repeat "08 Dec" on every row's timestamp.
+    DayBoundary {
+        key: String,
+        /// The day's first stamp, so the label is read here rather than
+        /// re-derived from the key.
+        stamp: i64,
+    },
     /// The thinking beat, as the transcript's own last row: it sits under the
     /// newest message where the reply will land, instead of a footer pinned to
     /// the list's bottom (which a short chat would strand a screen away from
@@ -224,16 +369,8 @@ impl Row {
         match self {
             Row::Item { id, .. } => id,
             Row::ToolGroup { key, .. } => key,
+            Row::DayBoundary { key, .. } => key,
             Row::Thinking { key } => key,
-        }
-    }
-
-    /// Where the row sits. A message lays its own box out; every other row
-    /// takes the answer's column.
-    fn align(&self) -> RowAlign {
-        match self {
-            Row::Item { .. } => RowAlign::Voice,
-            _ => RowAlign::Detail,
         }
     }
 }
@@ -241,23 +378,6 @@ impl Row {
 /// The thinking row's key. It is not an item id, so it can never collide with
 /// one, and it is stable across frames so the splice treats it as the tail.
 const THINKING_ROW_KEY: &str = "row:thinking";
-
-/// Where a row's content sits.
-///
-/// A message is a box of its own share: the prompt on the right, the answer on
-/// the left. Every other row — a tool call, its `details`, a `thinking` fold —
-/// is work a voice did, so it sits in the answer's column: the same left edge
-/// and the same measure, whichever voice it belongs to. Aligning a tool row to
-/// a prompt's right-hand edge would move it across the tile as the
-/// conversation turns; one fixed column is what makes a tool run read as part
-/// of the answer above it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum RowAlign {
-    /// A message row: the content is its own box, so the row is flush.
-    Voice,
-    /// A detail row: the answer's column.
-    Detail,
-}
 
 /// Flattens the tile's items into transcript rows: a run of two or more
 /// consecutive tool calls becomes one collapsible row, everything else one
@@ -268,6 +388,10 @@ fn transcript_rows(
     thinking: bool,
 ) -> Vec<Row> {
     let mut rows = Vec::with_capacity(items.len());
+    // The day the last boundary opened. A transcript's own timestamps repeat
+    // "08 Dec 14:22" on every row of a long chat, so the first message of a
+    // new day carries a rule instead and the rows under it can say the time.
+    let mut day: Option<String> = None;
     let mut idx = 0;
     while idx < items.len() {
         if matches!(items[idx].as_ref(), ChatItem::Tool(_)) {
@@ -285,6 +409,18 @@ fn transcript_rows(
                 idx = end;
                 continue;
             }
+        }
+        // A message opens its day; a tool or a note never does, because it
+        // carries no stamp of its own and belongs to the message above it.
+        let stamp = items[idx].as_ref().created_ms();
+        if let Some(this_day) = crate::store::local_day(stamp) {
+            if day.as_deref() != Some(this_day.as_str()) && day.is_some() {
+                rows.push(Row::DayBoundary {
+                    key: format!("day:{this_day}"),
+                    stamp,
+                });
+            }
+            day = Some(this_day);
         }
         rows.push(Row::Item {
             index: idx,
@@ -366,6 +502,18 @@ pub struct TileView {
     /// Bumped on every fold toggle: `expanded` is unordered, so the cache-key
     /// fingerprint hashes this counter instead of the set.
     fold_rev: u64,
+    /// Folds opened at the tile's **full** measure instead of their voice's
+    /// share, keyed like `expanded`.
+    ///
+    /// A patch is the one body that reads worse the narrower it is: a diff line
+    /// carries the code, the gutter and the sign in one row, and a card's 86 %
+    /// share of a 380 px pane leaves ~300 px for all three. Widening is the
+    /// reader's call rather than a rule, because the answer column is what
+    /// every other row keeps.
+    ///
+    /// Lives and dies with the view, like `expanded` beside it: no prune keeps
+    /// either, and both are bounded by the number of folds the chat has.
+    wide_folds: HashSet<String>,
     /// The cache keys handed to `prune_caches` last time and the content
     /// fingerprint they were built from. A repaint with no content change
     /// (caret, scroll, resize) reuses both instead of building a set of
@@ -410,10 +558,18 @@ pub struct TileView {
     /// (see SuggestMenu below)
     suggest: Entity<SuggestMenu>,
     flyout_open: bool,
+    /// Whether the queue strip shows every queued message. Collapsed it is one
+    /// line that says how many wait; the strip sits between the transcript and
+    /// the composer, so a long queue open by default spends the one part of the
+    /// tile a narrow pane cannot spare.
+    queue_open: bool,
     /// The flyout's own offset: it hangs over the transcript, so its wheel
     /// must not also move the list under it.
     flyout_scroll: ScrollHandle,
     density: TileDensity,
+    /// How much chrome fits the tile's height. The window measures the pane it
+    /// gives this view (see [`TileRoom`]).
+    room: TileRoom,
     /// Whether the pointer is over this tile. Concept 1 draws the hover edge
     /// as an inset ring rather than a border, because a border on a flush
     /// tile moves its neighbour by a pixel.
@@ -678,6 +834,119 @@ impl TileView {
         self.list_state.scroll_px_offset_for_scrollbar().y
     }
 
+    /// Scroll the transcript to the newest card that waits on a person.
+    ///
+    /// A waiting chat is the one state a person is asked to do something
+    /// about, and until now the only way to find the card was to scroll for
+    /// it: the task/agent flyout button is drawn only when the chat has tasks
+    /// or agents, which a permission-triggering chat may not.
+    ///
+    /// The peer is the follow state, not a second copy of it: the list stays
+    /// where it lands until the reader scrolls back to the tail, so a card
+    /// that reveals itself does not fight a reply that is still streaming in.
+    pub fn reveal_pending(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // The newest ask, found through the store the rows point into: a `Row`
+        // carries an index and an id, never the item (see `Row`), so the item
+        // itself has to come from the tile.
+        let Some(id) = ({
+            let Some(tile) = self.store.read(cx).tile_by_key(&self.key) else {
+                return;
+            };
+            // The row's key is the item's id, so the two cannot disagree. The
+            // *earliest* ask is the one the turn is blocked on — and the one
+            // the head's word names — so the jump lands where the word points.
+            tile.items.iter().find_map(|item| {
+                let pending = match item.as_ref() {
+                    ChatItem::Permission(perm) => perm.is_pending(),
+                    ChatItem::Question(question) => question.is_pending(),
+                    _ => false,
+                };
+                pending.then(|| item.id())
+            })
+        }) else {
+            return;
+        };
+        let Some(row) = self.rows.iter().position(|row| row.key() == id) else {
+            return;
+        };
+        self.list_state.pause_following_tail();
+        self.list_state.scroll_to_reveal_item(row);
+        cx.notify();
+    }
+
+    /// Widen one fold's body to the tile's whole measure, or put it back on the
+    /// answer's column. See [`Self::wide_folds`].
+    fn toggle_fold_width(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.wide_folds.remove(key) {
+            self.wide_folds.insert(key.to_string());
+        }
+        // The fold's own scroll handle survives (the body is not re-created);
+        // the diff's does not, because a narrower viewport invalidates the
+        // horizontal offset the old one held.
+        self.diff_scrolls.remove(key);
+        self.fold_rev = self.fold_rev.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// A fold header for a body that draws a patch, with the reader's choice of
+    /// measure beside it: the answer's column, or the whole tile.
+    ///
+    /// The button is a *sibling* of the header, never a child: the header is
+    /// one press target that opens and closes the fold, and a press inside it
+    /// would either be swallowed by it or toggle both at once.
+    fn diff_fold_header(
+        &self,
+        key: &str,
+        label: &str,
+        selector: &'static str,
+        open: bool,
+        fonts: theme::FontTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let wide = self.wide_folds.contains(key);
+        let word = if wide { "Fit to column" } else { "Full width" };
+        let toggle_key = key.to_string();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.fold_header(key, label, selector, None, open, fonts, cx));
+        // Only an open fold has a measure to choose: a closed one draws no body.
+        if open {
+            row = row.child(
+                tip(
+                    div()
+                        .id(gpui::ElementId::NamedInteger(
+                            "fold-wide".into(),
+                            Self::hash(key),
+                        ))
+                        .debug_selector(|| "fold-diff-wide".into())
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(word))
+                        .aria_toggled(if wide { Toggled::True } else { Toggled::False })
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_fold_width(&toggle_key, cx);
+                        })),
+                    word,
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "fold-diff-wide-word".into())
+                        .text_size(px(fonts.font_meta))
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(word)),
+                ),
+            );
+        }
+        row.into_any_element()
+    }
+
     /// The tile's painted window bounds `(x, y, w, h)`, captured at paint by
     /// the same canvas that anchors the context menu. The grid probe reads it
     /// to prove two tiles are flush and that a tile is square.
@@ -806,9 +1075,55 @@ fn host_action(
         .on_click(on_click)
 }
 
+/// A composer toggle's word.
+///
+/// The cluster is three icons — a shield, a plug and a branch — and an icon
+/// alone names nothing: a tooltip is not a word, and the family rule is that a
+/// state a person did not choose must say itself. So the word is drawn only
+/// while the toggle is **on**, and only when the composer's row can pay for it
+/// ([`TileDensity::toggle_words`]): three words on a 234 px pane push the
+/// controls they describe off the row, which is worse than the tooltip.
+fn toggle_word(
+    on: bool,
+    label: &'static str,
+    fonts: theme::FontTokens,
+    density: TileDensity,
+) -> gpui::AnyElement {
+    div()
+        // The word rides the control's own row inside its padding, so it must
+        // not make the button taller than an unlabelled neighbour: every
+        // toggle in the cluster is one line high, labelled or not.
+        .flex()
+        .items_center()
+        .h(px(fonts.icon_small))
+        .when(on && density.toggle_words(), |d| {
+            d.child(
+                div()
+                    .debug_selector(move || format!("toggle-word-{label}"))
+                    .text_size(px(fonts.font_meta))
+                    .child(SharedString::from(label)),
+            )
+        })
+        .into_any_element()
+}
+
 /// A message's action, shared by the right-click menu and the meta line's icon
 /// buttons: both call this with the click's window and context.
 type MessageAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One answer on an offer's action row, in a box the probe can address.
+///
+/// The kit's `button` builds its own node and takes no selector, so a probe
+/// could only count the row's children — and an offer's row is exactly the
+/// thing the width ladder changes. The wrapper draws nothing: it is the
+/// identity and nothing else.
+fn answer_button(selector: &'static str, button: gpui::AnyElement) -> gpui::AnyElement {
+    div()
+        .debug_selector(move || selector.into())
+        .flex_shrink_0()
+        .child(button)
+        .into_any_element()
+}
 
 /// One of a message's actions as an icon button on its meta line.
 ///
@@ -978,6 +1293,29 @@ fn thinking_dots(id: &str, color: gpui::Hsla) -> gpui::AnyElement {
     row.into_any_element()
 }
 
+/// The rule a transcript opens a new calendar day with: its name over a
+/// hairline. `stamp` is the day's first message, so the label is the same
+/// "Today" / "Yesterday" / date the row's own timestamp would have said.
+fn day_rule(stamp: i64) -> gpui::AnyElement {
+    let label = crate::store::day_label(stamp);
+    div()
+        .debug_selector(|| "day-rule".into())
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_2()
+        .pb(px(2.))
+        .child(
+            div()
+                .text_size(px(theme::active_tokens().font_micro))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme::text_muted())
+                .child(SharedString::from(label)),
+        )
+        .child(div().flex_1().h(px(1.)).bg(theme::border_light()))
+        .into_any_element()
+}
+
 /// The thinking row: the beat as a transcript row, so it follows the newest
 /// message instead of being pinned to the list's bottom. The row keeps the
 /// tile's own 10 px below it (`TRANSCRIPT_GAP`), so the beat sits under the
@@ -992,21 +1330,38 @@ fn thinking_row(tile_key: &str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-/// The word a tile's head shows while its chat waits on a person. The newest
-/// open card speaks for the chat.
-fn waiting_word<'a>(items: impl DoubleEndedIterator<Item = &'a ChatItem>) -> Option<&'static str> {
-    items.rev().find_map(|item| match item {
-        ChatItem::Permission(perm) if perm.is_pending() => Some("Needs approval"),
-        ChatItem::Question(question) if question.is_pending() => Some("Has a question"),
-        _ => None,
-    })
+/// The word a tile's head shows while its chat waits on a person, and how
+/// many cards are still outstanding.
+///
+/// The *earliest* open card speaks for the chat, because that is the one the
+/// turn is actually blocked on and the one a person has to lift first; the
+/// count is what says a second one waits behind it. One word per kind was not
+/// enough: a chat can hold a permission *and* a question, two screens of
+/// scrolling apart, and "Needs approval" alone read as one card.
+fn waiting_word<'a>(items: impl Iterator<Item = &'a ChatItem>) -> Option<(&'static str, usize)> {
+    let mut word: Option<&'static str> = None;
+    let mut pending = 0;
+    for item in items {
+        let this = match item {
+            ChatItem::Permission(perm) if perm.is_pending() => Some("Needs approval"),
+            ChatItem::Question(question) if question.is_pending() => Some("Has a question"),
+            _ => None,
+        };
+        if let Some(this) = this {
+            word = word.or(Some(this));
+            pending += 1;
+        }
+    }
+    word.map(|word| (word, pending))
 }
 
 impl TileView {
-    /// The window's measure of this tile. Only a real change repaints it.
-    pub fn set_density(&mut self, density: TileDensity, cx: &mut Context<Self>) {
-        if self.density != density {
+    /// The window's measure of this tile: its width ([`TileDensity`]) and its
+    /// height ([`TileRoom`]). Only a real change repaints it.
+    pub fn set_density(&mut self, density: TileDensity, room: TileRoom, cx: &mut Context<Self>) {
+        if self.density != density || self.room != room {
             self.density = density;
+            self.room = room;
             cx.notify();
         }
     }
@@ -1184,6 +1539,7 @@ impl TileView {
             fold_scrolls: HashMap::new(),
             diff_scrolls: HashMap::new(),
             fold_rev: 0,
+            wide_folds: HashSet::new(),
             live_keys: HashSet::new(),
             live_fingerprint: None,
             picker: None,
@@ -1201,8 +1557,10 @@ impl TileView {
             last_composer_text: String::new(),
             suggest,
             flyout_open: false,
+            queue_open: false,
             flyout_scroll: ScrollHandle::default(),
             density: TileDensity::default(),
+            room: TileRoom::default(),
             hovered: false,
             last_spring_seen: false,
             copied_flash: None,
@@ -1355,6 +1713,9 @@ impl TileView {
         for row in self.rows.iter() {
             match row {
                 Row::Thinking { .. } => {}
+                // a day rule owns no item: it is derived from the stamps the
+                // items already carry
+                Row::DayBoundary { .. } => {}
                 Row::Item { id, .. } => {
                     if !items.get(next).is_some_and(|item| item.matches_id(id)) {
                         return false;
@@ -1418,10 +1779,13 @@ impl TileView {
     ) -> gpui::AnyElement {
         let body = match row {
             Row::Item { index, id, .. } => match self.store_item(cx, *index, id) {
-                Some(item) => self.render_item(id, item.as_ref(), fonts, accent, window, cx),
+                Some(item) => {
+                    self.render_item(id, item.as_ref(), fonts, accent, self.density, window, cx)
+                }
                 None => div().into_any_element(),
             },
             Row::Thinking { .. } => thinking_row(&self.key),
+            Row::DayBoundary { stamp, .. } => day_rule(*stamp),
             Row::ToolGroup {
                 key, members, open, ..
             } => {
@@ -1435,32 +1799,19 @@ impl TileView {
             }
         };
         // The transcript fills the tile: no centred 600 column, so a wide tile
-        // is spent on the message rather than on margins.
-        //
-        // A message lays itself out in its own share (the prompt on the right,
-        // the answer on the left). Every other row — a tool call, its details,
-        // a thinking fold — is a detail of the voice above it, so it keeps the
-        // same share and starts on that voice's edge. Without this a tool row
-        // ran flush to the tile while the bubble it belonged to sat 16% in:
-        // a toolbox with two bubbles floating in it.
-        let row_el = div().w_full().pb(px(TRANSCRIPT_GAP)).flex().min_w_0();
-        match row.align() {
-            RowAlign::Voice => row_el.flex_col().child(body).into_any_element(),
-            // the answer's column: same left edge, same measure, so a tool run
-            // reads as part of what the agent said around it
-            RowAlign::Detail => row_el
-                .flex()
-                .justify_start()
-                .child(
-                    div()
-                        .w(relative(ANSWER_FRACTION))
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(body),
-                )
-                .into_any_element(),
-        }
+        // is spent on the message rather than on margins. Every row takes the
+        // tile's own measure; the voices set themselves apart inside it — the
+        // answer leads at the left air, the prompt closes at the right — and a
+        // detail row (a tool run, its `details`, a `thinking` fold) therefore
+        // starts on the answer's edge without a container of its own.
+        div()
+            .w_full()
+            .pb(px(TRANSCRIPT_GAP))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(body)
+            .into_any_element()
     }
 
     /// A row's item out of the store. The index is a fast path; when it no
@@ -1477,12 +1828,17 @@ impl TileView {
         items.iter().find(|item| item.matches_id(id)).cloned()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI render helper: self + cx are structural, the rest are one render's inputs"
+    )]
     fn render_item(
         &mut self,
         item_id: &str,
         item: &ChatItem,
         fonts: theme::FontTokens,
         accent: gpui::Rgba,
+        density: TileDensity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -1604,7 +1960,7 @@ impl TileView {
                         div()
                             .group("umsg")
                             .debug_selector(|| "bubble-user".into())
-                            // The prompt is the wider box and sits on the
+                            // The prompt is the narrower box and sits on the
                             // right: what was asked, flush to the tile's own
                             // right air.
                             .w(relative(PROMPT_FRACTION))
@@ -1789,7 +2145,7 @@ impl TileView {
                     .justify_start()
                     .child(
                         div()
-                            // The answer is the narrower box and sits on the
+                            // The answer is the wider box and sits on the
                             // left: what was said, flush to the tile's own
                             // left air.
                             .w(relative(ANSWER_FRACTION))
@@ -1848,12 +2204,19 @@ impl TileView {
                                             )),
                                     )
                                     .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_size(px(fonts.font_micro))
-                                            .text_color(theme::text_muted())
-                                            .child(meta),
-                                    )
+                                    // The token flow is the number a person
+                                    // reads once; the timestamp is the one
+                                    // they scan for. A compact tile keeps the
+                                    // time and drops the counts.
+                                    .when(density == TileDensity::Full, |d| {
+                                        d.child(
+                                            div()
+                                                .debug_selector(|| "meta-tokens".into())
+                                                .text_size(px(fonts.font_micro))
+                                                .text_color(theme::text_muted())
+                                                .child(meta),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_size(px(fonts.font_micro))
@@ -1916,7 +2279,7 @@ impl TileView {
                 if let Some(render) = render {
                     image_el = div().child(
                         img(render)
-                            .max_w(px(360.))
+                            .max_w(relative(1.))
                             .max_h(px(240.))
                             .object_fit(gpui::ObjectFit::Contain),
                     );
@@ -1928,7 +2291,11 @@ impl TileView {
                     .justify_end()
                     .child(
                         div()
-                            .max_w(px(380.))
+                            // An image is what the person pasted, so it keeps
+                            // the prompt's share and edge rather than a width
+                            // of its own: a screenshot and the sentence that
+                            // asked about it are one column.
+                            .w(relative(PROMPT_FRACTION))
                             .rounded_lg()
                             .bg(theme::raised())
                             .p_2()
@@ -1971,7 +2338,7 @@ impl TileView {
                     .into_any_element()
             }
             ChatItem::Permission(perm) => {
-                self.render_permission(item_id, perm, fonts, accent, window, cx)
+                self.render_permission(item_id, perm, fonts, accent, density, window, cx)
             }
             ChatItem::Question(question) => {
                 self.render_question(item_id, question, fonts, accent, window, cx)
@@ -2120,7 +2487,9 @@ impl TileView {
                                     "Running tool",
                                 ))
                             })
-                            .child(SharedString::from(tool.status.as_wire())),
+                            // the transcript is prose: "completed" is the
+                            // word it says to the harness, not to a person
+                            .child(SharedString::from(tool.status.as_word())),
                     ),
             )
             .when(tool.is_error && !tool.error_preview.is_empty(), |d| {
@@ -2321,13 +2690,19 @@ impl TileView {
         let state_word = if running > 0 {
             "running".to_string()
         } else if pending > 0 {
-            format!("{pending} pending")
+            format!("{pending} waiting")
         } else if failed > 0 {
             format!("{failed} failed")
         } else {
             "done".to_string()
         };
-        let label = format!("{} tool calls · {}", run.len(), state_word);
+        // "1 tool calls" was the row for the commonest case of all
+        let calls = if run.len() == 1 {
+            "1 tool call".to_string()
+        } else {
+            format!("{} tool calls", run.len())
+        };
+        let label = format!("{calls} · {state_word}");
         let numstat = (adds > 0 || dels > 0).then_some((adds, dels));
         let mut group = div()
             .w_full()
@@ -2351,6 +2726,7 @@ impl TileView {
                     member.as_ref(),
                     fonts,
                     accent,
+                    self.density,
                     window,
                     cx,
                 ));
@@ -2448,17 +2824,31 @@ impl TileView {
             .into_any_element()
     }
 
+    /// A permission card: the ask, its detail, the patch, and the answers.
+    ///
+    /// `density` is the pane's, not the card's: the answers sit on one wrapped
+    /// row, and at `Narrow` that row can hold two buttons rather than three.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI render helper: self + cx are structural, the rest are one render's inputs"
+    )]
     fn render_permission(
         &mut self,
         item_id: &str,
         perm: &crate::store::PermissionItem,
         fonts: theme::FontTokens,
         accent: gpui::Rgba,
+        density: TileDensity,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let diff_key = format!("{item_id}:diff");
         let open_diff = self.expanded.contains(&diff_key);
+        // A patch takes the tile, not the answer's column: a diff line spends
+        // its width on a gutter, a sign and the code, and the card's own share
+        // of a narrow pane leaves too little for the three. Only while the fold
+        // is open, so the ask above it keeps the column every other row keeps.
+        let wide = open_diff && self.wide_folds.contains(&diff_key);
         let on_accent = self.store.read(cx).accent.on;
         div()
             .w_full()
@@ -2467,7 +2857,8 @@ impl TileView {
                 div()
                     .debug_selector(|| "permission-card".into())
                     .min_w_0()
-                    .w(relative(CARD_FRACTION))
+                    .when(wide, |d| d.w_full())
+                    .when(!wide, |d| d.w(relative(CARD_FRACTION)))
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(theme::CHANGES)
@@ -2509,11 +2900,10 @@ impl TileView {
                                     .child(SharedString::from(perm.detail.clone())),
                             )
                             .when(perm.has_diff(), |d| {
-                                d.child(self.fold_header(
+                                d.child(self.diff_fold_header(
                                     &diff_key,
                                     "View diff",
                                     "fold-permission-diff",
-                                    None,
                                     open_diff,
                                     fonts,
                                     cx,
@@ -2552,69 +2942,89 @@ impl TileView {
                                         .items_center()
                                         .gap_2()
                                         .pt_1()
-                                        .child(crate::ui::button(
-                                            gpui::ElementId::NamedInteger(
-                                                "pill".into(),
-                                                Self::hash("Allow"),
+                                        // Each in a named box: the kit's
+                                        // button takes no selector of its own,
+                                        // and a probe has to tell the three
+                                        // answers apart.
+                                        .child(answer_button(
+                                            "answer-allow",
+                                            crate::ui::button(
+                                                gpui::ElementId::NamedInteger(
+                                                    "pill".into(),
+                                                    Self::hash("Allow"),
+                                                ),
+                                                "Allow",
+                                                BtnKind::Primary(on_accent),
+                                                accent,
+                                                fonts.font_control,
+                                                true,
+                                                {
+                                                    let store = store.clone();
+                                                    let id = id.clone();
+                                                    move |_, _, cx| {
+                                                        store.update(cx, |s, cx| {
+                                                            s.respond_permission(
+                                                                &id, "once", false, cx,
+                                                            )
+                                                        });
+                                                    }
+                                                },
                                             ),
-                                            "Allow",
-                                            BtnKind::Primary(on_accent),
-                                            accent,
-                                            fonts.font_control,
-                                            true,
-                                            {
-                                                let store = store.clone();
-                                                let id = id.clone();
-                                                move |_, _, cx| {
-                                                    store.update(cx, |s, cx| {
-                                                        s.respond_permission(&id, "once", false, cx)
-                                                    });
-                                                }
-                                            },
                                         ))
-                                        .child(crate::ui::button(
-                                            gpui::ElementId::NamedInteger(
-                                                "pill".into(),
-                                                Self::hash("Always"),
+                                        // *Always* is the convenience answer;
+                                        // a card narrow enough has to spend
+                                        // its row on the two it must collect
+                                        .when(density.offer_always(), |d| {
+                                            d.child(answer_button(
+                                                "answer-always",
+                                                crate::ui::button(
+                                                    gpui::ElementId::NamedInteger(
+                                                        "pill".into(),
+                                                        Self::hash("Always"),
+                                                    ),
+                                                    "Always",
+                                                    BtnKind::Chip,
+                                                    accent,
+                                                    fonts.font_control,
+                                                    true,
+                                                    {
+                                                        let store = store.clone();
+                                                        let id = id.clone();
+                                                        move |_, _, cx| {
+                                                            store.update(cx, |s, cx| {
+                                                                s.respond_permission(
+                                                                    &id, "always", false, cx,
+                                                                )
+                                                            });
+                                                        }
+                                                    },
+                                                ),
+                                            ))
+                                        })
+                                        .child(answer_button(
+                                            "answer-deny",
+                                            crate::ui::button(
+                                                gpui::ElementId::NamedInteger(
+                                                    "pill".into(),
+                                                    Self::hash("Deny"),
+                                                ),
+                                                "Deny",
+                                                BtnKind::Chip,
+                                                accent,
+                                                fonts.font_control,
+                                                true,
+                                                {
+                                                    let store = store.clone();
+                                                    let id = id.clone();
+                                                    move |_, _, cx| {
+                                                        store.update(cx, |s, cx| {
+                                                            s.respond_permission(
+                                                                &id, "reject", false, cx,
+                                                            )
+                                                        });
+                                                    }
+                                                },
                                             ),
-                                            "Always",
-                                            BtnKind::Chip,
-                                            accent,
-                                            fonts.font_control,
-                                            true,
-                                            {
-                                                let store = store.clone();
-                                                let id = id.clone();
-                                                move |_, _, cx| {
-                                                    store.update(cx, |s, cx| {
-                                                        s.respond_permission(
-                                                            &id, "always", false, cx,
-                                                        )
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                        .child(crate::ui::button(
-                                            gpui::ElementId::NamedInteger(
-                                                "pill".into(),
-                                                Self::hash("Deny"),
-                                            ),
-                                            "Deny",
-                                            BtnKind::Chip,
-                                            accent,
-                                            fonts.font_control,
-                                            true,
-                                            {
-                                                let store = store.clone();
-                                                let id = id.clone();
-                                                move |_, _, cx| {
-                                                    store.update(cx, |s, cx| {
-                                                        s.respond_permission(
-                                                            &id, "reject", false, cx,
-                                                        )
-                                                    });
-                                                }
-                                            },
                                         ))
                                         .when(!auto_text.is_empty(), |d| {
                                             d.child(
@@ -3038,7 +3448,13 @@ struct TileSnap {
     accent: gpui::Rgba,
     accent_text: gpui::Rgba,
     input: String,
+    /// The chat's run is live: what the composer's Stop button reads, because a
+    /// card that waits on a person still has a turn to abort.
     is_busy: bool,
+    /// The run is live and nothing waits on a person: what the beat and the
+    /// head's `Running` word read. `is_busy` is the wider truth on purpose —
+    /// aborting a paused turn is a real move, animating one is not.
+    working: bool,
     is_connected: bool,
     is_reconnecting: bool,
     /// The event stream has no live connection: the head says so even when the
@@ -3079,9 +3495,14 @@ struct TileSnap {
     agents_summary: String,
     tile_agents: Vec<crate::store::RunningAgentItem>,
     multiple_workspaces: bool,
-    /// What this chat waits on, if a person has to answer it.
-    waiting: Option<&'static str>,
+    /// What this chat waits on, if a person has to answer it, and how many
+    /// cards are waiting behind the newest one.
+    waiting: Option<(&'static str, usize)>,
+    /// When this chat last moved, for the head's age mark. 0 for a draft.
+    last_activity_ms: i64,
     density: TileDensity,
+    /// The same measure on the tile's height.
+    room: TileRoom,
     allow_on: bool,
     /// MCP toggle: any servers configured for the tile's workspace, and
     /// whether the toggle currently keeps them enabled
@@ -3257,13 +3678,29 @@ impl TileView {
         // The tight row is one word narrower, which is why the word is short.
         let state = snap
             .waiting
-            .map(|word| (word, true))
-            .or(snap.is_busy.then_some(("Running", false)));
+            .map(|(word, pending)| (word, pending, true))
+            .or(snap.working.then_some(("Running", 0, false)));
 
         div()
             .debug_selector(|| "tile-head".into())
+            // The head publishes the room it drew at, so a probe reads the
+            // ladder the window handed this pane instead of guessing it. It is
+            // its own zero-size node: `debug_selector` stores one key per
+            // element, so a second call on the head would replace "tile-head".
+            .child(
+                div()
+                    .debug_selector(move || format!("tile-room-{:?}", snap.room))
+                    .size(px(0.)),
+            )
+            .child(
+                div()
+                    .debug_selector(move || format!("tile-density-{:?}", snap.density))
+                    .size(px(0.)),
+            )
             .flex_shrink_0()
-            .h(px(shell::scaled(TILE_HEAD_HEIGHT)))
+            // The room a pane has is a fact of its box: a short one gives the
+            // head less before the transcript gives any.
+            .h(px(shell::scaled(snap.room.head_height())))
             .flex()
             .items_center()
             // Concept 1's head: the close button leads at the tile's own 20,
@@ -3316,26 +3753,77 @@ impl TileView {
                             .truncate()
                             .child(SharedString::from(snap.title.clone())),
                     )
-                    .when(!snap.workspace.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .debug_selector(|| "tile-workspace".into())
-                                .font_family(theme::code_font())
-                                .text_size(px(fonts.font_micro))
-                                .text_color(theme::text_muted())
-                                .truncate()
-                                .child(SharedString::from(snap.workspace.clone())),
-                        )
-                    }),
+                    .when(
+                        !snap.workspace.is_empty() && snap.room.head_workspace(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "tile-workspace".into())
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(theme::code_font())
+                                            .text_size(px(fonts.font_micro))
+                                            .text_color(theme::text_muted())
+                                            .child(SharedString::from(snap.workspace.clone())),
+                                    )
+                                    // How long ago this chat last moved. A chat
+                                    // that landed while a person was reading
+                                    // another tile reads exactly like one that
+                                    // landed an hour ago, and the transcript's
+                                    // own "done in 4 s" is a screen of
+                                    // scrolling away. Only a settled chat gets
+                                    // the mark: while it runs, "Running" is the
+                                    // fact and an age would tick against it.
+                                    .when(
+                                        snap.last_activity_ms > 0
+                                            && !snap.working
+                                            && snap.waiting.is_none(),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .debug_selector(|| "tile-age".into())
+                                                    .flex_shrink_0()
+                                                    .text_size(px(fonts.font_micro))
+                                                    .text_color(theme::text_muted())
+                                                    .child(SharedString::from(
+                                                        crate::store::relative_time_label(
+                                                            snap.last_activity_ms,
+                                                        ),
+                                                    )),
+                                            )
+                                        },
+                                    ),
+                            )
+                        },
+                    ),
             )
-            .when_some(state, |d, (word, needs_you)| {
+            .when_some(state, |d, (word, pending, needs_you)| {
                 let ink = if needs_you {
                     theme::CHANGES
                 } else {
                     theme::BEHIND
                 };
+                // The accessible name carries the count, because the visible
+                // word does not have to: a screen reader has no other way to
+                // know a second card waits under the newest one.
+                let said = match (word, pending) {
+                    ("Running", _) => "Running chat".to_string(),
+                    (word, 1) => word.to_string(),
+                    (word, pending) => format!("{word} · {pending} cards waiting"),
+                };
                 let mut stat = div()
+                    // `role`/`aria_label` need an id first: they live on the
+                    // stateful builder, not on a bare div
+                    .id("tile-state")
                     .debug_selector(|| "tile-state".into())
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(said.clone()))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -3345,6 +3833,16 @@ impl TileView {
                 if needs_you {
                     stat = stat
                         .font_weight(gpui::FontWeight::MEDIUM)
+                        // The word is the way to the card that asked; the
+                        // existing flyout button only exists when the chat has
+                        // tasks or agents, so without this a waiting chat had
+                        // no jump at all.
+                        .cursor_pointer()
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reveal_pending(window, cx)),
+                        )
                         .child(crate::ui::icon(
                             if word == "Needs approval" {
                                 "icons/icon-shield.svg"
@@ -3377,15 +3875,108 @@ impl TileView {
                         "Running chat",
                     ));
                 }
-                d.child(stat.child(word))
+                // The word is what a narrow head gives up, and only the word:
+                // the glyph above it is the state itself, and its accessible
+                // name still says the sentence. Three words of state on a
+                // 234 px head left the chat's own name one character.
+                if snap.density.head_state_word() {
+                    stat = stat.child(
+                        div()
+                            .debug_selector(|| "tile-state-word".into())
+                            .child(word),
+                    );
+                }
+                // The count rides beside the word: one card is the word's own
+                // job, and "2" is what tells a person the word did not say it
+                // all. It costs the head one glyph of width, so it stays at
+                // every density the word does.
+                if pending > 1 && snap.density.head_state_word() {
+                    stat = stat.child(
+                        div()
+                            .debug_selector(|| "tile-state-count".into())
+                            .font_family(theme::code_font())
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(format!("+{}", pending - 1))),
+                    );
+                }
+                d.child(stat)
             })
             .child(header_right)
             .into_any_element()
     }
 
     /// Queued messages: Warp-style full-width rows with Steer / Edit / Remove.
-    fn render_queue_strip(&mut self, snap: &TileSnap) -> gpui::AnyElement {
+    ///
+    /// The strip is a header over one expanded row. Collapsed it spends 28 px
+    /// on the one fact — how many messages wait — and the rows behind it stay
+    /// out of the layout; open it shows each row with its own actions. It sits
+    /// between the transcript and the composer, so a queue that opened by
+    /// default took the tile's reading room for something the person already
+    /// knows they wrote.
+    fn render_queue_strip(&mut self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fonts = snap.fonts;
+        let queued = snap.queue_keys.len();
+        if queued == 0 {
+            return div().into_any_element();
+        }
+        let open = self.queue_open;
+        let toggle = div()
+            .id("queue-toggle")
+            .debug_selector(|| "queue-toggle".into())
+            .role(Role::Button)
+            .aria_label(if open {
+                "Hide the queued messages"
+            } else {
+                "Show the queued messages"
+            })
+            .aria_expanded(open)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .hover(|s| s.bg(theme::raised()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.queue_open = !this.queue_open;
+                cx.notify();
+            }))
+            .child(crate::ui::icon(
+                "icons/icon-clock.svg",
+                px(fonts.icon_tiny),
+                theme::text_muted(),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(fonts.font_meta))
+                    .text_color(theme::text_muted())
+                    // the count is the fact; the verb names what the click does
+                    .child(SharedString::from(format!(
+                        "{} queued — {}",
+                        queued,
+                        if open { "hide" } else { "show" }
+                    ))),
+            )
+            .child(crate::ui::icon(
+                if open {
+                    "icons/icon-chevron-down.svg"
+                } else {
+                    "icons/icon-chevron-right.svg"
+                },
+                px(fonts.icon_tiny),
+                theme::text_dim(),
+            ));
+        let strip = div()
+            .debug_selector(|| "queue-strip".into())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(toggle);
+        if !open {
+            return strip.into_any_element();
+        }
         let mut queue_rows_el = div().flex().flex_col().gap_1();
         for qkey in &snap.queue_keys {
             if let Some(entry) = snap.queue.iter().find(|e| e.key == *qkey) {
@@ -3645,7 +4236,10 @@ impl TileView {
     fn render_pills(&mut self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let accent_text = snap.accent_text;
-        let locked_small = snap.harness_locked && snap.density != TileDensity::Full;
+        // The pill row shares the composer's foot with the toggles, the pills
+        // and Send, so its words are the ladder's to spend, not a lock's: a
+        // bound chat and a draft give the same pane the same room.
+        let pill_words = snap.density.pill_words();
         // each pill reports its own window bounds, so a dropdown opens
         // against the pill that owns it instead of the tile's corner
         let agent_bounds = self.pill_bounds[PickerKind::Agent as usize].clone();
@@ -3710,7 +4304,7 @@ impl TileView {
                     theme::text_muted(),
                 ))
             })
-            .when(!locked_small, |d| {
+            .when(pill_words, |d| {
                 d.child(
                     div()
                         .debug_selector(|| "pill-harness-word".into())
@@ -3863,7 +4457,9 @@ impl TileView {
                     px(fonts.icon_small),
                     theme::text_muted(),
                 ))
-                .when(snap.density != TileDensity::Tight, |d| {
+                // the gauge survives every width; the word is what a tight
+                // pill gives up, so the gate is the other way round
+                .when(pill_words, |d| {
                     d.child(
                         div()
                             .debug_selector(|| "pill-variant-word".into())
@@ -4033,28 +4629,50 @@ impl TileView {
         let key = self.key.clone();
         let a11y_store = store.clone();
         let a11y_key = key.clone();
+        // A filled accent Send is the tile's one promise that a press does
+        // something. It keeps that fill only while there is something to send:
+        // an empty composer draws the same square as a quiet outline, as the
+        // one state it is in.
+        let can_send = !snap.input.trim().is_empty() || !snap.attachments.is_empty();
+        let mut send = square("send").aria_label("Send");
+        if can_send {
+            send = send
+                .bg(accent)
+                .text_color(snap.accent_text)
+                .when(snap.is_connected, |d| {
+                    d.hover(|s| s.bg(theme::accent_hover()))
+                })
+                .when(!snap.is_connected, |d| d.opacity(0.4));
+        } else {
+            send = send
+                .bg(theme::raised())
+                .text_color(theme::text_dim())
+                .cursor_default();
+        }
         row.child(
             tip(
-                square("send")
-                    .aria_label("Send")
-                    .bg(accent)
-                    .text_color(snap.accent_text)
-                    .when(snap.is_connected, |d| {
-                        d.hover(|s| s.bg(theme::accent_hover()))
-                    })
-                    .when(!snap.is_connected, |d| d.opacity(0.4))
-                    .on_click(move |_, _, cx| {
-                        store.update(cx, |s, cx| s.send_from_tile(&key, cx));
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                        a11y_store.update(cx, |s, cx| s.send_from_tile(&a11y_key, cx));
-                    }),
-                "Send",
+                send.on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.send_from_tile(&key, cx));
+                })
+                .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    a11y_store.update(cx, |s, cx| s.send_from_tile(&a11y_key, cx));
+                }),
+                // the label says what the press will do, which on an empty
+                // composer is nothing
+                if can_send {
+                    "Send"
+                } else {
+                    "Send — write something first"
+                },
             )
             .child(crate::ui::icon(
                 "icons/icon-arrow-up.svg",
                 px(fonts.icon_medium),
-                snap.accent_text,
+                if can_send {
+                    snap.accent_text
+                } else {
+                    theme::text_dim()
+                },
             )),
         )
         .into_any_element()
@@ -4367,26 +4985,50 @@ impl TileView {
                     });
             }
             let flyout_scroll = self.flyout_scroll.clone();
-            flyout = div().absolute().top(px(40.)).right_2().child(
-                div()
-                    .debug_selector(|| "tile-flyout".into())
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme::line_strong())
-                    .bg(theme::popup())
-                    .p_3()
-                    .shadow_lg()
-                    .id("flyout-body")
-                    .max_h(px(460.))
-                    .overflow_y_scroll()
-                    .track_scroll(&flyout_scroll)
-                    // the flyout hangs over the transcript: its own wheel must
-                    // not also move the list under it
-                    .on_scroll(move |event, window, cx| {
-                        warpui_kit_core::scroll::consume_wheel(&flyout_scroll, event, window, cx)
-                    })
-                    .child(content),
-            );
+            // The card hangs under the head inside the tile's own box. Its
+            // width and height are the room the tile has left, not a fixed
+            // 300 × 460: a flyout wider than its tile was clipped at the seam,
+            // and one taller than its tile drew its last rows past the edge.
+            // A definite band (top to bottom) is what lets the card inside cap
+            // itself with a percentage at all.
+            flyout = div()
+                .absolute()
+                .top(px(shell::scaled(TILE_HEAD_HEIGHT)))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .flex()
+                .flex_col()
+                .items_end()
+                .px_2()
+                .pb_2()
+                .child(
+                    div()
+                        .debug_selector(|| "tile-flyout".into())
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(theme::line_strong())
+                        .bg(theme::popup())
+                        .p_3()
+                        .shadow_lg()
+                        .id("flyout-body")
+                        .w(px(300.))
+                        .max_w(relative(1.))
+                        .max_h(relative(1.))
+                        .overflow_y_scroll()
+                        .track_scroll(&flyout_scroll)
+                        // the flyout hangs over the transcript: its own wheel
+                        // must not also move the list under it
+                        .on_scroll(move |event, window, cx| {
+                            warpui_kit_core::scroll::consume_wheel(
+                                &flyout_scroll,
+                                event,
+                                window,
+                                cx,
+                            )
+                        })
+                        .child(content),
+                );
         }
         flyout.into_any_element()
     }
@@ -4679,6 +5321,9 @@ impl TileView {
         let attachments_el = self.render_attachments(snap);
         let pills = self.render_pills(snap, cx);
         let composer_focus_is = self.composer_focused;
+        // (pad top, pad bottom, field height, field pad) — the room's ladder,
+        // so a short pane closes the composer up before the transcript pays
+        let room = snap.room.composer();
 
         let bottom_row = div()
             .debug_selector(|| "composer-row".into())
@@ -4709,7 +5354,8 @@ impl TileView {
                             "Attach files",
                         )
                         .child(crate::ui::icon(
-                            "icons/icon-plus.svg",
+                            // a clip, not a plus: "+" is the app's *new chat*
+                            "icons/icon-paperclip.svg",
                             px(fonts.icon_small),
                             theme::text_muted(),
                         )),
@@ -4718,6 +5364,13 @@ impl TileView {
                         tip(
                             div()
                                 .id("allow-toggle")
+                                .debug_selector(|| "allow-toggle".into())
+                                // icon and its word share one line: the row
+                                // is the control, and a word under it made
+                                // the button taller than its neighbour
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
                                 .role(Role::Button)
                                 .aria_label("Auto-allow tool permissions")
                                 .aria_toggled(if snap.allow_on {
@@ -4751,13 +5404,24 @@ impl TileView {
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )
-                        }),
+                        })
+                        // the shipped state is off; a lit shield is a promise
+                        // the app makes on the person's behalf, so it says so
+                        .child(toggle_word(
+                            snap.allow_on,
+                            "auto-allow",
+                            fonts,
+                            snap.density,
+                        )),
                     )
                     .child(
                         tip(
                             div()
                                 .id("mcp-toggle")
                                 .debug_selector(|| "mcp-toggle".into())
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
                                 .role(Role::Button)
                                 .aria_label("Toggle MCP servers")
                                 .aria_toggled(if snap.mcp_on {
@@ -4794,6 +5458,9 @@ impl TileView {
                                 px(fonts.icon_small),
                                 theme::text_muted(),
                             )
+                        })
+                        .when(snap.has_mcp, |d| {
+                            d.child(toggle_word(snap.mcp_on, "MCP", fonts, snap.density))
                         }),
                     )
                     // the worktree toggle is a sibling of the other toggles,
@@ -4805,6 +5472,9 @@ impl TileView {
                                 div()
                                     .id("worktree-toggle")
                                     .debug_selector(|| "worktree-toggle".into())
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
                                     .role(Role::Button)
                                     .aria_label(if snap.worktree_creating {
                                         "Creating the worktree"
@@ -4859,7 +5529,13 @@ impl TileView {
                                     theme::text_muted(),
                                 )
                                 .into_any_element()
-                            }),
+                            })
+                            .child(toggle_word(
+                                snap.worktree_on,
+                                "worktree",
+                                fonts,
+                                snap.density,
+                            )),
                         )
                     }),
             )
@@ -4879,23 +5555,52 @@ impl TileView {
             .relative()
             .key_context("Composer")
             .flex_shrink_0()
-            // Concept 1's composer is the tile's foot, not a box inside it:
-            // the tile's own 20 sides, 10 above the field and 16 below the
-            // pill row.
+            // Concept 1's composer is the tile's foot, not a box inside it: the
+            // tile's own 20 sides, and the air around the field from the room's
+            // ladder — a short pane closes it up before the transcript pays.
             .px(px(shell::scaled(TILE_PAD_X)))
-            .pt(px(shell::scaled(10.)))
-            .pb(px(shell::scaled(16.)))
+            .pt(px(shell::scaled(room.0)))
+            .pb(px(shell::scaled(room.1)))
             .border_t_1()
             .border_color(theme::border_light())
             .flex()
             .flex_col()
             .gap_2()
             .child(attachments_el)
+            // What pressing Send will do, while a turn is already running:
+            // the message is parked, not sent. The queue strip above the
+            // composer says how many are parked, but nothing on the composer
+            // said that *this* text is joining them — and Send looks exactly
+            // the same either way.
+            .when(snap.is_busy && snap.density.head_state_word(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "composer-queue-mode".into())
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(crate::ui::icon(
+                            "icons/icon-clock.svg",
+                            px(fonts.icon_tiny),
+                            theme::text_muted(),
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(fonts.font_micro))
+                                .text_color(theme::text_muted())
+                                // the wording is the whole point: "queued" alone
+                                // leaves "and then what?" open
+                                .child("Send queues it — sent when this turn ends"),
+                        ),
+                )
+            })
             .child(
                 div()
-                    // Concept 1's field: 42 tall, a 10 radius, the accent ink
-                    // while it holds focus.
-                    .min_h(px(shell::scaled(42.)))
+                    // Concept 1's field: a 10 radius and the accent ink while it
+                    // holds focus; its height is the room's, 42 at full.
+                    .min_h(px(shell::scaled(room.2)))
                     .rounded(px(10.))
                     .border_1()
                     // the design's `textarea.area`: the default `line`, the
@@ -4903,7 +5608,7 @@ impl TileView {
                     .when(composer_focus_is, |d| d.border_color(accent_text))
                     .when(!composer_focus_is, |d| d.border_color(theme::hairline()))
                     .bg(theme::well())
-                    .py(px(shell::scaled(9.)))
+                    .py(px(shell::scaled(room.3)))
                     .px(px(shell::scaled(12.)))
                     .flex()
                     // files dragged from the file manager land here as attachments
@@ -5058,7 +5763,7 @@ impl TileView {
                     }
                 }
                 // the beat owns no cache slot: its text is the picture
-                Row::Thinking { .. } => {}
+                Row::Thinking { .. } | Row::DayBoundary { .. } => {}
                 // an open group adds its members' title/details slots, which
                 // is what `fold_rev` also moves; a fold that adds a sub-key
                 // without changing the shape moves the fold revision
@@ -5112,7 +5817,7 @@ impl TileView {
                         }
                     }
                 }
-                Row::Thinking { .. } => {}
+                Row::Thinking { .. } | Row::DayBoundary { .. } => {}
             }
         }
         live.extend(attachments.iter().map(|a| format!("att{}", a.key)));
@@ -5170,12 +5875,19 @@ impl Render for TileView {
             };
             let (has_mcp, mcp_on) = store.mcp_state(&self.key);
             let worktree = store.worktree_view(&self.key);
+            // A chat that waits on a person is not working, even when the run
+            // that asked is still live: the card is what the next move is, and
+            // an animated beat beside "Needs approval" says two things at once.
+            // Every surface that turns on "the agent is working" reads this one
+            // answer — the beat, its row, and the transcript's rebuild.
+            let working = tile.is_busy(store) && !tile.is_waiting();
             TileSnap {
                 fonts: store.fonts,
                 accent: store.accent.accent,
                 accent_text: store.accent.text,
                 input: tile.input.clone(),
                 is_busy: tile.is_busy(store),
+                working,
                 is_connected: tile
                     .session_id
                     .as_ref()
@@ -5191,10 +5903,18 @@ impl Render for TileView {
                 has_ctx: tile.has_context(),
                 // built only when the items or the folds moved: a scroll
                 // repaint reuses the rows (see rows_match)
-                rows: (!self.rows_match(&tile.items, tile.is_busy(store)))
-                    .then(|| transcript_rows(&tile.items, &self.expanded, tile.is_busy(store))),
+                rows: (!self.rows_match(&tile.items, working))
+                    .then(|| transcript_rows(&tile.items, &self.expanded, working)),
                 queue_keys: tile.queue_rows.clone(),
-                queue: store.queue.clone(),
+                // Only the entries this tile draws. The store's queue is
+                // every chat's, so cloning it here copied every other chat's
+                // messages — text, attachment bytes and all — per frame.
+                queue: tile
+                    .queue_rows
+                    .iter()
+                    .filter_map(|key| store.queue.iter().find(|entry| entry.key == *key))
+                    .cloned()
+                    .collect(),
                 attachments: tile.attachments.clone(),
                 has_queue: tile.has_queue_rows(),
                 has_messages: tile.has_messages(),
@@ -5215,7 +5935,9 @@ impl Render for TileView {
                 tile_agents: tile.tile_agents.clone(),
                 multiple_workspaces: store.multiple_workspaces(),
                 waiting: waiting_word(tile.items.iter().map(Arc::as_ref)),
+                last_activity_ms: tile.last_activity_ms(),
                 density: self.density,
+                room: self.room,
                 allow_on: store.auto_allow,
                 spring: store.todos_spring.as_deref() == Some(self.key.as_str()),
                 has_mcp,
@@ -5375,7 +6097,7 @@ impl Render for TileView {
         let jump_visible = !self.following && snap.has_messages;
 
         let header = self.render_header(&snap, cx);
-        let queue_el = self.render_queue_strip(&snap);
+        let queue_el = self.render_queue_strip(&snap, cx);
         let flyout = self.render_flyout(&snap);
         let picker_el = self.render_picker(&snap, window, cx);
         let menu_el = self.render_menu(&snap, cx);
@@ -5544,8 +6266,12 @@ impl Render for TileView {
                     d.child(
                         div()
                             .id("queue-strip")
-                            .flex_shrink_0()
-                            .max_h(px(150.))
+                            .debug_selector(|| "queue-strip-host".into())
+                            // A cap in the tile's own units, not a fixed 150:
+                            // the strip shares the tile with the transcript,
+                            // and at 172 px of tile there is no 150 to give it.
+                            // The share is the room's (see TileRoom).
+                            .max_h(relative(snap.room.queue_share()))
                             .mx_2()
                             .mt_1p5()
                             .overflow_y_scroll()
@@ -5574,10 +6300,14 @@ impl Render for TileView {
                         .border_b_1()
                         .border_color(theme::hairline()),
                 )
-                .child(state_ring(if snap.is_focused {
-                    accent
-                } else if snap.waiting.is_some() {
+                // Waiting outranks focus. An ask is the one state a person
+                // must notice from across the screen, and a focused chat that
+                // is blocked on them would otherwise spend the ring on copper
+                // and say nothing about the card inside it.
+                .child(state_ring(if snap.waiting.is_some() {
                     theme::CHANGES
+                } else if snap.is_focused {
+                    accent
                 } else if self.hovered {
                     theme::line_strong()
                 } else {
@@ -6298,6 +7028,22 @@ mod transcript_row_tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
+    /// The day key the generator would mint for a stamp, so a test names the
+    /// row it expects without re-implementing the format.
+    fn day_key(ms: i64) -> String {
+        crate::store::local_day(ms).expect("a stamp names a day")
+    }
+
+    /// A prompt made at `created_ms`, for the day rule: the rows group by the
+    /// stamps the items carry.
+    fn prompt_at(key: usize, created_ms: i64) -> Arc<ChatItem> {
+        Arc::new(ChatItem::UserMessage {
+            key,
+            text: format!("prompt {key}"),
+            created_ms,
+        })
+    }
+
     fn user(key: usize) -> Arc<ChatItem> {
         Arc::new(ChatItem::UserMessage {
             key,
@@ -6367,6 +7113,79 @@ mod transcript_row_tests {
         // and a chat that stopped working has no such row
         let idle = transcript_rows(&[user(1), reply("p1")], &HashSet::new(), false);
         assert!(!idle.iter().any(|row| matches!(row, Row::Thinking { .. })));
+    }
+
+    /// A long chat opens each calendar day with its own rule: the day is said
+    /// once, instead of on every row's timestamp.
+    #[test]
+    fn a_new_calendar_day_opens_with_a_rule() {
+        // Two days, in order: the 8th then the 9th of one month.
+        let day_one = 1_733_000_000_000;
+        let day_two = day_one + 86_400_000;
+        let items = [
+            prompt_at(1, day_one),
+            reply("p1"),
+            prompt_at(2, day_two),
+            reply("p2"),
+        ];
+        let rows = transcript_rows(&items, &HashSet::new(), false);
+        // The rule sits before the day's first message, and the first day has
+        // no rule above it: the transcript opens on its own first row.
+        let rule_key = format!("day:{}", day_key(day_two));
+        assert_eq!(
+            keys(&rows),
+            ["u1", "ap1", rule_key.as_str(), "u2", "ap2"],
+            "the rule opens the second day, not the first",
+        );
+        assert!(matches!(rows[0], Row::Item { .. }));
+        let Row::DayBoundary { stamp, .. } = &rows[2] else {
+            panic!("a day rule is a boundary row")
+        };
+        assert_eq!(*stamp, day_two, "the rule carries its day's first stamp");
+    }
+
+    /// One rule per day, never one per message: a chat of five messages on one
+    /// day is five rows and no rule.
+    #[test]
+    fn a_single_day_draws_no_rule() {
+        let base = 1_733_000_000_000;
+        let items = [
+            prompt_at(1, base),
+            reply("p1"),
+            prompt_at(2, base + 1_000),
+            prompt_at(3, base + 2_000),
+        ];
+        let rows = transcript_rows(&items, &HashSet::new(), false);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, Row::DayBoundary { .. })),
+            "a chat inside one day draws no rule: {:?}",
+            keys(&rows),
+        );
+    }
+
+    /// An unstamped item never opens a day: a tool row and a note belong to the
+    /// message above them, so a boundary can only ever follow a message.
+    #[test]
+    fn an_unstamped_row_never_opens_a_day() {
+        let day_one = 1_733_000_000_000;
+        let day_two = day_one + 86_400_000;
+        let items = [
+            prompt_at(1, day_one),
+            tool("t1"),
+            reply("p1"),
+            prompt_at(2, day_two),
+        ];
+        let rows = transcript_rows(&items, &HashSet::new(), false);
+        let rule = rows
+            .iter()
+            .position(|row| matches!(row, Row::DayBoundary { .. }))
+            .expect("a second day opens a rule");
+        assert!(
+            matches!(rows[rule + 1], Row::Item { .. }),
+            "a rule is followed by the message that opens the day",
+        );
     }
 
     /// The beat starts and stops as the last row, so a live append above it

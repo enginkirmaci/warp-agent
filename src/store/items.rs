@@ -310,6 +310,23 @@ impl ChatItem {
         }
     }
 
+    /// When this item was made, in epoch milliseconds, for the one surface
+    /// that groups a transcript by calendar day. `0` for the items that carry
+    /// no stamp of their own — a tool, a card, a note are placed by the
+    /// message they belong to, so a boundary never opens on one of them.
+    pub fn created_ms(&self) -> i64 {
+        match self {
+            ChatItem::UserMessage { created_ms, .. }
+            | ChatItem::AssistantText { created_ms, .. }
+            | ChatItem::Image { created_ms, .. } => *created_ms,
+            ChatItem::Reasoning { .. }
+            | ChatItem::Tool(_)
+            | ChatItem::Permission(_)
+            | ChatItem::Question(_)
+            | ChatItem::SystemNote { .. } => 0,
+        }
+    }
+
     /// Whether this item is keyed by the given SSE part id (any flavour the
     /// stream creates items for); lets `on_part_removed` scan once instead
     /// of once per id prefix.

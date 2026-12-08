@@ -5,7 +5,7 @@ use crate::settings::ChatLayout;
 use crate::store::{ChatState, Store, WorkspaceItem};
 use crate::theme;
 use crate::ui::settings::SettingsBuffers;
-use crate::ui::tile::{TileDensity, TileView};
+use crate::ui::tile::{TileDensity, TileRoom, TileView};
 use crate::ui::tooltip::{self, tip};
 use crate::ui::{BtnKind, menu_row, popover_card};
 use gpui::prelude::*;
@@ -368,6 +368,49 @@ pub fn focus_pane_width(stage_width: f32) -> f32 {
     (stage_width - strip_width_for(stage_width) - 1.).max(0.)
 }
 
+/// One row of the focus layout's strip: the chat it draws, its title, its
+/// workspace, its state, a preview line and the timestamp the order reads.
+///
+/// A named type because the order is a rule of its own ([`sort_strip_rows`])
+/// and a probe calls it with rows no window was needed to build.
+pub type StripRow = (String, String, String, ChatState, String, i64);
+
+/// Where a state ranks in the strip: the chat that needs a person leads, the
+/// work in flight follows, history last.
+///
+/// Exhaustive on purpose — a new state must decide where it draws before it
+/// compiles, instead of silently sorting to the end of the list.
+fn strip_state_rank(state: ChatState) -> u8 {
+    match state {
+        ChatState::NeedsYou => 0,
+        ChatState::Running => 1,
+        ChatState::Idle => 2,
+    }
+}
+
+/// Orders the strip so the chats that need a person lead.
+///
+/// The strip used to draw in the order the chats were opened, which put a chat
+/// blocked on an approval under every idle one opened before it — the one row
+/// a person must see was the one row the order could hide. State leads, then
+/// the newest activity inside a group, then the tile key: the last comparison
+/// is what makes the order total, so two frames cannot flip a tie and make the
+/// strip twitch.
+///
+/// `pub` only for `tests/stage_layout_probe.rs`, which drives it directly to
+/// reach the tie no pair of seeded timestamps can express.
+#[doc(hidden)]
+pub fn sort_strip_rows(rows: &mut [StripRow]) {
+    rows.sort_by(|a, b| {
+        strip_state_rank(a.3)
+            .cmp(&strip_state_rank(b.3))
+            // newest first: a later stamp is a smaller row
+            .then_with(|| b.5.cmp(&a.5))
+            // a full tie still has one order
+            .then_with(|| a.0.cmp(&b.0))
+    });
+}
+
 /// One card in the focus layout's strip.
 ///
 /// The three tiers draw the same chat three ways: the full card (title,
@@ -488,6 +531,21 @@ fn strip_card(
 fn tile_drawn_width(grid_width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
     (grid_width - 1.).max(0.) / columns
+}
+
+/// The height a tile actually draws at in a flush grid of `columns` tracks and
+/// `chats` panes: the stage split over its rows, less the one leading hairline
+/// the grid spends.
+///
+/// The twin of [`tile_drawn_width`], and the half a width ladder cannot see:
+/// `ceil(n / columns)` rows of a fixed stage, so opening more chats shortens
+/// every pane without narrowing one. `pub` only for
+/// `tests/tile_density_probe.rs`, which sweeps it against the room ladder.
+#[doc(hidden)]
+pub fn tile_drawn_height(stage_height: f32, chats: usize, columns: usize) -> f32 {
+    let columns = columns.max(1);
+    let rows = chats.max(1).div_ceil(columns).max(1) as f32;
+    (stage_height - 1.).max(0.) / rows
 }
 
 #[derive(Clone)]
@@ -4176,8 +4234,19 @@ impl WarpWindow {
             ChatLayout::FocusStrip => focus_pane_width(stage_width),
         };
         let density = TileDensity::for_width(pane_width, shell::scaled(1.));
+        // Height is the other half of the room: the grid's rows split the
+        // stage, so more chats make every pane shorter without making it any
+        // narrower. A row is a share of the stage, and a tile fills its cell.
+        let stage_height =
+            window.viewport_size().height.as_f32() - shell::scaled(shell::TITLE_BAR_HEIGHT);
+        let pane_height = match layout {
+            ChatLayout::Grid => tile_drawn_height(stage_height, keys.len(), tile_columns),
+            // the focus pane is the one tile that keeps the stage's height
+            ChatLayout::FocusStrip => stage_height,
+        };
+        let room = TileRoom::for_height(pane_height, shell::scaled(1.));
         for view in self.tile_views.values() {
-            view.update(cx, |tile, cx| tile.set_density(density, cx));
+            view.update(cx, |tile, cx| tile.set_density(density, room, cx));
         }
 
         // One stage, two arrangements. Both draw the same cached tile views:
@@ -4407,7 +4476,7 @@ impl WarpWindow {
             let Some(focus) = store.focus_layout_tile_key() else {
                 return div().into_any_element();
             };
-            let rows: Vec<(String, String, String, ChatState, String, i64)> = store
+            let mut rows: Vec<StripRow> = store
                 .open_tiles
                 .iter()
                 .filter(|tile| !tile.background && tile.key != focus)
@@ -4422,6 +4491,9 @@ impl WarpWindow {
                     )
                 })
                 .collect();
+            // the strip's order is the point of the strip: a chat waiting on a
+            // person leads it whatever order it was opened in
+            sort_strip_rows(&mut rows);
             (focus, rows)
         };
         let strip_width = strip_width_for(stage_width);

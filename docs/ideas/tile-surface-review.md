@@ -558,3 +558,27 @@ okunur.
 adım mantığı `next_variant` üzerinden birim testiyle pinlendi (sarma, seçimsiz
 durum, tekli liste, sıfır adım) — kopya değil, store'un çağırdığı fonksiyonun
 kendisi. İkon ve kelime değişiklikleri `tile_width_probe`'ta.
+
+### Onuncu tur: prompt meta satırı
+
+**1. İlk iki ikon okunmuyordu.** `icon-edit` 16 px'te iki ince çizgi (eğri
+kalem + uzun kuyruk), `icon-reprompt` dört kavis ve iki ayrı ok başı — o
+boyutta bir yumak. Yedinci turdaki ataçla aynı sınıf hata, aynı çare: az
+sayıda kalın, ayrık çizgi.
+
+| | Önce | Sonra |
+|---|---|---|
+| `icon-edit` | 2 ince kontur | **dolu kalem silueti** (2.2) |
+| `icon-reprompt` | 4 kavis, 2 ok | **1 yay + 1 ok** (2.6) |
+
+16 ve 20 px'te ayrı ayrı rasterleştirip doğruladım.
+
+**2. Tarih sağa yaslanmalı.** Yanıtın meta satırında eylemlerle damga arasında
+`flex_1()` boşluk vardı; prompt tarafında **yoktu**. Bu yüzden `08 Dec 11:09`
+ikonların dibine yapışıyordu — ölçtüm, 915 px fark. Aynı boşluk eklendi,
+damga artık balonun sağ dolgusunda satırı kapatıyor.
+
+**Probe.** `message_actions_probe` damganın balonun sağ kenarından en çok
+17 px içeride (bubble'ın 16 px dolgusu) ve son eylemden sonra olduğunu ölçüyor;
+boşluğu kaldırınca 915 px farkla kırmızı. İkonlar
+`icon_geometry_probe`'ta (kalem dolu gövde, reprompt iki yol).

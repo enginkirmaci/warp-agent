@@ -2184,9 +2184,15 @@ impl TileView {
                                     .child(reprompt_btn)
                                     .child(fork_btn)
                                     .child(copy_btn)
-                                    .child(div().w(px(4.)))
+                                    // The time closes the row on its right
+                                    // edge, the way the answer's does: the
+                                    // actions lead and the stamp trails, so a
+                                    // prompt's line reads as one line rather
+                                    // than as icons with a date stuck to them.
+                                    .child(div().flex_1())
                                     .child(
                                         div()
+                                            .debug_selector(|| "meta-time-user".into())
                                             .flex_shrink_0()
                                             .text_size(px(fonts.font_micro))
                                             .text_color(theme::text_muted())
@@ -2365,6 +2371,7 @@ impl TileView {
                                     })
                                     .child(
                                         div()
+                                            .debug_selector(|| "meta-time-assistant".into())
                                             .text_size(px(fonts.font_micro))
                                             .text_color(theme::text_muted())
                                             .child(time),
@@ -2475,6 +2482,7 @@ impl TileView {
                                     )
                                     .child(
                                         div()
+                                            .debug_selector(|| "meta-time-image".into())
                                             .text_size(px(fonts.font_micro))
                                             .text_color(theme::text_muted())
                                             .child(time),

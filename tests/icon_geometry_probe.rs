@@ -71,3 +71,30 @@ fn the_small_glyphs_are_separated_strokes(_cx: &mut gpui::TestAppContext) {
         );
     }
 }
+
+/// The meta line's glyphs are drawn at `icon_medium` inside a 16 px-tall row,
+/// and the same rule holds: separated strokes, the family's weight.
+///
+/// The first two were the ones a person could not read: `icon-edit` was a thin
+/// diagonal with a long tail (two hairlines crossing a 16 px box) and
+/// `icon-reprompt` drew four curves with two arrowheads, which at that size is
+/// a tangle. What replaced them is one filled pencil and one arc with one
+/// arrowhead.
+#[gpui_kit::gpui::test]
+fn the_meta_actions_are_readable_glyphs(_cx: &mut gpui::TestAppContext) {
+    // A glyph survives 16 px when its ink is a few separated strokes rather
+    // than a web: the prompt's pencil is a filled body, the re-prompt one arc.
+    let edit = icon_source("icon-edit");
+    assert!(
+        edit.contains("fill=\"currentColor\""),
+        "the pencil is a filled body, not two hairlines",
+    );
+    // The re-prompt drew four paths — two mirrored arrows — which at 16 px
+    // is a tangle. One arc and its arrowhead is a stroke a person can follow.
+    let reprompt = icon_source("icon-reprompt");
+    assert_eq!(
+        stroke_count(&reprompt),
+        2,
+        "the re-prompt is one arc and one arrowhead, not a tangle",
+    );
+}

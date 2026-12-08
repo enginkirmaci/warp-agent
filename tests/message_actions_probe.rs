@@ -176,6 +176,20 @@ fn a_prompt_offers_its_four_actions_on_the_meta_line(cx: &mut TestAppContext) {
         copy.right() <= bubble.right(),
         "Copy is the last of the action group, before the time",
     );
+    // The stamp trails the row on the bubble's right edge, not stuck to the
+    // last button: the actions lead, the time closes the line.
+    let stamp = bounds(cx, "meta-time-user");
+    assert!(
+        (bubble.right() - stamp.right()).as_f32().abs() <= 17.,
+        "the prompt's time closes the row at the bubble's right padding \
+         ({} short of {})",
+        (bubble.right() - stamp.right()).as_f32(),
+        stamp.right().as_f32(),
+    );
+    assert!(
+        stamp.left() > copy.right(),
+        "and it is past the last action, not beside it",
+    );
 
     // A reply carries only its copy button: there is no prompt under it to
     // edit, re-send or fork from.

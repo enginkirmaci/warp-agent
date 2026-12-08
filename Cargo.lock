@@ -8081,7 +8081,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.88"
+version = "0.1.89"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -450,3 +450,30 @@ geniş mod **satırın sütununu** açar (`row-column-wide`), kart kendi başın
 probe'um, düzeltmeyi değil yanındaki seçiciyi ölçtü: düzeltme geri alınınca
 test **geçiyordu**. İkisinde de çare aynı oldu — seçici, çizimin kullandığı
 *değerden* türetiliyor, ondan bağımsız yazılmıyor.
+
+### Altıncı tur: "custom answer alanına tıklanmıyor"
+
+Kullanıcı ekran görüntüsüyle bildirdi: `question` kartındaki ok **custom answer**
+alanını gösteriyor, tıklanmıyor. İki ayrı hata vardı ve ikisi de tek başına
+yeterliydi (her birini geri alınca probe kırmızı):
+
+**1. `InputState` paylaşılan kimlik.** `field::mono`'ya her soru için aynı
+`"field-state"` id'si veriliyordu. Kit o id'yi debug seçicisi olarak da
+kullanıyor, yani iki alan **aynı düğüm** gibi davranıyordu: probe (ve a11y)
+her zaman *sonuncuyu* görüyordu, ilk alan hiçbir adrese sahip değildi.
+`field-{question}#{qi}` yapıldı.
+
+**2. Transcript odağı geri çalıyordu.** `TileView`'ın transcript `on_mouse_down`
+işleyicisi `!is_focused` görünce kendine odak veriyordu. GPUI'nin
+`on_mouse_down`'ı `DispatchPhase::Bubble` — yani **içten dışa**. Alan önce
+kendini odaklıyor, sonra transcript gelip `!is_focused` görüp odağı alıyordu.
+Yazı hiçbir yere gitmiyordu. Artık odak transcript'in *içindeyse* dokunmuyor
+(`within_focused`).
+
+Teşhis yolu: basışın alana ulaşıp ulaşmadığını ayırmak için alan doğrudan
+`window.focus` ile odaklandı — o zaman yazı **gidiyordu** (alan ve abonelik
+sağlam), yani sorun basıştaydı. Sonra `focused_is_field=false` ölçümü ikinci
+hatayı, `field-state`'in iki alanın paylaştığı anahtar olması da birincisini
+verdi.
+
+`tests/question_click_probe.rs`: seçeneğe basma ve custom alana basıp yazma.

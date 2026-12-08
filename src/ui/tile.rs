@@ -981,6 +981,20 @@ impl TileView {
             .map(|entry| entry.editor.clone())
     }
 
+    /// The field's own input state, for the probe that drives a real press:
+    /// what the field holds is what its subscription has not carried yet.
+    #[doc(hidden)]
+    pub fn question_field_state_for_probe(
+        &self,
+        question_id: &str,
+        qi: usize,
+        cx: &gpui::App,
+    ) -> Option<Entity<InputState>> {
+        self.question_inputs
+            .get(&format!("{question_id}#{qi}"))
+            .map(|field| field.read(cx).state.clone())
+    }
+
     /// The custom-answer field's focus handle for a question entry.
     #[doc(hidden)]
     pub fn question_field_focus_for_probe(
@@ -3421,6 +3435,10 @@ impl TileView {
                         "qopt".into(),
                         Self::hash(&format!("{item_id}:{qi}:{oi}")),
                     ))
+                    // Published for the probe that drives a real press: the
+                    // row's own selector, so a click can be aimed at the drawn
+                    // row rather than at a coordinate guessed from the card.
+                    .debug_selector(move || format!("question-option-{qi}-{oi}"))
                     .role(if is_multi {
                         Role::CheckBox
                     } else {
@@ -6193,6 +6211,15 @@ impl Render for TileView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    // A press that a field inside the transcript already took
+                    // must not be stolen back: bubble-phase listeners fire
+                    // outside-in, so this handler runs *after* the field
+                    // focused itself, and refocusing here pulled the caret out
+                    // of the custom-answer box the person just pressed. A press
+                    // is the transcript's only when nothing inside wants it.
+                    if !this.transcript_focus.within_focused(window, cx) {
+                        return;
+                    }
                     if !this.transcript_focus.is_focused(window) {
                         window.focus(&this.transcript_focus, cx);
                     }
@@ -6912,7 +6939,11 @@ impl Render for QuestionField {
             // the prototype's "Custom answer" is a `.field text`, so a value,
             // not prose
             .child(warpui_kit_core::field::mono(
-                "field-state",
+                // One id per field: the kit's box uses its id as its debug
+                // selector, so two questions sharing "field-state" left the
+                // *last* box addressable and the first one unreadable by any
+                // probe (and unpainted as its own node in a11y).
+                gpui::ElementId::Name(format!("field-{}#{}", self.question_id, self.qi).into()),
                 &self.state,
                 window,
                 cx,

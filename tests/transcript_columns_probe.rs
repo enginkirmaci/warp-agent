@@ -270,3 +270,72 @@ fn the_details_and_thinking_folds_keep_the_same_column(cx: &mut TestAppContext) 
         "the reasoning body sits in the answer's column ({reasoning_edge} vs {answer_edge})",
     );
 }
+
+/// The prompt is not a detail row.
+///
+/// Narrowing the detail rows to the reply's column was right — a `bash` line
+/// that ran 352 px past the answer it belongs to read as a second, wider
+/// measure. But the column was wrapped around *every* row, so a person's own
+/// prompt stopped closing at the tile's right air and sat against a column
+/// that ends 30 % short of it. What was asked is not a detail about the reply;
+/// it comes from the person, on the person's side of the tile.
+#[gpui_kit::gpui::test]
+fn the_prompt_keeps_the_tiles_right_edge(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("transcript-columns-prompt");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let cx = mount(cx, &home);
+
+    let transcript = bounds(cx, "transcript");
+    let measure = transcript.size.width.as_f32() - 40.0;
+    let answer = bounds(cx, "bubble-assistant");
+    let prompt = bounds(cx, "bubble-user");
+    let title = bounds(cx, "tool-title");
+
+    // The voices keep their own shares and their own edges: the answer at the
+    // tile's left air, the prompt at its right.
+    assert_near(
+        prompt.size.width.as_f32(),
+        measure * PROMPT_SHARE,
+        "the prompt keeps its share",
+    );
+    assert_near(
+        (prompt.right() - transcript.left()).as_f32(),
+        transcript.size.width.as_f32() - 20.0,
+        "the prompt closes at the tile's own right air",
+    );
+    assert_near(
+        (answer.left() - transcript.left()).as_f32(),
+        20.0,
+        "the answer starts at the tile's own left air",
+    );
+
+    // And the detail row is the one that takes the column: its column ends
+    // short of the tile, which is right for a `bash` line and wrong for a
+    // prompt.
+    let column = bounds(cx, "row-column");
+    assert_near(
+        column.size.width.as_f32(),
+        measure * ANSWER_SHARE,
+        "the detail rows' column is the reply's share",
+    );
+    let title_right = (title.right() - transcript.left()).as_f32();
+    assert!(
+        title_right <= (column.right() - transcript.left()).as_f32(),
+        "a tool line stays inside the column ({title_right})",
+    );
+    // The proof that the two are different edges: the prompt reaches past the
+    // column, and it is meant to.
+    assert!(
+        prompt.right() > column.right(),
+        "the prompt is not boxed into the detail column ({} vs {})",
+        prompt.right(),
+        column.right(),
+    );
+}

@@ -1837,28 +1837,29 @@ impl TileView {
             Row::Item { id, .. } => self.wide_folds.contains(&format!("{id}:diff")),
             _ => false,
         };
-        // **One column, one measure.** Every row starts at the tile's left air
-        // and takes [`ANSWER_FRACTION`] of it — the reply's own measure, the
-        // prompt's too, and a card's. A detail row (a tool call, its `details`,
-        // a `thinking` fold) is not an exception: it is what the reply is
-        // *about*, so it reads at the reply's width instead of running a
-        // further 352 px to the tile's right edge and out of the column it
-        // belongs to.
+        // **A prompt is not a detail row.** The two voices own the tile's whole
+        // measure: the answer takes [`ANSWER_FRACTION`] of it on the left, the
+        // prompt closes at the tile's own right air. A detail row (a tool call,
+        // its `details`, a `thinking` fold) is what the reply is *about*, so it
+        // reads at the reply's measure and stops there instead of running to
+        // the tile's right edge.
         //
-        // The prompt closes at the right edge *inside* this column, which is
-        // what tells the two voices apart without giving either a width of its
-        // own.
-        div()
+        // The column is the *detail* rows' only. Wrapping the prompt in it
+        // too pulled the prompt off the tile's right air and sat it against a
+        // column that ends 30 % short of it — which is where a person's own
+        // words stopped being theirs and started looking like another detail.
+        // A detail row is the one thing that takes the column; a voice fills
+        // the row on its own share and its own edge.
+        let root = div()
             .w_full()
             .pb(px(TRANSCRIPT_GAP))
             .flex()
             .flex_col()
-            .min_w_0()
-            // One wrapper carries the measure, and it is the wrapper the
-            // list's row width is measured against: the body inside fills it,
-            // so every row — a voice, a card, a tool's own line — starts at
-            // the same left air and ends at the same right edge.
-            .child(
+            .min_w_0();
+        let root = if self.row_is_a_voice(row, cx) {
+            root.child(body)
+        } else {
+            root.child(
                 div()
                     .debug_selector(|| {
                         if wide_row {
@@ -1874,7 +1875,27 @@ impl TileView {
                     .flex_col()
                     .child(body),
             )
-            .into_any_element()
+        };
+        root.into_any_element()
+    }
+
+    /// Whether this row carries a voice — the prompt or the answer — rather than
+    /// a detail about them.
+    ///
+    /// One store lookup per drawn row. The alternative is a kind tag on [`Row`],
+    /// which would put the answer to "is this a voice" in two places at once
+    /// (`transcript_rows` builds the tag, `render_row` reads it) for a lookup
+    /// the row's own render is about to do anyway.
+    fn row_is_a_voice(&self, row: &Row, cx: &gpui::App) -> bool {
+        let Row::Item { index, id, .. } = row else {
+            return false;
+        };
+        self.store_item(cx, *index, id).is_some_and(|item| {
+            matches!(
+                item.as_ref(),
+                ChatItem::UserMessage { .. } | ChatItem::AssistantText { .. }
+            )
+        })
     }
 
     /// A row's item out of the store. The index is a fast path; when it no
@@ -2023,10 +2044,10 @@ impl TileView {
                         div()
                             .group("umsg")
                             .debug_selector(|| "bubble-user".into())
-                            // The prompt fills the same column and closes at
-                            // its right edge: what was asked, flush to the
-                            // tile's own right air.
-                            .w_full()
+                            // The prompt takes its share of the tile and
+                            // closes at the tile's own right air: what was
+                            // asked, on the side it came from.
+                            .w(relative(PROMPT_FRACTION))
                             .min_w_0()
                             .rounded(px(BUBBLE_RADIUS))
                             .bg(theme::raised())
@@ -2223,10 +2244,10 @@ impl TileView {
                     .justify_start()
                     .child(
                         div()
-                            // The answer fills the column and sits on its
-                            // left: what was said, flush to the tile's own
+                            // The answer takes its share and sits on the
+                            // tile's left: what was said, flush to its own
                             // left air.
-                            .w_full()
+                            .w(relative(ANSWER_FRACTION))
                             // One key per element, so the subagent's mark rides
                             // the same selector rather than a second call that
                             // would overwrite this one.

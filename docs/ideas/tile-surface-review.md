@@ -501,3 +501,24 @@ dürüst olurdu ama **CI'da SVG renderer yok** (`ci.yml` yalnız derleme
 bağımlılıklarını kuruyor), yani öyle bir probe her koşuda kendini atlar ve
 hiçbir şey pinlemez. Ölçülen şey, farkı yaratan ve rasterin ancak
 doğrulayacağı özellik: **ayrık çizgiler** ve **ailenin ağırlık bandı**.
+
+### Sekizinci tur: sütun sesleri de yuttu
+
+Kullanıcı, beşinci turdaki "tek sütun" işinin `user prompt`u da sola yasladığını
+bildirdi: "bu olmaz sağda olacak". Haklıydı.
+
+Ayrımı yaparken fazla ileri gitmiştim: detay satırlarını (tool, `details`,
+`thinking`) yanıtın ölçüsüne indirmek doğruydu — 1387 px'lik bir `bash` satırı
+ait olduğu 1035 px'lik yanıtın 352 px sağına taşıyordu. Ama sütunu **her**
+satıra sarmıştım, prompt dahil. Sütun karonun %70'i olduğu için prompt artık
+karonun sağ havasına değil, o sütunun sağına yaslanıyordu — yani bir kişinin
+kendi sözü, 456 px içeride, başka bir detay gibi duruyordu.
+
+Doğrusu: **iki ses karonun tamamına sahip**, detay satırı sütuna. Yanıt solda
+`ANSWER_FRACTION`, prompt sağda `PROMPT_FRACTION` — ikisi de karonun kendi
+20 px havasına yaslanıyor.
+
+Ölçüm (1519 px'lik karo): prompt sağdan **20 px**, yanıt soldan **20 px**.
+
+`tests/transcript_columns_probe::the_prompt_keeps_the_tiles_right_edge` bunu
+pinliyor ve promptu sütuna geri sokunca kırmızı oluyor.

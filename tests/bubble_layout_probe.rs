@@ -159,27 +159,19 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
         measure * 0.70,
         "the answer is the same 70% of the tile's measure as the prompt",
     );
-    // Side-anchored **inside the one column**: the answer hugs its left edge,
-    // the prompt its right. The column is what both take, so the prompt no
-    // longer reaches the tile's own right edge — that would be the second
-    // measure this change removed.
-    let column = cx
-        .debug_bounds("row-column")
-        .expect("the row's column draws");
+    // Side-anchored on the **tile**: the answer hugs its left air, the prompt
+    // its right. A column narrows a detail row (a tool call, a fold); the two
+    // voices own the tile, and putting the prompt in the column pulled a
+    // person's own words off their right edge and into the middle.
     assert_near(
-        (user.right() - column.left()).as_f32(),
-        column.size.width.as_f32(),
-        "the prompt closes at the column's right edge",
+        (user.right() - transcript.left()).as_f32(),
+        transcript.size.width.as_f32() - 20.0,
+        "the prompt closes at the tile's right air",
     );
     assert_near(
-        (assistant.left() - column.left()).as_f32(),
-        0.0,
-        "the answer starts at the column's left edge",
-    );
-    assert_near(
-        (column.left() - transcript.left()).as_f32(),
+        (assistant.left() - transcript.left()).as_f32(),
         20.0,
-        "the column is the tile's own left air",
+        "the answer starts at the tile's left air",
     );
     assert!(
         user.size.width > px(300.),
@@ -300,15 +292,14 @@ fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
         "the recessed step is a step of its own",
     );
 
-    // The geometry is untouched: a subagent's words read in the same column.
-    let column = cx
-        .debug_bounds("row-column")
-        .expect("the row's column draws");
+    // The geometry is untouched: a subagent's words read at the reply's own
+    // measure, on the answer's side.
     let bubble = cx.debug_bounds("bubble-subagent").expect("the reply draws");
+    let transcript = cx.debug_bounds("transcript").expect("the transcript draws");
     assert_near(
-        bubble.size.width.as_f32(),
-        column.size.width.as_f32(),
-        "a subagent's reply takes the one column every row takes",
+        (bubble.left() - transcript.left()).as_f32(),
+        20.0,
+        "a subagent's reply starts at the tile's left air, like any answer",
     );
 }
 

@@ -159,16 +159,27 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
         measure * 0.70,
         "the answer is the same 70% of the tile's measure as the prompt",
     );
-    // Side-anchored: the prompt hugs the right edge, the answer the left.
+    // Side-anchored **inside the one column**: the answer hugs its left edge,
+    // the prompt its right. The column is what both take, so the prompt no
+    // longer reaches the tile's own right edge — that would be the second
+    // measure this change removed.
+    let column = cx
+        .debug_bounds("row-column")
+        .expect("the row's column draws");
     assert_near(
-        (user.right() - transcript.left()).as_f32(),
-        transcript.size.width.as_f32() - 20.0,
-        "the prompt sits against the tile's right air",
+        (user.right() - column.left()).as_f32(),
+        column.size.width.as_f32(),
+        "the prompt closes at the column's right edge",
     );
     assert_near(
-        (assistant.left() - transcript.left()).as_f32(),
+        (assistant.left() - column.left()).as_f32(),
+        0.0,
+        "the answer starts at the column's left edge",
+    );
+    assert_near(
+        (column.left() - transcript.left()).as_f32(),
         20.0,
-        "the answer sits against the tile's left air",
+        "the column is the tile's own left air",
     );
     assert!(
         user.size.width > px(300.),
@@ -202,5 +213,152 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
         assistant_text.size.width.as_f32(),
         assistant.size.width.as_f32() - 32.0,
         "the answer's text fills the padded box",
+    );
+}
+
+/// A subagent's reply is a different voice: it works for the parent chat, it
+/// does not answer the person.
+///
+/// All three fills are steps of one ramp — the prompt takes `raised`, a reply
+/// to the person `panel`, a subagent's reply the recessed `well` — so the
+/// three read as a hierarchy rather than as three unrelated colours. The
+/// recessed step needs its border: without one it reads as a hole in a dark
+/// palette and as nothing at all in a light one.
+#[gpui_kit::gpui::test]
+fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("bubble-subagent-fill");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let store = cx.update(Store::for_probe);
+    let folder = workspace.to_string_lossy().to_string();
+    let items = vec![
+        ChatItem::UserMessage {
+            key: 0,
+            text: "Fan this out.".into(),
+            created_ms: 0,
+        },
+        ChatItem::AssistantText {
+            key: "1".into(),
+            text: "Two children are working on it.".into(),
+            meta_label: "probe".into(),
+            created_ms: 0,
+        },
+    ];
+    store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        // The subagent's own chat, marked the way a live event marks it.
+        store.seed_probe_subagent("probe-child", "probe-chat");
+        let key = store.seed_probe_tile(
+            &folder,
+            "probe-child",
+            "Child run",
+            items.clone(),
+            false,
+            cx,
+        );
+        store.focus_tile(&key, cx);
+    });
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    draw(cx);
+
+    // The mark rides the selector, and it is the *subagent* one: a subagent's
+    // reply must not be mistaken for the person's own.
+    assert!(
+        cx.debug_bounds("bubble-subagent").is_some(),
+        "a subagent's reply draws under its own mark",
+    );
+    assert!(
+        cx.debug_bounds("bubble-assistant").is_none(),
+        "and not under the person's",
+    );
+
+    // Its fill is the recessed step, and that is a different step from the
+    // panel a person's reply takes — the whole point of the change. The bubble
+    // publishes which step it drew with, because gpui's test context reads
+    // painted boxes and not styles: without this the selector alone passed
+    // with the wrong colour.
+    assert!(
+        cx.debug_bounds("fill-subagent").is_some(),
+        "a subagent's reply draws with the recessed step",
+    );
+    assert!(
+        cx.debug_bounds("fill-assistant").is_none(),
+        "not with the panel a person's reply takes",
+    );
+    assert_ne!(
+        warp_agent::theme::well(),
+        warp_agent::theme::panel(),
+        "the recessed step is a step of its own",
+    );
+
+    // The geometry is untouched: a subagent's words read in the same column.
+    let column = cx
+        .debug_bounds("row-column")
+        .expect("the row's column draws");
+    let bubble = cx.debug_bounds("bubble-subagent").expect("the reply draws");
+    assert_near(
+        bubble.size.width.as_f32(),
+        column.size.width.as_f32(),
+        "a subagent's reply takes the one column every row takes",
+    );
+}
+
+/// The other side of the same switch: a person's own reply keeps the panel.
+///
+/// A test of its own because a tile view is cached against its tile's revision
+/// entity, and `add_window_view` borrows the test context for the window's
+/// lifetime — a second window needs a second context.
+#[gpui_kit::gpui::test]
+fn a_persons_reply_keeps_the_panel_fill(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("bubble-person-fill");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let store = cx.update(Store::for_probe);
+    let folder = workspace.to_string_lossy().to_string();
+    let items = vec![
+        ChatItem::UserMessage {
+            key: 0,
+            text: "A question.".into(),
+            created_ms: 0,
+        },
+        ChatItem::AssistantText {
+            key: "1".into(),
+            text: "An answer.".into(),
+            meta_label: "probe".into(),
+            created_ms: 0,
+        },
+    ];
+    store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        let key = store.seed_probe_tile(&folder, "probe-person", "Chat", items, false, cx);
+        store.focus_tile(&key, cx);
+    });
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    draw(cx);
+
+    assert!(
+        cx.debug_bounds("fill-assistant").is_some(),
+        "a person's reply draws with the panel",
+    );
+    assert!(
+        cx.debug_bounds("fill-subagent").is_none(),
+        "and never with a subagent's recessed step",
     );
 }

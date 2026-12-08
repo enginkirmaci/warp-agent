@@ -2070,6 +2070,29 @@ impl Store {
         self.session_has_pending_ask(session_id)
     }
 
+    /// Whether this session is a subagent's own chat rather than a person's.
+    ///
+    /// The transcript reads differently when it is: a subagent does not talk
+    /// *to* the person, it works for the parent chat, so its replies carry a
+    /// recessed fill and never take the raised step a prompt takes.
+    pub fn session_is_subagent(&self, session_id: &str) -> bool {
+        self.subagent_by_session.contains_key(session_id)
+    }
+
+    /// Mark `session_id` as a subagent of `parent` — the lineage a real event
+    /// builds, written directly. `pub` only for `tests/bubble_layout_probe.rs`,
+    /// which cannot raise a live harness event to say so.
+    #[doc(hidden)]
+    pub fn seed_probe_subagent(&mut self, session_id: &str, parent: &str) {
+        self.subagent_by_session.insert(
+            session_id.to_string(),
+            SubagentInfo {
+                parent_session_id: parent.to_string(),
+                agent: String::new(),
+            },
+        );
+    }
+
     fn effective_workspace_path(&self, session_id: &str) -> Option<String> {
         lineage_workspace_path(
             session_id,

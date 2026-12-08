@@ -491,6 +491,9 @@ pub struct TileView {
     /// `font_body` of the last render: a text-size change moves every line,
     /// and the list only invalidates its cached heights on a width change.
     last_font_body: f32,
+    /// This pane's chat is a subagent's own. Read once at construction, like
+    /// `key`: a session's lineage never changes under a mounted tile.
+    is_subagent_chat: bool,
     expanded: HashSet<String>, // fold state by item id
     /// One scroll offset per fold body, keyed like `expanded`. A fold is a
     /// scroller nested inside the transcript list, so it keeps its own offset
@@ -1529,6 +1532,14 @@ impl TileView {
             });
         }
 
+        // Read before the fields move: a session's lineage never changes under
+        // a mounted tile, so this is a constructor fact like `key`.
+        let is_subagent_chat = store
+            .read(cx)
+            .tile_by_key(&key)
+            .and_then(|tile| tile.session_id.as_deref())
+            .map(|id| store.read(cx).session_is_subagent(id))
+            .unwrap_or(false);
         Self {
             key,
             store,
@@ -1544,6 +1555,7 @@ impl TileView {
             fold_scrolls: HashMap::new(),
             diff_scrolls: HashMap::new(),
             fold_rev: 0,
+            is_subagent_chat,
             wide_folds: HashSet::new(),
             live_keys: HashSet::new(),
             live_fingerprint: None,
@@ -1803,19 +1815,51 @@ impl TileView {
                 self.render_tool_group(&run, key, *open, fonts, accent, window, cx)
             }
         };
-        // The transcript fills the tile: no centred 600 column, so a wide tile
-        // is spent on the message rather than on margins. Every row takes the
-        // tile's own measure; the voices set themselves apart inside it — the
-        // answer leads at the left air, the prompt closes at the right — and a
-        // detail row (a tool run, its `details`, a `thinking` fold) therefore
-        // starts on the answer's edge without a container of its own.
+        // A row may ask its column to open to the tile: a patch does (see
+        // `wide_folds`), because a diff line spends its width on a gutter, a
+        // sign and the code. The ask is the row's, so the row's neighbours keep
+        // the column and no layout moves.
+        let wide_row = match row {
+            Row::Item { id, .. } => self.wide_folds.contains(&format!("{id}:diff")),
+            _ => false,
+        };
+        // **One column, one measure.** Every row starts at the tile's left air
+        // and takes [`ANSWER_FRACTION`] of it — the reply's own measure, the
+        // prompt's too, and a card's. A detail row (a tool call, its `details`,
+        // a `thinking` fold) is not an exception: it is what the reply is
+        // *about*, so it reads at the reply's width instead of running a
+        // further 352 px to the tile's right edge and out of the column it
+        // belongs to.
+        //
+        // The prompt closes at the right edge *inside* this column, which is
+        // what tells the two voices apart without giving either a width of its
+        // own.
         div()
             .w_full()
             .pb(px(TRANSCRIPT_GAP))
             .flex()
             .flex_col()
             .min_w_0()
-            .child(body)
+            // One wrapper carries the measure, and it is the wrapper the
+            // list's row width is measured against: the body inside fills it,
+            // so every row — a voice, a card, a tool's own line — starts at
+            // the same left air and ends at the same right edge.
+            .child(
+                div()
+                    .debug_selector(|| {
+                        if wide_row {
+                            "row-column-wide".into()
+                        } else {
+                            "row-column".into()
+                        }
+                    })
+                    .when(wide_row, |d| d.w_full())
+                    .when(!wide_row, |d| d.w(relative(ANSWER_FRACTION)))
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -1965,10 +2009,10 @@ impl TileView {
                         div()
                             .group("umsg")
                             .debug_selector(|| "bubble-user".into())
-                            // The prompt is the narrower box and sits on the
-                            // right: what was asked, flush to the tile's own
-                            // right air.
-                            .w(relative(PROMPT_FRACTION))
+                            // The prompt fills the same column and closes at
+                            // its right edge: what was asked, flush to the
+                            // tile's own right air.
+                            .w_full()
                             .min_w_0()
                             .rounded(px(BUBBLE_RADIUS))
                             .bg(theme::raised())
@@ -2132,6 +2176,21 @@ impl TileView {
                         theme::hairline(),
                     )
                 };
+                // Three voices, three steps of one ramp: the prompt is the
+                // raised fill, a reply to the person the panel, and a
+                // subagent's reply the recessed well. A subagent does not
+                // answer the person — it works for the parent chat — so its
+                // words sit *under* the transcript rather than beside the
+                // person's own.
+                // The fill is a value, not two branches: the bubble draws with
+                // it and the published mark is derived from it, so a probe
+                // cannot pass while the colour is wrong.
+                let subagent_fill = self.is_subagent_chat;
+                let fill = if subagent_fill {
+                    theme::well()
+                } else {
+                    theme::panel()
+                };
                 let markdown = render_markdown(
                     &self.md_editor(item_id, text, window, cx),
                     fonts.font_body,
@@ -2150,15 +2209,54 @@ impl TileView {
                     .justify_start()
                     .child(
                         div()
-                            // The answer is the wider box and sits on the
+                            // The answer fills the column and sits on its
                             // left: what was said, flush to the tile's own
                             // left air.
-                            .w(relative(ANSWER_FRACTION))
-                            .debug_selector(|| "bubble-assistant".into())
+                            .w_full()
+                            // One key per element, so the subagent's mark rides
+                            // the same selector rather than a second call that
+                            // would overwrite this one.
+                            .debug_selector(|| {
+                                if self.is_subagent_chat {
+                                    "bubble-subagent".into()
+                                } else {
+                                    "bubble-assistant".into()
+                                }
+                            })
                             .min_w_0()
                             .group("amsg")
                             .rounded(px(BUBBLE_RADIUS))
-                            .bg(theme::panel())
+                            // Three voices, three steps of one ramp: the prompt
+                            // is the raised fill, a reply to the person the
+                            // panel, and a subagent's reply the recessed well.
+                            // A subagent does not answer the person — it works
+                            // for the parent chat — so its words sit *under*
+                            // the transcript rather than beside the person's own.
+                            //
+                            // The border is the well's; without it the recessed
+                            // step reads as a hole in a dark palette and as
+                            // nothing at all in a light one.
+                            .bg(fill)
+                            // The fill is published like the room and the
+                            // density are: gpui's test context reads painted
+                            // boxes, not styles, so a probe that asserted on
+                            // the selector alone would pass with the wrong
+                            // colour. This node is the value the bubble
+                            // actually draws with.
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        if subagent_fill {
+                                            "fill-subagent".into()
+                                        } else {
+                                            "fill-assistant".into()
+                                        }
+                                    })
+                                    .size(px(0.)),
+                            )
+                            .when(self.is_subagent_chat, |d| {
+                                d.border_1().border_color(theme::hairline())
+                            })
                             .py(px(BUBBLE_PAD_Y))
                             .px(px(BUBBLE_PAD_X))
                             .flex()
@@ -2297,10 +2395,10 @@ impl TileView {
                     .child(
                         div()
                             // An image is what the person pasted, so it keeps
-                            // the prompt's share and edge rather than a width
-                            // of its own: a screenshot and the sentence that
+                            // the column's measure rather than a width of
+                            // its own: a screenshot and the sentence that
                             // asked about it are one column.
-                            .w(relative(PROMPT_FRACTION))
+                            .w_full()
                             .rounded_lg()
                             .bg(theme::raised())
                             .p_2()
@@ -2356,7 +2454,7 @@ impl TileView {
                         .child(
                             div()
                                 .min_w_0()
-                                .w(relative(CARD_FRACTION))
+                                .w_full()
                                 .rounded(px(OFFER_RADIUS))
                                 .border_1()
                                 .border_color(theme::DANGER)
@@ -2862,8 +2960,11 @@ impl TileView {
                 div()
                     .debug_selector(|| "permission-card".into())
                     .min_w_0()
+                    // The row's column already carries the share, so a card
+                    // fills it or takes the whole tile — it never applies a
+                    // second fraction of its own, which would nest the two.
                     .when(wide, |d| d.w_full())
-                    .when(!wide, |d| d.w(relative(CARD_FRACTION)))
+                    .when(!wide, |d| d.w_full())
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(theme::CHANGES)
@@ -3194,7 +3295,7 @@ impl TileView {
                 div()
                     .debug_selector(|| "question-card".into())
                     .min_w_0()
-                    .w(relative(CARD_FRACTION))
+                    .w_full()
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(if pending {

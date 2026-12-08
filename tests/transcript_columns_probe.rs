@@ -174,7 +174,6 @@ fn a_tool_row_sits_in_the_answers_column(cx: &mut TestAppContext) {
     let answer = bounds(cx, "bubble-assistant");
     let prompt = bounds(cx, "bubble-user");
     let title = bounds(cx, "tool-title");
-
     // The two voices keep their shares.
     assert_near(
         prompt.size.width.as_f32(),
@@ -203,6 +202,23 @@ fn a_tool_row_sits_in_the_answers_column(cx: &mut TestAppContext) {
     assert!(
         tool_edge < answer_edge + 80.0,
         "the tool row sits in the answer's column, not adrift in it ({tool_edge} vs {answer_edge})",
+    );
+    // And it *ends* in it. The row used to be `w_full`, so a tool line ran
+    // 352 px past the reply it belongs to — the same left column, twice as
+    // wide, which read as two unrelated measures. The detail row keeps the
+    // reply's measure now, and the chip before it is the only thing between
+    // the column's edge and the title.
+    let column = bounds(cx, "row-column");
+    let column_right = (column.right() - transcript.left()).as_f32();
+    let title_right = (title.right() - transcript.left()).as_f32();
+    assert!(
+        title_right <= column_right,
+        "the tool row ends inside the column, not past it ({title_right} > {column_right})",
+    );
+    assert_near(
+        column.size.width.as_f32(),
+        measure * ANSWER_SHARE,
+        "the row's column is the answer's share and the prompt's",
     );
 }
 

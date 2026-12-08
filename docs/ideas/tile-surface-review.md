@@ -417,3 +417,36 @@ okuma istisnası, bir ölçü değil.
 Probe'lar: `bubble_layout_probe` artık eşitliği, `transcript_columns_probe`
 `ANSWER_SHARE = 0.70`'i, `tile_overlay_probe` kartın 0.70 payını pinliyor.
 Üçü de asıl düzeltme geri alınınca kırmızıya dönüyor (1272 vs 1035.5 ile).
+
+### Beşinci tur: tek sütun, üç ses
+
+**1. Detay satırları yanıtın ölçüsünde.** Ölçüm: tool başlığı **1387 px**,
+yanıt balonu 1035 px — yani bir `bash` satırı, ait olduğu yanıtın 352 px
+sağına taşıyordu. `render_row` artık her satırı tek bir sütuna sarıyor
+(`row-column`, `ANSWER_FRACTION`): iki ses, kartlar ve detay satırları aynı
+sol havadan başlayıp aynı sağ kenarda bitiyor. Tool başlığı 1387 → **943.5 px**.
+
+İlk denemem yanlıştı ve probe yakaladı: sütunu `w_full` bırakıp oranı her
+gövdeye dağıttım, sonuç **çift daralma** oldu (kart 724.5 px). Oran tek yerde —
+sütunda — duruyor, gövdeler onu dolduruyor.
+
+**2. Ajan yanıtı ayrı arka planda.** Üç ses, rampin üç adımı: prompt `raised`
+(`0x34312e`), kişiye yanıt `panel` (`0x2b2926`), alt-ajan yanıtı **`well`**
+(`0x1c1a18`). Alt-ajan kişiye cevap vermiyor, ana sohbet için çalışıyor; sözü
+transcript'in *altında* duruyor. Çukur adımın hairline'ı var — onsuz koyu
+palette bir delik, açık palette hiçbir şey gibi okunuyor.
+
+Ayrım **karonun** alt-ajan olup olmadığından geliyor (`session_is_subagent`,
+`subagent_by_session`'dan): veri modelinde mesaj bazlı ajan işareti yok,
+`info.agent` alanı oturumun kendisini anlatıyor. `TileView` bunu kuruluşta bir
+kez okuyor — bir oturumun soyu kurulu bir karonun altında değişmez.
+
+**"Tam genişlik" düğmesi yeniden anlamlandı.** Kart artık sütunu doldurduğu
+için "geniş" ile "dar" aynı yere geliyordu (1035.5 → 1035.5). Doğru cevap:
+geniş mod **satırın sütununu** açar (`row-column-wide`), kart kendi başına
+ölçü almaz. Komşu satırlar sütunda kalır, hiçbir yerleşim kaymaz.
+
+**Bu turda iki kez aynı tuzağa düştüm.** Rol için de dolgu için de ilk
+probe'um, düzeltmeyi değil yanındaki seçiciyi ölçtü: düzeltme geri alınınca
+test **geçiyordu**. İkisinde de çare aynı oldu — seçici, çizimin kullandığı
+*değerden* türetiliyor, ondan bağımsız yazılmıyor.

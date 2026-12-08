@@ -477,3 +477,27 @@ hatayı, `field-state`'in iki alanın paylaştığı anahtar olması da birincis
 verdi.
 
 `tests/question_click_probe.rs`: seçeneğe basma ve custom alana basıp yazma.
+
+### Yedinci tur: ataç ikonu okunmuyor
+
+Kullanıcı 41×47 px'lik bir kırpma gönderdi: composer'ın ataç glifi bulanık bir
+leke. Ölçtüm — glif `icon_small` = **16 px** çiziliyor.
+
+Sebep **ağırlık değildi**, ve probe bunu bana söyledi: ataç 1.9 stroke
+taşıyordu, komşuları (`plug`, `branch`, `doc`) da tam 1.9 — yani 24'lük
+grid'de 16 px'te 1.26 px. Aynı ağırlıkta onlar okunuyor, ataç okunmuyor.
+
+Sebep **geometri**: Lucide'in ataçı tek bir yol, dört kavis, ikisi diğer
+ikisinin *içinde*. 16 px'te bu, iki piksel aralıkla 1.26 px'lik çizgiler
+demek — hepsi anti-aliasing'e düşüyor. Komşuları ise birbirinden ayrı 3–4
+kalın çizgi.
+
+Çözüm: kendi ataçım, 45° döndürülmüş **iki ayrık yol**, 2.5 stroke. 16 / 18 /
+20 / 24 px'te ayrı ayrı rasterleştirip doğruladım (16 px'te eski ile yeni
+yan yana: leke vs net ataç).
+
+`tests/icon_geometry_probe.rs` bunu pinliyor. Rasterleştirici ile ölçmek daha
+dürüst olurdu ama **CI'da SVG renderer yok** (`ci.yml` yalnız derleme
+bağımlılıklarını kuruyor), yani öyle bir probe her koşuda kendini atlar ve
+hiçbir şey pinlemez. Ölçülen şey, farkı yaratan ve rasterin ancak
+doğrulayacağı özellik: **ayrık çizgiler** ve **ailenin ağırlık bandı**.

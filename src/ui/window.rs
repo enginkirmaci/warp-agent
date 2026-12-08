@@ -1,7 +1,8 @@
 //! The main window: titlebar, resizable sidebar with workspace/chat trees, the
 //! shared tile grid, the settings page and the restore banner.
 
-use crate::store::{Store, WorkspaceItem};
+use crate::settings::ChatLayout;
+use crate::store::{ChatState, Store, WorkspaceItem};
 use crate::theme;
 use crate::ui::settings::SettingsBuffers;
 use crate::ui::tile::{TileDensity, TileView};
@@ -28,17 +29,15 @@ use warpui_kit_picker::{
     PickerRow, PickerSpec, PickerTarget, Selection, TriggerScale, model_name, model_provider,
 };
 
-/// The gutter the tile grid's column rule leaves between tracks.
+/// The air a lone stage strip keeps around itself — the banner rows' gutter,
+/// not a grid gutter.
 ///
-/// The grid itself draws flush (concept 1: tiles touch, one hairline between
-/// them), but the *column rule* still budgets a gutter per track so a track
-/// never lands under [`MIN_TRACK_WIDTH`] with the seams counted twice. Keeping
-/// the number here — rather than at 0 — is what keeps the density promise in
-/// `tests/grid_columns_probe.rs` meaningful: the tracks are the pane minus
-/// these gutters, and the tiles then spend that same room on their own edges.
+/// The grid draws flush (concept 1: tiles touch, one hairline between them),
+/// so this number no longer budgets tracks: it is what a banner or the restore
+/// prompt is inset by, and what the focus layout keeps at the stage's edge.
 ///
-/// `pub` only so the probe gives the store rule the exact gutter this node
-/// budgets, instead of a copy of the number.
+/// `pub` only so `tests/grid_columns_probe.rs` measures a track the way the
+/// node draws it instead of copying the number.
 #[doc(hidden)]
 pub const GRID_GAP: f32 = 12.;
 
@@ -308,42 +307,187 @@ fn harness_choices(
         .collect()
 }
 
-/// The narrowest a tile track may get before the grid gives up a column.
+/// The width a tile draws at in a flush grid of `columns`: the whole pane,
+/// split evenly, minus the grid's own leading hairline.
 ///
-/// `TileDensity::for_width` turns anything strictly under its
-/// `COMPACT_WIDTH` (560) into `Compact`, and Compact hides the composer's
-/// locked harness and its context numbers exactly when the grid is busiest.
-/// The floor is that threshold plus one gutter of slack, so a track that
-/// lands on the floor has real headroom above the strict `<` test instead of
-/// depending on a float that happens to equal 560. `TileDensity` measures
-/// against its *scaled* thresholds, so the caller multiplies this by the
-/// same text scale (see the call site in `render_main`).
-/// `pub` only so the probe asserts the layout promise against the real value.
-#[doc(hidden)]
-pub const MIN_TRACK_WIDTH: f32 = TileDensity::COMPACT_WIDTH + GRID_GAP;
-
-/// One track of the grid inside `grid_width`: one gutter at each edge plus
-/// one between every pair of columns, exactly the budget the grid node keeps
-/// when it draws its tracks flush.
-/// `pub` only for `tests/grid_columns_probe.rs`, which pins the promise that
-/// a returned column count keeps this track at or above [`MIN_TRACK_WIDTH`].
+/// The column rule no longer consults this — tracks come from the chat count —
+/// but the caller still measures density here, because this is the room a tile
+/// really gets: concept 1's grid draws no gutters, so counting a gutter per
+/// track would call a tile Compact for space it never lost.
+/// `pub` only for `tests/grid_columns_probe.rs`, which sweeps it against the
+/// density ladder.
 #[doc(hidden)]
 pub fn tile_track_width(grid_width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
-    (grid_width - GRID_GAP * (columns + 1.)) / columns
+    (grid_width - GRID_GAP) / columns
+}
+
+/// The focus layout's strip widths, widest first, with the stage width each
+/// one needs before it may shrink to the next.
+///
+/// The strip is a column, never a row under the chat: a narrow stage narrows
+/// it instead of stacking it, which is the whole point of the layout. The last
+/// tier is a status rail — a column of badges — and the focus pane keeps its
+/// column at every one of them.
+pub const STRIP_TIERS: [f32; 4] = [288., 224., 180., 60.];
+
+/// The stage width below which the strip takes its next tier down.
+const STRIP_BREAKS: [f32; 3] = [1080., 900., 760.];
+
+/// The tier that draws the strip as a column of status badges: no title, no
+/// preview, no age — the state icon and its accessible name.
+pub const STRIP_STATUS_RAIL: usize = 3;
+
+/// How many characters of a chat's last line the strip shows before it
+/// ellipsises. Two lines of the widest tier fit roughly this many.
+const STRIP_PREVIEW_CHARS: usize = 120;
+
+/// The tier the strip draws at: 0 is the full card, 3 the status rail.
+///
+/// Exponent-free on purpose: three comparisons, in the order a narrowing stage
+/// meets them, so a probe can walk the same ladder without a copy.
+pub fn strip_tier(stage_width: f32) -> usize {
+    STRIP_BREAKS
+        .iter()
+        .filter(|break_width| stage_width <= **break_width)
+        .count()
+}
+
+/// The strip's width at a stage width, from [`STRIP_TIERS`].
+pub fn strip_width_for(stage_width: f32) -> f32 {
+    STRIP_TIERS[strip_tier(stage_width)]
+}
+
+/// The width the focus pane draws at: the stage minus the strip, minus the tuple
+/// hairline the strip draws on its own edge.
+///
+/// Density is measured here for the focus layout, the way
+/// [`tile_drawn_width`] does it for the grid, so one chat at reading measure is
+/// never called Compact for room the strip took.
+pub fn focus_pane_width(stage_width: f32) -> f32 {
+    (stage_width - strip_width_for(stage_width) - 1.).max(0.)
+}
+
+/// One card in the focus layout's strip.
+///
+/// The three tiers draw the same chat three ways: the full card (title,
+/// workspace, a two-line preview, state and age), the compact card (title and
+/// one preview line), and the badge (the state icon alone, with the title as
+/// its accessible name and tooltip). The chat identity never changes, so a
+/// click means the same thing at every tier.
+fn strip_card(
+    key: &str,
+    title: &str,
+    workspace: &str,
+    state: ChatState,
+    last: &str,
+    created_ms: i64,
+    tier: usize,
+    fonts: &theme::FontTokens,
+) -> gpui::Stateful<gpui::Div> {
+    let (ink, glow) = match state {
+        ChatState::NeedsYou => (theme::CHANGES, Some(theme::CHANGES)),
+        ChatState::Running => (theme::BEHIND, None),
+        ChatState::Idle => (theme::text_dim(), None),
+    };
+    let age = crate::store::relative_time_label(created_ms);
+    let mut card = div()
+        .id(gpui::ElementId::Name(format!("strip-{key}").into()))
+        .debug_selector({
+            let key = key.to_string();
+            move || format!("strip-card-{key}")
+        })
+        .role(Role::Button)
+        .aria_label(SharedString::from(format!(
+            "{title} — {}{}",
+            state.word(),
+            if workspace.is_empty() {
+                String::new()
+            } else {
+                format!(", {workspace}")
+            }
+        )))
+        .cursor_pointer()
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(glow.map_or_else(theme::hairline, |_| theme::CHANGES))
+        .bg(theme::panel())
+        .hover(|d| d.bg(theme::raised()));
+    if tier == STRIP_STATUS_RAIL {
+        return card
+            .size(px(shell::scaled(40.)))
+            .items_center()
+            .justify_center()
+            .child(crate::ui::icon(state.icon(), px(fonts.icon_small), ink));
+    }
+    card = card.p_2p5().gap_1();
+    let head = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(crate::ui::icon(state.icon(), px(fonts.icon_tiny), ink))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_size(px(fonts.font_body))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(SharedString::from(title.to_string())),
+        );
+    card = card.child(head);
+    if tier == 0 && !workspace.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(fonts.font_row_meta))
+                .text_color(theme::text_dim())
+                .child(SharedString::from(workspace.to_string())),
+        );
+    }
+    if tier <= 1 && !last.is_empty() {
+        card = card.child(
+            div()
+                .when(tier == 0, |d| d.max_h(px(shell::scaled(36.))))
+                .overflow_hidden()
+                .text_size(px(fonts.font_row_meta))
+                .text_color(theme::text_muted())
+                .child(SharedString::from(last.to_string())),
+        );
+    }
+    card.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_size(px(fonts.font_micro))
+            .text_color(ink)
+            .child(SharedString::from(if tier == 0 {
+                state.word().to_string()
+            } else {
+                String::new()
+            }))
+            .child(
+                div()
+                    .ml_auto()
+                    .text_color(theme::text_dim())
+                    .child(SharedString::from(age)),
+            ),
+    )
 }
 
 /// The width a tile actually draws at in a flush grid of `columns`: the whole
 /// pane, split evenly, minus the grid's own leading hairline.
 ///
-/// [`tile_track_width`] is the *budget* the column rule spends (it still
-/// reserves a gutter per track, which is what keeps the rule's floor honest);
-/// this is the room the tiles then get, because concept 1's grid draws no
-/// gutters. Density is measured here: a tile must never be called Compact for
-/// room the grid does not take from it.
+/// Density is measured here rather than on a guttered budget: concept 1's grid
+/// draws its seam on the edge, so the tiles keep the gutter the old rule
+/// reserved. A tile must never be called Compact for room the grid does not
+/// take from it.
 fn tile_drawn_width(grid_width: f32, columns: usize) -> f32 {
     let columns = columns.max(1) as f32;
-    (grid_width - 1.) / columns
+    (grid_width - 1.).max(0.) / columns
 }
 
 #[derive(Clone)]
@@ -2271,6 +2415,22 @@ impl WarpWindow {
         self.tile_views.get(key).cloned()
     }
 
+    /// The stage's arrangement as the live window draws it. The settings own
+    /// the value; this reads it back the same way `render_main` does, so a
+    /// probe drives the switch instead of asserting a copy.
+    #[doc(hidden)]
+    pub fn chat_layout_for_probe(&self, cx: &App) -> ChatLayout {
+        self.store.read(cx).chat_layout()
+    }
+
+    /// Switches the stage's arrangement through the settings path a pick takes.
+    #[doc(hidden)]
+    pub fn set_chat_layout_for_probe(&mut self, layout: ChatLayout, cx: &mut Context<Self>) {
+        self.settings_buffers.chat_layout = layout;
+        self.commit_settings(cx);
+        cx.notify();
+    }
+
     /// Opens the running panel, for a probe that reads its rows.
     #[doc(hidden)]
     pub fn open_running_for_probe(&mut self) {
@@ -4001,63 +4161,32 @@ impl WarpWindow {
         } else {
             0.
         };
-        // The width the grid node actually gets: the viewport minus the rail
-        // and, when it is shown, the list and its splitter. Nothing else takes
-        // width from it, so the rule below sees the same number the tracks
-        // are measured in.
-        let grid_width =
+        // The width the stage actually gets: the viewport minus the rail and,
+        // when it is shown, the list and its splitter. Both layouts measure
+        // against it, so they cannot disagree about the room they have.
+        let stage_width =
             window.viewport_size().width.as_f32() - shell::scaled(shell::RAIL_WIDTH) - list_width;
-        // The floor scales with the text the way `TileDensity::for_width`'s
-        // own threshold does, or large text would bring Compact back.
-        let min_track = MIN_TRACK_WIDTH * shell::scaled(1.);
-        let tile_columns = self
-            .store
-            .read(cx)
-            .tile_columns(grid_width, min_track, GRID_GAP);
-        // explicit equal rows: implicit grid rows are content-sized (auto),
-        // which let a second-row tile end up shorter than the first-row pair
-        let tile_rows = keys.len().div_ceil(tile_columns).max(1) as u16;
-        // Density reads the width a tile actually draws at, not the rule's
-        // guttered budget: a flush grid gives the tiles the gutter back, and
-        // calling one Compact for room it never lost would hide the composer's
-        // harness and context numbers for nothing.
-        let tile_width = tile_drawn_width(grid_width, tile_columns);
-        let density = TileDensity::for_width(tile_width, shell::scaled(1.));
+        let layout = self.store.read(cx).chat_layout();
+        let tile_columns = self.store.read(cx).tile_columns();
+        // Density is the width a pane actually draws at, and it is the same
+        // ladder for a grid tile and the focus pane: a pane gives up words
+        // before its layout gives up a track.
+        let pane_width = match layout {
+            ChatLayout::Grid => tile_drawn_width(stage_width, tile_columns),
+            ChatLayout::FocusStrip => focus_pane_width(stage_width),
+        };
+        let density = TileDensity::for_width(pane_width, shell::scaled(1.));
         for view in self.tile_views.values() {
             view.update(cx, |tile, cx| tile.set_density(density, cx));
         }
 
-        // Concept 1's flush grid: no gutter, no padding, no rounding. The
-        // tiles touch, and one hairline separates them — the grid draws the
-        // top/left seam, each tile its own right/bottom edge, so two
-        // neighbours share a single 1 px line instead of showing a gap.
-        let mut grid = div()
-            .debug_selector(|| "tile-grid".into())
-            .grid()
-            .grid_cols(tile_columns as u16)
-            .grid_rows(tile_rows)
-            .gap_0()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .overflow_hidden()
-            .border_t_1()
-            .border_l_1()
-            .border_color(theme::hairline());
-        for key in &keys {
-            if let Some(view) = self.tile_views.get(key) {
-                // The grid lays the tiles out row-major in `open_tiles`
-                // order, so this is the left-to-right pane order too. A tile
-                // that is not mounted is not in `keys` and is not a stop.
-                let transcript = view.read(cx).transcript_focus_handle();
-                self.pane_nav.register(&transcript);
-                // cached: the tile's render only runs when its own revision
-                // entity fired (store.touch_tile) — one streaming tile no
-                // longer rebuilds every open transcript per coalesced frame.
-                // The grid stretch sizes the node; contents aren't measured.
-                grid = grid.child(view.clone().cached(StyleRefinement::default()));
-            }
-        }
+        // One stage, two arrangements. Both draw the same cached tile views:
+        // switching the layout moves them, it never builds a second set, so a
+        // streaming transcript keeps its scroll position across the switch.
+        let stage = match layout {
+            ChatLayout::Grid => self.render_tile_grid(&keys, tile_columns, cx),
+            ChatLayout::FocusStrip => self.render_focus_strip(stage_width, &fonts, cx),
+        };
 
         let mut main = div()
             .flex_1()
@@ -4213,9 +4342,193 @@ impl WarpWindow {
             );
         }
 
-        main = main.child(div().flex_1().min_h_0().flex().flex_col().child(grid));
+        main = main.child(div().flex_1().min_h_0().flex().flex_col().child(stage));
 
         main.into_any_element()
+    }
+
+    /// The equal grid, concept 1: flush tiles, no gutter, no rounding.
+    ///
+    /// The column count comes from the chat count alone
+    /// ([`Store::tile_columns`]), so a narrow window narrows the tiles instead
+    /// of dropping a track. Each mounted tile keeps its cached view; the grid
+    /// only sizes the nodes, so a streaming transcript is not rebuilt per
+    /// frame because another tile streamed.
+    fn render_tile_grid(
+        &mut self,
+        keys: &[String],
+        columns: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // explicit equal rows: implicit grid rows are content-sized (auto),
+        // which let a second-row tile end up shorter than the first-row pair
+        let rows = keys.len().div_ceil(columns).max(1) as u16;
+        let mut grid = div()
+            .debug_selector(|| "tile-grid".into())
+            .grid()
+            .grid_cols(columns as u16)
+            .grid_rows(rows)
+            .gap_0()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .border_t_1()
+            .border_l_1()
+            .border_color(theme::hairline());
+        for key in keys {
+            if let Some(view) = self.tile_views.get(key) {
+                // The grid lays the tiles out row-major in `open_tiles`
+                // order, so this is the left-to-right pane order too. A tile
+                // that is not mounted is not in `keys` and is not a stop.
+                let transcript = view.read(cx).transcript_focus_handle();
+                self.pane_nav.register(&transcript);
+                grid = grid.child(view.clone().cached(StyleRefinement::default()));
+            }
+        }
+        grid.into_any_element()
+    }
+
+    /// The focus layout: one chat at reading measure, the other open chats in
+    /// a strip beside it.
+    ///
+    /// The strip narrows in steps and never falls under the focus pane: at
+    /// `STRIP_TIERS[3]` it is a column of status badges, and the chat still
+    /// keeps its column. Nothing here stacks the strip beneath the chat, which
+    /// is what the old narrow-window behaviour effectively did to the tiles.
+    fn render_focus_strip(
+        &mut self,
+        stage_width: f32,
+        fonts: &theme::FontTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (focus_key, strip) = {
+            let store = self.store.read(cx);
+            let Some(focus) = store.focus_layout_tile_key() else {
+                return div().into_any_element();
+            };
+            let rows: Vec<(String, String, String, ChatState, String, i64)> = store
+                .open_tiles
+                .iter()
+                .filter(|tile| !tile.background && tile.key != focus)
+                .map(|tile| {
+                    (
+                        tile.key.clone(),
+                        store.title_for_tile(&tile.key),
+                        store.tile_workspace_name(&tile.key),
+                        tile.strip_state(store),
+                        tile.last_line(STRIP_PREVIEW_CHARS),
+                        tile.last_activity_ms(),
+                    )
+                })
+                .collect();
+            (focus, rows)
+        };
+        let strip_width = strip_width_for(stage_width);
+        let tier = strip_tier(stage_width);
+
+        // the focused chat is one of the mounted views, so a switch moves it
+        // rather than rebuilding it: its scroll offset and composer survive
+        let focus_view = self.tile_views.get(&focus_key).cloned();
+        let mut main = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        if let Some(view) = focus_view {
+            let transcript = view.read(cx).transcript_focus_handle();
+            self.pane_nav.register(&transcript);
+            // one cell of a 1×1 grid, not a flex child: a grid item stretches
+            // to its track the way a tile does in the equal grid, and a cached
+            // view carries no flex-grow of its own to stretch with.
+            main = main.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .grid()
+                    .grid_cols(1)
+                    .grid_rows(1)
+                    .child(view.cached(StyleRefinement::default())),
+            );
+        }
+
+        let store = self.store.clone();
+        let mut column = div()
+            .debug_selector(|| "focus-strip".into())
+            .id("focus-strip")
+            .w(px(strip_width))
+            .min_w(px(strip_width))
+            .max_w(px(strip_width))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme::surface())
+            .border_l_1()
+            .border_color(theme::hairline());
+        // the status rail has no room for a title, and its badges already
+        // carry their own accessible names; the two card tiers show it
+        if tier < STRIP_STATUS_RAIL {
+            column = column.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(shell::scaled(44.)))
+                    .border_b_1()
+                    .border_color(theme::border_light())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(fonts.font_name))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Open chats"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(fonts.font_meta))
+                            .text_color(theme::text_dim())
+                            .child(SharedString::from((strip.len() + 1).to_string())),
+                    ),
+            );
+        }
+        let mut list = div()
+            .id("focus-strip-scroll")
+            .debug_selector(|| "focus-strip-scroll".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+        if tier > 0 {
+            list = list.p(px(8.)).gap_1p5();
+        } else {
+            list = list.py(px(8.)).items_center().gap_1p5();
+        }
+        for (key, title, workspace, state, last, created) in strip {
+            let store = store.clone();
+            let target = key.clone();
+            let card = strip_card(&key, &title, &workspace, state, &last, created, tier, fonts)
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.focus_tile(&target, cx));
+                });
+            list = list.child(card);
+        }
+        column = column.child(list);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .overflow_hidden()
+            .child(main)
+            .child(column)
+            .into_any_element()
     }
 
     // ---- settings page ----
@@ -4422,6 +4735,15 @@ impl WarpWindow {
         }
         match active {
             SettingsSection::Appearance => {
+                // the stage's arrangement leads: it is the one control on this
+                // page that moves the app's main surface
+                rows.push(kit::row_with_desc(
+                    "settings-row-Chat layout",
+                    "Chat layout",
+                    buffers.chat_layout.hint(),
+                    self.chat_layout_control(&fonts, cx),
+                    rows.is_empty(),
+                ));
                 rows.push(kit::row_with_desc(
                     "settings-row-Text size",
                     "Text size",
@@ -4852,6 +5174,39 @@ impl WarpWindow {
             }
         }
         rows
+    }
+
+    /// The stage layout as the design's segmented control: two labelled
+    /// choices, the current one filled, committed on pick.
+    ///
+    /// The same control the harness row uses, because the two are the same
+    /// gesture: a small closed set of named arrangements, one of them live.
+    fn chat_layout_control(
+        &self,
+        _fonts: &theme::FontTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let current = self.settings_buffers.chat_layout;
+        let choices = ChatLayout::ALL
+            .into_iter()
+            .map(|layout| kit::Choice::new(layout.as_str(), layout.label(), layout == current))
+            .collect();
+        let entity = cx.entity();
+        kit::segmented(
+            "settings-chat-layout",
+            choices,
+            move |key, _window, cx: &mut gpui::App| {
+                let picked = ChatLayout::from_wire(key.as_ref());
+                entity.update(cx, |this, cx| {
+                    if this.settings_buffers.chat_layout == picked {
+                        return;
+                    }
+                    this.settings_buffers.chat_layout = picked;
+                    this.commit_settings(cx);
+                    cx.notify();
+                });
+            },
+        )
     }
 
     /// The harness picker as the design's segmented control.

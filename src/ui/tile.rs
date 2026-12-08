@@ -64,26 +64,47 @@ const DOTS_LAG: f32 = 0.125;
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
 
-/// How much of the tile's chrome fits its width. The window sets it: tiles are
+/// How much of the pane's chrome fits its width. The window sets it: panes are
 /// cached views, and a paint-time measure could not re-render them.
+///
+/// The steps exist so a narrow window narrows a tile instead of taking a
+/// column away from it — the grid keeps its tracks at every width, and the
+/// pane gives up words, then detail, then labels. `Full` is the only step that
+/// draws the whole composer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TileDensity {
     #[default]
     Full,
-    /// Under 560: the locked harness keeps its icon, the context its numbers.
+    /// Under 560: the context drops its percentage and the model loses the
+    /// long provider prefix.
     Compact,
-    /// Under 440: the variant keeps its gauge, and Running its word.
+    /// Under 440: the state loses its word, the workspace its line, and the
+    /// pills their labels.
     Tight,
+    /// Under 350: the head gives its close button to the title, the composer
+    /// tightens, and an offer keeps only its primary action.
+    Narrow,
 }
 
 impl TileDensity {
     pub const COMPACT_WIDTH: f32 = 560.;
     pub const TIGHT_WIDTH: f32 = 440.;
+    pub const NARROW_WIDTH: f32 = 350.;
+
+    /// Every threshold, widest first, so a probe can sweep them without the
+    /// ladder living in two places.
+    pub const STEPS: [(f32, TileDensity); 3] = [
+        (Self::COMPACT_WIDTH, TileDensity::Compact),
+        (Self::TIGHT_WIDTH, TileDensity::Tight),
+        (Self::NARROW_WIDTH, TileDensity::Narrow),
+    ];
 
     /// `scale` is the text size against the base ladder: larger text needs the
     /// same room in fewer words.
     pub fn for_width(width: f32, scale: f32) -> Self {
-        if width < Self::TIGHT_WIDTH * scale {
+        if width < Self::NARROW_WIDTH * scale {
+            Self::Narrow
+        } else if width < Self::TIGHT_WIDTH * scale {
             Self::Tight
         } else if width < Self::COMPACT_WIDTH * scale {
             Self::Compact

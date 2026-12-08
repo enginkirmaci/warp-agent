@@ -7,6 +7,9 @@ use crate::oc::{self, ApiRequest, CommandInfo, ModelInfo, NetCommand, SessionInf
 // the store's event intake is public, so its event type is reachable from here
 pub use crate::oc::UiEvent;
 use crate::settings::{AppSettings, UiState, WorkspaceState};
+// the stage's arrangement is read through the store, so its type travels with
+// the module that answers it
+pub use crate::settings::ChatLayout;
 mod flow;
 pub mod ipc;
 // the impl Store continuation modules, one per section
@@ -1942,33 +1945,68 @@ impl Store {
         self.running_order.remove(session_id);
     }
 
-    /// The grid's column count for the visible tiles in `grid_width` pixels.
+    /// The grid's column count, derived from the visible tile count alone.
     ///
-    /// `ceil(sqrt(n))` stays the upper bound: the layout never draws more
-    /// columns than the count alone would, so a wide window gains room per
-    /// tile instead of another track. `min_track` is the hard floor and
-    /// `gap` the grid's own gutter, so the answer is the exact inverse of
-    /// the track width the view draws with
-    /// (`(grid_width - gap) / (min_track + gap)`, floored: one gutter
-    /// between every pair of columns plus one at each edge).
+    /// The count is the only input on purpose. A window-derived rule gave up
+    /// columns as the window narrowed and ended at one, which stacked every
+    /// chat vertically — a tiled client that stops tiling exactly when space
+    /// is short. A narrow window now narrows the tiles instead
+    /// ([`crate::ui::tile::TileDensity`]) and never removes a track, so this
+    /// answer is a constant for a given number of chats:
     ///
-    /// Degenerate inputs answer one column, never zero: 0 or 1 visible
-    /// tiles, a width at or below zero, a non-positive minimum, NaN.
-    pub fn tile_columns(&self, grid_width: f32, min_track: f32, gap: f32) -> usize {
+    /// | visible chats | columns |
+    /// |---|---|
+    /// | 0–1 | 1 |
+    /// | 2–4 | 2 |
+    /// | 5–9 | 3 |
+    /// | 10+ | 4 |
+    ///
+    /// The ladder is `ceil(sqrt(n))` flattened into tiles a person can still
+    /// read: it grows at the same place (4 → 5, 9 → 10) and stops at four, so
+    /// a busy grid gains rows rather than slivers. Never zero, so
+    /// `div_ceil` at the call site cannot divide by zero on a first frame.
+    pub fn tile_columns(&self) -> usize {
         let visible = self.open_tiles.iter().filter(|t| !t.background).count();
-        let by_count = ((visible as f64).sqrt().ceil() as usize).max(1);
-        // A non-finite or non-positive input is degenerate, and NaN must take
-        // this path: `value <= 0.` would be false for NaN and let it through.
-        let usable = |value: f32| value.is_finite() && value > 0.;
-        if visible <= 1 || !usable(grid_width) || !usable(min_track) {
-            return 1;
+        match visible {
+            0..=1 => 1,
+            2..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
         }
-        let gap = gap.max(0.);
-        let by_width = ((grid_width - gap) / (min_track + gap)).floor();
-        if !by_width.is_finite() || by_width < 1. {
-            return 1;
+    }
+
+    /// The stage's arrangement, from the settings that own it. The view never
+    /// keeps a second copy: a switch writes settings and the next frame reads
+    /// this, so the two cannot disagree.
+    pub fn chat_layout(&self) -> crate::settings::ChatLayout {
+        self.settings.chat_layout
+    }
+
+    /// The chat the focus layout shows: the focused tile when it is still
+    /// open, else the first visible one. `None` only when no chat is open, so
+    /// the caller draws its empty state instead of a focus pane with no chat.
+    pub fn focus_layout_tile_key(&self) -> Option<String> {
+        let visible = || self.open_tiles.iter().filter(|t| !t.background);
+        self.focused_tile
+            .as_deref()
+            .filter(|key| visible().any(|t| t.key == *key))
+            .map(str::to_string)
+            .or_else(|| visible().next().map(|t| t.key.clone()))
+    }
+
+    /// The title a tile draws, including a draft's placeholder. Public so the
+    /// focus layout's strip names a chat the same way its head does.
+    pub fn title_for_tile(&self, tile_key: &str) -> String {
+        match self.tile_by_key(tile_key) {
+            Some(tile) if !tile.title.trim().is_empty() => tile.title.clone(),
+            Some(tile) => tile
+                .session_id
+                .as_deref()
+                .map(|session| self.title_for(session))
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "New chat".to_string()),
+            None => String::new(),
         }
-        (by_width as usize).clamp(1, by_count)
     }
 
     pub fn has_tiles(&self) -> bool {

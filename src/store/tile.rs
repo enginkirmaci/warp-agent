@@ -5,6 +5,39 @@ use super::*;
 
 // ---- tiles ---------------------------------------------------------------
 
+/// What a chat's row says it is doing, shared by the sidebar tree and the
+/// focus layout's strip so one chat cannot read two ways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatState {
+    /// A permission or a question is parked on it: only a person can move it.
+    NeedsYou,
+    /// The agent holds a live turn.
+    Running,
+    /// Nothing is happening; the row is history.
+    Idle,
+}
+
+impl ChatState {
+    /// The row's word. Short on purpose: the strip draws it at 12 px beside an
+    /// icon, and the tight tier drops the word for the icon alone.
+    pub fn word(self) -> &'static str {
+        match self {
+            ChatState::NeedsYou => "waiting",
+            ChatState::Running => "running",
+            ChatState::Idle => "idle",
+        }
+    }
+
+    /// The icon the row leads with, the family's one shape per state.
+    pub fn icon(self) -> &'static str {
+        match self {
+            ChatState::NeedsYou => "icons/icon-shield.svg",
+            ChatState::Running => "icons/icon-refresh.svg",
+            ChatState::Idle => "icons/icon-clock.svg",
+        }
+    }
+}
+
 /// Subagent runs spawned by THIS chat — the flyout's Agents section is scoped here.
 #[derive(Clone, Debug)]
 pub struct RunningAgentItem {
@@ -203,6 +236,81 @@ impl ChatTile {
             history_index: 0,
             history_draft: String::new(),
             suppress_history_reset: false,
+        }
+    }
+
+    /// The state the list and the focus strip draw on a chat's row, in one
+    /// place so the sidebar and the strip cannot disagree about a chat: a
+    /// pending card outranks a live turn, and anything else is idle.
+    /// When this chat last moved: the newest timestamp it holds, or 0 when it
+    /// has no dated item yet (a draft). The strip's age label reads this, so a
+    /// busy chat sorts and reads by its last activity rather than its opening.
+    pub fn last_activity_ms(&self) -> i64 {
+        self.items
+            .iter()
+            .filter_map(|item| match item.as_ref() {
+                ChatItem::UserMessage { created_ms, .. }
+                | ChatItem::AssistantText { created_ms, .. }
+                | ChatItem::Image { created_ms, .. } => Some(*created_ms),
+                ChatItem::Tool(_)
+                | ChatItem::Permission(_)
+                | ChatItem::Question(_)
+                | ChatItem::Reasoning { .. }
+                | ChatItem::SystemNote { .. } => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn strip_state(&self, store: &Store) -> ChatState {
+        if self.is_waiting() {
+            ChatState::NeedsYou
+        } else if self.is_busy(store) {
+            ChatState::Running
+        } else {
+            ChatState::Idle
+        }
+    }
+
+    /// The last line a person would recognise the chat by, for the strip's
+    /// preview: the newest message text, flattened to one line and capped.
+    ///
+    /// Only the two voices a person wrote or read are candidates — a tool
+    /// row's title or a note is not "what the chat last said" — and the
+    /// search walks back from the end because the newest such row is the
+    /// answer.
+    pub fn last_line(&self, limit: usize) -> String {
+        let text = self
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item.as_ref() {
+                ChatItem::AssistantText { text, .. } | ChatItem::UserMessage { text, .. } => {
+                    (!text.trim().is_empty()).then_some(text.as_str())
+                }
+                _ => None,
+            });
+        let Some(text) = text else {
+            return String::new();
+        };
+        // markdown lightening: the strip is one plain line, so the syntax that
+        // only reads as syntax in a rendered transcript is dropped rather than
+        // shown literally
+        let mut flat = String::with_capacity(text.len().min(limit * 2));
+        for word in text.split_whitespace() {
+            if !flat.is_empty() {
+                flat.push(' ');
+            }
+            flat.push_str(word.trim_matches(|c: char| matches!(c, '*' | '`' | '#' | '>')));
+            if flat.chars().count() >= limit {
+                break;
+            }
+        }
+        let trimmed: String = flat.chars().take(limit).collect();
+        if flat.chars().count() > limit {
+            format!("{}…", trimmed.trim_end())
+        } else {
+            trimmed
         }
     }
 

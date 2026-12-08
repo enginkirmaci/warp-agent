@@ -132,6 +132,67 @@ pub struct AppSettings {
     /// Master switch: keep every workspace's MCP servers disconnected,
     /// overriding the composer's per-workspace toggle.
     pub mcp_disabled: bool,
+    /// How the open chats are arranged in the stage beside the list: the equal
+    /// grid every window has drawn so far, or one focused chat with the rest
+    /// in a strip. New windows open with this layout; switching it rearranges
+    /// the same chats rather than opening or closing any.
+    #[serde(default)]
+    pub chat_layout: ChatLayout,
+}
+
+/// The chat stage's arrangement, the design's "Chat layout" setting.
+///
+/// The serialized names are the setting's wire values (`"grid"`,
+/// `"focus_strip"`), so a hand-edited settings file and the segmented control
+/// speak the same vocabulary. `Grid` is the default: it is what every existing
+/// file gets when the key is absent, and the layout a first window opens with.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatLayout {
+    /// Equal flush tiles, one track per `ceil(sqrt(n))`-shaped step.
+    #[default]
+    Grid,
+    /// One chat at reading measure, the open chats in a strip beside it.
+    FocusStrip,
+}
+
+impl ChatLayout {
+    /// Every layout, in the order the segmented control draws them.
+    pub const ALL: [ChatLayout; 2] = [ChatLayout::Grid, ChatLayout::FocusStrip];
+
+    /// The setting's wire value, which is also the segmented control's key.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChatLayout::Grid => "grid",
+            ChatLayout::FocusStrip => "focus_strip",
+        }
+    }
+
+    /// The name the row shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatLayout::Grid => "Equal grid",
+            ChatLayout::FocusStrip => "Focus + strip",
+        }
+    }
+
+    /// The sentence under the row: what the layout does, in the same voice as
+    /// the other settings hints.
+    pub fn hint(self) -> &'static str {
+        match self {
+            ChatLayout::Grid => "One track per chat count — a narrower window narrows tiles",
+            ChatLayout::FocusStrip => "One chat at full reading measure, the rest in a strip",
+        }
+    }
+
+    /// Parses a wire value; an unknown one is the default layout, so a file
+    /// written by a newer build cannot leave the stage with no arrangement.
+    pub fn from_wire(value: &str) -> Self {
+        ChatLayout::ALL
+            .into_iter()
+            .find(|layout| layout.as_str() == value.trim())
+            .unwrap_or_default()
+    }
 }
 
 fn default_executable() -> String {
@@ -221,6 +282,7 @@ impl Default for AppSettings {
             show_tooltips: true,
             reduce_motion: false,
             mcp_disabled: false,
+            chat_layout: ChatLayout::Grid,
         }
     }
 }

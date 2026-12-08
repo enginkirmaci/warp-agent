@@ -26,6 +26,9 @@ pub struct SettingsBuffers {
     pub show_tooltips: bool,
     pub reduce_motion: bool,
     pub mcp_disabled: bool,
+    /// The stage's arrangement; committed the moment the segmented control
+    /// changes, like the toggles.
+    pub chat_layout: crate::settings::ChatLayout,
     /// The silent-agent alerts (see [`crate::notices`]): the master switch, the
     /// focus rule, the two event rows and the chime.
     pub notifications_enabled: bool,
@@ -97,6 +100,7 @@ impl SettingsBuffers {
             show_tooltips: s.show_tooltips,
             reduce_motion: s.reduce_motion,
             mcp_disabled: s.mcp_disabled,
+            chat_layout: s.chat_layout,
             notifications_enabled: s.notifications.enabled,
             notifications_unfocused_only: s.notifications.only_when_unfocused,
             notifications_needs_you: s.notifications.needs_you,
@@ -171,6 +175,7 @@ impl SettingsBuffers {
             set.show_tooltips = self.show_tooltips;
             set.reduce_motion = self.reduce_motion;
             set.mcp_disabled = self.mcp_disabled;
+            set.chat_layout = self.chat_layout;
             set.notifications.enabled = self.notifications_enabled;
             set.notifications.only_when_unfocused = self.notifications_unfocused_only;
             set.notifications.needs_you = self.notifications_needs_you;

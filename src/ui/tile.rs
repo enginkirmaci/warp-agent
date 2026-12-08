@@ -16,13 +16,17 @@ use warpui_kit_picker::{
 /// the title and its state word sit on the same line whatever the tile's
 /// width.
 const TILE_HEAD_HEIGHT: f32 = 52.;
-/// A message's measure: the centred column concept 1 draws inside every tile,
-/// so a wide tile is used for more tiles rather than for longer lines.
-const MESSAGE_WIDTH: f32 = 600.;
+/// How much of the tile's own width a message may take. The measure is no
+/// longer a fixed 600 column: a transcript fills the tile it sits in, and the
+/// two voices read apart by their share and their edge rather than by a narrow
+/// centred strip. The prompt takes the wider share and sits on the right
+/// (what was asked), the answer the narrower one and sits on the left (what
+/// was said) — the pair a reader scans down the left gutter.
+const PROMPT_FRACTION: f32 = 0.70;
+const ANSWER_FRACTION: f32 = 0.62;
 /// Space below one transcript row. The flex column this replaced supplied it
 /// with `gap_2p5`; a list lays rows out flush, so each row carries its own.
 const TRANSCRIPT_GAP: f32 = 10.;
-const CARD_WIDTH: f32 = 640.;
 const PILL_HEIGHT: f32 = 28.;
 const SEND_SIZE: f32 = 40.;
 /// The tile's own air, from concept 1: the transcript is 16/20, the composer
@@ -30,15 +34,32 @@ const SEND_SIZE: f32 = 40.;
 const TILE_PAD_X: f32 = 20.;
 const TRANSCRIPT_PAD_Y: f32 = 16.;
 /// A message bubble's radius and padding, concept 1's `14` and `14/16`. The
-/// prompt is narrower than the answer on purpose: the answer is the reading
-/// surface, the prompt is what was asked.
+/// prompt is the wider box on the right, the answer the narrower one on the
+/// left: the prompt is what was asked, the answer what was said.
 const BUBBLE_RADIUS: f32 = 14.;
 const BUBBLE_PAD_X: f32 = 16.;
 const BUBBLE_PAD_Y: f32 = 14.;
-const USER_BUBBLE_FRACTION: f32 = 0.84;
+/// A card (approval, question) may be wider than a bubble — it carries
+/// buttons and a diff — but never wider than the tile.
+const CARD_FRACTION: f32 = 0.86;
 /// The card inside a tile (approval, question): concept 1's 12 against the
 /// bubble's 14.
 const OFFER_RADIUS: f32 = 12.;
+/// The thinking beat, concept 1's `.dots`: 6 px dots, a 5 px gap, a 1.2 s
+/// cycle, each dot `.15s` behind the one before, lifting 3 px at its peak.
+///
+/// The icon is drawn as an svg box, and `icon-dot.svg`'s circle is 14 of its
+/// 24 viewBox units: a 10 px box is the 6 px dot the concept draws. Sizing the
+/// box at 6 would paint a 3.5 px dot.
+const DOTS_SIZE: f32 = 10.;
+const DOTS_GAP: f32 = 5.;
+/// The row's own height: the lift needs room above the dots, or the tail row
+/// clips it.
+const DOTS_BOX: f32 = 14.;
+const DOTS_RISE: f32 = 3.;
+const DOTS_CYCLE: std::time::Duration = std::time::Duration::from_millis(1200);
+/// `.15s` over a 1.2 s cycle.
+const DOTS_LAG: f32 = 0.125;
 /// How many run rows the `Tasks & agents` flyout draws before it says how many
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
@@ -168,6 +189,13 @@ enum Row {
         members: Vec<(usize, String)>,
         open: bool,
     },
+    /// The thinking beat, as the transcript's own last row: it sits under the
+    /// newest message where the reply will land, instead of a footer pinned to
+    /// the list's bottom (which a short chat would strand a screen away from
+    /// its last message).
+    Thinking {
+        key: String,
+    },
 }
 
 impl Row {
@@ -175,14 +203,49 @@ impl Row {
         match self {
             Row::Item { id, .. } => id,
             Row::ToolGroup { key, .. } => key,
+            Row::Thinking { key } => key,
+        }
+    }
+
+    /// Where the row sits. A message lays its own box out; every other row
+    /// takes the answer's column.
+    fn align(&self) -> RowAlign {
+        match self {
+            Row::Item { .. } => RowAlign::Voice,
+            _ => RowAlign::Detail,
         }
     }
 }
 
+/// The thinking row's key. It is not an item id, so it can never collide with
+/// one, and it is stable across frames so the splice treats it as the tail.
+const THINKING_ROW_KEY: &str = "row:thinking";
+
+/// Where a row's content sits.
+///
+/// A message is a box of its own share: the prompt on the right, the answer on
+/// the left. Every other row — a tool call, its `details`, a `thinking` fold —
+/// is work a voice did, so it sits in the answer's column: the same left edge
+/// and the same measure, whichever voice it belongs to. Aligning a tool row to
+/// a prompt's right-hand edge would move it across the tile as the
+/// conversation turns; one fixed column is what makes a tool run read as part
+/// of the answer above it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowAlign {
+    /// A message row: the content is its own box, so the row is flush.
+    Voice,
+    /// A detail row: the answer's column.
+    Detail,
+}
+
 /// Flattens the tile's items into transcript rows: a run of two or more
 /// consecutive tool calls becomes one collapsible row, everything else one
-/// row each.
-fn transcript_rows(items: &[Arc<ChatItem>], expanded: &HashSet<String>) -> Vec<Row> {
+/// row each, and a working chat gets the thinking row at the tail.
+fn transcript_rows(
+    items: &[Arc<ChatItem>],
+    expanded: &HashSet<String>,
+    thinking: bool,
+) -> Vec<Row> {
     let mut rows = Vec::with_capacity(items.len());
     let mut idx = 0;
     while idx < items.len() {
@@ -207,6 +270,11 @@ fn transcript_rows(items: &[Arc<ChatItem>], expanded: &HashSet<String>) -> Vec<R
             id: items[idx].id(),
         });
         idx += 1;
+    }
+    if thinking {
+        rows.push(Row::Thinking {
+            key: THINKING_ROW_KEY.to_string(),
+        });
     }
     rows
 }
@@ -640,6 +708,13 @@ impl TileView {
         self.flyout_open = open;
     }
 
+    /// Opens a transcript fold by its key (`<item>:details`, `<item>:diff`,
+    /// an item id for a reasoning fold), for the folds' alignment probe.
+    #[doc(hidden)]
+    pub fn open_fold_for_probe(&mut self, key: &str) {
+        self.expanded.insert(key.to_string());
+    }
+
     /// The composer's focus handle, so the pane probe proves a text field
     /// keeps its own keys.
     #[doc(hidden)]
@@ -710,6 +785,57 @@ fn host_action(
         .on_click(on_click)
 }
 
+/// A message's action, shared by the right-click menu and the meta line's icon
+/// buttons: both call this with the click's window and context.
+type MessageAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// One of a message's actions as an icon button on its meta line.
+///
+/// The prompt's actions (copy, edit, re-prompt, fork) were reachable only
+/// through the right-click menu; a person reusing a prompt should not have to
+/// guess that a menu exists. They share the copy button's behaviour on
+/// purpose: quiet until the message is hovered, one glyph, and a tooltip that
+/// names the action — so the meta line stays a line of letters and time, not a
+/// toolbar. `flash` overrides the glyph and colour for the copied state, which
+/// is the one action that answers visibly.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one button's identity: id, glyph, tooltip, hover group, and the click"
+)]
+fn msg_action(
+    id: gpui::ElementId,
+    selector: &'static str,
+    hover_group: &'static str,
+    icon: &'static str,
+    icon_color: gpui::Rgba,
+    border: gpui::Rgba,
+    background: gpui::Rgba,
+    tooltip: &'static str,
+    fonts: theme::FontTokens,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    tip(
+        div()
+            .id(id)
+            .debug_selector(move || selector.into())
+            .role(Role::Button)
+            .aria_label(tooltip)
+            .cursor_pointer()
+            .p_0p5()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(background)
+            .opacity(0.)
+            .group_hover(hover_group, |s| s.opacity(1.))
+            .hover(|s| s.bg(theme::HOVER))
+            .on_click(on_click),
+        tooltip,
+    )
+    .child(crate::ui::icon(icon, px(fonts.icon_medium), icon_color))
+    .into_any_element()
+}
+
 /// The tile's one state edge, drawn *inside* its bounds: concept 1's 1 px ring.
 ///
 /// It is an overlay child rather than the tile's own border, for two reasons.
@@ -772,30 +898,56 @@ fn context_ring(frac: f32) -> gpui::AnyElement {
     ring.into_any_element()
 }
 
-/// Three dots for a chat that is thinking: the run has started and nothing has
-/// arrived yet. Reduced motion leaves them static, because the tile's state
-/// word already says what is happening.
+/// Three dots for a chat whose turn is still working: the run has started and
+/// the next word is the agent's. It is concept 1's `.dots` — 6 px, a 5 px gap,
+/// a 1.2 s cycle, each dot a fifth of a cycle behind the one before — drawn at
+/// the transcript's tail, where the reply will land.
+///
+/// The dot lifts as well as brightens. gpui animates an element's opacity and
+/// transform, not a box's offset, so the lift rides the svg's own
+/// `Transformation`; the rise is what makes the three read as a beat rather
+/// than a brightness wobble. Reduced motion leaves them still and opaque: the
+/// head's `Running` word carries the state, so nothing depends on the motion.
 fn thinking_dots(id: &str, color: gpui::Hsla) -> gpui::AnyElement {
     let mut row = div()
         .id(SharedString::from(format!("{id}-dots")))
+        .debug_selector(|| "tile-dots".into())
+        .role(Role::Status)
+        .aria_label("Working")
         .flex()
         .items_center()
-        .gap(px(5.));
+        .gap(px(DOTS_GAP))
+        .h(px(DOTS_BOX));
     for dot in 0..3u32 {
         // the svg is the animated element (a box cannot animate in this gpui);
-        // each dot runs a third of a cycle behind the one before it
-        let glyph = crate::ui::icon("icons/icon-dot.svg", px(5.), color);
+        // each dot runs a fifth of a cycle behind the one before it, the
+        // sequence the concept's `.15s` over `1.2s` gives
+        let glyph = crate::ui::icon("icons/icon-dot.svg", px(DOTS_SIZE), color);
         let body = if warpui_kit_core::motion::reduced() {
             glyph.into_any_element()
         } else {
             glyph
                 .with_animation(
                     gpui::ElementId::Name(SharedString::from(format!("{id}-dot-{dot}"))),
-                    Animation::new(std::time::Duration::from_millis(900)).repeat(),
+                    Animation::new(DOTS_CYCLE).repeat(),
                     move |glyph, delta| {
-                        let phase = (delta + dot as f32 / 3.).fract();
-                        let wave = 1. - (phase * 2. - 1.).abs();
-                        glyph.opacity(0.3 + 0.7 * wave)
+                        // 0 at rest, 1 at the top of the lift: the concept's
+                        // `30%` keyframe, over a cycle that is quiet for the
+                        // rest of the beat
+                        let phase = (delta + dot as f32 * DOTS_LAG).fract();
+                        let lift = if phase < 0.3 {
+                            (phase / 0.3).powi(2)
+                        } else if phase < 0.6 {
+                            1. - ((phase - 0.3) / 0.3).powi(2)
+                        } else {
+                            0.
+                        };
+                        glyph.opacity(0.35 + 0.65 * lift).with_transformation(
+                            gpui::Transformation::translate(gpui::point(
+                                px(0.),
+                                px(-DOTS_RISE * lift),
+                            )),
+                        )
                     },
                 )
                 .into_any_element()
@@ -803,6 +955,20 @@ fn thinking_dots(id: &str, color: gpui::Hsla) -> gpui::AnyElement {
         row = row.child(body);
     }
     row.into_any_element()
+}
+
+/// The thinking row: the beat as a transcript row, so it follows the newest
+/// message instead of being pinned to the list's bottom. The row keeps the
+/// tile's own 10 px below it (`TRANSCRIPT_GAP`), so the beat sits under the
+/// last bubble the way concept 1 draws it.
+fn thinking_row(tile_key: &str) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .pb(px(TRANSCRIPT_GAP))
+        .flex()
+        .items_center()
+        .child(thinking_dots(tile_key, theme::text_muted().into()))
+        .into_any_element()
 }
 
 /// The word a tile's head shows while its chat waits on a person. The newest
@@ -1150,13 +1316,24 @@ impl TileView {
     /// instead of building a String per item. The ids are compared without
     /// allocating, and a text update under the same id leaves the rows valid.
     /// `rows_fold_rev` covers the other input, the folds.
-    fn rows_match(&self, items: &[Arc<ChatItem>]) -> bool {
+    fn rows_match(&self, items: &[Arc<ChatItem>], thinking: bool) -> bool {
         if self.rows_fold_rev != self.fold_rev {
+            return false;
+        }
+        // the beat is a row, so a chat that starts or stops working moves the
+        // tail: the rows must be rebuilt for it to appear or leave
+        if self
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Thinking { .. }))
+            != thinking
+        {
             return false;
         }
         let mut next = 0usize;
         for row in self.rows.iter() {
             match row {
+                Row::Thinking { .. } => {}
                 Row::Item { id, .. } => {
                     if !items.get(next).is_some_and(|item| item.matches_id(id)) {
                         return false;
@@ -1219,11 +1396,14 @@ impl TileView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let body = match row {
-            Row::Item { index, id } => match self.store_item(cx, *index, id) {
+            Row::Item { index, id, .. } => match self.store_item(cx, *index, id) {
                 Some(item) => self.render_item(id, item.as_ref(), fonts, accent, window, cx),
                 None => div().into_any_element(),
             },
-            Row::ToolGroup { key, members, open } => {
+            Row::Thinking { .. } => thinking_row(&self.key),
+            Row::ToolGroup {
+                key, members, open, ..
+            } => {
                 let mut run: Vec<(&str, Arc<ChatItem>)> = Vec::with_capacity(members.len());
                 for (index, id) in members {
                     if let Some(item) = self.store_item(cx, *index, id) {
@@ -1233,22 +1413,33 @@ impl TileView {
                 self.render_tool_group(&run, key, *open, fonts, accent, window, cx)
             }
         };
-        // Concept 1 centres one 600 column inside the tile: the row is the
-        // column, and both horizontal airs are the tile's own padding. A
-        // narrow tile simply takes the full width the column is allowed.
-        div()
-            .w_full()
-            .pb(px(TRANSCRIPT_GAP))
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .max_w(px(MESSAGE_WIDTH))
-                    .child(body),
-            )
-            .into_any_element()
+        // The transcript fills the tile: no centred 600 column, so a wide tile
+        // is spent on the message rather than on margins.
+        //
+        // A message lays itself out in its own share (the prompt on the right,
+        // the answer on the left). Every other row — a tool call, its details,
+        // a thinking fold — is a detail of the voice above it, so it keeps the
+        // same share and starts on that voice's edge. Without this a tool row
+        // ran flush to the tile while the bubble it belonged to sat 16% in:
+        // a toolbox with two bubbles floating in it.
+        let row_el = div().w_full().pb(px(TRANSCRIPT_GAP)).flex().min_w_0();
+        match row.align() {
+            RowAlign::Voice => row_el.flex_col().child(body).into_any_element(),
+            // the answer's column: same left edge, same measure, so a tool run
+            // reads as part of what the agent said around it
+            RowAlign::Detail => row_el
+                .flex()
+                .justify_start()
+                .child(
+                    div()
+                        .w(relative(ANSWER_FRACTION))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(body),
+                )
+                .into_any_element(),
+        }
     }
 
     /// A row's item out of the store. The index is a fast path; when it no
@@ -1298,66 +1489,92 @@ impl TileView {
                     )
                 };
                 let editor = self.md_editor(item_id, text.clone(), window, cx);
-                let menu_store = self.store.clone();
-                let menu_composer = self.composer.clone();
-                let menu_tile = cx.entity().downgrade();
-                let menu_key = self.key.clone();
-                let menu_text = text.clone();
                 let msg_key = *msg_key;
-                let host_menu: HostMenu = Rc::new(move |menu, _window, _cx| {
-                    let store = menu_store.clone();
-                    let composer = menu_composer.clone();
-                    let tile = menu_tile.clone();
-                    let key = menu_key.clone();
-                    let text = menu_text.clone();
-                    let edit = host_action("Edit in input", "host-edit", {
-                        let store = store.clone();
-                        let composer = composer.clone();
-                        let tile = tile.clone();
-                        let key = key.clone();
-                        let text = text.clone();
-                        move |_, window, cx| {
-                            store.update(cx, {
-                                let key = key.clone();
-                                let text = text.clone();
-                                move |store, _| {
-                                    if let Some(tile) = store.tile_by_key_mut(&key) {
-                                        tile.input = text.to_string();
-                                        tile.reset_history();
-                                    }
-                                }
-                            });
-                            composer
-                                .update(cx, |field, cx| field.set_value(text.as_ref(), window, cx));
-                            let _ = tile.update(cx, |tv, _| {
-                                tv.last_field_text = text.to_string();
-                            });
-                        }
-                    });
-                    let reprompt = host_action("Re-prompt", "host-reprompt", {
-                        let store = store.clone();
-                        let key = key.clone();
-                        let text = text.clone();
-                        move |_, _, cx| {
+
+                // The prompt's three actions, built once and used twice: the
+                // right-click menu lists them by name, and the meta line under
+                // the message offers them as icon buttons. One body per action
+                // means the two surfaces cannot drift apart.
+                // The body stages the text into the store and the field. It
+                // cannot touch `TileView`: a click on the meta line runs
+                // inside this view's own update, and `Entity::update` on the
+                // entity already being updated panics. Each surface mirrors
+                // `last_field_text` itself — the toolbar has `this`, the menu
+                // gets the entity back from its own click.
+                let edit: MessageAction = {
+                    let store = self.store.clone();
+                    let composer = self.composer.clone();
+                    let key = self.key.clone();
+                    let text = text.clone();
+                    Rc::new(move |window, cx| {
+                        store.update(cx, {
                             let key = key.clone();
                             let text = text.clone();
-                            store.update(cx, move |store, cx| {
-                                store.reprompt(&key, text.as_ref(), cx)
-                            });
-                        }
-                    });
-                    let fork = host_action("Fork from here", "host-fork", {
-                        let store = store.clone();
-                        let key = key.clone();
-                        move |_, _, cx| {
+                            move |store, _| {
+                                if let Some(tile) = store.tile_by_key_mut(&key) {
+                                    tile.input = text.to_string();
+                                    tile.reset_history();
+                                }
+                            }
+                        });
+                        composer.update(cx, |field, cx| field.set_value(text.as_ref(), window, cx));
+                    })
+                };
+                let reprompt: MessageAction = {
+                    let store = self.store.clone();
+                    let key = self.key.clone();
+                    let text = text.clone();
+                    Rc::new(move |_, cx| {
+                        store.update(cx, {
                             let key = key.clone();
-                            store.update(cx, move |store, cx| {
-                                store.fork_from_message(&key, msg_key, cx)
-                            });
-                        }
-                    });
-                    menu.separator().item(edit).item(reprompt).item(fork)
-                });
+                            let text = text.clone();
+                            move |store, cx| store.reprompt(&key, text.as_ref(), cx)
+                        });
+                    })
+                };
+                let fork: MessageAction = {
+                    let store = self.store.clone();
+                    let key = self.key.clone();
+                    Rc::new(move |_, cx| {
+                        store.update(cx, {
+                            let key = key.clone();
+                            move |store, cx| store.fork_from_message(&key, msg_key, cx)
+                        });
+                    })
+                };
+                let host_menu: HostMenu = {
+                    let edit = edit.clone();
+                    let reprompt = reprompt.clone();
+                    let fork = fork.clone();
+                    let mirror = cx.entity().downgrade();
+                    let mirror_text = text.clone();
+                    Rc::new(move |menu, _window, _cx| {
+                        let edit = host_action("Edit in input", "host-edit", {
+                            let edit = edit.clone();
+                            let mirror = mirror.clone();
+                            let mirror_text = mirror_text.clone();
+                            move |_, window, cx| {
+                                edit(window, cx);
+                                // the composer holds the new text, and
+                                // `set_value` emits no Change: keep the tile's
+                                // mirror in step so the next render does not
+                                // reset the field and its caret
+                                let _ = mirror.update(cx, |tile, _| {
+                                    tile.last_field_text = mirror_text.to_string();
+                                });
+                            }
+                        });
+                        let reprompt = host_action("Re-prompt", "host-reprompt", {
+                            let reprompt = reprompt.clone();
+                            move |_, window, cx| reprompt(window, cx)
+                        });
+                        let fork = host_action("Fork from here", "host-fork", {
+                            let fork = fork.clone();
+                            move |_, window, cx| fork(window, cx)
+                        });
+                        menu.separator().item(edit).item(reprompt).item(fork)
+                    })
+                };
                 div()
                     .w_full()
                     .flex()
@@ -1366,11 +1583,10 @@ impl TileView {
                         div()
                             .group("umsg")
                             .debug_selector(|| "bubble-user".into())
-                            // Concept 1: the prompt is the 84% the concept
-                            // draws, not the answer's full measure. The
-                            // `bubble_layout_probe` still reads the same
-                            // padded content box on both.
-                            .w(relative(USER_BUBBLE_FRACTION))
+                            // The prompt is the wider box and sits on the
+                            // right: what was asked, flush to the tile's own
+                            // right air.
+                            .w(relative(PROMPT_FRACTION))
                             .min_w_0()
                             .rounded(px(BUBBLE_RADIUS))
                             .bg(theme::raised())
@@ -1398,53 +1614,116 @@ impl TileView {
                                         cx,
                                     )),
                             )
-                            .child(
-                                // copy button shares the time line: pinned left,
-                                // time pushed to the right (mirrors the assistant
-                                // meta line)
+                            .child({
+                                // The meta line carries the prompt's actions as
+                                // quiet icons (they appear on hover, like the
+                                // copy button always did), then the time. The
+                                // same four actions are in the right-click menu;
+                                // the icons are what makes them discoverable.
+                                let edit_btn = msg_action(
+                                    gpui::ElementId::NamedInteger(
+                                        "uedit".into(),
+                                        TileView::hash(item_id),
+                                    ),
+                                    "msg-edit",
+                                    "umsg",
+                                    "icons/icon-edit.svg",
+                                    theme::text_muted(),
+                                    theme::hairline(),
+                                    theme::raised(),
+                                    "Edit in input",
+                                    fonts,
+                                    cx.listener({
+                                        let edit = edit.clone();
+                                        let text = text.clone();
+                                        move |this, _, window, cx| {
+                                            edit(window, cx);
+                                            // the composer holds the new text,
+                                            // and `set_value` emits no Change:
+                                            // this view is the one being
+                                            // updated, so the mirror is set
+                                            // here rather than through an
+                                            // `Entity::update`
+                                            this.last_field_text = text.to_string();
+                                        }
+                                    }),
+                                );
+                                let reprompt_btn = msg_action(
+                                    gpui::ElementId::NamedInteger(
+                                        "ureprompt".into(),
+                                        TileView::hash(item_id),
+                                    ),
+                                    "msg-reprompt",
+                                    "umsg",
+                                    "icons/icon-reprompt.svg",
+                                    theme::text_muted(),
+                                    theme::hairline(),
+                                    theme::raised(),
+                                    "Re-prompt",
+                                    fonts,
+                                    cx.listener({
+                                        let reprompt = reprompt.clone();
+                                        move |_, _, window, cx| reprompt(window, cx)
+                                    }),
+                                );
+                                let fork_btn = msg_action(
+                                    gpui::ElementId::NamedInteger(
+                                        "ufork".into(),
+                                        TileView::hash(item_id),
+                                    ),
+                                    "msg-fork",
+                                    "umsg",
+                                    "icons/icon-branch.svg",
+                                    theme::text_muted(),
+                                    theme::hairline(),
+                                    theme::raised(),
+                                    "Fork from here",
+                                    fonts,
+                                    cx.listener({
+                                        let fork = fork.clone();
+                                        move |_, _, window, cx| fork(window, cx)
+                                    }),
+                                );
+                                // copy stays the last of the group: it is the
+                                // one action whose answer is a glyph change,
+                                // so it reads best right before the time
+                                let copy_btn = msg_action(
+                                    gpui::ElementId::NamedInteger(
+                                        "ucopy".into(),
+                                        TileView::hash(item_id),
+                                    ),
+                                    "msg-copy",
+                                    "umsg",
+                                    copy_icon_path,
+                                    copy_icon_color,
+                                    copy_border,
+                                    theme::raised(),
+                                    "Copy message",
+                                    fonts,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            copy_text.to_string(),
+                                        ));
+                                        this.flash_copied(flash_key.clone(), cx);
+                                    }),
+                                );
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_0p5()
+                                    .child(edit_btn)
+                                    .child(reprompt_btn)
+                                    .child(fork_btn)
+                                    .child(copy_btn)
+                                    .child(div().w(px(4.)))
                                     .child(
                                         div()
-                                            .id(gpui::ElementId::NamedInteger(
-                                                "ucopy".into(),
-                                                TileView::hash(item_id),
-                                            ))
-                                            .role(Role::Button)
-                                            .aria_label("Copy message")
-                                            .cursor_pointer()
-                                            .p_0p5()
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(copy_border)
-                                            .bg(theme::raised())
-                                            .opacity(0.)
-                                            .group_hover("umsg", |s| s.opacity(1.))
-                                            .hover(|s| s.bg(theme::HOVER))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(
-                                                        copy_text.to_string(),
-                                                    ),
-                                                );
-                                                this.flash_copied(flash_key.clone(), cx);
-                                            }))
-                                            .child(crate::ui::icon(
-                                                copy_icon_path,
-                                                px(fonts.icon_medium),
-                                                copy_icon_color,
-                                            )),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
+                                            .flex_shrink_0()
                                             .text_size(px(fonts.font_micro))
                                             .text_color(theme::text_muted())
                                             .child(time),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .into_any_element()
             }
@@ -1489,10 +1768,10 @@ impl TileView {
                     .justify_start()
                     .child(
                         div()
-                            // Concept 1's answer bubble: the full reading
-                            // column, `base` on the tile it sits on, a 14
-                            // radius and 14/16 air.
-                            .w_full()
+                            // The answer is the narrower box and sits on the
+                            // left: what was said, flush to the tile's own
+                            // left air.
+                            .w(relative(ANSWER_FRACTION))
                             .debug_selector(|| "bubble-assistant".into())
                             .min_w_0()
                             .group("amsg")
@@ -1582,7 +1861,7 @@ impl TileView {
                         cx,
                     ))
                     .when(open, |d| {
-                        d.child(self.fold_body(item_id).max_w(px(MESSAGE_WIDTH)).child(
+                        d.child(self.fold_body(item_id).child(
                             div().debug_selector(|| "text-reasoning".into()).child(
                                 crate::ui::markdown::render_markdown(
                                     &editor,
@@ -1684,7 +1963,7 @@ impl TileView {
                         .child(
                             div()
                                 .min_w_0()
-                                .max_w(px(MESSAGE_WIDTH))
+                                .w(relative(CARD_FRACTION))
                                 .rounded(px(OFFER_RADIUS))
                                 .border_1()
                                 .border_color(theme::DANGER)
@@ -2167,7 +2446,7 @@ impl TileView {
                 div()
                     .debug_selector(|| "permission-card".into())
                     .min_w_0()
-                    .max_w(px(CARD_WIDTH))
+                    .w(relative(CARD_FRACTION))
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(theme::CHANGES)
@@ -2479,7 +2758,7 @@ impl TileView {
                 div()
                     .debug_selector(|| "question-card".into())
                     .min_w_0()
-                    .max_w(px(CARD_WIDTH))
+                    .w(relative(CARD_FRACTION))
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
                     .border_color(if pending {
@@ -2746,6 +3025,9 @@ struct TileSnap {
     is_stream_down: bool,
     is_focused: bool,
     title: String,
+    /// The chat's workspace name, the head's second line (concept 1's
+    /// `.tile-ws`). Empty for a chat whose session has no workspace yet.
+    workspace: String,
     ctx: String,
     ctx_frac: f32,
     has_ctx: bool,
@@ -2995,13 +3277,35 @@ impl TileView {
             )
             .child(
                 div()
+                    .debug_selector(|| "tile-id".into())
                     .min_w_0()
                     .flex_1()
-                    .text_size(px(fonts.font_name))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::text())
-                    .truncate()
-                    .child(SharedString::from(snap.title.clone())),
+                    .flex()
+                    .flex_col()
+                    // Concept 1's head carries two lines: the chat's name and,
+                    // under it, the workspace it runs in. A chat with no
+                    // workspace yet keeps the name alone, so the line is never
+                    // an empty slot.
+                    .child(
+                        div()
+                            .debug_selector(|| "tile-title".into())
+                            .text_size(px(fonts.font_name))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(SharedString::from(snap.title.clone())),
+                    )
+                    .when(!snap.workspace.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "tile-workspace".into())
+                                .font_family(theme::code_font())
+                                .text_size(px(fonts.font_micro))
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child(SharedString::from(snap.workspace.clone())),
+                        )
+                    }),
             )
             .when_some(state, |d, (word, needs_you)| {
                 let ink = if needs_you {
@@ -3030,7 +3334,10 @@ impl TileView {
                             theme::CHANGES,
                         ));
                 } else {
-                    // Running: the same spinner the tree uses, in `behind`
+                    // Running: a dot, not a turn. The tile's motion lives at
+                    // the transcript's tail (the three dots), so the head never
+                    // animates twice for one state — and a head that is scrolled
+                    // away still says the word.
                     stat = stat.child(tip(
                         div()
                             .id(SharedString::from(format!(
@@ -3041,12 +3348,8 @@ impl TileView {
                             .aria_label("Running chat")
                             .flex()
                             .items_center()
-                            .child(motion::spinner(
-                                gpui::ElementId::Name(SharedString::from(format!(
-                                    "tile-state-spin-{}",
-                                    snap.title
-                                ))),
-                                "icons/icon-spinner.svg",
+                            .child(crate::ui::icon(
+                                "icons/icon-dot.svg",
                                 px(fonts.icon_tiny),
                                 theme::BEHIND,
                             )),
@@ -4733,6 +5036,8 @@ impl TileView {
                         Self::item_state_fingerprint(item, &mut hasher);
                     }
                 }
+                // the beat owns no cache slot: its text is the picture
+                Row::Thinking { .. } => {}
                 // an open group adds its members' title/details slots, which
                 // is what `fold_rev` also moves; a fold that adds a sub-key
                 // without changing the shape moves the fold revision
@@ -4766,7 +5071,7 @@ impl TileView {
         let mut questions = HashSet::new();
         for row in rows {
             match row {
-                Row::Item { index, id } => {
+                Row::Item { index, id, .. } => {
                     live.insert(id.clone());
                     let Some(item) = items.get(*index) else {
                         continue;
@@ -4786,6 +5091,7 @@ impl TileView {
                         }
                     }
                 }
+                Row::Thinking { .. } => {}
             }
         }
         live.extend(attachments.iter().map(|a| format!("att{}", a.key)));
@@ -4858,13 +5164,14 @@ impl Render for TileView {
                 is_stream_down: store.stream_down(tile.session_id.as_deref()),
                 is_focused: tile.is_focused,
                 title: tile.title.clone(),
+                workspace: store.tile_workspace_name(&self.key),
                 ctx: tile.context_text.clone().unwrap_or_default(),
                 ctx_frac: tile.context_frac,
                 has_ctx: tile.has_context(),
                 // built only when the items or the folds moved: a scroll
                 // repaint reuses the rows (see rows_match)
-                rows: (!self.rows_match(&tile.items))
-                    .then(|| transcript_rows(&tile.items, &self.expanded)),
+                rows: (!self.rows_match(&tile.items, tile.is_busy(store)))
+                    .then(|| transcript_rows(&tile.items, &self.expanded, tile.is_busy(store))),
                 queue_keys: tile.queue_rows.clone(),
                 queue: store.queue.clone(),
                 attachments: tile.attachments.clone(),
@@ -5053,11 +5360,11 @@ impl Render for TileView {
         let menu_el = self.render_menu(&snap, cx);
         let composer_frame = self.render_composer_frame(&snap, window, cx);
 
-        // an opened chat with no messages yet still explains itself; the hint
-        // is a plain overlay (no handlers), so wheel events reach the
-        // transcript list underneath
-        // a chat with nothing in it yet either explains itself or, while its
-        // first turn runs, thinks out loud with three dots
+        // an opened chat with no messages yet explains itself; the hint is a
+        // plain overlay (no handlers), so wheel events reach the transcript
+        // list underneath. A first turn that is already running is not empty:
+        // its beat row is the transcript, so this overlay only speaks for a
+        // chat with nothing to do.
         let empty_overlay = div()
             .absolute()
             .inset_0()
@@ -5066,22 +5373,17 @@ impl Render for TileView {
             .items_center()
             .justify_center()
             .gap_2()
-            .when(snap.is_busy, |d| {
-                d.child(thinking_dots(&self.key, theme::text_muted().into()))
-            })
-            .when(!snap.is_busy, |d| {
-                d.child(crate::ui::icon(
-                    "icons/icon-spark.svg",
-                    px(32.),
-                    theme::text_muted(),
-                ))
-                .child(
-                    div()
-                        .text_size(px(fonts.font_body))
-                        .text_color(theme::text_muted())
-                        .child("Nothing here yet — say hello, or / for commands · @ for files"),
-                )
-            });
+            .child(crate::ui::icon(
+                "icons/icon-spark.svg",
+                px(32.),
+                theme::text_muted(),
+            ))
+            .child(
+                div()
+                    .text_size(px(fonts.font_body))
+                    .text_color(theme::text_muted())
+                    .child("Nothing here yet — say hello, or / for commands · @ for files"),
+            );
         let transcript_area = div()
             .relative()
             .flex_1()
@@ -5970,7 +6272,7 @@ mod bidi_tests {
 
 #[cfg(test)]
 mod transcript_row_tests {
-    use super::{Row, row_splice, transcript_rows};
+    use super::{Row, THINKING_ROW_KEY, row_splice, transcript_rows};
     use crate::store::{ChatItem, ToolItem};
     use std::collections::HashSet;
     use std::sync::Arc;
@@ -6003,7 +6305,7 @@ mod transcript_row_tests {
     #[test]
     fn a_tool_run_collapses_into_one_row() {
         let items = [user(1), tool("a"), tool("b"), tool("c"), reply("p1")];
-        let rows = transcript_rows(&items, &HashSet::new());
+        let rows = transcript_rows(&items, &HashSet::new(), false);
         assert_eq!(keys(&rows), ["u1", "toolgroup:ta", "ap1"]);
         let Row::ToolGroup { members, open, .. } = &rows[1] else {
             panic!("a run of three tool calls is one group row");
@@ -6015,14 +6317,14 @@ mod transcript_row_tests {
     #[test]
     fn a_lone_tool_call_keeps_its_own_row() {
         let items = [tool("a"), user(1), tool("b")];
-        let rows = transcript_rows(&items, &HashSet::new());
+        let rows = transcript_rows(&items, &HashSet::new(), false);
         assert_eq!(keys(&rows), ["ta", "u1", "tb"]);
     }
 
     #[test]
     fn a_non_tool_item_splits_two_runs() {
         let items = [tool("a"), tool("b"), reply("p1"), tool("c"), tool("d")];
-        let rows = transcript_rows(&items, &HashSet::new());
+        let rows = transcript_rows(&items, &HashSet::new(), false);
         assert_eq!(keys(&rows), ["toolgroup:ta", "ap1", "toolgroup:tc"]);
     }
 
@@ -6030,14 +6332,37 @@ mod transcript_row_tests {
     fn a_folded_open_run_marks_its_group() {
         let mut expanded = HashSet::new();
         expanded.insert("toolgroup:ta".to_string());
-        let rows = transcript_rows(&[tool("a"), tool("b")], &expanded);
+        let rows = transcript_rows(&[tool("a"), tool("b")], &expanded, false);
         assert!(matches!(&rows[0], Row::ToolGroup { open: true, .. }));
+    }
+
+    /// The beat is a row, not a footer: a working chat's rows end with it, so
+    /// it follows the newest message however short the chat is.
+    #[test]
+    fn a_working_chat_ends_with_the_beat_row() {
+        let rows = transcript_rows(&[user(1), reply("p1")], &HashSet::new(), true);
+        assert_eq!(keys(&rows), ["u1", "ap1", THINKING_ROW_KEY]);
+        assert!(matches!(rows.last(), Some(Row::Thinking { .. })));
+        // and a chat that stopped working has no such row
+        let idle = transcript_rows(&[user(1), reply("p1")], &HashSet::new(), false);
+        assert!(!idle.iter().any(|row| matches!(row, Row::Thinking { .. })));
+    }
+
+    /// The beat starts and stops as the last row, so a live append above it
+    /// still splices one row rather than resetting the list.
+    #[test]
+    fn the_beat_row_keeps_a_streaming_splice_append_only() {
+        let old = transcript_rows(&[user(1), reply("p1")], &HashSet::new(), true);
+        let new = transcript_rows(&[user(1), reply("p1"), reply("p2")], &HashSet::new(), true);
+        assert_eq!(keys(&new), ["u1", "ap1", "ap2", THINKING_ROW_KEY]);
+        // the beat is the shared suffix; the new reply is the one-row insert
+        assert_eq!(row_splice(&old, &new), Some((2..2, 1)));
     }
 
     #[test]
     fn a_streaming_append_splices_only_the_tail() {
-        let old = transcript_rows(&[user(1), reply("p1")], &HashSet::new());
-        let new = transcript_rows(&[user(1), reply("p1"), tool("a")], &HashSet::new());
+        let old = transcript_rows(&[user(1), reply("p1")], &HashSet::new(), false);
+        let new = transcript_rows(&[user(1), reply("p1"), tool("a")], &HashSet::new(), false);
         assert_eq!(row_splice(&old, &new), Some((2..2, 1)));
     }
 
@@ -6045,21 +6370,21 @@ mod transcript_row_tests {
     fn a_growing_tool_run_is_the_same_row() {
         // the group is keyed by its first call, so a run that grows reuses the
         // row (and re-measures when the list lays it out)
-        let old = transcript_rows(&[tool("a"), tool("b")], &HashSet::new());
-        let new = transcript_rows(&[tool("a"), tool("b"), tool("c")], &HashSet::new());
+        let old = transcript_rows(&[tool("a"), tool("b")], &HashSet::new(), false);
+        let new = transcript_rows(&[tool("a"), tool("b"), tool("c")], &HashSet::new(), false);
         assert_eq!(row_splice(&old, &new), None);
     }
 
     #[test]
     fn a_replaced_item_splices_its_own_range() {
-        let old = transcript_rows(&[user(1), reply("p1"), user(2)], &HashSet::new());
-        let new = transcript_rows(&[user(1), reply("p2"), user(2)], &HashSet::new());
+        let old = transcript_rows(&[user(1), reply("p1"), user(2)], &HashSet::new(), false);
+        let new = transcript_rows(&[user(1), reply("p2"), user(2)], &HashSet::new(), false);
         assert_eq!(row_splice(&old, &new), Some((1..2, 1)));
     }
 
     #[test]
     fn a_cleared_transcript_removes_every_row() {
-        let old = transcript_rows(&[user(1)], &HashSet::new());
+        let old = transcript_rows(&[user(1)], &HashSet::new(), false);
         assert_eq!(row_splice(&old, &[]), Some((0..1, 0)));
         assert_eq!(row_splice(&[], &old), Some((0..0, 1)));
         assert_eq!(row_splice(&[], &[]), None);

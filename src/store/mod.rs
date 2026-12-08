@@ -2924,6 +2924,59 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// The workspace name a tile's head shows under the chat's title: the
+    /// session's own workspace, or for a draft the one it will send into (its
+    /// worktree, else the selected folder). A worktree is named by the
+    /// workspace it belongs to, not by its branch-minted folder, so the head
+    /// says `warp-station` rather than a temp directory. Empty when the chat
+    /// has no workspace at all — the head then draws only the title.
+    pub fn tile_workspace_name(&self, tile_key: &str) -> String {
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return String::new();
+        };
+        match tile.session_id.as_deref() {
+            Some(session_id) => self.workspace_name_for(session_id),
+            None => tile
+                .worktree
+                .as_ref()
+                .and_then(|worktree| worktree.folder.as_deref())
+                .and_then(|folder| self.workspace_name_of_folder(folder))
+                .or_else(|| {
+                    self.selected_workspace
+                        .as_deref()
+                        .and_then(|folder| self.workspace_name_of_folder(folder))
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The workspace name a folder belongs to. A linked worktree resolves to
+    /// the workspace that owns it (its parent folder), because the worktree's
+    /// own row is hidden from the list and its folder name is git's, not the
+    /// person's.
+    fn workspace_name_of_folder(&self, folder: &str) -> Option<String> {
+        self.workspaces
+            .iter()
+            .find(|w| w.folder_path() == folder)
+            .map(|w| w.name.clone())
+            .or_else(|| {
+                let parent = self.worktree_parent_of(folder)?;
+                self.workspaces
+                    .iter()
+                    .find(|w| w.folder_path() == parent)
+                    .map(|w| w.name.clone())
+            })
+    }
+
+    /// The repository a linked worktree belongs to, from the last probe. A
+    /// folder that is not a worktree has no parent here.
+    fn worktree_parent_of(&self, folder: &str) -> Option<&str> {
+        self.worktrees_by_parent
+            .iter()
+            .find(|(_, children)| children.iter().any(|entry| entry.folder == folder))
+            .map(|(root, _)| root.as_str())
+    }
+
     fn title_for(&self, session_id: &str) -> String {
         self.title_by_session
             .get(session_id)

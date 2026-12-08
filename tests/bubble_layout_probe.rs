@@ -137,21 +137,44 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
     let assistant = cx
         .debug_bounds("bubble-assistant")
         .expect("the assistant bubble draws");
-    // Concept 1: the answer is the reading column, the prompt is narrower by
-    // design. What the probe still pins is that they share one left-hand
-    // column and that the prompt is a proportional, readable box rather than
-    // a sliver hugging its text.
+    // The prompt takes the wider share and sits on the right, the answer the
+    // narrower share on the left: the pair reads apart by its share and its
+    // edge, and the two together spend the tile's width rather than a fixed
+    // 600 column.
     assert!(
-        assistant.size.width > user.size.width,
-        "the answer takes the full column, the prompt its 84% \
-         (answer {}, prompt {})",
-        assistant.size.width,
+        user.size.width > assistant.size.width,
+        "the prompt is the wider box (prompt {}, answer {})",
         user.size.width,
+        assistant.size.width,
     );
     assert_near(
         user.size.width.as_f32(),
-        assistant.size.width.as_f32() * 0.84,
-        "the prompt bubble is the answer column's 84%",
+        assistant.size.width.as_f32() * (0.70 / 0.62),
+        "the prompt takes 70% of the tile's measure against the answer's 62%",
+    );
+    // The tile's own transcript width: the two airs are inside the padding.
+    let transcript = cx.debug_bounds("transcript").expect("the transcript draws");
+    let measure = transcript.size.width.as_f32() - 40.0;
+    assert_near(
+        user.size.width.as_f32(),
+        measure * 0.70,
+        "the prompt is 70% of the tile's measure",
+    );
+    assert_near(
+        assistant.size.width.as_f32(),
+        measure * 0.62,
+        "the answer is 62% of the tile's measure",
+    );
+    // Side-anchored: the prompt hugs the right edge, the answer the left.
+    assert_near(
+        (user.right() - transcript.left()).as_f32(),
+        transcript.size.width.as_f32() - 20.0,
+        "the prompt sits against the tile's right air",
+    );
+    assert_near(
+        (assistant.left() - transcript.left()).as_f32(),
+        20.0,
+        "the answer sits against the tile's left air",
     );
     assert!(
         user.size.width > px(300.),

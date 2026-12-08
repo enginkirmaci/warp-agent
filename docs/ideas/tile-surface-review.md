@@ -44,7 +44,11 @@ metinden pay kaybetti: bir karo 1519 px iken yanıt 917 px, prompt 1035 px.
 Her sohbet istemcisinde tersi: kullanıcı balonu sağda ve dar, yanıt tam ölçü.
 
 **Öneri.** Payları takas et (`ANSWER 0.86`, `PROMPT 0.70`) ve gerekçeyi
-`docs/ideas`'a yaz. `bubble_layout_probe` bugün `user.width > answer.width`
+`docs/ideas`'a yaz. **İkinci turda tam da bu yapıldı — ve dördüncü turda
+tekrar değişti:** 0.86 ölçülen bir sorundu, ölçülmemiş bir çözümle
+değiştirildi. Bir tur sonra asıl mesele görüldü: yanıt 1272 px, prompt
+1035 px; yanıt *neden* daha geniş? İçeriği için değil, sadece daha önemli
+göründüğü için. İkisi de artık **0.70** — ayrımı pay değil, kenar yapıyor. `bubble_layout_probe` bugün `user.width > answer.width`
 diye *pinliyor* (`tests/bubble_layout_probe.rs:145`) — test de yeni karara
 göre dönmeli. Karar gerçekten böyle kalacaksa, en azından gerekçesi yazılmalı;
 bugün "neden okuma yüzeyi daha dar" sorusunun cevabı kodda yok.
@@ -254,7 +258,7 @@ geri alınınca testler düşüyor).
 
 | # | Ne oldu | Probe |
 |---|---|---|
-| 1 | Paylar takas: yanıt **0.86** (solda), prompt **0.70** (sağda) | `bubble_layout_probe`, `transcript_columns_probe` |
+| 1 | Paylar takas: yanıt **0.86** (solda), prompt **0.70** (sağda) — *dördüncü turda ikisi de 0.70 oldu, gerekçesi aşağıda* | `bubble_layout_probe`, `transcript_columns_probe` |
 | 2 | Tek ölçü: yanıt karoyu solda açar, detay satırı karonun tam ölçüsünü alır; kart `CARD_FRACTION = ANSWER_FRACTION`, görsel prompt'un payında | `transcript_columns_probe` |
 | 3 | **`TileRoom`** — yükseklik basamağı (`Tall ≥ 240 / Short 150–239 / Thin < 150`): başlık 52→34→26, composer 116→~44→~34, çalışma satırı `Thin`'de düşer, kuyruk payı 0.28→0.18→0 | `tile_density_probe` |
 | 4 | Bekleyen sohbet atış çizmiyor; `is_busy` (Stop) ile `working` (hareket) ayrıldı | `tile_head_probe` |
@@ -385,3 +389,31 @@ düşüyor; `role = Status` → bekleyen sohbet düşüyor).
 **Kalan: yok.** Denetlenen diğer `Role::Button` düğümlerinin (15 tane) hepsi
 `on_click` alıyor; `offer_always` yalnız izin kartında, soru kartında zaten
 "Always" yok.
+
+### Dördüncü tur: yanıt balonu promptun ölçüsüne indi
+
+Kullanıcı "system cevapları user prompt oranında görünsün, şu an biraz büyük"
+dedi. Ölçüm bunu doğruladı: 1519 px'lik karoda prompt **1035.5 px**, yanıt
+**1272 px** — 236 px fark, ve farkın içerikle ilgisi yok. İkinci turda payı
+0.62 → 0.86 yaparken "yanıt okuma yüzeyidir" gerekçesine dayanmıştım; ölçüm
+gösterdi ki 0.86 bir cevap değil, bir abartıydı.
+
+| | Önce | Sonra |
+|---|---|---|
+| prompt | 1035.5 px (0.70) | 1035.5 px (0.70) |
+| yanıt | **1272 px** (0.86) | **1035.5 px** (0.70) |
+| kartlar (`CARD_FRACTION`) | 1272 px | 1035.5 px |
+
+Artık `ANSWER_FRACTION = PROMPT_FRACTION`: iki ses aynı ölçüde, ayrımı
+**kenar** yapıyor — prompt sağa, yanıt sola, ikisi de 20 px karo havasında —
+ve yanıt zaten ekranın aşağısına uzanan taraf.
+
+**Kartlar da indi.** `CARD_FRACTION` yanıtı izliyor, çünkü ait olduğu sütun
+yanıtın sütunu; 0.86'da kalsaydı yanıtın 236 px sağına taşan ikinci bir sol
+hiza olurdu — ikinci turda düzelttiğim hatanın aynısı. Diff katlamasının
+"tam genişlik" düğmesi duruyor (katlama açıkken kart karoyu alır): o bir
+okuma istisnası, bir ölçü değil.
+
+Probe'lar: `bubble_layout_probe` artık eşitliği, `transcript_columns_probe`
+`ANSWER_SHARE = 0.70`'i, `tile_overlay_probe` kartın 0.70 payını pinliyor.
+Üçü de asıl düzeltme geri alınınca kırmızıya dönüyor (1272 vs 1035.5 ile).

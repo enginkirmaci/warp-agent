@@ -137,20 +137,14 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
     let assistant = cx
         .debug_bounds("bubble-assistant")
         .expect("the assistant bubble draws");
-    // The answer is the reading surface, so it takes the wider share on the
-    // left; the prompt is what was asked, the narrower box on the right. The
-    // pair reads apart by its share and its edge, and the two together spend
-    // the tile's width rather than a fixed 600 column.
-    assert!(
-        assistant.size.width > user.size.width,
-        "the answer is the wider box (answer {}, prompt {})",
-        assistant.size.width,
-        user.size.width,
-    );
+    // The two voices share one measure. What tells them apart is the edge each
+    // hugs, not a width: the answer sat 236 px wider than the prompt for no
+    // content reason, only because the wider box read as the more important
+    // one. A conversation reads as two sides answering each other.
     assert_near(
         assistant.size.width.as_f32(),
-        user.size.width.as_f32() * (0.86 / 0.70),
-        "the answer takes 86% of the tile's measure against the prompt's 70%",
+        user.size.width.as_f32(),
+        "the answer is the prompt's measure",
     );
     // The tile's own transcript width: the two airs are inside the padding.
     let transcript = cx.debug_bounds("transcript").expect("the transcript draws");
@@ -162,8 +156,8 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
     );
     assert_near(
         assistant.size.width.as_f32(),
-        measure * 0.86,
-        "the answer is 86% of the tile's measure",
+        measure * 0.70,
+        "the answer is the same 70% of the tile's measure as the prompt",
     );
     // Side-anchored: the prompt hugs the right edge, the answer the left.
     assert_near(

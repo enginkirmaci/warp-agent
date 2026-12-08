@@ -22,8 +22,10 @@ use warp_agent::ui::window::WarpWindow;
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
 /// The share of the tile's measure each voice takes, as `ui::tile` sets it.
+/// One share for both: the two voices read apart by the edge each hugs, not by
+/// a width, so the answer is no longer the wider box.
 const PROMPT_SHARE: f32 = 0.70;
-const ANSWER_SHARE: f32 = 0.86;
+const ANSWER_SHARE: f32 = 0.70;
 
 struct HomeGuard {
     home: PathBuf,
@@ -182,7 +184,7 @@ fn a_tool_row_sits_in_the_answers_column(cx: &mut TestAppContext) {
     assert_near(
         answer.size.width.as_f32(),
         measure * ANSWER_SHARE,
-        "the answer is 86% of the measure",
+        "the answer is the same 70% of the measure as the prompt",
     );
 
     // The tool row lives inside the answer's column: its own chip and gap

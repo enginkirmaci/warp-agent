@@ -479,6 +479,16 @@ fn a_permission_patch_can_take_the_whole_tile(cx: &mut TestAppContext) {
     );
     let card_closed = bounds(cx, "permission-card");
     let transcript = bounds(cx, "transcript");
+    // The card belongs to the answer's column, so it takes the answer's share
+    // of the tile's measure — the same 70 % the prompt and the reply take,
+    // one left column rather than a second one that happens to be wider.
+    let measure = transcript.size.width.as_f32() - 40.0;
+    assert!(
+        (card_closed.size.width.as_f32() - measure * 0.70).abs() < 2.0,
+        "a closed card takes the answer's column ({} of {})",
+        card_closed.size.width.as_f32(),
+        measure * 0.70,
+    );
 
     // Open it, then widen it.
     let header = bounds(cx, "fold-permission-diff");

@@ -21,14 +21,17 @@ const TILE_HEAD_HEIGHT: f32 = 52.;
 /// two voices read apart by their share and their edge rather than by a narrow
 /// centred strip.
 ///
-/// The answer is the reading surface, so it takes the wider share and sits on
-/// the left — the column every detail row (a tool call, its `details`, a
-/// `thinking` fold) also keeps, so work reads as part of the reply around it.
-/// The prompt is what was asked: the narrower box on the right. The two read
-/// apart by their share and their edge, and together they spend the tile's
-/// width.
+/// The two voices share **one** measure. The prompt sits on the right and the
+/// answer on the left, and that edge is what tells them apart — not a width.
+///
+/// The answer used to take 0.86 against the prompt's 0.70, on the reasoning
+/// that the reply is the reading surface. Measured, that made a 1272 px box
+/// under a 1035 px one in a 1519 px tile: two left-aligned columns where the
+/// wider box was not wider for any content reason, only louder. A chat reads
+/// as a conversation when the two sides are balanced, and the reply is already
+/// the one that stretches down the screen.
 const PROMPT_FRACTION: f32 = 0.70;
-const ANSWER_FRACTION: f32 = 0.86;
+const ANSWER_FRACTION: f32 = PROMPT_FRACTION;
 /// Space below one transcript row. The flex column this replaced supplied it
 /// with `gap_2p5`; a list lays rows out flush, so each row carries its own.
 const TRANSCRIPT_GAP: f32 = 10.;
@@ -46,7 +49,9 @@ const BUBBLE_PAD_X: f32 = 16.;
 const BUBBLE_PAD_Y: f32 = 14.;
 /// A card (an approval, a question, an error note) carries buttons and a diff,
 /// so it leans on the answer's measure but never past it: one left column, not
-/// a second one that happens to be wider than the reply above it.
+/// a second one that happens to be wider than the reply above it. It follows
+/// the answer because that is the column it belongs to — the reply's own, not
+/// a measure of its own.
 const CARD_FRACTION: f32 = ANSWER_FRACTION;
 /// The card inside a tile (approval, question): concept 1's 12 against the
 /// bubble's 14.

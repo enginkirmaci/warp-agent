@@ -735,6 +735,93 @@ impl ChatTile {
         }
     }
 
+    /// Appends to a part the stream is growing (`message.part.delta`). The
+    /// frame carries the length the row must reach, so a row that is not the
+    /// one the stream built — a fetched transcript, a dropped frame — refuses
+    /// the delta instead of splicing text nobody produced: the next full
+    /// snapshot repairs it. Returns whether the transcript changed.
+    pub fn on_part_delta(&mut self, data: &serde_json::Value) -> bool {
+        let Some(part) = data.get("part") else {
+            return false;
+        };
+        let Some(id) = part.get("id").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        let Some(delta) = part.get("delta").and_then(serde_json::Value::as_str) else {
+            return false;
+        };
+        if delta.is_empty() {
+            return false;
+        }
+        let message_id = part
+            .get("messageID")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from);
+        // user parts are rendered locally at send time; stream echoes are skipped
+        if let Some(mid) = &message_id
+            && self.role_by_message.get(mid).map(String::as_str) == Some("user")
+        {
+            return false;
+        }
+        let reasoning = match part.get("type").and_then(serde_json::Value::as_str) {
+            Some("text") => false,
+            Some("reasoning") => true,
+            _ => return false,
+        };
+        let expected = part
+            .get("length")
+            .and_then(serde_json::Value::as_u64)
+            .map(|length| length as usize);
+        let item_id = format!("{}{id}", if reasoning { "r" } else { "a" });
+        let index = match self.find_item_index(&item_id) {
+            Some(index) => {
+                let len = match self.items[index].as_ref() {
+                    ChatItem::AssistantText { text, .. } | ChatItem::Reasoning { text, .. } => {
+                        text.len()
+                    }
+                    _ => return false,
+                };
+                // the length is the contract: a row this delta does not fit
+                // belongs to a different text, so it is left for the snapshot
+                if expected.is_some_and(|expected| len + delta.len() != expected) {
+                    return false;
+                }
+                index
+            }
+            None => {
+                // the row is created only when this delta is the whole text so
+                // far; anything else waits for the snapshot that carries it
+                if expected.is_some_and(|expected| expected != delta.len()) {
+                    return false;
+                }
+                if reasoning {
+                    self.items.push(Arc::new(ChatItem::Reasoning {
+                        key: id.to_string(),
+                        text: delta.to_string(),
+                    }));
+                } else {
+                    self.items.push(Arc::new(ChatItem::AssistantText {
+                        key: id.to_string(),
+                        text: delta.to_string(),
+                        meta_label: self.meta_for(message_id.as_ref()),
+                        created_ms: self.created_at_for(message_id.as_ref()),
+                    }));
+                }
+                if let Some(mid) = &message_id {
+                    self.key_by_part.insert(format!("{mid}:{id}"), item_id);
+                }
+                return true;
+            }
+        };
+        match Arc::make_mut(&mut self.items[index]) {
+            ChatItem::AssistantText { text, .. } | ChatItem::Reasoning { text, .. } => {
+                text.push_str(delta);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn on_part_removed(&mut self, data: &serde_json::Value) {
         let id = data
             .get("partID")

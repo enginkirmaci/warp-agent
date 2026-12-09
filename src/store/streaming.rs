@@ -100,6 +100,20 @@ impl Store {
                 }
                 return;
             }
+            // the append form of the same update: dsh's live text streams as a
+            // tail instead of a growing full snapshot, so a long answer does not
+            // resend itself on every flush
+            "message.part.delta" => {
+                if let Some(tile_key) = self.tile_from_data(data, ws_key) {
+                    let changed = self
+                        .with_tile(&tile_key, |tile, _store, _| tile.on_part_delta(data))
+                        .unwrap_or(false);
+                    if changed {
+                        self.mark_stream_dirty(tile_key, cx);
+                    }
+                }
+                return;
+            }
             // HarnessEvent::PermissionAsked (v1 and attached/v2 agree on the
             // `permission`/`patterns` shape the card reads)
             "permission.asked" => self.on_permission_asked(data, false, cx),

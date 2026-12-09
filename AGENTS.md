@@ -87,6 +87,22 @@ the two adapters that translate each wire format into the typed
   so `session.status`/`session.idle` carry it. One text
   (`store::notes::STEP_NOTE`) and one `tile_note_once`, or the drawer and the
   remover disagree and the line stays forever.
+- A live part's first frame is the whole text; after that the tail travels as
+  `message.part.delta` with the length the row must reach. The store appends
+  and **refuses a delta whose length does not fit** (a transcript fetched
+  mid-answer, a dropped frame), so the next full snapshot — a completed block,
+  a 4 KiB keyframe, a reconnect — is what repairs the row. Never let a delta
+  be the only form: it is lossy by construction.
+- A settled attempt that committed no message (`assistant/attempt`: failed,
+  interrupted, cancelled) still keeps its compact stream, so its text is
+  written with the live rows' ids and stays on screen — and a reload folds the
+  same record. The live `end` frame therefore must not retract: the durable
+  record that follows writes the same rows, and removing them first would
+  blink the answer.
+- A streamed `tool-call-delta` draws the tool row before the call commits (id
+  `tool-{callId}`, the durable `tool/call`'s own); its arguments may not parse
+  until complete, so the row carries the name and state and the input lands
+  when the prefix parses.
 - All network work is on a dedicated OS thread with its own tokio runtime.
   Never do file IO, HTTP or process work on the GPUI main thread.
 

@@ -963,4 +963,89 @@ mod tests {
         );
         assert_eq!(notes(cx), 0, "the note must not outlive the turn");
     }
+
+    /// The append form of a live part: the first frame is the whole text, a
+    /// delta grows the row in place, and a delta whose length does not fit is
+    /// refused — a transcript fetched mid-answer must not be spliced with the
+    /// tail of a text it does not hold.
+    #[gpui_kit::gpui::test]
+    fn a_live_part_delta_grows_the_row_and_refuses_a_mismatch(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+
+        let store = cx.update(Store::for_probe);
+        let key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.seed_probe_tile(&folder, "delta-1", "Delta chat", Vec::new(), true, cx)
+            })
+        });
+        let send = |cx: &mut gpui::TestAppContext, event: serde_json::Value| {
+            store.update(cx, |store, cx| {
+                store.handle_stream_event(&folder, &event, cx);
+            });
+        };
+        let text = |cx: &mut gpui::TestAppContext| {
+            store.read_with(cx, |store, _| {
+                store
+                    .tile_by_key(&key)
+                    .and_then(|tile| {
+                        tile.items.iter().find_map(|item| match item.as_ref() {
+                            ChatItem::AssistantText { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        let part = |delta: &str, length: u64| {
+            json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": "delta-1",
+                    "part": {
+                        "id": "dsh-1-1-t0",
+                        "messageID": "dsh-1-1",
+                        "type": "text",
+                        "delta": delta,
+                        "length": length,
+                    },
+                },
+            })
+        };
+
+        // a delta is the whole text when the row does not exist yet
+        send(cx, part("half", 4));
+        assert_eq!(text(cx), "half");
+        send(cx, part(" an answer", 14));
+        assert_eq!(text(cx), "half an answer", "the row grew in place");
+
+        // a fetched row that is not the one the stream built refuses the tail:
+        // the next full snapshot is what repairs it
+        send(cx, part(" and more", 20));
+        assert_eq!(text(cx), "half an answer", "a mismatched delta is ignored");
+        send(
+            cx,
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "delta-1",
+                    "part": {
+                        "id": "dsh-1-1-t0",
+                        "messageID": "dsh-1-1",
+                        "type": "text",
+                        "text": "half an answer and more",
+                    },
+                },
+            }),
+        );
+        assert_eq!(
+            text(cx),
+            "half an answer and more",
+            "the snapshot heals the row"
+        );
+    }
 }

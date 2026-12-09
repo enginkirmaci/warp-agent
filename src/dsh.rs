@@ -67,6 +67,10 @@ const LIVE_FLUSH: Duration = Duration::from_millis(50);
 /// A flush also fires early once this many bytes arrived, so a burst never
 /// waits out the cadence.
 const LIVE_FLUSH_BYTES: usize = 1_024;
+/// A live part travels as an append, except when it crosses this much text:
+/// the full snapshot then resynchronises a store that fell behind (a reopened
+/// chat, a dropped frame), so drift never outlives one window.
+const LIVE_KEYFRAME_BYTES: usize = 4_096;
 
 // ---- spawn ---------------------------------------------------------------
 
@@ -192,6 +196,10 @@ impl MessageAcc {
 pub struct FoldOutcome {
     pub message_updated: Option<Value>,
     pub part_updated: Vec<Value>,
+    /// Appends to parts the store already holds (`message.part.delta`), the
+    /// cheap form of the same update: only the new tail travels, and its
+    /// `length` lets the store refuse a delta for a row it does not have.
+    pub part_delta: Vec<Value>,
     pub extra: Vec<Value>,
 }
 
@@ -200,6 +208,7 @@ impl FoldOutcome {
         Self {
             message_updated: None,
             part_updated: Vec::new(),
+            part_delta: Vec::new(),
             extra: Vec::new(),
         }
     }
@@ -224,6 +233,10 @@ struct LiveAttempt {
     /// Stream block index → the part its deltas accumulate into. Tool blocks
     /// never appear here: their rows already fan out from `tool/call`.
     blocks: BTreeMap<usize, LiveBlock>,
+    /// Stream block index → the tool call its deltas are building. The row is a
+    /// head start on the durable `tool/call`: same id, so the call replaces it
+    /// in place when the model stops streaming the arguments.
+    tools: BTreeMap<usize, LiveTool>,
     /// Next part ordinal. `fold_assistant_message` numbers its text and
     /// reasoning parts from one shared counter that skips tool blocks, so
     /// keeping the same counter is what makes a live part id equal its
@@ -248,6 +261,17 @@ struct LiveBlock {
     ordinal: usize,
     reasoning: bool,
     text: String,
+    dirty: bool,
+    /// How many bytes of `text` the store already holds: the tail beyond this
+    /// is what a delta flush appends.
+    sent_len: usize,
+}
+
+struct LiveTool {
+    call_id: String,
+    name: String,
+    /// The arguments as they arrive: a prefix of the JSON the call will commit.
+    arguments: String,
     dirty: bool,
 }
 
@@ -1650,7 +1674,7 @@ fn absorb_snapshot(state: &mut DshSessionState, value: &Value) -> SnapshotLive {
         }
     }
     let mut outcome = FoldOutcome::new();
-    flush_live(state, &mut outcome);
+    flush_live(state, &session_id, &mut outcome, true);
     // the next delta is the stream resuming, not a cadence tick: it must show
     // at once, the way the first chunk of an answer does
     if let Some(live) = state.live.as_mut() {
@@ -1727,8 +1751,30 @@ fn live_from_baseline(baseline: &Value) -> Option<LiveAttempt> {
                     &json!({ "type": chunk_type, "index": index, "text": text }),
                 );
             }
-            // a tool call's arguments own no part here: its row fans out from
-            // the durable `tool/call`, and the block consumes no ordinal
+            // a tool call's arguments own no text part: its row is the call's
+            // own, built from the same deltas the live frames carried
+            "tool-call-chunks" => {
+                let id = record.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    continue;
+                }
+                let arguments: String = record
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|args| args.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let index = record.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let mut chunk = json!({
+                    "type": "tool-call-delta",
+                    "index": index,
+                    "id": id,
+                    "argumentsDelta": arguments,
+                });
+                if let Some(name) = record.get("name").and_then(Value::as_str) {
+                    chunk["name"] = json!(name);
+                }
+                apply_stream_chunk(&mut live, &chunk);
+            }
             _ => {}
         }
     }
@@ -1776,18 +1822,16 @@ pub fn fold_event(state: &mut DshSessionState, session_id: &str, event: &Value) 
             settle_live(state, session_id, &data, &mut outcome);
         }
         // an attempt that reached settlement without committing a surface
-        // message (failed, retried, cancelled): its live rows are retracted
+        // message (failed, retried, cancelled): the durable record still holds
+        // what the model got through, so the partial answer is written rather
+        // than dropped — a person who watched it stream must not lose it when
+        // the attempt settles, and a reload must show the same text
         "assistant/attempt" => {
-            let turn = data.get("turn").and_then(Value::as_i64).unwrap_or(0);
-            let step = data.get("step").and_then(Value::as_i64).unwrap_or(0);
-            let id = format!("dsh-{turn}-{step}");
-            if state
-                .live
-                .as_ref()
-                .is_some_and(|live| live.message_id == id)
-            {
-                retract_live(state, session_id, &mut outcome);
-            }
+            fold_assistant_attempt(state, session_id, time, &data, &mut outcome);
+            // the written parts replace the live rows they share ids with; any
+            // row the attempt did not keep (or an attempt with no text at all)
+            // is retracted here instead of left as a second answer
+            settle_live(state, session_id, &data, &mut outcome);
         }
         "tool/call" => fold_tool_call(state, session_id, seq, time, &data, &mut outcome),
         "tool/result" => fold_tool_result(state, session_id, seq, time, &data, &mut outcome),
@@ -2046,6 +2090,75 @@ fn retract_live(state: &mut DshSessionState, session_id: &str, outcome: &mut Fol
     }
 }
 
+/// Writes the partial answer of an attempt that settled without committing a
+/// surface message: a failed, interrupted or cancelled attempt still records
+/// its compact stream, so the blocks are rebuilt by the live fold's own rule
+/// (same order, same ids) and the transcript keeps the text a person already
+/// watched arrive. A reload folds the same record and shows the same rows.
+fn fold_assistant_attempt(
+    state: &mut DshSessionState,
+    session_id: &str,
+    time: i64,
+    data: &Value,
+    outcome: &mut FoldOutcome,
+) {
+    let turn = data.get("turn").and_then(Value::as_i64).unwrap_or(0);
+    let step = data.get("step").and_then(Value::as_i64).unwrap_or(0);
+    let id = format!("dsh-{turn}-{step}");
+    let empty = Vec::new();
+    let stream = data
+        .get("stream")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    if stream.is_empty() {
+        return;
+    }
+    // the same fold the live frames and a reconnect baseline use: a compact
+    // stream of chunks, which rebuilds the blocks, their order and their ids
+    let baseline = json!({
+        "attemptId": id,
+        "turn": turn,
+        "step": step,
+        "stream": stream,
+    });
+    let Some(attempt) = live_from_baseline(&baseline) else {
+        return;
+    };
+    let mut parts = Vec::new();
+    for block in attempt.blocks.values() {
+        if block.text.is_empty() {
+            continue;
+        }
+        parts.push(json!({
+            "id": format!("{id}-{}{}", if block.reasoning { "r" } else { "t" }, block.ordinal),
+            "messageID": id,
+            "type": if block.reasoning { "reasoning" } else { "text" },
+            "text": block.text,
+        }));
+    }
+    if parts.is_empty() {
+        return;
+    }
+    // the earliest chunk dates the answer; the settlement time only stands in
+    // when the record carried no timing
+    let created = if attempt.created_ms > 0 {
+        attempt.created_ms
+    } else {
+        time
+    };
+    let info = json!({ "id": id, "role": "assistant", "time": { "created": created } });
+    let message = upsert_message(state, &id, "assistant", created, info);
+    for part in parts {
+        if let Some(part) = upsert_part(message, part) {
+            outcome.part_updated.push(part);
+        }
+    }
+    outcome.message_updated = Some(json!({
+        "type": "message.updated",
+        "properties": { "info": message.info.clone(), "sessionID": session_id },
+    }));
+}
+
 /// The durable commit for one step supersedes the live attempt. The parts the
 /// committed content wrote already replaced their live rows in place (same
 /// ids); every other live row is a part the commit did not produce and is
@@ -2177,7 +2290,7 @@ fn fold_assistant_stream(
                 outcome.message_updated = Some(announcement);
             }
             if block_end || state.live.as_ref().is_some_and(live_flush_due) {
-                flush_live(state, &mut outcome);
+                flush_live(state, session_id, &mut outcome, block_end);
             }
         }
         "end" => {
@@ -2192,9 +2305,11 @@ fn fold_assistant_stream(
                 == Some("abandoned")
                 || frame.pointer("/outcome/eventType").and_then(Value::as_str)
                     == Some("assistant/attempt");
-            if abandoned {
-                retract_live(state, session_id, &mut outcome);
-            } else {
+            // an abandoned attempt keeps its rows: the durable `assistant/attempt`
+            // that follows writes the same text under the same ids, so removing
+            // them here and letting the record put them back would blink the
+            // answer. A turn that ends without that record retracts them.
+            if !abandoned {
                 // committed: the durable message already replaced these rows
                 // (`settle_live` reconciled them); nothing is left to show
                 state.live = None;
@@ -2233,6 +2348,7 @@ fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
                         reasoning,
                         text: String::new(),
                         dirty: false,
+                        sent_len: 0,
                     },
                 );
             }
@@ -2252,6 +2368,7 @@ fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
                         reasoning,
                         text: String::new(),
                         dirty: false,
+                        sent_len: 0,
                     },
                 );
                 live.next_ordinal += 1;
@@ -2265,6 +2382,31 @@ fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
         "block-end" => {
             let block = chunk.get("block").cloned().unwrap_or(Value::Null);
             let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if block_type == "tool-call" {
+                // the assembled call is authoritative over the deltas, the same
+                // way a completed text block is
+                let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return;
+                }
+                let arguments = block
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let tool = live.tools.entry(index).or_insert_with(|| LiveTool {
+                    call_id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: String::new(),
+                    dirty: false,
+                });
+                if tool.arguments != arguments {
+                    tool.arguments = arguments;
+                    tool.dirty = true;
+                }
+                return;
+            }
             let reasoning = match block_type {
                 "text" => false,
                 "reasoning" => true,
@@ -2280,6 +2422,7 @@ fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
                         reasoning,
                         text: String::new(),
                         dirty: false,
+                        sent_len: 0,
                     },
                 );
                 live.next_ordinal += 1;
@@ -2292,21 +2435,57 @@ fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
                 block.dirty = true;
             }
         }
+        // the model is writing a tool call: the row appears while the arguments
+        // are still arriving, so a long call shows its name before it commits
+        "tool-call-delta" => {
+            let id = chunk.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.is_empty() {
+                return;
+            }
+            let name = chunk.get("name").and_then(Value::as_str);
+            let arguments = chunk
+                .get("argumentsDelta")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tool = live.tools.entry(index).or_insert_with(|| LiveTool {
+                call_id: id.to_string(),
+                name: name.unwrap_or("tool").to_string(),
+                arguments: String::new(),
+                dirty: false,
+            });
+            if let Some(name) = name {
+                tool.name = name.to_string();
+            }
+            tool.arguments.push_str(arguments);
+            tool.dirty = true;
+            live.pending_bytes += arguments.len();
+        }
         _ => {}
     }
 }
 
-/// Sends every dirty live part as a full snapshot. Called on the flush cadence
-/// and on a block end, so the last delta before a quiet gap is never held.
-fn flush_live(state: &mut DshSessionState, outcome: &mut FoldOutcome) {
+/// Sends every dirty live part to the store. Text travels as an append unless
+/// the block is forced (a completed block, a replay) or crossed a keyframe, in
+/// which case the whole text goes and resynchronises the row. Called on the
+/// flush cadence and on a block end, so the last delta before a quiet gap is
+/// never held.
+fn flush_live(
+    state: &mut DshSessionState,
+    session_id: &str,
+    outcome: &mut FoldOutcome,
+    force: bool,
+) {
     let Some(live) = state.live.as_mut() else {
         return;
     };
     live.pending_bytes = 0;
     live.last_flush = Some(Instant::now());
     let message_id = live.message_id.clone();
-    let mut parts = Vec::new();
-    for block in live.blocks.values_mut() {
+    // one list, ordered by block index: a tool row that started before the text
+    // that follows it must not land after it in the transcript
+    let mut parts: Vec<(usize, Value)> = Vec::new();
+    let mut deltas: Vec<(usize, Value)> = Vec::new();
+    for (index, block) in live.blocks.iter_mut() {
         if !block.dirty {
             continue;
         }
@@ -2316,21 +2495,88 @@ fn flush_live(state: &mut DshSessionState, outcome: &mut FoldOutcome) {
             if block.reasoning { "r" } else { "t" },
             block.ordinal
         );
+        let kind = if block.reasoning { "reasoning" } else { "text" };
+        let sent = block.sent_len.min(block.text.len());
+        // the first frame of a part is always the whole text, and so is a
+        // completed block (it is authoritative) and a block that outgrew its
+        // window (it resynchronises the row)
+        let whole = force || sent == 0 || block.text.len() - sent >= LIVE_KEYFRAME_BYTES;
+        if whole {
+            block.sent_len = block.text.len();
+            parts.push((
+                *index,
+                json!({
+                    "id": id,
+                    "messageID": message_id,
+                    "type": kind,
+                    "text": block.text,
+                }),
+            ));
+        } else if block.text.len() > sent {
+            let tail = &block.text[sent..];
+            block.sent_len = block.text.len();
+            deltas.push((
+                *index,
+                json!({
+                    "type": "message.part.delta",
+                    "properties": {
+                        "sessionID": session_id,
+                        "part": {
+                            "id": id,
+                            "messageID": message_id,
+                            "type": kind,
+                            "delta": tail,
+                            // the length after the append: a store whose row
+                            // disagrees refuses the delta instead of splicing
+                            // text the stream did not produce
+                            "length": block.text.len(),
+                        },
+                    },
+                }),
+            ));
+        }
+    }
+    for (index, tool) in live.tools.iter_mut() {
+        if !tool.dirty {
+            continue;
+        }
+        tool.dirty = false;
+        // a partial argument string is not JSON yet: the row shows its name and
+        // state, and the input lands as soon as the prefix parses
+        let mut state_json = json!({ "status": "running" });
+        if let Ok(input) = serde_json::from_str::<Value>(&tool.arguments) {
+            state_json["input"] = input;
+        }
         parts.push((
-            id.clone(),
+            *index,
             json!({
-                "id": id,
+                "id": format!("tool-{}", tool.call_id),
                 "messageID": message_id,
-                "type": if block.reasoning { "reasoning" } else { "text" },
-                "text": block.text,
+                "type": "tool",
+                "tool": tool.name,
+                "state": state_json,
             }),
         ));
     }
-    for (id, part) in parts {
+    parts.sort_by_key(|(index, _)| *index);
+    deltas.sort_by_key(|(index, _)| *index);
+    for (_, part) in parts {
+        let id = part["id"].as_str().unwrap_or_default().to_string();
         if !live.emitted.iter().any(|sent| sent == &id) {
             live.emitted.push(id);
         }
         outcome.part_updated.push(part);
+    }
+    for (_, delta) in deltas {
+        let id = delta
+            .pointer("/properties/part/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if !live.emitted.iter().any(|sent| sent == &id) {
+            live.emitted.push(id);
+        }
+        outcome.part_delta.push(delta);
     }
 }
 
@@ -3233,6 +3479,12 @@ fn send_fold(
             }),
         });
     }
+    for delta in outcome.part_delta {
+        let _ = event_tx.send_blocking(UiEvent::Event {
+            ws_key: ws_key.to_string(),
+            event: delta,
+        });
+    }
     for extra in outcome.extra {
         if error_is_duplicate(handle, &extra) {
             continue;
@@ -4104,8 +4356,12 @@ mod tests {
         assert!(end.part_updated.is_empty() && end.extra.is_empty());
     }
 
+    /// A failed attempt keeps what the model got through. The stream's own
+    /// `end` must not pull the rows (the durable record is about to write the
+    /// same text), and the record writes them under the ids the live rows used,
+    /// so the answer a person watched arrive does not vanish when it settles.
     #[test]
-    fn an_abandoned_attempt_retracts_its_rows() {
+    fn an_abandoned_attempt_keeps_the_text_it_produced() {
         let mut state = DshSessionState::default();
         let sid = "s";
         let mut ids = Vec::new();
@@ -4136,14 +4392,187 @@ mod tests {
             sid,
             &json!({"type":"end","attemptId":"a1","revision":1,"index":2,"outcome":{"kind":"abandoned"}}),
         );
-        let removed: Vec<&str> = end
+        assert!(
+            end.extra.is_empty(),
+            "the end frame must not blink the answer"
+        );
+        assert!(state.live.is_some(), "the rows wait for the durable record");
+
+        // the record that follows carries the same stream, so the parts land on
+        // the live rows' ids instead of beside them
+        let attempt = fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "assistant/attempt",
+                9,
+                json!({
+                    "turn": 2,
+                    "step": 1,
+                    "stream": [
+                        { "type": "chunk", "time": 500, "chunk": {
+                            "type": "block-start", "index": 0, "blockType": "text" } },
+                        { "type": "text-chunks", "time0": 510, "index": 0, "dt": [],
+                          "texts": ["half an answer"] },
+                    ],
+                }),
+            ),
+        );
+        assert!(attempt.extra.is_empty(), "nothing is retracted");
+        assert_eq!(attempt.part_updated.len(), 1);
+        assert_eq!(attempt.part_updated[0]["id"], json!("dsh-2-1-t0"));
+        assert_eq!(attempt.part_updated[0]["text"], json!("half an answer"));
+        assert_eq!(
+            attempt
+                .message_updated
+                .as_ref()
+                .and_then(|event| event.pointer("/properties/info/id")),
+            Some(&json!("dsh-2-1"))
+        );
+        assert!(state.live.is_none());
+        // the row is durable now: a reload folds the same record
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].parts.len(), 1);
+    }
+
+    /// An attempt that produced no text writes nothing: the rows the failed
+    /// stream left behind go, and no empty answer is created.
+    #[test]
+    fn an_attempt_with_no_text_writes_nothing() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a2", 3, 1),
+            stream_chunk(
+                "a2",
+                0,
+                json!({"type":"text-delta","index":0,"text":"orphan"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        let attempt = fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "assistant/attempt",
+                10,
+                json!({ "turn": 3, "step": 1, "stream": [] }),
+            ),
+        );
+        let removed: Vec<&str> = attempt
             .extra
             .iter()
             .filter(|event| event["type"] == "message.part.removed")
             .filter_map(|event| event.pointer("/properties/partID").and_then(Value::as_str))
             .collect();
-        assert_eq!(removed, ["dsh-2-1-t0"], "text that never committed goes");
-        assert!(state.live.is_none());
+        assert_eq!(removed, ["dsh-3-1-t0"]);
+        assert!(attempt.part_updated.is_empty());
+        assert!(attempt.message_updated.is_none());
+        assert!(state.messages.is_empty());
+    }
+
+    /// A tool call's row appears while its arguments are still streaming: the
+    /// model names the tool before the call commits, the row lands under the
+    /// call's own id, and the durable `tool/call` replaces it in place. The tool
+    /// block also consumes no text ordinal, so the text after it keeps `-t0`.
+    #[test]
+    fn a_streamed_tool_call_shows_its_row_before_it_commits() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a3", 4, 1),
+            stream_chunk(
+                "a3",
+                0,
+                json!({"type":"block-start","index":0,"blockType":"tool-call"}),
+            ),
+            stream_chunk(
+                "a3",
+                1,
+                json!({"type":"tool-call-delta","index":0,"id":"call-9","name":"bash",
+                       "argumentsDelta":"{\"command\":\"l"}),
+            ),
+            stream_chunk(
+                "a3",
+                2,
+                json!({"type":"block-end","index":0,"block":{
+                    "type":"tool-call","id":"call-9","name":"bash",
+                    "arguments":"{\"command\":\"ls\"}"}}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        // the partial first delta is a row with no input yet, the completed
+        // block is the same row carrying the arguments
+        assert_eq!(
+            ids,
+            ["tool-call-9", "tool-call-9"],
+            "one row, re-sent when the call completes"
+        );
+
+        let live = state.live.as_ref().expect("the attempt is still open");
+        assert_eq!(live.tools.len(), 1);
+        assert_eq!(live.next_ordinal, 0, "a tool block consumes no ordinal");
+
+        // the text that follows the call still numbers from zero
+        for frame in [
+            stream_chunk(
+                "a3",
+                3,
+                json!({"type":"block-start","index":1,"blockType":"text"}),
+            ),
+            stream_chunk(
+                "a3",
+                4,
+                json!({"type":"block-end","index":1,"block":{
+                    "type":"text","text":"done"}}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        assert_eq!(ids.last().map(String::as_str), Some("dsh-4-1-t0"));
+
+        // the durable call writes the same part id: the row is replaced, not
+        // duplicated
+        fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "tool/call",
+                11,
+                json!({
+                    "turn": 4,
+                    "step": 1,
+                    "callId": "call-9",
+                    "name": "bash",
+                    "arguments": "{\"command\":\"ls\"}",
+                }),
+            ),
+        );
+        let tools: Vec<&Value> = state.messages[0]
+            .parts
+            .iter()
+            .filter(|part| part["type"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 1, "the commit replaced the live row");
+        assert_eq!(tools[0]["id"], json!("tool-call-9"));
     }
 
     /// A commit that does not write one of the live parts must retract that
@@ -4361,6 +4790,83 @@ mod tests {
         );
     }
 
+    /// The live text reaches the store as an append after its first frame: only
+    /// the new tail travels, the frame names the length the row must reach, and
+    /// a completed block still sends the whole text so a lagging store heals.
+    #[test]
+    fn a_live_text_continues_as_an_append() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a4", 7, 1),
+            stream_chunk(
+                "a4",
+                0,
+                json!({"type":"block-start","index":0,"blockType":"text"}),
+            ),
+            stream_chunk(
+                "a4",
+                1,
+                json!({"type":"text-delta","index":0,"text":"first"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        // the first frame of a part is the whole text, like every adapter
+        assert_eq!(ids, ["dsh-7-1-t0"]);
+        assert_eq!(texts, ["first"]);
+
+        // a burst past the cadence appends only the tail
+        let burst = "y".repeat(LIVE_FLUSH_BYTES + 1);
+        let appended = fold_assistant_stream(
+            &mut state,
+            sid,
+            &stream_chunk("a4", 2, json!({"type":"text-delta","index":0,"text":burst})),
+        );
+        assert!(
+            appended.part_updated.is_empty(),
+            "a tail must not resend the whole answer"
+        );
+        assert_eq!(appended.part_delta.len(), 1);
+        let delta = &appended.part_delta[0];
+        assert_eq!(delta["type"], json!("message.part.delta"));
+        assert_eq!(
+            delta.pointer("/properties/part/id"),
+            Some(&json!("dsh-7-1-t0"))
+        );
+        assert_eq!(delta.pointer("/properties/part/delta"), Some(&json!(burst)));
+        assert_eq!(delta.pointer("/properties/part/type"), Some(&json!("text")));
+        assert_eq!(
+            delta
+                .pointer("/properties/part/length")
+                .and_then(Value::as_u64),
+            Some((5 + LIVE_FLUSH_BYTES + 1) as u64),
+            "the frame says how long the row must become"
+        );
+
+        // a completed block is authoritative: the whole text goes, so a store
+        // that missed a delta is repaired by the next one
+        let whole = fold_assistant_stream(
+            &mut state,
+            sid,
+            &stream_chunk(
+                "a4",
+                3,
+                json!({"type":"block-end","index":0,"block":{
+                    "type":"text","text":"first and last"}}),
+            ),
+        );
+        assert!(whole.part_delta.is_empty());
+        assert_eq!(whole.part_updated.len(), 1);
+        assert_eq!(whole.part_updated[0]["text"], json!("first and last"));
+    }
+
     /// A reconnect rebuilds the folded state from a snapshot. The live rows
     /// still on screen are presentation the snapshot cannot rebuild, so they
     /// are either adopted (the attempt is still running) or reconciled against
@@ -4434,8 +4940,19 @@ mod tests {
             sid,
             &stream_chunk("a1", 3, json!({"type":"text-delta","index":0,"text":"!"})),
         );
-        assert_eq!(next.part_updated.len(), 1);
-        assert_eq!(next.part_updated[0]["text"], json!("live and more!"));
+        assert!(next.part_updated.is_empty(), "the row is already drawn");
+        assert_eq!(next.part_delta.len(), 1);
+        assert_eq!(
+            next.part_delta[0].pointer("/properties/part/delta"),
+            Some(&json!("!"))
+        );
+        assert_eq!(
+            next.part_delta[0]
+                .pointer("/properties/part/length")
+                .and_then(Value::as_u64),
+            Some(14),
+            "the append continues the replayed text"
+        );
 
         // settled while disconnected, with its commit in the window: the
         // durable text replaces the live row
@@ -4532,9 +5049,14 @@ mod tests {
             parts,
             [
                 ("dsh-3-2-t0".to_string(), "Half an answer".to_string()),
+                // the tool call streams too: its row is the call's own id, and
+                // the durable `tool/call` will replace it in place
+                ("tool-call-1".to_string(), String::new()),
                 ("dsh-3-2-r1".to_string(), "then".to_string()),
             ]
         );
+        assert_eq!(repair.live[1]["tool"], json!("bash"));
+        assert_eq!(repair.live[1]["state"]["status"], json!("running"));
         assert_eq!(state.live.as_ref().map(|live| live.next_chunk), Some(5));
     }
 

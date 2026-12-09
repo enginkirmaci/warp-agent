@@ -418,6 +418,11 @@ pub fn sort_strip_rows(rows: &mut [StripRow]) {
 /// one preview line), and the badge (the state icon alone, with the title as
 /// its accessible name and tooltip). The chat identity never changes, so a
 /// click means the same thing at every tier.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a chat row's identity and its four readouts are read off one \
+              snapshot at one call site; a struct would only move the list"
+)]
 fn strip_card(
     key: &str,
     title: &str,
@@ -4813,7 +4818,7 @@ impl WarpWindow {
                     "settings-row-Chat layout",
                     "Chat layout",
                     buffers.chat_layout.hint(),
-                    self.chat_layout_control(&fonts, cx),
+                    self.chat_layout_control(fonts, cx),
                     rows.is_empty(),
                 ));
                 rows.push(kit::row_with_desc(

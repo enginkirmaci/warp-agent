@@ -47,12 +47,6 @@ const TRANSCRIPT_PAD_Y: f32 = 16.;
 const BUBBLE_RADIUS: f32 = 14.;
 const BUBBLE_PAD_X: f32 = 16.;
 const BUBBLE_PAD_Y: f32 = 14.;
-/// A card (an approval, a question, an error note) carries buttons and a diff,
-/// so it leans on the answer's measure but never past it: one left column, not
-/// a second one that happens to be wider than the reply above it. It follows
-/// the answer because that is the column it belongs to — the reply's own, not
-/// a measure of its own.
-const CARD_FRACTION: f32 = ANSWER_FRACTION;
 /// The card inside a tile (approval, question): concept 1's 12 against the
 /// bubble's 14.
 const OFFER_RADIUS: f32 = 12.;
@@ -4710,7 +4704,7 @@ impl TileView {
                 // way round. A trackpad streams tiny deltas and a wheel sends
                 // one notch, so a step per sign keeps either from spinning
                 // through the list.
-                .on_scroll_wheel(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                     let delta = match event.delta {
                         gpui::ScrollDelta::Pixels(delta) => delta.y.as_f32(),
                         gpui::ScrollDelta::Lines(delta) => delta.y,

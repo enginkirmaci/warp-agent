@@ -620,3 +620,44 @@ dolguşu ve chevron'u da bırakıyor — ölçüldü: 44 → **22 px**.
 **Probe.** `a_two_chat_row_truncates_the_model_before_the_effort`, dört
 sohbetle 341 px'lik karo kurup effort'un Send'in önünde bittiğini ölçüyor;
 dolguyu geri koyunca 0.5 px taşıp kırmızı oluyor.
+
+### On ikinci tur: üç ikon
+
+Kullanıcı ekran görüntüsüyle üçünü birden işaret etti: **ataç bozuk**, kalem
+ve reprompt da "güzel değil". Yedinci turda ataç için bir düzeltme yapmıştım ve
+o düzeltme **yetmemişti** — bu turun asıl işi nedenini bulmaktı.
+
+**Teşhis.** Hepsini 16, 18, 20 ve 24 px'te, gerçek palet renkleriyle
+(`text_muted` = `#ABA397`, zemin `#1C1A18`) rasterleştirdim ve kardeş
+ikonlarla (plug, branch, doc — 16 px'te her zaman okunanlar) yan yana koydum.
+
+| | kusur |
+|---|---|
+| `icon-paperclip` | iki **iç içe** kavis; 16 px'te 2 px arayla, ikisi de 1.7 px |
+| `icon-edit` | dolu eğik bir **çubuk** — hangi ucu sivri belli değil |
+| `icon-reprompt` | dairenin **altıda biri** (144°) + kopuk bir ok ucu |
+
+**Kalınlık değil, şekil.** Bunu ayrı bir A/B ile ölçtüm: her ikonun eski ve
+yeni şeklini aynı iki kalınlıkta çizip karşılaştırdım. Eski şekiller
+kalınlaştıkça **lekeleniyor**, yeniler inceltilse de okunuyor. Yedinci turda
+"kalın, ayrık çizgi" dersini çıkarmıştım; doğrusu **ayrık çizgi**, kalınlık
+değil — aile bandı zaten kardeşlerin 1.9'u, yani 16 px'te 1.26 px.
+
+**Yapılanlar.** Üçü de tek bir ölçülebilir kurala indi:
+
+| | önce | sonra |
+|---|---|---|
+| `icon-paperclip` | 2 iç içe kavis | **1 yarım daire + 1 düz çubuk** (2.8) |
+| `icon-edit` | dolu çubuk | **kontur kalem + uç dikişi** (2.4) |
+| `icon-reprompt` | 144° yay + kopuk ok | **268° yay + kare ok ucu** (2.4) |
+
+**Probe yeniden yazıldı.** Eskisi `icon-edit`'in **dolu** olmasını şart
+koşuyordu — yani hatayı bizzat sabitleyen bir iddia. Artık ikonların yol
+verisini bir renderer gibi yürüyüp `A` komutunun yay açısını ölçüyor:
+ataçta tek kavis + düz çubuk, kalemde kontur, reprompt'ta ≥250° yay. Eski
+ikonlarla üçü de tam beklenen ölçümle kırmızı (`2 arcs`, `dolu`, `144°`);
+yenilerle yeşil.
+
+**Not.** Bu bir *yapı* iddiası, okunabilirlik iddiası değil. Okunabilirliği
+rasterleştirip gözle karara bağladım; CI'da SVG renderer yok, o yüzden probe
+yalnızca kusurun şeklini tutabiliyor ve dosyanın başında bunu yazıyor.

@@ -816,4 +816,77 @@ mod tests {
             )));
         });
     }
+
+    /// A live attempt's rows are presentation: dsh retracts the ones its
+    /// durable commit did not write (an abandoned or rebaselined attempt), and
+    /// the transcript must lose exactly that row rather than keep the text.
+    #[gpui_kit::gpui::test]
+    fn a_retracted_live_part_leaves_the_transcript(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+
+        let store = cx.update(Store::for_probe);
+        let key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.seed_probe_tile(&folder, "s1", "Live", Vec::new(), true, cx)
+            })
+        });
+
+        let session = SessionId::new("s1");
+        let harness = HarnessId::new("dsh");
+        let live_part = |text: &str| HarnessEvent::PartSnapshot {
+            part: PartSnapshot {
+                id: "dsh-1-1-t0".into(),
+                session: session.clone(),
+                message_id: "dsh-1-1".into(),
+                payload: PartPayload::Text(text.into()),
+            },
+        };
+        store.update(cx, |store, cx| {
+            for event in [live_part("half an ans"), live_part("half an answer")] {
+                store
+                    .ingest_harness_event(&harness, event, cx)
+                    .expect("a live part ingests");
+            }
+        });
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&key).expect("the tile is open");
+            let texts: Vec<&str> = tile
+                .items
+                .iter()
+                .filter_map(|item| match item.as_ref() {
+                    ChatItem::AssistantText { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, ["half an answer"], "the part grew in place");
+        });
+
+        store.update(cx, |store, cx| {
+            store
+                .ingest_harness_event(
+                    &harness,
+                    HarnessEvent::PartRemoved {
+                        session: session.clone(),
+                        part_id: "dsh-1-1-t0".into(),
+                    },
+                    cx,
+                )
+                .expect("a retraction ingests");
+        });
+        store.read_with(cx, |store, _| {
+            let tile = store.tile_by_key(&key).expect("the tile is open");
+            assert!(
+                !tile
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.as_ref(), ChatItem::AssistantText { .. })),
+                "the retracted row is gone, not left as a ghost answer"
+            );
+        });
+    }
 }

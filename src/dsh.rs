@@ -12,13 +12,21 @@
 //! durable session events into opencode-shaped messages/parts (full-text-so-far,
 //! the same field names the typed event translation reads) and translates them
 //! into the app-level vocabulary. No store code calls into it.
+//!
+//! The one presentation-only input is dsh's `assistant-stream` follow frame
+//! (`assistantStream: true` on `session/follow`): dense model chunks that are
+//! shown while an attempt runs and superseded by the durable
+//! `assistant/message` on commit. Live part ids are built with the durable
+//! fold's own numbering so the commit replaces the rows in place; a chunk gap,
+//! an abandoned attempt, or a commit that does not write the part all retract
+//! them, because nothing here is replayable.
 
 use anyhow::{Context as _, Result, anyhow};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::harness::HarnessId;
 use crate::oc::{
@@ -50,6 +58,15 @@ const FOLLOW_MIN_MESSAGES: i64 = 50;
 /// page seeds the whole transcript; the reference client's own jump loop uses
 /// 500-record pages, and 8000 covers a very long session in one round trip.
 const HISTORY_PAGE: i64 = 8_000;
+
+/// How often a live assistant attempt flushes its text-so-far to the store.
+/// The store already coalesces repaints at 10 fps, so this is the adapter's
+/// own cadence: it keeps a dense token stream from serializing every delta
+/// into the event channel (and from there into the door).
+const LIVE_FLUSH: Duration = Duration::from_millis(50);
+/// A flush also fires early once this many bytes arrived, so a burst never
+/// waits out the cadence.
+const LIVE_FLUSH_BYTES: usize = 1_024;
 
 // ---- spawn ---------------------------------------------------------------
 
@@ -139,6 +156,12 @@ pub struct DshSessionState {
     /// whole log; asking with the window's *oldest* sequence instead pages only
     /// the few records before it, which is how a long chat stayed truncated.
     pub newest_seq: Option<i64>,
+    /// The assistant attempt dsh is streaming right now, if any. This is
+    /// presentation data, never the replay source: the durable
+    /// `assistant/message` stays authoritative and every part id here is
+    /// chosen to equal the one the durable fold writes, so the commit
+    /// replaces the live text in place instead of adding a second answer.
+    live: Option<LiveAttempt>,
 }
 
 #[derive(Default)]
@@ -182,6 +205,71 @@ impl FoldOutcome {
     }
 }
 
+// ---- the live assistant attempt -------------------------------------------
+
+/// One assistant attempt dsh is streaming, as its `assistant-stream` frames
+/// report it (`start` / `chunk` / `end`). The frozen shape is the Web client's
+/// own presentation fold: dense transient chunks are shown while the attempt
+/// runs, and the committed `assistant/message` supersedes them. Nothing here
+/// is ever persisted; a reconnect either adopts the server's baseline for the
+/// same attempt or retracts these rows and waits for the commit.
+#[derive(Default)]
+struct LiveAttempt {
+    attempt_id: String,
+    turn: i64,
+    step: i64,
+    /// The durable message this attempt will settle into (`dsh-{turn}-{step}`,
+    /// the id `fold_assistant_message` uses).
+    message_id: String,
+    /// Stream block index → the part its deltas accumulate into. Tool blocks
+    /// never appear here: their rows already fan out from `tool/call`.
+    blocks: BTreeMap<usize, LiveBlock>,
+    /// Next part ordinal. `fold_assistant_message` numbers its text and
+    /// reasoning parts from one shared counter that skips tool blocks, so
+    /// keeping the same counter is what makes a live part id equal its
+    /// committed id.
+    next_ordinal: usize,
+    /// The dense chunk position this attempt expects next. dsh indexes chunks
+    /// from zero without gaps; a mismatch means a gap we cannot splice, so the
+    /// live rows are retracted and the durable commit is left to render.
+    next_chunk: usize,
+    /// Whether the store already knows the message row (role and stamp).
+    message_sent: bool,
+    created_ms: i64,
+    last_flush: Option<Instant>,
+    pending_bytes: usize,
+    /// Part ids already sent to the store, so an abandoned attempt or a
+    /// superseding commit can retract exactly those rows.
+    emitted: Vec<String>,
+}
+
+struct LiveBlock {
+    /// The durable part suffix (`-t{n}` / `-r{n}`).
+    ordinal: usize,
+    reasoning: bool,
+    text: String,
+    dirty: bool,
+}
+
+impl LiveAttempt {
+    fn same_attempt(&self, attempt_id: &str) -> bool {
+        self.attempt_id == attempt_id
+    }
+}
+
+/// Whether the live text should be flushed to the store now: the first chunk,
+/// the cadence, or a burst that outpaced it.
+fn live_flush_due(live: &LiveAttempt) -> bool {
+    // a block start carries no text: it must not spend the first-flush slot
+    if live.pending_bytes == 0 {
+        return false;
+    }
+    if live.pending_bytes >= LIVE_FLUSH_BYTES {
+        return true;
+    }
+    live.last_flush.is_none_or(|at| at.elapsed() >= LIVE_FLUSH)
+}
+
 // ---- the client handle ----------------------------------------------------
 
 /// Cloneable handle shared by the request tasks and the WS pump. The pump owns
@@ -222,6 +310,11 @@ struct Inner {
     /// Whether `archived` has been seeded from the registry baseline yet. The
     /// `archiveSession` reply alone only knows this process's own deletes.
     archived_seeded: std::sync::atomic::AtomicBool,
+    /// Whether `session/follow` may opt into dsh's live assistant frames. A
+    /// server that predates the field rejects the request, so the pump turns
+    /// this off and reopens the follow without it — a chat must never go dark
+    /// because the app asked for a nicer one.
+    assistant_stream: std::sync::atomic::AtomicBool,
     rpc_counter: std::sync::atomic::AtomicU64,
 }
 
@@ -249,6 +342,7 @@ impl DshHandle {
                 recent_errors: Mutex::new(HashMap::new()),
                 archived: Mutex::new(HashSet::new()),
                 archived_seeded: std::sync::atomic::AtomicBool::new(false),
+                assistant_stream: std::sync::atomic::AtomicBool::new(true),
                 rpc_counter: std::sync::atomic::AtomicU64::new(0),
             }),
         }
@@ -256,6 +350,22 @@ impl DshHandle {
 
     pub fn base_url(&self) -> &str {
         &self.inner.base_url
+    }
+
+    /// Whether a follow may ask for dsh's live assistant frames.
+    fn assistant_stream(&self) -> bool {
+        self.inner
+            .assistant_stream
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Learns that this server cannot take the `assistantStream` opt-in; the
+    /// follow is reopened without it and the rest of the session runs on
+    /// durable events alone, exactly as before the field existed.
+    fn disable_assistant_stream(&self) {
+        self.inner
+            .assistant_stream
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// True when this exact error message was already folded for the session
@@ -689,6 +799,9 @@ impl DshHandle {
         let context_window = state.context_window;
         let pressure_tokens = state.pressure_tokens;
         let routed_model = state.routed_model.clone();
+        // the live attempt is presentation, not history: a full re-read of
+        // the log must not silence the deltas still arriving for it
+        let live = state.live.take();
         *state = DshSessionState {
             snapshot_seen: true,
             title,
@@ -697,6 +810,7 @@ impl DshHandle {
             routed_model,
             ..DshSessionState::default()
         };
+        state.live = live;
         for record in &records {
             let event = record.get("event").cloned().unwrap_or(Value::Null);
             if !event.is_null() {
@@ -723,7 +837,12 @@ impl DshHandle {
             .lock()
             .expect("dsh follow errors")
             .remove(session_id);
-        let frame = follow_frame(session_id, self.follow_address(session_id), None);
+        let frame = follow_frame(
+            session_id,
+            self.follow_address(session_id),
+            None,
+            self.assistant_stream(),
+        );
         self.send_ws_frame(&frame).await
     }
 
@@ -849,7 +968,12 @@ impl DshHandle {
             let mut sessions = self.inner.sessions.lock().expect("dsh sessions");
             for id in &session_ids {
                 if let Some(state) = sessions.get_mut(id) {
+                    // the live attempt survives the reset: the snapshot that
+                    // follows either adopts it (still running) or reconciles
+                    // its rows against the durable window
+                    let live = state.live.take();
                     *state = DshSessionState::default();
+                    state.live = live;
                 }
             }
         }
@@ -900,7 +1024,17 @@ const WORKSPACE_STREAM: &str = "workspace";
 /// records ending at (and including) that sequence, so a second request with
 /// the oldest held sequence walks one window further back. Without it the
 /// server returns its newest window, which is what a live follow wants.
-pub(crate) fn follow_frame(session_id: &str, address: Value, before: Option<i64>) -> Value {
+///
+/// `assistant_stream` is the live-presentation opt-in (`assistantStream: true`
+/// in dsh's own schema): the follow then also carries dsh's dense
+/// `assistant-stream` frames while a model attempt runs. It is dropped for a
+/// server that refuses it, because a rejected follow costs the whole chat.
+pub(crate) fn follow_frame(
+    session_id: &str,
+    address: Value,
+    before: Option<i64>,
+    assistant_stream: bool,
+) -> Value {
     let mut request = json!({
         "address": address,
         "maxMessages": FOLLOW_WINDOW,
@@ -908,6 +1042,9 @@ pub(crate) fn follow_frame(session_id: &str, address: Value, before: Option<i64>
     });
     if let Some(before) = before {
         request["beforeSeq"] = json!(before);
+    }
+    if assistant_stream {
+        request["assistantStream"] = json!(true);
     }
     json!({
         "type": "open",
@@ -1370,16 +1507,28 @@ fn now_ms() -> i64 {
 
 // ---- event translation (the fold) -----------------------------------------
 
+/// The store-side repair a rebuilt snapshot asks for: live rows the durable
+/// window now carries (replace them with the committed text) and live rows it
+/// does not (the attempt settled while disconnected, so retract them).
+#[derive(Default)]
+struct SnapshotLive {
+    replace: Vec<Value>,
+    retract: Vec<String>,
+}
+
 /// Rebuilds one session's state from a follow snapshot: the records fold into
 /// the message list, and the projections carry the facts the catalog cannot
 /// name (the title, the routed model's context window and the server's own
 /// metered conversation size).
-fn absorb_snapshot(state: &mut DshSessionState, value: &Value) {
+fn absorb_snapshot(state: &mut DshSessionState, value: &Value) -> SnapshotLive {
     let session_id = value
         .pointer("/header/id")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // a reconnect resets the folded state; the live attempt is presentation
+    // the store still shows, so it is carried across and reconciled below
+    let live = state.live.take();
     *state = DshSessionState::default();
     state.snapshot_seen = true;
     for record in value
@@ -1428,6 +1577,45 @@ fn absorb_snapshot(state: &mut DshSessionState, value: &Value) {
                 .filter_map(|record| record.pointer("/event/seq").and_then(Value::as_i64))
                 .max()
         });
+    let Some(live) = live else {
+        return SnapshotLive::default();
+    };
+    // The follow carrying `assistantStream` also reports the attempt that is
+    // still live (`activeAttempt`). Adopting its cursor keeps the next chunk
+    // appendable to the text already on screen; anything else means the
+    // attempt settled while we were away, so the rows are reconciled against
+    // the durable window instead of left as a ghost answer.
+    let baseline = value.pointer("/assistantStream/activeAttempt");
+    let same_attempt = baseline
+        .and_then(|attempt| attempt.get("attemptId"))
+        .and_then(Value::as_str)
+        == Some(live.attempt_id.as_str());
+    if same_attempt {
+        let mut live = live;
+        if let Some(next) = baseline
+            .and_then(|attempt| attempt.get("nextIndex"))
+            .and_then(Value::as_u64)
+        {
+            live.next_chunk = next as usize;
+        }
+        live.pending_bytes = 0;
+        live.last_flush = None;
+        state.live = Some(live);
+        return SnapshotLive::default();
+    }
+    let mut repair = SnapshotLive::default();
+    for id in live.emitted {
+        match state
+            .messages
+            .iter()
+            .flat_map(|message| message.parts.iter())
+            .find(|part| part.get("id").and_then(Value::as_str) == Some(id.as_str()))
+        {
+            Some(part) => repair.replace.push(part.clone()),
+            None => repair.retract.push(id),
+        }
+    }
+    repair
 }
 
 /// Folds one dsh wire event (from a follow stream: `event` frames carry
@@ -1461,7 +1649,25 @@ pub fn fold_event(state: &mut DshSessionState, session_id: &str, event: &Value) 
     match event_type {
         "user/message" => fold_user_message(state, session_id, seq, time, &data, &mut outcome),
         "assistant/message" => {
-            fold_assistant_message(state, session_id, seq, time, &data, &mut outcome)
+            fold_assistant_message(state, session_id, seq, time, &data, &mut outcome);
+            // the commit supersedes the live rows: ids that match are replaced
+            // in place, and any live row the committed content did not write
+            // is retracted rather than left as a second answer
+            settle_live(state, session_id, &data, &mut outcome);
+        }
+        // an attempt that reached settlement without committing a surface
+        // message (failed, retried, cancelled): its live rows are retracted
+        "assistant/attempt" => {
+            let turn = data.get("turn").and_then(Value::as_i64).unwrap_or(0);
+            let step = data.get("step").and_then(Value::as_i64).unwrap_or(0);
+            let id = format!("dsh-{turn}-{step}");
+            if state
+                .live
+                .as_ref()
+                .is_some_and(|live| live.message_id == id)
+            {
+                retract_live(state, session_id, &mut outcome);
+            }
         }
         "tool/call" => fold_tool_call(state, session_id, seq, time, &data, &mut outcome),
         "tool/result" => fold_tool_result(state, session_id, seq, time, &data, &mut outcome),
@@ -1473,6 +1679,16 @@ pub fn fold_event(state: &mut DshSessionState, session_id: &str, event: &Value) 
                 "type": "session.idle",
                 "properties": { "sessionID": session_id },
             }));
+            // a turn that ends without its attempt settling must not leave the
+            // live text on screen as if it had been committed
+            let turn = data.get("turn").and_then(Value::as_i64);
+            if state
+                .live
+                .as_ref()
+                .is_some_and(|live| turn.is_none_or(|turn| live.turn == turn))
+            {
+                retract_live(state, session_id, &mut outcome);
+            }
             if data.pointer("/reason/kind").and_then(Value::as_str) == Some("error") {
                 let error = data
                     .pointer("/reason/error")
@@ -1686,6 +1902,316 @@ fn fold_assistant_message(
         "properties": { "info": message.info.clone(), "sessionID": session_id },
     }));
     let _ = seq;
+}
+
+/// One opencode-shaped frame retracting a live part the durable log does not
+/// carry. The store's `message.part.removed` arm deletes the row by part id,
+/// so the transient rows can never outlive their attempt.
+fn removed_part(session_id: &str, part_id: &str) -> Value {
+    json!({
+        "type": "message.part.removed",
+        "properties": { "sessionID": session_id, "partID": part_id },
+    })
+}
+
+/// Retracts every live row this attempt already sent and forgets it. Used when
+/// an attempt is abandoned, superseded, rebaselined, or ends without a durable
+/// message: the text was never committed, so the transcript must not keep it.
+fn retract_live(state: &mut DshSessionState, session_id: &str, outcome: &mut FoldOutcome) {
+    let Some(live) = state.live.take() else {
+        return;
+    };
+    for id in live.emitted {
+        outcome.extra.push(removed_part(session_id, &id));
+    }
+}
+
+/// The durable commit for one step supersedes the live attempt. The parts the
+/// committed content wrote already replaced their live rows in place (same
+/// ids); every other live row is a part the commit did not produce and is
+/// retracted here, so a step can never render two answers.
+fn settle_live(
+    state: &mut DshSessionState,
+    session_id: &str,
+    data: &Value,
+    outcome: &mut FoldOutcome,
+) {
+    let turn = data.get("turn").and_then(Value::as_i64).unwrap_or(0);
+    let step = data.get("step").and_then(Value::as_i64).unwrap_or(0);
+    let message_id = format!("dsh-{turn}-{step}");
+    let emitted = match state.live.as_ref() {
+        Some(live) if live.turn == turn && live.step == step => live.emitted.clone(),
+        _ => return,
+    };
+    state.live = None;
+    if emitted.is_empty() {
+        return;
+    }
+    let committed: Vec<String> = state
+        .messages
+        .iter()
+        .find(|message| message.id == message_id)
+        .map(|message| {
+            message
+                .parts
+                .iter()
+                .filter_map(|part| part.get("id").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    for id in emitted {
+        if !committed.contains(&id) {
+            outcome.extra.push(removed_part(session_id, &id));
+        }
+    }
+}
+
+/// Folds one `assistant-stream` follow frame into the live attempt and returns
+/// the opencode-shaped snapshots the store renders. The text travels as
+/// full-text-so-far parts, the same shape every adapter sends, so the store's
+/// compare-and-update path needs no delta form.
+fn fold_assistant_stream(
+    state: &mut DshSessionState,
+    session_id: &str,
+    frame: &Value,
+) -> FoldOutcome {
+    let mut outcome = FoldOutcome::new();
+    let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
+    let attempt = frame.get("attemptId").and_then(Value::as_str).unwrap_or("");
+    if attempt.is_empty() {
+        return outcome;
+    }
+    match kind {
+        "start" => {
+            // a second start (the reference client's rebaseline) discards the
+            // rows of the attempt it replaces: two live answers must never
+            // share a message row, and the replaced rows would never settle
+            if state.live.is_some() {
+                retract_live(state, session_id, &mut outcome);
+            }
+            let turn = frame.get("turn").and_then(Value::as_i64).unwrap_or(0);
+            let step = frame.get("step").and_then(Value::as_i64).unwrap_or(0);
+            state.live = Some(LiveAttempt {
+                attempt_id: attempt.to_string(),
+                turn,
+                step,
+                message_id: format!("dsh-{turn}-{step}"),
+                ..LiveAttempt::default()
+            });
+        }
+        "chunk" => {
+            let index = frame.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            // a completed block is the last chance to show its text before a
+            // quiet gap (a tool call, a commit): never wait out the cadence
+            let block_end =
+                frame.pointer("/chunk/type").and_then(Value::as_str) == Some("block-end");
+            let mut announcement = None;
+            let mut rebaseline = false;
+            {
+                let Some(live) = state.live.as_mut() else {
+                    return outcome;
+                };
+                if !live.same_attempt(attempt) {
+                    return outcome;
+                }
+                // a chunk index we cannot append (dsh indexes chunks densely
+                // from zero, and `revision` moves with every chunk, so the
+                // index is the one honest cursor) means the stream was
+                // rebaselined under us: drop the presentation rather than
+                // splice two histories into one answer
+                if index != live.next_chunk {
+                    rebaseline = true;
+                } else {
+                    live.next_chunk += 1;
+                    let time = frame.get("time").and_then(Value::as_i64).unwrap_or(0);
+                    if live.created_ms == 0 && time > 0 {
+                        live.created_ms = time;
+                    }
+                    if !live.message_sent {
+                        live.message_sent = true;
+                        // role and stamp go first, exactly like the durable
+                        // path: a text part for an unknown message would
+                        // otherwise render with no role and no time
+                        announcement = Some(json!({
+                            "type": "message.updated",
+                            "properties": {
+                                "sessionID": session_id,
+                                "info": {
+                                    "id": live.message_id,
+                                    "role": "assistant",
+                                    "time": { "created": live.created_ms },
+                                },
+                            },
+                        }));
+                    }
+                    if let Some(chunk) = frame.get("chunk") {
+                        apply_stream_chunk(live, chunk);
+                    }
+                }
+            }
+            if rebaseline {
+                retract_live(state, session_id, &mut outcome);
+                return outcome;
+            }
+            if let Some(announcement) = announcement {
+                outcome.message_updated = Some(announcement);
+            }
+            if block_end || state.live.as_ref().is_some_and(live_flush_due) {
+                flush_live(state, &mut outcome);
+            }
+        }
+        "end" => {
+            let ends = state
+                .live
+                .as_ref()
+                .is_some_and(|live| live.same_attempt(attempt));
+            if !ends {
+                return outcome;
+            }
+            let abandoned = frame.pointer("/outcome/kind").and_then(Value::as_str)
+                == Some("abandoned")
+                || frame.pointer("/outcome/eventType").and_then(Value::as_str)
+                    == Some("assistant/attempt");
+            if abandoned {
+                retract_live(state, session_id, &mut outcome);
+            } else {
+                // committed: the durable message already replaced these rows
+                // (`settle_live` reconciled them); nothing is left to show
+                state.live = None;
+            }
+        }
+        _ => {}
+    }
+    outcome
+}
+
+/// Applies one model chunk to the live attempt: block starts assign the part
+/// ordinal, deltas append, block ends take the authoritative text.
+fn apply_stream_chunk(live: &mut LiveAttempt, chunk: &Value) {
+    let kind = chunk.get("type").and_then(Value::as_str).unwrap_or("");
+    let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+    match kind {
+        "block-start" => {
+            let block_type = chunk.get("blockType").and_then(Value::as_str).unwrap_or("");
+            let reasoning = match block_type {
+                "text" => false,
+                "reasoning" => true,
+                // every other block kind is protocol or already owns a row
+                // (`tool/call` fans the tool part out when the call commits)
+                _ => return,
+            };
+            // the shared counter advances only for blocks that own a part:
+            // `fold_assistant_message` numbers from the same rule, which is
+            // what makes the live id equal the committed one
+            if !live.blocks.contains_key(&index) {
+                let ordinal = live.next_ordinal;
+                live.next_ordinal += 1;
+                live.blocks.insert(
+                    index,
+                    LiveBlock {
+                        ordinal,
+                        reasoning,
+                        text: String::new(),
+                        dirty: false,
+                    },
+                );
+            }
+        }
+        "text-delta" | "reasoning-delta" => {
+            let text = chunk.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return;
+            }
+            let reasoning = kind == "reasoning-delta";
+            if !live.blocks.contains_key(&index) {
+                let ordinal = live.next_ordinal;
+                live.blocks.insert(
+                    index,
+                    LiveBlock {
+                        ordinal,
+                        reasoning,
+                        text: String::new(),
+                        dirty: false,
+                    },
+                );
+                live.next_ordinal += 1;
+            }
+            if let Some(block) = live.blocks.get_mut(&index) {
+                block.text.push_str(text);
+                block.dirty = true;
+            }
+            live.pending_bytes += text.len();
+        }
+        "block-end" => {
+            let block = chunk.get("block").cloned().unwrap_or(Value::Null);
+            let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+            let reasoning = match block_type {
+                "text" => false,
+                "reasoning" => true,
+                _ => return,
+            };
+            let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+            if !live.blocks.contains_key(&index) {
+                let ordinal = live.next_ordinal;
+                live.blocks.insert(
+                    index,
+                    LiveBlock {
+                        ordinal,
+                        reasoning,
+                        text: String::new(),
+                        dirty: false,
+                    },
+                );
+                live.next_ordinal += 1;
+            }
+            if let Some(block) = live.blocks.get_mut(&index)
+                && block.text != text
+            {
+                // the completed block is authoritative over the deltas
+                block.text = text.to_string();
+                block.dirty = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sends every dirty live part as a full snapshot. Called on the flush cadence
+/// and on a block end, so the last delta before a quiet gap is never held.
+fn flush_live(state: &mut DshSessionState, outcome: &mut FoldOutcome) {
+    let Some(live) = state.live.as_mut() else {
+        return;
+    };
+    live.pending_bytes = 0;
+    live.last_flush = Some(Instant::now());
+    let message_id = live.message_id.clone();
+    let mut parts = Vec::new();
+    for block in live.blocks.values_mut() {
+        if !block.dirty {
+            continue;
+        }
+        block.dirty = false;
+        let id = format!(
+            "{message_id}-{}{}",
+            if block.reasoning { "r" } else { "t" },
+            block.ordinal
+        );
+        parts.push((
+            id.clone(),
+            json!({
+                "id": id,
+                "messageID": message_id,
+                "type": if block.reasoning { "reasoning" } else { "text" },
+                "text": block.text,
+            }),
+        ));
+    }
+    for (id, part) in parts {
+        if !live.emitted.iter().any(|sent| sent == &id) {
+            live.emitted.push(id);
+        }
+        outcome.part_updated.push(part);
+    }
 }
 
 fn step_message_id(data: &Value) -> String {
@@ -2207,11 +2733,14 @@ pub async fn run_pump(
             "endpoint": "workspace/follow",
             "payload": { "args": {} },
         })))
-        .chain(
-            session_ids
-                .iter()
-                .map(|id| follow_frame(id, handle.follow_address(id), None)),
-        );
+        .chain(session_ids.iter().map(|id| {
+            follow_frame(
+                id,
+                handle.follow_address(id),
+                None,
+                handle.assistant_stream(),
+            )
+        }));
         for frame in frames {
             if sink
                 .send(Message::Text(frame.to_string().into()))
@@ -2386,6 +2915,27 @@ fn dispatch_frame(
         tracing::warn!("[{ws_key}] dsh stream {stream_id} error: {code} {message}");
         if let Some(session_id) = stream_id.strip_prefix("follow-") {
             handle.note_follow_error(session_id, code);
+            // An older dsh predates the `assistantStream` opt-in and refuses
+            // the whole follow for it. A chat must never go dark over a nicer
+            // stream: drop the opt-in and reopen on durable events alone.
+            if handle.assistant_stream() && refuses_follow_shape(code, message) {
+                handle.disable_assistant_stream();
+                tracing::warn!(
+                    "[{ws_key}] dsh refused the live assistant stream; reopening without it: {code}"
+                );
+                handle
+                    .inner
+                    .follow_errors
+                    .lock()
+                    .expect("dsh follow errors")
+                    .remove(session_id);
+                let _ = handle
+                    .inner
+                    .ws_tx
+                    .try_send(json!({ "type": "cancel", "streamId": stream_id }).to_string());
+                let open = follow_frame(session_id, handle.follow_address(session_id), None, false);
+                let _ = handle.inner.ws_tx.try_send(open.to_string());
+            }
         }
         return;
     }
@@ -2456,13 +3006,31 @@ fn dispatch_frame(
     let follow_kind = value.get("type").and_then(Value::as_str).unwrap_or("");
     match follow_kind {
         "snapshot" => {
-            let mut sessions = handle.inner.sessions.lock().expect("dsh sessions");
-            // a forgotten session's late snapshot must not recreate its state
-            let Some(state) = sessions.get_mut(session_id) else {
-                return;
+            let repair = {
+                let mut sessions = handle.inner.sessions.lock().expect("dsh sessions");
+                // a forgotten session's late snapshot must not recreate its state
+                let Some(state) = sessions.get_mut(session_id) else {
+                    return;
+                };
+                absorb_snapshot(state, value)
             };
-            absorb_snapshot(state, value);
-            drop(sessions);
+            // live rows the rebuilt window now carries take its text; the rest
+            // belong to an attempt that settled while we were disconnected
+            for part in repair.replace {
+                let _ = event_tx.send_blocking(UiEvent::Event {
+                    ws_key: ws_key.to_string(),
+                    event: json!({
+                        "type": "message.part.updated",
+                        "properties": { "part": part, "sessionID": session_id },
+                    }),
+                });
+            }
+            for part_id in repair.retract {
+                let _ = event_tx.send_blocking(UiEvent::Event {
+                    ws_key: ws_key.to_string(),
+                    event: removed_part(session_id, &part_id),
+                });
+            }
         }
         "event" => {
             let event = value.get("event").cloned().unwrap_or(Value::Null);
@@ -2477,41 +3045,82 @@ fn dispatch_frame(
                 };
                 fold_event(state, session_id, &event)
             };
-            // the part events carry the session id: the store routes by it,
-            // and its focused-tile fallback cannot — the shared dsh server's
-            // stream key ("dsh") never equals the session's workspace folder
-            // the message info goes first (like opencode's live order): a
-            // text part arriving before its role is known would render a user
-            // echo as assistant text
-            if let Some(event) = outcome.message_updated {
-                let _ = event_tx.send_blocking(UiEvent::Event {
-                    ws_key: ws_key.to_string(),
-                    event,
-                });
-            }
-            for part in outcome.part_updated {
-                let _ = event_tx.send_blocking(UiEvent::Event {
-                    ws_key: ws_key.to_string(),
-                    event: json!({
-                        "type": "message.part.updated",
-                        "properties": { "part": part, "sessionID": session_id },
-                    }),
-                });
-            }
-            for extra in outcome.extra {
-                if error_is_duplicate(handle, &extra) {
-                    continue;
-                }
-                let _ = event_tx.send_blocking(UiEvent::Event {
-                    ws_key: ws_key.to_string(),
-                    event: extra,
-                });
-            }
+            send_fold(handle, ws_key, event_tx, session_id, outcome);
         }
-        // "assistant-stream" carries dense deltas; the durable event on
-        // commit carries the full text, so live streaming is skipped here.
+        // dsh's live presentation of one model attempt: dense deltas that the
+        // durable `assistant/message` will supersede on commit. Rendering them
+        // is what makes a reply stream instead of landing all at once.
+        "assistant-stream" => {
+            let Some(frame) = value.get("frame") else {
+                return;
+            };
+            let outcome = {
+                let mut sessions = handle.inner.sessions.lock().expect("dsh sessions");
+                let Some(state) = sessions.get_mut(session_id) else {
+                    return;
+                };
+                fold_assistant_stream(state, session_id, frame)
+            };
+            send_fold(handle, ws_key, event_tx, session_id, outcome);
+        }
         _ => {}
     }
+}
+
+/// Sends one fold's opencode-shaped frames to the store. The message info goes
+/// first (like opencode's live order): a text part arriving before its role is
+/// known would render a user echo as assistant text. The part frames carry the
+/// session id because the store routes by it — the shared dsh server's stream
+/// key ("dsh") never equals a session's workspace folder.
+fn send_fold(
+    handle: &DshHandle,
+    ws_key: &str,
+    event_tx: &async_channel::Sender<UiEvent>,
+    session_id: &str,
+    outcome: FoldOutcome,
+) {
+    if let Some(event) = outcome.message_updated {
+        let _ = event_tx.send_blocking(UiEvent::Event {
+            ws_key: ws_key.to_string(),
+            event,
+        });
+    }
+    for part in outcome.part_updated {
+        let _ = event_tx.send_blocking(UiEvent::Event {
+            ws_key: ws_key.to_string(),
+            event: json!({
+                "type": "message.part.updated",
+                "properties": { "part": part, "sessionID": session_id },
+            }),
+        });
+    }
+    for extra in outcome.extra {
+        if error_is_duplicate(handle, &extra) {
+            continue;
+        }
+        let _ = event_tx.send_blocking(UiEvent::Event {
+            ws_key: ws_key.to_string(),
+            event: extra,
+        });
+    }
+}
+
+/// Whether a follow error looks like the server refusing the request shape
+/// itself (an older dsh that predates `assistantStream`) rather than a normal
+/// session failure.
+fn refuses_follow_shape(code: &str, message: &str) -> bool {
+    let haystack = format!("{code} {message}").to_ascii_lowercase();
+    [
+        "invalid",
+        "schema",
+        "codec",
+        "unrecognized",
+        "unknown field",
+        "unknown key",
+        "additional propert",
+    ]
+    .iter()
+    .any(|needle| haystack.contains(needle))
 }
 
 // ---- tests ----------------------------------------------------------------
@@ -3154,5 +3763,548 @@ mod tests {
                 .and_then(Value::as_str),
             Some("/compact")
         );
+    }
+
+    // ---- the live assistant stream -------------------------------------
+
+    fn stream_start(attempt: &str, turn: i64, step: i64) -> Value {
+        json!({
+            "type": "start",
+            "attemptId": attempt,
+            "revision": 1,
+            "startedAfterSeq": -1,
+            "turn": turn,
+            "step": step,
+        })
+    }
+
+    fn stream_chunk(attempt: &str, index: usize, chunk: Value) -> Value {
+        json!({
+            "type": "chunk",
+            "attemptId": attempt,
+            "revision": 1,
+            "index": index,
+            "time": 1_793_271_000_000i64 + index as i64,
+            "chunk": chunk,
+        })
+    }
+
+    /// Drains one live fold into the ids and texts a person would see.
+    fn collect_live(outcome: FoldOutcome, ids: &mut Vec<String>, texts: &mut Vec<String>) {
+        for part in outcome.part_updated {
+            ids.push(part["id"].as_str().unwrap_or("").to_string());
+            if part["type"] == "text" {
+                texts.push(part["text"].as_str().unwrap_or("").to_string());
+            }
+        }
+    }
+
+    /// The part ids a live attempt renders must be the ids the durable commit
+    /// writes, or the commit renders a second answer beside the streamed one.
+    /// The shared ordinal is the load-bearing detail: a tool-call block takes a
+    /// stream index but no part ordinal.
+    #[test]
+    fn a_live_attempt_uses_the_ids_its_commit_will_write() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        assert!(
+            fold_assistant_stream(&mut state, sid, &stream_start("a1", 1, 1))
+                .part_updated
+                .is_empty()
+        );
+
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        let mut saw_message = false;
+        let steps = [
+            stream_chunk(
+                "a1",
+                0,
+                json!({"type":"block-start","index":0,"blockType":"reasoning"}),
+            ),
+            stream_chunk(
+                "a1",
+                1,
+                json!({"type":"reasoning-delta","index":0,"text":"think"}),
+            ),
+            stream_chunk(
+                "a1",
+                2,
+                json!({"type":"block-end","index":0,"block":{"type":"reasoning","text":"think"}}),
+            ),
+            stream_chunk(
+                "a1",
+                3,
+                json!({"type":"block-start","index":1,"blockType":"tool-call"}),
+            ),
+            stream_chunk(
+                "a1",
+                4,
+                json!({"type":"block-start","index":2,"blockType":"text"}),
+            ),
+            // `revision` moves with every chunk in the real stream (the probe
+            // saw 1 on start and 9 by the end frame), so it is not a cursor:
+            // only the dense chunk index tells us the stream is intact
+            json!({
+                "type": "chunk",
+                "attemptId": "a1",
+                "revision": 4,
+                "index": 5,
+                "time": 1_793_271_000_005i64,
+                "chunk": {"type":"text-delta","index":2,"text":"hello "},
+            }),
+            stream_chunk(
+                "a1",
+                6,
+                json!({"type":"text-delta","index":2,"text":"world"}),
+            ),
+            stream_chunk(
+                "a1",
+                7,
+                json!({"type":"block-end","index":2,"block":{"type":"text","text":"hello world"}}),
+            ),
+            // usage and finish are chunks too: they take an index, not a part
+            stream_chunk("a1", 8, json!({"type":"usage","usage":{}})),
+            stream_chunk("a1", 9, json!({"type":"finish","reason":{"kind":"stop"}})),
+        ];
+        for frame in steps {
+            let outcome = fold_assistant_stream(&mut state, sid, &frame);
+            saw_message |= outcome.message_updated.is_some();
+            collect_live(outcome, &mut ids, &mut texts);
+        }
+        // the message row went out first, named exactly like the commit's
+        assert!(saw_message, "the first chunk announces its message row");
+        // text is never written into the folded history: it is presentation
+        assert!(
+            state.messages.is_empty(),
+            "live text must not become history"
+        );
+        assert_eq!(
+            ids,
+            ["dsh-1-1-r0".to_string(), "dsh-1-1-t1".to_string()],
+            "the tool-call block consumes a stream index but no part ordinal"
+        );
+        assert_eq!(texts.last().map(String::as_str), Some("hello world"));
+
+        // the durable commit writes exactly those ids, and retracts nothing
+        let commit = fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "assistant/message",
+                11,
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "id": "msg-a",
+                        "role": "assistant",
+                        "content": [
+                            { "type": "reasoning", "text": "think" },
+                            { "type": "text", "text": "hello world" },
+                        ],
+                        "source": { "kind": "model", "provider": "zai", "model": "glm-5.3-flash" },
+                    },
+                }),
+            ),
+        );
+        let mut committed: Vec<String> = commit
+            .part_updated
+            .iter()
+            .filter_map(|part| part["id"].as_str().map(String::from))
+            .collect();
+        committed.sort();
+        let mut live = ids.clone();
+        live.sort();
+        assert_eq!(
+            committed, live,
+            "the commit replaces the live rows in place"
+        );
+        assert!(
+            commit
+                .extra
+                .iter()
+                .all(|event| event["type"] != "message.part.removed"),
+            "a commit that wrote every live part retracts none: {:?}",
+            commit.extra
+        );
+        assert!(state.live.is_none(), "the commit settles the attempt");
+
+        // the end frame follows the commit in dsh's own order and carries a
+        // later revision; it must be a no-op, not a rebaseline
+        let end = fold_assistant_stream(
+            &mut state,
+            sid,
+            &json!({
+                "type": "end",
+                "attemptId": "a1",
+                "revision": 9,
+                "index": 10,
+                "outcome": {"kind": "committed", "eventType": "assistant/message", "seq": 11},
+            }),
+        );
+        assert!(end.part_updated.is_empty() && end.extra.is_empty());
+    }
+
+    #[test]
+    fn an_abandoned_attempt_retracts_its_rows() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a1", 2, 1),
+            stream_chunk(
+                "a1",
+                0,
+                json!({"type":"block-start","index":0,"blockType":"text"}),
+            ),
+            stream_chunk(
+                "a1",
+                1,
+                json!({"type":"text-delta","index":0,"text":"half an answer"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        assert_eq!(ids, ["dsh-2-1-t0"], "the first chunk flushes at once");
+
+        let end = fold_assistant_stream(
+            &mut state,
+            sid,
+            &json!({"type":"end","attemptId":"a1","revision":1,"index":2,"outcome":{"kind":"abandoned"}}),
+        );
+        let removed: Vec<&str> = end
+            .extra
+            .iter()
+            .filter(|event| event["type"] == "message.part.removed")
+            .filter_map(|event| event.pointer("/properties/partID").and_then(Value::as_str))
+            .collect();
+        assert_eq!(removed, ["dsh-2-1-t0"], "text that never committed goes");
+        assert!(state.live.is_none());
+    }
+
+    /// A commit that does not write one of the live parts must retract that
+    /// row: the live text was not what the log committed.
+    #[test]
+    fn a_commit_retracts_live_parts_it_does_not_write() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a1", 3, 1),
+            stream_chunk(
+                "a1",
+                0,
+                json!({"type":"block-start","index":0,"blockType":"text"}),
+            ),
+            stream_chunk(
+                "a1",
+                1,
+                json!({"type":"text-delta","index":0,"text":"draft"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        let commit = fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "assistant/message",
+                12,
+                json!({
+                    "turn": 3,
+                    "step": 1,
+                    "message": {
+                        "id": "msg-b",
+                        "role": "assistant",
+                        "content": [
+                            { "type": "tool-call", "id": "call-1", "name": "write", "arguments": "{}" },
+                        ],
+                    },
+                }),
+            ),
+        );
+        let removed: Vec<&str> = commit
+            .extra
+            .iter()
+            .filter(|event| event["type"] == "message.part.removed")
+            .filter_map(|event| event.pointer("/properties/partID").and_then(Value::as_str))
+            .collect();
+        assert_eq!(removed, ["dsh-3-1-t0"]);
+        assert!(state.live.is_none());
+    }
+
+    /// A chunk index we cannot append means the stream was rebaselined under
+    /// us; splicing would fabricate a sentence, so the presentation is dropped
+    /// and the durable commit is left to render the answer.
+    #[test]
+    fn a_chunk_gap_drops_the_live_text() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        collect_live(
+            fold_assistant_stream(&mut state, sid, &stream_start("a1", 4, 1)),
+            &mut ids,
+            &mut texts,
+        );
+        collect_live(
+            fold_assistant_stream(
+                &mut state,
+                sid,
+                &stream_chunk(
+                    "a1",
+                    0,
+                    json!({"type":"text-delta","index":0,"text":"start"}),
+                ),
+            ),
+            &mut ids,
+            &mut texts,
+        );
+        let gap = fold_assistant_stream(
+            &mut state,
+            sid,
+            &stream_chunk(
+                "a1",
+                5,
+                json!({"type":"text-delta","index":0,"text":"spliced"}),
+            ),
+        );
+        assert!(gap.part_updated.is_empty(), "no fabricated text");
+        let removed: Vec<&str> = gap
+            .extra
+            .iter()
+            .filter(|event| event["type"] == "message.part.removed")
+            .filter_map(|event| event.pointer("/properties/partID").and_then(Value::as_str))
+            .collect();
+        assert_eq!(removed, ["dsh-4-1-t0"]);
+        assert!(state.live.is_none());
+    }
+
+    #[test]
+    fn a_chunk_after_the_commit_is_ignored() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a1", 5, 1),
+            stream_chunk(
+                "a1",
+                0,
+                json!({"type":"text-delta","index":0,"text":"kept"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+        let commit = fold_event(
+            &mut state,
+            sid,
+            &wire_event(
+                "assistant/message",
+                13,
+                json!({
+                    "turn": 5,
+                    "step": 1,
+                    "message": {
+                        "id": "msg-c",
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": "kept" }],
+                    },
+                }),
+            ),
+        );
+        assert!(
+            commit
+                .extra
+                .iter()
+                .all(|event| event["type"] != "message.part.removed")
+        );
+        let late = fold_assistant_stream(
+            &mut state,
+            sid,
+            &stream_chunk(
+                "a1",
+                1,
+                json!({"type":"text-delta","index":0,"text":" again"}),
+            ),
+        );
+        assert!(late.part_updated.is_empty(), "the commit ended the attempt");
+    }
+
+    /// A restarted attempt (the server's rebaseline) replaces the one that was
+    /// streaming: its rows would never settle into a commit, so they go.
+    #[test]
+    fn a_restarted_attempt_retracts_the_rows_it_replaces() {
+        let mut state = DshSessionState::default();
+        let sid = "s";
+        let mut ids = Vec::new();
+        let mut texts = Vec::new();
+        for frame in [
+            stream_start("a1", 6, 1),
+            stream_chunk(
+                "a1",
+                0,
+                json!({"type":"text-delta","index":0,"text":"first try"}),
+            ),
+        ] {
+            collect_live(
+                fold_assistant_stream(&mut state, sid, &frame),
+                &mut ids,
+                &mut texts,
+            );
+        }
+
+        let restart = fold_assistant_stream(&mut state, sid, &stream_start("a2", 6, 1));
+        let removed: Vec<&str> = restart
+            .extra
+            .iter()
+            .filter(|event| event["type"] == "message.part.removed")
+            .filter_map(|event| event.pointer("/properties/partID").and_then(Value::as_str))
+            .collect();
+        assert_eq!(removed, ["dsh-6-1-t0"]);
+        assert_eq!(
+            state.live.as_ref().map(|live| live.attempt_id.as_str()),
+            Some("a2")
+        );
+    }
+
+    #[test]
+    fn a_follow_asks_for_the_live_stream_only_when_allowed() {
+        let address = json!({"kind":"session","sessionId":"s1"});
+        let live = follow_frame("s1", address.clone(), None, true);
+        assert_eq!(
+            live.pointer("/payload/args/request/assistantStream"),
+            Some(&json!(true))
+        );
+        let durable = follow_frame("s1", address, None, false);
+        assert_eq!(
+            durable.pointer("/payload/args/request/assistantStream"),
+            None
+        );
+        // the rest of the request is unchanged either way
+        assert_eq!(
+            durable.pointer("/payload/args/request/turnWindow/minMessages"),
+            live.pointer("/payload/args/request/turnWindow/minMessages")
+        );
+    }
+
+    /// A reconnect rebuilds the folded state from a snapshot. The live rows
+    /// still on screen are presentation the snapshot cannot rebuild, so they
+    /// are either adopted (the attempt is still running) or reconciled against
+    /// the durable window — never left as a ghost answer.
+    #[test]
+    fn a_reconnect_reconciles_the_live_rows_against_the_durable_window() {
+        let sid = "s";
+        let streaming = |state: &mut DshSessionState| {
+            let mut ids = Vec::new();
+            let mut texts = Vec::new();
+            for frame in [
+                stream_start("a1", 1, 1),
+                stream_chunk(
+                    "a1",
+                    0,
+                    json!({"type":"text-delta","index":0,"text":"live"}),
+                ),
+            ] {
+                collect_live(
+                    fold_assistant_stream(state, sid, &frame),
+                    &mut ids,
+                    &mut texts,
+                );
+            }
+            ids
+        };
+
+        // still running: the server's baseline names the same attempt, so the
+        // text already on screen is kept and the cursor adopted
+        let mut state = DshSessionState::default();
+        streaming(&mut state);
+        let same_attempt = json!({
+            "type": "snapshot",
+            "records": [],
+            "assistantStream": {
+                "revision": 2,
+                "activeAttempt": {
+                    "attemptId": "a1",
+                    "startedAfterSeq": -1,
+                    "turn": 1,
+                    "step": 1,
+                    "nextIndex": 1,
+                    "stream": [],
+                },
+            },
+        });
+        let repair = absorb_snapshot(&mut state, &same_attempt);
+        assert!(
+            repair.replace.is_empty() && repair.retract.is_empty(),
+            "a live attempt is adopted, not repaired"
+        );
+        assert!(state.live.is_some());
+        assert_eq!(state.live.as_ref().map(|live| live.next_chunk), Some(1));
+
+        // settled while disconnected, with its commit in the window: the
+        // durable text replaces the live row
+        let committed = json!({
+            "type": "snapshot",
+            "records": [{ "event": wire_event("assistant/message", 5, json!({
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "id": "msg-a",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "final words" }],
+                },
+            })) }],
+        });
+        let repair = absorb_snapshot(&mut state, &committed);
+        assert!(repair.retract.is_empty(), "the commit carries the row");
+        assert_eq!(repair.replace.len(), 1);
+        assert_eq!(repair.replace[0]["text"], json!("final words"));
+        assert!(state.live.is_none());
+
+        // settled with no durable text (a failed attempt): the row goes
+        let mut state = DshSessionState::default();
+        let id = streaming(&mut state).remove(0);
+        let repair = absorb_snapshot(&mut state, &json!({ "type": "snapshot", "records": [] }));
+        assert_eq!(repair.retract, vec![id]);
+        assert!(repair.replace.is_empty());
+        assert!(state.live.is_none());
+    }
+
+    #[test]
+    fn a_refused_follow_shape_is_recognised() {
+        assert!(refuses_follow_shape(
+            "gateway/invalid-request",
+            "Unrecognized key: assistantStream"
+        ));
+        assert!(refuses_follow_shape(
+            "protocol/error",
+            "invalid request body"
+        ));
+        assert!(refuses_follow_shape(
+            "gateway/error",
+            "additional properties"
+        ));
+        // normal session failures must not drop the live stream
+        assert!(!refuses_follow_shape(
+            "session/agent-busy",
+            "owned by subagent routing"
+        ));
+        assert!(!refuses_follow_shape("session/not-found", "not attached"));
     }
 }

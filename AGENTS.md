@@ -70,6 +70,12 @@ the two adapters that translate each wire format into the typed
 - dsh's title projection has two shapes (`session/list` flattens the title, a
   follow snapshot carries the object); reading only one made every chat show
   "New chat".
+- dsh's live `assistant-stream` frames are presentation, never replay: the
+  follow opts in with `assistantStream: true` (an older server that refuses it
+  is retried without, so a chat never goes dark for a nicer stream), live part
+  ids follow `fold_assistant_message`'s numbering so the durable commit
+  replaces them in place, and a chunk gap or an abandoned attempt retracts
+  the rows instead of splicing text the log never committed.
 - All network work is on a dedicated OS thread with its own tokio runtime.
   Never do file IO, HTTP or process work on the GPUI main thread.
 

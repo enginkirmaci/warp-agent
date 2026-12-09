@@ -661,3 +661,29 @@ yenilerle yeşil.
 **Not.** Bu bir *yapı* iddiası, okunabilirlik iddiası değil. Okunabilirliği
 rasterleştirip gözle karara bağladım; CI'da SVG renderer yok, o yüzden probe
 yalnızca kusurun şeklini tutabiliyor ve dosyanın başında bunu yazıyor.
+
+### On üçüncü tur: ataç yarım kalmış
+
+Kullanıcı on ikinci turun ataç'ını beğenmedi: **"yarım değil tam olsun"**. Haklıydı
+ve kusur benim ölçümümdeydi: iki **tam** kavisi "iç içe kavis" diye yasaklamıştım,
+sonra yerine **bir** kavis + düz bir çubuk çizmiştim — yani bir ataç değil, bir
+**kanca**. Tel yukarıdan dönüp geri gelmiyordu, o yüzden kâğıdı tutmuyor gibi
+görünüyordu.
+
+**Doğrusu.** Gerçek ataç iki tam yarım dairedir: dış tel ve iç tel, ikisi de
+tepeden dönüp aşağı iner. On ikinci turda yasakladığım şey *iç içe kavis* değil,
+**iç içe ve birbirine 2 px mesafede** kavisti. İki tel yeterince ayrıksa
+(ölçüldü: 16 px'te 3 px aralık) ikisi de ayrı bir kenar olarak kalıyor.
+
+| | önce | sonra |
+|---|---|---|
+| dış tel | yarım daire, aşağı | **tam yarım daire** (r 6) |
+| iç tel | düz çubuk | **tam yarım daire** (r 3) |
+| sonuç | kanca | kapalı klips |
+
+**Sınırlılık.** İç tel dıştelden erken bitiyor (16.5'e karşı 20): gerçek bir
+ataçta teller farklı boyda biter, iki eşit kemer rozet gibi görünüyor.
+
+**Probe.** `the_attach_is_two_whole_clips` — iki kavis, her biri 180°, aralarında
+16 px'te en az 2 px. On ikinci turun **yarım** ataç'ında "a clip is an outer wire
+and an inner one" ile, on birinci turun eski iç içe hâlinde yay açısıyla kırmızı.

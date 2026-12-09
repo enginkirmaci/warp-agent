@@ -214,34 +214,37 @@ fn the_family_keeps_one_weight(_cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui_kit::gpui::test]
-fn the_attach_is_one_curve_and_a_straight_stub(_cx: &mut gpui::TestAppContext) {
-    // The clip that did not read drew two arcs, one nestled inside the other:
-    // curves two pixels apart at 16 px, each of them under two pixels wide.
-    // What replaced it is a single 180° U — the clip's outer wall — plus one
-    // straight stub carrying the inner wall, which is air the eye can find.
+fn the_attach_is_two_whole_clips(_cx: &mut gpui::TestAppContext) {
+    // The glyph that did not read drew two arcs two pixels apart at 16 px, each
+    // under two pixels wide — a smudge. The round after that drew one 180° U
+    // plus a straight stub, which is readable but is a **half** clip: the wire
+    // never comes back, so it reads as a hook rather than as a clip that holds
+    // paper. Reported from a screenshot as "attach yarım değil tam olsun".
+    //
+    // A clip is two whole clips nested: the outer wire and the inner one, each
+    // turning over the top and coming back down. The gap between them is what
+    // the eye follows, and it has to stay wide enough to survive 16 px.
     let attach = icon_source("icon-paperclip");
     let curves = arcs(&attach);
-    assert_eq!(
-        curves.len(),
-        1,
-        "the clip is one curve plus one straight stub, not nested curves ({} arcs)",
-        curves.len(),
-    );
-    // A clip's outer wall is a half circle: any less and it is a hook.
-    let share = curves[0].share_deg();
+    assert_eq!(curves.len(), 2, "a clip is an outer wire and an inner one");
+    for curve in &curves {
+        let share = curve.share_deg();
+        assert!(
+            (170.0..=190.0).contains(&share),
+            "each wire is a whole half turn ({share:.0}°)",
+        );
+    }
+    // The two walls must be far enough apart that a 16 px render keeps them as
+    // two edges instead of one fat stroke. The widths are read off the arcs.
+    let outer = curves[0].radius;
+    let inner = curves[1].radius;
+    let gap = outer - inner;
+    let drawn_gap = gap * DRAWN_PX / 24.;
     assert!(
-        (170.0..=190.0).contains(&share),
-        "the clip's outer wall is a half circle ({share:.0}°)",
+        drawn_gap >= 2.,
+        "the walls keep air between them ({drawn_gap:.1} px at {DRAWN_PX} px)",
     );
-    // The inner wall is a pen-down of its own, and it must be straight: a
-    // second curve here is how the glyph collapsed the first time.
-    let paths = path_data(&attach);
-    assert_eq!(paths.len(), 2, "the clip is two strokes");
-    assert!(
-        !paths[1].contains('a') && !paths[1].contains('A'),
-        "the inner wall is a straight stub ({})",
-        paths[1],
-    );
+    assert_eq!(path_data(&attach).len(), 2, "the clip is two strokes");
 }
 
 #[gpui_kit::gpui::test]

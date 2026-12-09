@@ -118,6 +118,19 @@ impl Store {
                         self.set_subagent_running(sid, busy);
                     } else {
                         self.set_running(Some(sid), busy);
+                        // the transcript's "Working…" line is the turn's status,
+                        // not a row: the typed path draws it from a step part,
+                        // and a raw-only adapter (dsh's follow stream) has no
+                        // step part to forward, so the status carries it
+                        if let Some(tile_key) =
+                            self.tile_for_session(sid).map(|tile| tile.key.clone())
+                        {
+                            if busy {
+                                self.tile_note_once(&tile_key, super::notes::STEP_NOTE, cx);
+                            } else {
+                                self.tile_note_remove(&tile_key, super::notes::STEP_NOTE, cx);
+                            }
+                        }
                         // the run turned busy after its cancel arrived: the
                         // abort is only legal now
                         if busy {
@@ -132,6 +145,11 @@ impl Store {
                 if let Some(sid) = idle_session {
                     self.set_running(Some(sid), false);
                     self.set_subagent_running(sid, false);
+                    // the turn is over: the status note must not outlive it
+                    if let Some(tile_key) = self.tile_for_session(sid).map(|tile| tile.key.clone())
+                    {
+                        self.tile_note_remove(&tile_key, super::notes::STEP_NOTE, cx);
+                    }
                     // one read of the turn for both surfaces: the transcript's
                     // "done in …" line and the alert a person elsewhere gets
                     if let Some((stopped, elapsed)) = self.note_turn_duration(sid, cx) {

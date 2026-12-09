@@ -1,5 +1,11 @@
 use super::*;
 
+/// The transcript's one transient status note. A step part draws it in the
+/// typed path and the raw frame draws the same one, so the text is spelled
+/// here: two literals would let the drawer and the remover disagree and leave
+/// the note in the transcript forever.
+pub(crate) const STEP_NOTE: &str = "Working…";
+
 impl Store {
     // ---- notes ----
 
@@ -70,6 +76,24 @@ impl Store {
             });
         }
         self.repaint(cx);
+    }
+
+    /// Draws a transient note at most once. Two paths can see the same step:
+    /// the typed handler draws it from `PartPayload::StepStart` and then
+    /// forwards the step frame as raw JSON, and a raw-only adapter (dsh's
+    /// follow stream) has no typed payload at all. Asking the tile absorbs the
+    /// duplicate instead of stacking a second note.
+    pub fn tile_note_once(&mut self, tile_key: &str, text: &str, cx: &mut Context<Self>) {
+        let draw = match self.tile_by_key(tile_key) {
+            Some(tile) => !tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::SystemNote { text: note, .. } if note == text)
+            }),
+            // no open tile to draw in: a repaint would be the only effect
+            None => false,
+        };
+        if draw {
+            self.tile_note(tile_key, text, false, cx);
+        }
     }
 
     /// Create or evolve the workspace's single "connection lost" note. A drop

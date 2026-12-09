@@ -76,6 +76,17 @@ the two adapters that translate each wire format into the typed
   ids follow `fold_assistant_message`'s numbering so the durable commit
   replaces them in place, and a chunk gap or an abandoned attempt retracts
   the rows instead of splicing text the log never committed.
+- A reconnect rebuilds that presentation from the follow's own baseline
+  (`assistantStream.activeAttempt.stream`, the compact runs the server keeps
+  for reconnecting followers) by folding it through the same rule: the text
+  that streamed while nobody was following is filled in rather than lost, and
+  a chat opened mid-answer starts with the text so far. `nextIndex` stays the
+  server's cursor; the replay only supplies what the deltas could not.
+- The transcript's "Working…" line is the turn's status, not a row. The typed
+  path draws it from a step part; dsh's raw follow stream has no typed payload,
+  so `session.status`/`session.idle` carry it. One text
+  (`store::notes::STEP_NOTE`) and one `tile_note_once`, or the drawer and the
+  remover disagree and the line stays forever.
 - All network work is on a dedicated OS thread with its own tokio runtime.
   Never do file IO, HTTP or process work on the GPUI main thread.
 

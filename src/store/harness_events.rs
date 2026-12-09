@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use super::Store;
+use super::notes::STEP_NOTE;
 use crate::harness::bridge;
 use crate::harness::{
     FormFieldKind, HarnessError, HarnessEvent, HarnessId, PartPayload, SessionId, SessionState,
@@ -169,9 +170,9 @@ impl Store {
                 let ws_key = self.harness_ws_key(harness, Some(&part.session), directory)?;
                 if let Some(tile_key) = self.tile_by_session.get(part.session.as_str()).cloned() {
                     match &part.payload {
-                        PartPayload::StepStart => self.tile_note(&tile_key, "Working…", false, cx),
+                        PartPayload::StepStart => self.tile_note(&tile_key, STEP_NOTE, false, cx),
                         PartPayload::StepFinish => {
-                            self.tile_note_remove(&tile_key, "Working…", cx);
+                            self.tile_note_remove(&tile_key, STEP_NOTE, cx);
                         }
                         _ => {}
                     }
@@ -489,7 +490,9 @@ mod tests {
     };
     use crate::oc::UiEvent;
     use crate::store::ChatItem;
+    use crate::store::notes::STEP_NOTE;
     use crate::store::test_support::{HomeGuard, lock_home};
+    use serde_json::json;
 
     use super::Store;
 
@@ -741,7 +744,7 @@ mod tests {
             )));
             assert!(!tile.items.iter().any(|item| matches!(
                 item.as_ref(),
-                ChatItem::SystemNote { text, .. } if text == "Working…"
+                ChatItem::SystemNote { text, .. } if text == STEP_NOTE
             )));
             assert!(tile.items.iter().any(|item| matches!(
                 item.as_ref(),
@@ -888,5 +891,76 @@ mod tests {
                 "the retracted row is gone, not left as a ghost answer"
             );
         });
+    }
+
+    /// dsh's follow stream is raw: its turn carries no typed step part, so the
+    /// status frame is what draws and clears the transcript's "Working…" line —
+    /// once per turn, even when a step frame also arrives for it.
+    #[gpui_kit::gpui::test]
+    fn a_raw_busy_turn_draws_the_working_note_once(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+
+        let store = cx.update(Store::for_probe);
+        let key = cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.add_workspace(&folder, cx);
+                store.seed_probe_tile(&folder, "raw-1", "Raw chat", Vec::new(), true, cx)
+            })
+        });
+        let notes = |cx: &mut gpui::TestAppContext| {
+            store.read_with(cx, |store, _| {
+                store
+                    .tile_by_key(&key)
+                    .map(|tile| {
+                        tile.items
+                            .iter()
+                            .filter(|item| {
+                                matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                                    if text == STEP_NOTE)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+        };
+        let send = |cx: &mut gpui::TestAppContext, event: serde_json::Value| {
+            store.update(cx, |store, cx| {
+                store.handle_stream_event(&folder, &event, cx);
+            });
+        };
+        let status = json!({
+            "type": "session.status",
+            "properties": { "sessionID": "raw-1", "status": { "type": "busy" } },
+        });
+        // the turn goes busy, and a step frame for the same turn arrives too:
+        // one line, not a stack
+        send(cx, status.clone());
+        assert_eq!(notes(cx), 1, "a busy turn says it is working");
+        send(cx, status);
+        assert_eq!(notes(cx), 1, "a repeated status does not stack notes");
+        send(
+            cx,
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "raw-1",
+                    "part": { "id": "step-1", "type": "step-start" },
+                },
+            }),
+        );
+        assert_eq!(notes(cx), 1, "the step frame adds nothing on top");
+
+        send(
+            cx,
+            json!({
+                "type": "session.idle",
+                "properties": { "sessionID": "raw-1" },
+            }),
+        );
+        assert_eq!(notes(cx), 0, "the note must not outlive the turn");
     }
 }

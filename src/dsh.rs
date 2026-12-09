@@ -1512,8 +1512,16 @@ fn now_ms() -> i64 {
 /// does not (the attempt settled while disconnected, so retract them).
 #[derive(Default)]
 struct SnapshotLive {
+    /// The message row of an attempt the store does not know yet: a chat opened
+    /// mid-answer sees the row's role and stamp before any of its text.
+    message: Option<Value>,
+    /// Rows the rebuilt durable window carries: the committed text wins.
     replace: Vec<Value>,
+    /// Rows neither the window nor the resumed attempt carries: delete them.
     retract: Vec<String>,
+    /// The resumed attempt's text so far, published after the retraction so a
+    /// reused id is never deleted from under the new text.
+    live: Vec<Value>,
 }
 
 /// Rebuilds one session's state from a follow snapshot: the records fold into
@@ -1577,45 +1585,157 @@ fn absorb_snapshot(state: &mut DshSessionState, value: &Value) -> SnapshotLive {
                 .filter_map(|record| record.pointer("/event/seq").and_then(Value::as_i64))
                 .max()
         });
-    let Some(live) = live else {
-        return SnapshotLive::default();
-    };
-    // The follow carrying `assistantStream` also reports the attempt that is
-    // still live (`activeAttempt`). Adopting its cursor keeps the next chunk
-    // appendable to the text already on screen; anything else means the
-    // attempt settled while we were away, so the rows are reconciled against
-    // the durable window instead of left as a ghost answer.
+    // The follow carrying `assistantStream` also reports the attempt the server
+    // is still streaming (`activeAttempt`) together with the compact stream it
+    // accumulated. Rebuilding from it is what makes a reconnect resume where the
+    // server is instead of at the next delta, and what lets a chat opened
+    // mid-answer show the text so far rather than the tail of it.
     let baseline = value.pointer("/assistantStream/activeAttempt");
-    let same_attempt = baseline
-        .and_then(|attempt| attempt.get("attemptId"))
-        .and_then(Value::as_str)
-        == Some(live.attempt_id.as_str());
-    if same_attempt {
-        let mut live = live;
-        if let Some(next) = baseline
-            .and_then(|attempt| attempt.get("nextIndex"))
-            .and_then(Value::as_u64)
-        {
-            live.next_chunk = next as usize;
-        }
-        live.pending_bytes = 0;
-        live.last_flush = None;
-        state.live = Some(live);
-        return SnapshotLive::default();
-    }
     let mut repair = SnapshotLive::default();
-    for id in live.emitted {
-        match state
-            .messages
-            .iter()
-            .flat_map(|message| message.parts.iter())
-            .find(|part| part.get("id").and_then(Value::as_str) == Some(id.as_str()))
-        {
-            Some(part) => repair.replace.push(part.clone()),
-            None => repair.retract.push(id),
+    let mut previous = live;
+    let mut resumed = baseline.and_then(live_from_baseline);
+    if let (Some(old), Some(fresh)) = (previous.as_mut(), resumed.as_mut())
+        && old.same_attempt(&fresh.attempt_id)
+    {
+        // the same attempt is still running: the server's stream is the whole
+        // truth for the rows already on screen, so the presentation is rebuilt
+        // from it and nothing is repaired. The row is known to the store and
+        // the emitted ids stay claimable for the commit's own settlement.
+        fresh.message_sent = old.message_sent;
+        if fresh.created_ms == 0 {
+            fresh.created_ms = old.created_ms;
+        }
+        fresh.emitted = std::mem::take(&mut old.emitted);
+        previous = None;
+    }
+    if let Some(old) = previous {
+        // the attempt the store was showing is no longer the server's: its
+        // rows take the committed text where the rebuilt window carries them,
+        // and are retracted where it does not
+        for id in old.emitted {
+            match state
+                .messages
+                .iter()
+                .flat_map(|message| message.parts.iter())
+                .find(|part| part.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                Some(part) => repair.replace.push(part.clone()),
+                None => repair.retract.push(id),
+            }
         }
     }
+    let Some(mut fresh) = resumed.take() else {
+        return repair;
+    };
+    if !fresh.message_sent {
+        fresh.message_sent = true;
+        repair.message = Some(json!({
+            "type": "message.updated",
+            "properties": {
+                "sessionID": session_id,
+                "info": {
+                    "id": fresh.message_id,
+                    "role": "assistant",
+                    "time": { "created": fresh.created_ms },
+                },
+            },
+        }));
+    }
+    state.live = Some(fresh);
+    // publish the whole text so far: the store compares a full snapshot, so a
+    // replayed row is the same frame the next delta would have produced
+    if let Some(live) = state.live.as_mut() {
+        for block in live.blocks.values_mut() {
+            block.dirty = true;
+        }
+    }
+    let mut outcome = FoldOutcome::new();
+    flush_live(state, &mut outcome);
+    // the next delta is the stream resuming, not a cadence tick: it must show
+    // at once, the way the first chunk of an answer does
+    if let Some(live) = state.live.as_mut() {
+        live.last_flush = None;
+    }
+    repair.live = outcome.part_updated;
     repair
+}
+
+/// Builds the presentation of the attempt the server is still streaming, from
+/// the compact baseline the follow carries (`assistantStream.activeAttempt`).
+///
+/// The records are the same chunk sequence the live frames carried — a raw
+/// `chunk`, or a run of deltas for one block index — so folding them by the
+/// same rule reproduces the text, the block order and therefore the part ids
+/// the durable commit will write. `nextIndex` is the server's own cursor; the
+/// replay only fills in the text that streamed before it.
+fn live_from_baseline(baseline: &Value) -> Option<LiveAttempt> {
+    let attempt_id = baseline.get("attemptId").and_then(Value::as_str)?;
+    if attempt_id.is_empty() {
+        return None;
+    }
+    let turn = baseline.get("turn").and_then(Value::as_i64).unwrap_or(0);
+    let step = baseline.get("step").and_then(Value::as_i64).unwrap_or(0);
+    let mut live = LiveAttempt {
+        attempt_id: attempt_id.to_string(),
+        turn,
+        step,
+        message_id: format!("dsh-{turn}-{step}"),
+        ..LiveAttempt::default()
+    };
+    let empty = Vec::new();
+    for record in baseline
+        .get("stream")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty)
+    {
+        // the earliest member time dates the answer: the compact stream is the
+        // only place a chat that opened late can learn when it started
+        let at = record
+            .get("time0")
+            .or_else(|| record.get("time"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if live.created_ms == 0 && at > 0 {
+            live.created_ms = at;
+        }
+        match record.get("type").and_then(Value::as_str).unwrap_or("") {
+            // a raw chunk is already the frame the fold understands
+            "chunk" => {
+                if let Some(chunk) = record.get("chunk") {
+                    apply_stream_chunk(&mut live, chunk);
+                }
+            }
+            // a packed run is one block's deltas: joined text folds to the same
+            // part as the individual members did
+            kind @ ("text-chunks" | "reasoning-chunks") => {
+                let text: String = record
+                    .get("texts")
+                    .and_then(Value::as_array)
+                    .map(|texts| texts.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    continue;
+                }
+                let index = record.get("index").and_then(Value::as_u64).unwrap_or(0);
+                let chunk_type = if kind == "text-chunks" {
+                    "text-delta"
+                } else {
+                    "reasoning-delta"
+                };
+                apply_stream_chunk(
+                    &mut live,
+                    &json!({ "type": chunk_type, "index": index, "text": text }),
+                );
+            }
+            // a tool call's arguments own no part here: its row fans out from
+            // the durable `tool/call`, and the block consumes no ordinal
+            _ => {}
+        }
+    }
+    if let Some(next) = baseline.get("nextIndex").and_then(Value::as_u64) {
+        live.next_chunk = next as usize;
+    }
+    Some(live)
 }
 
 /// Folds one dsh wire event (from a follow stream: `event` frames carry
@@ -3014,6 +3134,14 @@ fn dispatch_frame(
                 };
                 absorb_snapshot(state, value)
             };
+            // an attempt the store has not drawn yet announces its row first:
+            // text for an unknown message would render with no role and no time
+            if let Some(message) = repair.message {
+                let _ = event_tx.send_blocking(UiEvent::Event {
+                    ws_key: ws_key.to_string(),
+                    event: message,
+                });
+            }
             // live rows the rebuilt window now carries take its text; the rest
             // belong to an attempt that settled while we were disconnected
             for part in repair.replace {
@@ -3029,6 +3157,17 @@ fn dispatch_frame(
                 let _ = event_tx.send_blocking(UiEvent::Event {
                     ws_key: ws_key.to_string(),
                     event: removed_part(session_id, &part_id),
+                });
+            }
+            // the resumed attempt's text so far, after the retraction so a
+            // reused part id is not deleted from under the new text
+            for part in repair.live {
+                let _ = event_tx.send_blocking(UiEvent::Event {
+                    ws_key: ws_key.to_string(),
+                    event: json!({
+                        "type": "message.part.updated",
+                        "properties": { "part": part, "sessionID": session_id },
+                    }),
                 });
             }
         }
@@ -3108,9 +3247,15 @@ fn send_fold(
 /// Whether a follow error looks like the server refusing the request shape
 /// itself (an older dsh that predates `assistantStream`) rather than a normal
 /// session failure.
+///
+/// The gate is two-sided on purpose. A shape word alone ("invalid") also
+/// appears in session errors that have nothing to do with the opt-in, and
+/// turning the live stream off for one of those would cost the nicer stream for
+/// the rest of the process; so the refusal must also name what it rejected —
+/// the field we added, the endpoint, or the request body itself.
 fn refuses_follow_shape(code: &str, message: &str) -> bool {
     let haystack = format!("{code} {message}").to_ascii_lowercase();
-    [
+    let shape = [
         "invalid",
         "schema",
         "codec",
@@ -3118,9 +3263,22 @@ fn refuses_follow_shape(code: &str, message: &str) -> bool {
         "unknown field",
         "unknown key",
         "additional propert",
+        "not allowed",
+        "unexpected",
+        "must not",
     ]
     .iter()
-    .any(|needle| haystack.contains(needle))
+    .any(|needle| haystack.contains(needle));
+    let names_what_it_refused = [
+        "assistantstream",
+        "session/follow",
+        "request",
+        "body",
+        "argument",
+    ]
+    .iter()
+    .any(|needle| haystack.contains(needle));
+    shape && names_what_it_refused
 }
 
 // ---- tests ----------------------------------------------------------------
@@ -4230,8 +4388,9 @@ mod tests {
             ids
         };
 
-        // still running: the server's baseline names the same attempt, so the
-        // text already on screen is kept and the cursor adopted
+        // still running: the server's baseline names the same attempt and
+        // carries the compact stream, so the row is republished whole instead
+        // of resuming at the delta this chat happened to see
         let mut state = DshSessionState::default();
         streaming(&mut state);
         let same_attempt = json!({
@@ -4244,8 +4403,16 @@ mod tests {
                     "startedAfterSeq": -1,
                     "turn": 1,
                     "step": 1,
-                    "nextIndex": 1,
-                    "stream": [],
+                    "nextIndex": 3,
+                    "stream": [
+                        {
+                            "type": "text-chunks",
+                            "time0": 1000,
+                            "index": 0,
+                            "dt": [10],
+                            "texts": ["live", " and more"],
+                        },
+                    ],
                 },
             },
         });
@@ -4254,8 +4421,21 @@ mod tests {
             repair.replace.is_empty() && repair.retract.is_empty(),
             "a live attempt is adopted, not repaired"
         );
+        assert!(repair.message.is_none(), "the store already knows the row");
+        assert_eq!(repair.live.len(), 1);
+        assert_eq!(repair.live[0]["id"], json!("dsh-1-1-t0"));
+        assert_eq!(repair.live[0]["text"], json!("live and more"));
         assert!(state.live.is_some());
-        assert_eq!(state.live.as_ref().map(|live| live.next_chunk), Some(1));
+        assert_eq!(state.live.as_ref().map(|live| live.next_chunk), Some(3));
+
+        // the stream resumes from the server's cursor, onto the replayed text
+        let next = fold_assistant_stream(
+            &mut state,
+            sid,
+            &stream_chunk("a1", 3, json!({"type":"text-delta","index":0,"text":"!"})),
+        );
+        assert_eq!(next.part_updated.len(), 1);
+        assert_eq!(next.part_updated[0]["text"], json!("live and more!"));
 
         // settled while disconnected, with its commit in the window: the
         // durable text replaces the live row
@@ -4286,6 +4466,78 @@ mod tests {
         assert!(state.live.is_none());
     }
 
+    /// A chat that opens while an attempt is streaming has no live rows of its
+    /// own, and the durable log has no message for the running step yet: the
+    /// follow's baseline is the only place the text so far exists, so the row is
+    /// drawn from it rather than the answer starting at the next delta.
+    #[test]
+    fn a_chat_opened_mid_answer_starts_with_the_text_so_far() {
+        let mut state = DshSessionState::default();
+        let snapshot = json!({
+            "type": "snapshot",
+            "records": [],
+            "assistantStream": {
+                "revision": 7,
+                "activeAttempt": {
+                    "attemptId": "a9",
+                    "startedAfterSeq": -1,
+                    "turn": 3,
+                    "step": 2,
+                    "nextIndex": 5,
+                    "stream": [
+                        // the raw blocks carry the order, so the part ordinals
+                        // land where the durable commit will put them
+                        { "type": "chunk", "time": 1200, "chunk": {
+                            "type": "block-start", "index": 0, "blockType": "text" } },
+                        { "type": "text-chunks", "time0": 1210, "index": 0, "dt": [5],
+                          "texts": ["Half an ", "answer"] },
+                        // a tool block consumes no ordinal: its row is the
+                        // durable `tool/call`'s
+                        { "type": "tool-call-chunks", "time0": 1230, "index": 1, "dt": [],
+                          "id": "call-1", "name": "bash", "args": ["{}"] },
+                        { "type": "chunk", "time": 1240, "chunk": {
+                            "type": "block-start", "index": 2, "blockType": "reasoning" } },
+                        { "type": "reasoning-chunks", "time0": 1250, "index": 2, "dt": [],
+                          "texts": ["then"] },
+                    ],
+                },
+            },
+        });
+        let repair = absorb_snapshot(&mut state, &snapshot);
+        let message = repair
+            .message
+            .expect("the row is announced before its text");
+        assert_eq!(
+            message
+                .pointer("/properties/info/id")
+                .and_then(Value::as_str),
+            Some("dsh-3-2")
+        );
+        assert_eq!(
+            message.pointer("/properties/info/time/created"),
+            Some(&json!(1200)),
+            "the earliest recorded chunk dates the answer"
+        );
+        let parts: Vec<(String, String)> = repair
+            .live
+            .iter()
+            .map(|part| {
+                (
+                    part["id"].as_str().unwrap_or_default().to_string(),
+                    part["text"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("dsh-3-2-t0".to_string(), "Half an answer".to_string()),
+                ("dsh-3-2-r1".to_string(), "then".to_string()),
+            ]
+        );
+        assert_eq!(state.live.as_ref().map(|live| live.next_chunk), Some(5));
+    }
+
     #[test]
     fn a_refused_follow_shape_is_recognised() {
         assert!(refuses_follow_shape(
@@ -4294,11 +4546,16 @@ mod tests {
         ));
         assert!(refuses_follow_shape(
             "protocol/error",
-            "invalid request body"
+            "invalid session/follow body"
         ));
         assert!(refuses_follow_shape(
             "gateway/error",
-            "additional properties"
+            "additional properties in the request"
+        ));
+        // a drop-in that only says the body was refused still names the ask
+        assert!(refuses_follow_shape(
+            "gateway/invalid-request",
+            "invalid request body"
         ));
         // normal session failures must not drop the live stream
         assert!(!refuses_follow_shape(
@@ -4306,5 +4563,15 @@ mod tests {
             "owned by subagent routing"
         ));
         assert!(!refuses_follow_shape("session/not-found", "not attached"));
+        // `invalid` alone is not the request shape: a session error that
+        // happens to wear the word must not cost the stream for the process
+        assert!(!refuses_follow_shape(
+            "session/invalid",
+            "invalid session id"
+        ));
+        assert!(!refuses_follow_shape(
+            "gateway/unauthorized",
+            "the token is invalid"
+        ));
     }
 }

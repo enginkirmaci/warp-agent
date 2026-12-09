@@ -29,6 +29,11 @@ const DRAWN_PX: f32 = 16.;
 /// The meta row is drawn at `icon_medium` (18 px at the default scale) and the
 /// composer at `icon_small` (16), so a glyph that only reports one of the two
 /// would be the loud one on the row where it does not fit.
+///
+/// `icon-folder-plus` sits in the sidebar's action column beside the new-chat
+/// pluses at 16 px, and it carries more ink than any of them — the folder
+/// outline plus a cross — so it is the one most able to read louder than its
+/// neighbours.
 const GLYPHS: &[&str] = &[
     "icon-paperclip",
     "icon-edit",
@@ -36,6 +41,7 @@ const GLYPHS: &[&str] = &[
     "icon-plug",
     "icon-branch",
     "icon-doc",
+    "icon-folder-plus",
 ];
 /// The re-prompt is a circle, so its arc has to be most of one. The glyph it
 /// replaced drew 144°, which reads as a squiggle rather than as a reload.

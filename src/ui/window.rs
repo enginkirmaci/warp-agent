@@ -3158,8 +3158,11 @@ impl WarpWindow {
                                 })),
                             "Add a workspace folder",
                         )
+                        // a folder-plus, not the bare plus: "+" is the app's
+                        // *new chat* (the Tasks, folder and worktree buttons
+                        // all say it), and this one adds a folder
                         .child(crate::ui::icon(
-                            "icons/icon-plus.svg",
+                            "icons/icon-folder-plus.svg",
                             px(fonts.icon_small),
                             theme::text_dim(),
                         )),

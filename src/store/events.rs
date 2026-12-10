@@ -391,7 +391,10 @@ impl Store {
                     if self.tile_for_session(&session_id).is_some() {
                         return; // already opened meanwhile
                     }
-                    if !self.runtimes.contains_key(&ws_key) {
+                    // an attached adapter has no runtime keyed here: its own
+                    // presence is the "server is up" answer the guard wants
+                    let attached = crate::harness::attached(&self.session_harness(&session_id));
+                    if !self.runtimes.contains_key(&ws_key) && !attached {
                         return;
                     }
                     let title = self.title_for(&session_id);
@@ -451,7 +454,10 @@ impl Store {
                     self.refresh_tile_agents();
                     self.flush_pending_permissions(&session_id, cx);
                     self.flush_pending_questions(&session_id, cx);
-                    self.pull_pending_questions(&ws_key, &session_id);
+                    // a pull rides the net lane; an attached adapter has none
+                    if !attached {
+                        self.pull_pending_questions(&ws_key, &session_id);
+                    }
                     self.show_queued_for(&key);
                     // opening a chat sets it active on its workspace and focuses it
                     if let Some(path) = self.workspace_by_session.get(&session_id).cloned()

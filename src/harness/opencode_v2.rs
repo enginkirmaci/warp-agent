@@ -393,10 +393,54 @@ impl Harness for OpenCodeV2Harness {
         Self::session_from_value(&value)
     }
 
-    fn transcript(&mut self, _session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
-        // the v2 service has no message-list endpoint; attached chats load
-        // their history through the store's own session restore only
-        Err(HarnessError::Unsupported("transcript"))
+    fn transcript(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
+        // v2 publishes one event log per session; the history read is the same
+        // log, paged. It is the only way an existing attached chat can show
+        // what happened before this launch — the live stream only carries what
+        // is running now.
+        let mut history = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        loop {
+            // spec: a cursor page must not combine with `order`, so only the
+            // first page names the direction
+            let path = match &cursor {
+                Some(cursor) => format!(
+                    "/api/session/{}/message?limit=200&cursor={}",
+                    session.as_str(),
+                    encode_query_component(cursor)
+                ),
+                None => format!(
+                    "/api/session/{}/message?limit=200&order=asc",
+                    session.as_str()
+                ),
+            };
+            let value = self.get(&path, false)?;
+            let items = value
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in &items {
+                if let Some(message) = history_message(session, item) {
+                    history.push(message);
+                }
+            }
+            let next = value
+                .pointer("/cursor/next")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            match next {
+                // a cursor the server already gave us would loop forever on a
+                // broken service; the guard is the read's own handbrake
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                _ => break,
+            }
+            if items.is_empty() {
+                break;
+            }
+        }
+        Ok(history)
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -499,7 +543,7 @@ impl Harness for OpenCodeV2Harness {
         .map(|_| ())
     }
 
-    fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+    fn compact(&mut self, session: &SessionId, _model: Option<&str>) -> Result<(), HarnessError> {
         self.block_on(self.request(
             reqwest::Method::POST,
             &format!("/api/session/{}/compact", session.as_str()),
@@ -1616,6 +1660,234 @@ fn tool_output(value: Option<&Value>) -> String {
     }
 }
 
+/// Percent-encodes one opaque query value. v2's pagination cursor is base64url
+/// with possible padding; everything outside the unreserved set is escaped, so
+/// a `+`, `/` or `=` can never be read as a different cursor by the service.
+fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// One entry of a session's v2 message log as the store's history shape.
+///
+/// v2 writes the same rows it streams: `user`, `assistant` (reasoning, text
+/// and tool parts in one content array) and event-only rows (`idle`,
+/// `system`, …) that are not transcript. An assistant's parts keep the ids the
+/// live translator gives them, so a row restored here and an update that
+/// arrives after opening still agree.
+fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> {
+    let id = item.get("id").and_then(Value::as_str)?.to_string();
+    let created_ms = item
+        .pointer("/time/created")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    match item.get("type").and_then(Value::as_str)? {
+        "user" => {
+            let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+            if text.is_empty() {
+                return None;
+            }
+            Some(HistoryMessage {
+                message: MessageSnapshot {
+                    id: id.clone(),
+                    session: session.clone(),
+                    role: MessageRole::User,
+                    created_ms,
+                    completed_ms: None,
+                    provider: None,
+                    model: None,
+                    error: None,
+                    tokens: None,
+                    cost_micros: None,
+                },
+                parts: vec![HistoryPart {
+                    id: format!("{id}:text"),
+                    payload: PartPayload::Text(text.to_string()),
+                }],
+            })
+        }
+        "assistant" => {
+            let model = item.get("model");
+            let provider = model
+                .and_then(|model| model.get("providerID"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let model_id = model
+                .and_then(|model| model.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let mut reasoning = String::new();
+            let mut text = String::new();
+            let mut tools: Vec<(String, ToolSnapshot)> = Vec::new();
+            for part in item
+                .get("content")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "reasoning" => {
+                        reasoning.push_str(part.get("text").and_then(Value::as_str).unwrap_or(""))
+                    }
+                    "text" => text.push_str(part.get("text").and_then(Value::as_str).unwrap_or("")),
+                    "tool" => {
+                        if let Some(tool) = history_tool(part) {
+                            tools.push(tool);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut parts = Vec::new();
+            if !reasoning.is_empty() {
+                parts.push(HistoryPart {
+                    id: format!("{id}:reasoning"),
+                    payload: PartPayload::Reasoning(reasoning),
+                });
+            }
+            if !text.is_empty() {
+                parts.push(HistoryPart {
+                    id: format!("{id}:text"),
+                    payload: PartPayload::Text(text),
+                });
+            }
+            for (tool_id, tool) in tools {
+                parts.push(HistoryPart {
+                    id: format!("{id}:tool:{tool_id}"),
+                    payload: PartPayload::Tool(tool),
+                });
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            Some(HistoryMessage {
+                message: MessageSnapshot {
+                    id,
+                    session: session.clone(),
+                    role: MessageRole::Assistant,
+                    created_ms,
+                    completed_ms: item.pointer("/time/completed").and_then(Value::as_i64),
+                    provider,
+                    model: model_id,
+                    error: item
+                        .get("error")
+                        .and_then(|error| {
+                            error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| error.as_str())
+                        })
+                        .map(str::to_string),
+                    tokens: history_tokens(item.get("tokens")),
+                    cost_micros: item
+                        .get("cost")
+                        .and_then(Value::as_f64)
+                        .map(|cost| (cost * 1_000_000.0).round() as i64),
+                },
+                parts,
+            })
+        }
+        // `idle`, `system`, `compaction` and the switcher rows are log
+        // bookkeeping, not rows a transcript draws.
+        _ => None,
+    }
+}
+
+fn history_tokens(value: Option<&Value>) -> Option<TokenUsage> {
+    let value = value?;
+    let number = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_i64)
+            .or_else(|| value.get(key).and_then(Value::as_u64).map(|n| n as i64))
+            .unwrap_or(0)
+    };
+    Some(TokenUsage {
+        input: number("input"),
+        output: number("output"),
+        reasoning: number("reasoning"),
+        cache_read: value
+            .pointer("/cache/read")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        cache_write: value
+            .pointer("/cache/write")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+    })
+}
+
+fn history_tool(value: &Value) -> Option<(String, ToolSnapshot)> {
+    let tool_id = value.get("id").and_then(Value::as_str)?.to_string();
+    let state = value.get("state");
+    let name = value
+        .get("name")
+        .or_else(|| value.get("tool"))
+        .or_else(|| state.and_then(|state| state.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("tool")
+        .to_string();
+    let status = state
+        .and_then(|state| state.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    let output = || {
+        tool_output(
+            state
+                .and_then(|state| state.get("content"))
+                .or_else(|| state.and_then(|state| state.get("output"))),
+        )
+    };
+    let tool_state = match status {
+        "completed" | "success" => ToolState::Completed { output: output() },
+        "failed" | "error" | "cancelled" => {
+            let message = state
+                .and_then(|state| state.get("error"))
+                .map(|error| {
+                    error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| error.as_str().map(str::to_string))
+                        .unwrap_or_else(|| error.to_string())
+                })
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(output);
+            ToolState::Failed {
+                message: if message.is_empty() {
+                    "opencode v2 reported an error".into()
+                } else {
+                    message
+                },
+            }
+        }
+        "running" | "executing" | "in_progress" => ToolState::Running,
+        _ => ToolState::Pending,
+    };
+    Some((
+        tool_id,
+        ToolSnapshot {
+            name,
+            state: tool_state,
+            input: state.and_then(|state| state.get("input")).cloned(),
+            title: value
+                .get("title")
+                .or_else(|| state.and_then(|state| state.get("title")))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            metadata: state.and_then(|state| state.get("metadata")).cloned(),
+        },
+    ))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1855,6 +2127,18 @@ mod tests {
             ("GET", "/api/session/s1") => (
                 "200 OK",
                 r#"{"data":{"id":"s1","title":"Session One","time":{"updated":2},"location":{"directory":"/tmp/work"}}}"#,
+            ),
+            ("GET", "/api/session/s1/message") => (
+                "200 OK",
+                r#"{"data":[
+                    {"id":"m1","time":{"created":10},"type":"user","text":"hello"},
+                    {"id":"m2","time":{"created":11,"completed":12},"type":"assistant","model":{"id":"m1","providerID":"p1"},"content":[
+                        {"type":"reasoning","text":"think"},
+                        {"type":"text","text":"hi"},
+                        {"type":"tool","id":"t1","name":"bash","state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"ok"}],"metadata":{}}}
+                    ]},
+                    {"id":"m3","time":{"created":13},"type":"idle","outcome":"succeeded"}
+                ],"cursor":{}}"#,
             ),
             ("PATCH", "/api/session/s1") | ("DELETE", "/api/session/s1") => ("200 OK", "{}"),
             ("POST", "/api/session/s1/fork") => (
@@ -2190,7 +2474,7 @@ mod tests {
             )
             .expect("prompt is accepted");
         harness.interrupt(&session).expect("interrupt");
-        harness.compact(&session).expect("compact");
+        harness.compact(&session, None).expect("compact");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut text = None;
@@ -2302,6 +2586,65 @@ mod tests {
             error,
             HarnessError::Failed(ref detail) if detail.contains("invalid answer")
         ));
+    }
+
+    /// A chat that existed before this launch restores from the same event log
+    /// the service streams: user rows, assistant reasoning/text, its tool calls
+    /// and the message's model. `idle` rows are bookkeeping and must not become
+    /// transcript rows.
+    #[test]
+    fn a_v2_transcript_reads_the_message_log() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("history");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+
+        let history = harness
+            .transcript(&SessionId::new("s1"))
+            .expect("the message log reads");
+        assert_eq!(
+            history.len(),
+            2,
+            "the idle row is log bookkeeping, not transcript"
+        );
+        assert_eq!(history[0].message.role, MessageRole::User);
+        assert!(matches!(
+            &history[0].parts[0].payload,
+            PartPayload::Text(text) if text == "hello"
+        ));
+
+        let assistant = &history[1];
+        assert_eq!(assistant.message.role, MessageRole::Assistant);
+        assert_eq!(assistant.message.provider.as_deref(), Some("p1"));
+        assert_eq!(assistant.message.model.as_deref(), Some("m1"));
+        assert_eq!(assistant.message.completed_ms, Some(12));
+        let kinds: Vec<&str> = assistant
+            .parts
+            .iter()
+            .map(|part| part.payload.as_wire())
+            .collect();
+        assert_eq!(kinds, ["reasoning", "text", "tool"]);
+        assert!(matches!(
+            &assistant.parts[2].payload,
+            PartPayload::Tool(tool)
+                if tool.name == "bash"
+                    && matches!(&tool.state, ToolState::Completed { output } if output == "ok")
+                    && tool
+                        .input
+                        .as_ref()
+                        .and_then(|input| input.get("command"))
+                        .and_then(Value::as_str)
+                        == Some("ls")
+        ));
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("GET /api/session/s1/message")),
+            "the history read is the service's message log"
+        );
     }
 
     #[test]

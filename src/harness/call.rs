@@ -419,7 +419,7 @@ impl Call {
                 Ok(ok())
             }
             Self::Compact { session } => {
-                harness.compact(&session).map_err(error_string)?;
+                harness.compact(&session, None).map_err(error_string)?;
                 Ok(ok())
             }
             Self::RunCommand { session, command } => {

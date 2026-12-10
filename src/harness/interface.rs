@@ -87,8 +87,10 @@ pub trait Harness: Send + Sync {
     /// Interrupt the session's running turn.
     fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError>;
 
-    /// Compact the session's context.
-    fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError>;
+    /// Compact the session's context. `model` is the caller's "provider/model"
+    /// when it knows one (opencode v1's summarize route needs it); an adapter
+    /// whose route takes no model ignores it.
+    fn compact(&mut self, session: &SessionId, model: Option<&str>) -> Result<(), HarnessError>;
 
     /// Run a slash command in a session.
     fn run_command(&mut self, session: &SessionId, command: CommandRun)

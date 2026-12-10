@@ -611,13 +611,22 @@ impl Harness for OpenCodeV1Harness {
         self.block_on(client.abort(session.as_str()))
     }
 
-    fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
-        let model = self
-            .last_model
-            .lock()
-            .expect("last model")
-            .get(session)
-            .cloned()
+    fn compact(&mut self, session: &SessionId, model: Option<&str>) -> Result<(), HarnessError> {
+        // The caller's model wins. `last_model` only records models this
+        // process sent, so a chat resumed after a restart — or one whose model
+        // was switched since the last turn — has none or has a stale one,
+        // while the tile's pick is current and is what the summarize route
+        // must receive. The door's `compact` has no model to pass and falls
+        // back to the last one sent.
+        let model = model
+            .map(str::to_string)
+            .or_else(|| {
+                self.last_model
+                    .lock()
+                    .expect("last model")
+                    .get(session)
+                    .cloned()
+            })
             .ok_or_else(|| HarnessError::Unavailable("pick a model before compacting".into()))?;
         let client = self.client()?;
         self.block_on(client.compact_session(session.as_str(), &model))
@@ -1938,25 +1947,23 @@ mod tests {
         // the row after each frame that touches the transcript: a streamed
         // answer must grow in place, not land only once the part completes
         let expected = [
-            None,              // session.created
-            None,              // session.updated
-            None,              // message.updated
-            Some(""),          // the part's start snapshot
-            Some("hello "),    // first delta
+            None,                           // session.created
+            None,                           // session.updated
+            None,                           // message.updated
+            Some(""),                       // the part's start snapshot
+            Some("hello "),                 // first delta
             Some("hello from opencode v1"), // second delta
             Some("hello from opencode v1"), // the authoritative end snapshot
-            None,              // session.idle
+            None,                           // session.idle
         ];
         let text = |cx: &mut gpui::TestAppContext| {
             store.read_with(cx, |store, _| {
-                store
-                    .tile_by_key(&key)
-                    .and_then(|tile| {
-                        tile.items.iter().find_map(|item| match item.as_ref() {
-                            ChatItem::AssistantText { text, .. } => Some(text.clone()),
-                            _ => None,
-                        })
+                store.tile_by_key(&key).and_then(|tile| {
+                    tile.items.iter().find_map(|item| match item.as_ref() {
+                        ChatItem::AssistantText { text, .. } => Some(text.clone()),
+                        _ => None,
                     })
+                })
             })
         };
         let mut state = V1StreamState::default();

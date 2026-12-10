@@ -665,6 +665,15 @@ impl Store {
             ws.set_expanded(true); // the opened chat's row belongs in a visible sidebar section
         }
         self.touch_server_activity(ws_path);
+        // an attached harness has no per-workspace server to start: its
+        // adapter lives in the store and its own message log is the history
+        // read. Routing it through the workspace's v1 server (the fallthrough
+        // below) either never starts one — a disabled v1 parked the click
+        // forever — or asks the wrong backend for the session.
+        if self.session_is_attached(session_id) {
+            self.open_attached_session(session_id, cx);
+            return;
+        }
         if self.session_is_shared(session_id) {
             let shared = self.shared_key();
             if !self.runtimes.contains_key(&shared) {
@@ -695,6 +704,57 @@ impl Store {
                 session_id: session_id.to_string(),
             },
         });
+        self.repaint(cx);
+    }
+
+    /// Loads an attached harness's chat through the adapter that owns it.
+    ///
+    /// The adapter is the only reader: an attached service has no net instance
+    /// to send `GetMessages` to, so the history call runs here against the
+    /// store's own adapter and the typed result goes back through the same
+    /// `MessagesLoaded` handler every other backend uses.
+    pub(super) fn open_attached_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let harness = self.session_harness(session_id);
+        if !crate::harness::attached(&harness) {
+            return;
+        }
+        if !self.attached.contains_key(&harness) {
+            self.ensure_attached(&harness, cx);
+            if !self.attached.contains_key(&harness) {
+                if !self
+                    .pending_attached_opens
+                    .iter()
+                    .any(|(waiting, session)| waiting == &harness && session == session_id)
+                {
+                    self.pending_attached_opens
+                        .push((harness.clone(), session_id.to_string()));
+                }
+                self.repaint(cx);
+                return;
+            }
+        }
+        let history = {
+            let Some(adapter) = self.attached.get_mut(&harness) else {
+                return;
+            };
+            adapter
+                .transcript(&crate::harness::SessionId::new(session_id))
+                .map(crate::harness::bridge::stored_messages)
+        };
+        match history {
+            Ok(messages) => self.on_net_event(
+                UiEvent::MessagesLoaded {
+                    ws_key: harness.as_str().to_string(),
+                    session_id: session_id.to_string(),
+                    result: Ok(messages),
+                },
+                cx,
+            ),
+            Err(err) => {
+                tracing::warn!("could not load {harness} chat {session_id}: {err}");
+                self.announce(&format!("Could not load chat: {err}"), true, cx);
+            }
+        }
         self.repaint(cx);
     }
 }

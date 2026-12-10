@@ -499,3 +499,84 @@ fn the_strip_leads_with_the_chat_that_needs_a_person(cx: &mut TestAppContext) {
         "a full tie falls back to the tile key so the order cannot flip between frames"
     );
 }
+
+/// The title bar carries the cycle beside the sidebar switch: one press moves
+/// the drawn stage to the next arrangement, and the next press wraps back. A
+/// setting that changed without the stage moving would pass a store-only
+/// assertion, so this reads the frames.
+#[gpui::test]
+fn the_title_bar_button_cycles_the_stage(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("layout-titlebar");
+    let (window, _keys, cx) = window_with(cx, &home, 3, ChatLayout::Grid);
+    assert!(
+        cx.debug_bounds("tile-grid").is_some(),
+        "the window opens on the grid"
+    );
+
+    let button = cx
+        .debug_bounds("cycle-chat-layout")
+        .expect("the title bar draws the layout cycle");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert_eq!(
+        window.read_with(cx, |window, cx| window.chat_layout_for_probe(cx)),
+        ChatLayout::FocusStrip,
+        "one press selects the next arrangement"
+    );
+    assert!(
+        cx.debug_bounds("focus-strip").is_some(),
+        "the stage switched, not just the setting"
+    );
+    assert!(
+        cx.debug_bounds("tile-grid").is_none(),
+        "the grid is gone while the strip draws"
+    );
+
+    let button = cx
+        .debug_bounds("cycle-chat-layout")
+        .expect("the layout cycle survives the switch");
+    cx.simulate_click(button.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert_eq!(
+        window.read_with(cx, |window, cx| window.chat_layout_for_probe(cx)),
+        ChatLayout::Grid,
+        "the cycle wraps back to the start"
+    );
+    assert!(
+        cx.debug_bounds("tile-grid").is_some(),
+        "the grid returns with the same open chats"
+    );
+}
+
+/// The same cycle on the keyboard: `Ctrl Shift L` is the title bar button's
+/// chord, so the stage moves without a pointer.
+#[gpui::test]
+fn the_layout_chord_cycles_the_stage(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("layout-chord");
+    let (window, _keys, cx) = window_with(cx, &home, 2, ChatLayout::Grid);
+    let root = window.read_with(cx, |window, _| window.root_focus_handle());
+    cx.update(|window, cx| window.focus(&root, cx));
+    draw(cx);
+
+    cx.simulate_keystrokes("ctrl-shift-l");
+    draw(cx);
+    assert_eq!(
+        window.read_with(cx, |window, cx| window.chat_layout_for_probe(cx)),
+        ChatLayout::FocusStrip,
+        "the chord picks the next arrangement"
+    );
+    assert!(
+        cx.debug_bounds("focus-strip").is_some(),
+        "the drawn stage follows the chord"
+    );
+
+    cx.simulate_keystrokes("ctrl-shift-l");
+    draw(cx);
+    assert_eq!(
+        window.read_with(cx, |window, cx| window.chat_layout_for_probe(cx)),
+        ChatLayout::Grid,
+        "the chord wraps"
+    );
+}

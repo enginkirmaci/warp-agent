@@ -259,7 +259,7 @@ impl_fake_harness! {
     rename_session(session: &SessionId, title: &str) -> ();
     delete_session(session: &SessionId) -> ();
     interrupt(session: &SessionId) -> ();
-    compact(session: &SessionId) -> ();
+    compact(session: &SessionId, model: Option<&str>) -> ();
     activate_skill(session: &SessionId, skill: &str) -> ();
     permissions(session: &SessionId) -> Vec<PermissionRequest>;
     reply_permission(session: &SessionId, request: &str, decision: PermissionDecision) -> ();
@@ -489,8 +489,12 @@ impl Harness for SurfaceHarness {
         Ok(())
     }
 
-    fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
-        self.record(format!("compact:{}", session.as_str()));
+    fn compact(&mut self, session: &SessionId, model: Option<&str>) -> Result<(), HarnessError> {
+        self.record(format!(
+            "compact:{}:{}",
+            session.as_str(),
+            model.unwrap_or("-")
+        ));
         Ok(())
     }
 

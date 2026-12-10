@@ -1189,6 +1189,20 @@ impl Render for WarpWindow {
                     cx.stop_propagation();
                     cx.notify();
                 }
+                // The stage's arrangement, on the same keys as the title bar's
+                // cycle button: one press moves between the layouts the
+                // Settings page names. A field keeps its own Ctrl Shift L.
+                if modifiers.control
+                    && modifiers.shift
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && key == "l"
+                    && !in_field
+                {
+                    this.store.update(cx, |s, cx| s.cycle_chat_layout(cx));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
                 // The title bar carries one search over the list under it, so
                 // the family's chord for it applies here too: `Ctrl K` focuses
                 // the filter and selects the previous term, so typing starts a
@@ -1956,10 +1970,21 @@ impl WarpWindow {
         // the family's answer, with one retry while the compositor has not
         // listed the surface yet — see the kit helper
         let zoom_available = shell::zoom_control_in_render(window, &mut self.zoom_retry);
-        let (fonts, visible) = {
+        let (fonts, visible, layout) = {
             let store = self.store.read(cx);
-            (store.fonts, store.sidebar_visible)
+            (store.fonts, store.sidebar_visible, store.chat_layout())
         };
+        // the title bar's one-button layout cycle: the icon names the live
+        // arrangement, the tooltip names the one the next press picks
+        let layout_icon = match layout {
+            ChatLayout::Grid => "icons/icon-layout-grid.svg",
+            ChatLayout::FocusStrip => "icons/icon-layout-focus.svg",
+        };
+        let layout_switch = format!(
+            "Chat layout: {} — switch to {}",
+            layout.label(),
+            layout.next().label()
+        );
         // gauge color: reconnecting beats unhealthy beats the neutral chrome;
         // healthy and unknown both stay muted, like the plain window glyph
         let gauge_color = {
@@ -1977,6 +2002,9 @@ impl WarpWindow {
             }
         };
         let store_handle = self.store.clone();
+        // the layout cycle owns a second handle: the sidebar switch below
+        // moves its own into its closure
+        let layout_store = store_handle.clone();
         // the chip reads the same job list the running panel draws, so it
         // keeps naming work whose tile was closed
         let activity = self.store.read(cx).activity();
@@ -2146,6 +2174,35 @@ impl WarpWindow {
                             format!("{label} — show every running chat"),
                         ))
                     })
+                    // The stage's arrangement, beside the list's own switch:
+                    // one press moves between the layouts the Settings page
+                    // names, without opening that page.
+                    .child(tip(
+                        div()
+                            .id("cycle-chat-layout")
+                            .debug_selector(|| "cycle-chat-layout".into())
+                            .role(Role::Button)
+                            .aria_label(layout_switch.clone())
+                            // a control island in the bar's drag region
+                            .occlude()
+                            .cursor_pointer()
+                            .w(px(36.))
+                            .h(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::raised()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                layout_store.update(cx, |s, cx| s.cycle_chat_layout(cx));
+                            })
+                            .child(crate::ui::icon(
+                                layout_icon,
+                                px(fonts.icon_medium),
+                                theme::text_muted(),
+                            )),
+                        layout_switch,
+                    ))
                     .child(
                         tip(
                             div()
@@ -2406,6 +2463,19 @@ impl WarpWindow {
         })
     }
 
+    /// One settings field's focus handle and current text: the probe types
+    /// into the page's real input and reads what the commit path saves.
+    #[doc(hidden)]
+    pub fn settings_field_for_probe(&self, key: &str, cx: &App) -> Option<(FocusHandle, String)> {
+        self.settings_fields
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, field)| {
+                let field = field.read(cx);
+                (field.focus_handle(cx), field.value().to_string())
+            })
+    }
+
     /// Whether the bar's own press handler armed a window move. The platform's
     /// `HTCAPTION` answer is Windows-only and unreachable from a headless
     /// probe, so this reads the app's half of the contract: a press on the bar
@@ -2489,8 +2559,8 @@ impl WarpWindow {
     /// Switches the stage's arrangement through the settings path a pick takes.
     #[doc(hidden)]
     pub fn set_chat_layout_for_probe(&mut self, layout: ChatLayout, cx: &mut Context<Self>) {
-        self.settings_buffers.chat_layout = layout;
-        self.commit_settings(cx);
+        self.store
+            .update(cx, |store, cx| store.set_chat_layout(layout, cx));
         cx.notify();
     }
 
@@ -4150,10 +4220,14 @@ impl WarpWindow {
                 // two nodes claim a11y focus in one frame)
                 let state = leaf.read(cx).state.clone();
                 let value = state.read(cx).value().to_string();
+                // the wrapper is the field's own probe handle: the key names
+                // which setting it edits (`field-min`, `field-chatsperws`, …)
+                let selector = format!("field-{key}");
                 div()
                     .id(gpui::ElementId::Name(SharedString::from(format!(
                         "field-{key}"
                     ))))
+                    .debug_selector(move || selector.clone())
                     .role(Role::TextInput)
                     .aria_label(SharedString::from(format!("{key} field")))
                     .aria_value(value)
@@ -4813,14 +4887,40 @@ impl WarpWindow {
                 });
             }};
         }
+        // A switch whose value is owned by the live settings rather than the
+        // page's snapshot. Clicking a `toggle!` row only flips a buffer, and
+        // `commit_settings` deliberately re-reads these two keys from the live
+        // settings (the composer's shield shares them), so a buffer-only click
+        // would save the old value. The click writes the owner instead.
+        macro_rules! live_toggle {
+            ($label:expr, $desc:expr, $checked:expr, |$store:ident, $app:ident| $apply:expr) => {{
+                let entity = entity.clone();
+                rows.push(kit::switch_row_with_desc(
+                    SharedString::from(format!("set-{}", $label)),
+                    $label,
+                    format!("settings-row-{}", $label),
+                    $desc,
+                    $checked,
+                    rows.is_empty(),
+                    move |_, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.store.update(cx, |$store, $app| $apply);
+                            this.commit_settings(cx);
+                            cx.notify();
+                        });
+                    },
+                ));
+            }};
+        }
         match active {
             SettingsSection::Appearance => {
                 // the stage's arrangement leads: it is the one control on this
                 // page that moves the app's main surface
+                let layout = self.store.read(cx).chat_layout();
                 rows.push(kit::row_with_desc(
                     "settings-row-Chat layout",
                     "Chat layout",
-                    buffers.chat_layout.hint(),
+                    layout.hint(),
                     self.chat_layout_control(fonts, cx),
                     rows.is_empty(),
                 ));
@@ -4906,20 +5006,33 @@ impl WarpWindow {
                 }
             }
             SettingsSection::Permissions => {
-                toggle!(
+                // The two auto-allow switches are shared with the composer's
+                // shield, so the live settings own them: the page reads them
+                // back on every frame and the click writes the owner, never
+                // the page's snapshot.
+                let (auto_allow, auto_allow_instant) = {
+                    let store = self.store.read(cx);
+                    (
+                        store.settings.auto_allow_always.unwrap_or(true),
+                        store.settings.auto_allow_instant,
+                    )
+                };
+                live_toggle!(
                     "Auto-allow tool permissions",
-                    Some("Edits, shell commands and the rest, answered after a short wait"),
-                    buffers.auto_allow,
-                    auto_allow
+                    "Edits, shell commands and the rest, answered after a short wait",
+                    auto_allow,
+                    |store, cx| store
+                        .set_auto_allow(!store.settings.auto_allow_always.unwrap_or(true), cx)
                 );
-                if buffers.auto_allow {
-                    toggle!(
+                if auto_allow {
+                    live_toggle!(
                         "Allow immediately",
-                        Some("Skips the random wait"),
-                        buffers.auto_allow_instant,
-                        auto_allow_instant
+                        "Skips the random wait",
+                        auto_allow_instant,
+                        |store, cx| store
+                            .set_auto_allow_instant(!store.settings.auto_allow_instant, cx)
                     );
-                    if !buffers.auto_allow_instant {
+                    if !auto_allow_instant {
                         for (label, first_key, second_key, suffix) in [
                             ("Working hours", "min", "max", Some("seconds")),
                             ("Lunch", "lunchstart", "lunchend", None),
@@ -5266,7 +5379,9 @@ impl WarpWindow {
         _fonts: &theme::FontTokens,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let current = self.settings_buffers.chat_layout;
+        // the live setting owns the arrangement (the title bar's cycle writes
+        // it too), so the control reads it back rather than a page snapshot
+        let current = self.store.read(cx).chat_layout();
         let choices = ChatLayout::ALL
             .into_iter()
             .map(|layout| kit::Choice::new(layout.as_str(), layout.label(), layout == current))
@@ -5278,11 +5393,8 @@ impl WarpWindow {
             move |key, _window, cx: &mut gpui::App| {
                 let picked = ChatLayout::from_wire(key.as_ref());
                 entity.update(cx, |this, cx| {
-                    if this.settings_buffers.chat_layout == picked {
-                        return;
-                    }
-                    this.settings_buffers.chat_layout = picked;
-                    this.commit_settings(cx);
+                    this.store
+                        .update(cx, |store, cx| store.set_chat_layout(picked, cx));
                     cx.notify();
                 });
             },
@@ -5356,8 +5468,9 @@ impl WarpWindow {
         // The buffers are a snapshot taken when the page opened, so a switch
         // the composer flipped in the meantime (the auto-allow shield) would be
         // written back from the stale copy on the next keystroke here. The live
-        // settings own these two switches; re-read them before saving, and only
-        // the page's own text fields come from the buffers.
+        // settings own these two switches — the page's own click writes them
+        // through the store — so re-read them before saving, and only the page's
+        // text fields come from the buffers.
         {
             let store = self.store.read(cx);
             buffers.auto_allow = store.settings.auto_allow_always.unwrap_or(true);

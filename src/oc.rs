@@ -2617,9 +2617,9 @@ fn dispatch_request(
                 }),
             }
         }
-        ApiRequest::CompactSession { session_id, .. } => Some(UiEvent::SessionCompacted {
+        ApiRequest::CompactSession { session_id, model } => Some(UiEvent::SessionCompacted {
             session_id: session_id.clone(),
-            result: typed(instance.compact(&SessionId::new(session_id))),
+            result: typed(instance.compact(&SessionId::new(session_id), Some(&model))),
         }),
         ApiRequest::FindFiles { query } => Some(UiEvent::FilesFound {
             ws_key: ws_key.to_string(),
@@ -2814,6 +2814,42 @@ mod tests {
         let sessions = result.expect("the adapter lists sessions");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "mine");
+    }
+
+    /// A compact request has to hand the adapter the model the tile named.
+    /// The adapter refactor dropped it in favour of the adapter's own
+    /// `last_model`, which only knows models this process sent — so
+    /// `/compact` on a resumed opencode v1 chat failed with "pick a model".
+    #[test]
+    fn a_compact_request_carries_the_tiles_model_to_the_adapter() {
+        use crate::harness::test_support::SurfaceHarness;
+
+        let harness = SurfaceHarness::new("opencode");
+        let calls = harness.calls.clone();
+        let handle: HarnessHandle = Arc::new(Mutex::new(Box::new(harness)));
+        let event = dispatch_request(
+            &handle,
+            &HarnessId::new("opencode"),
+            None,
+            "/tmp/ws",
+            ApiRequest::CompactSession {
+                session_id: "ses_oc".into(),
+                model: "provider-1/model-1".into(),
+            },
+        )
+        .expect("a compact answer");
+        let UiEvent::SessionCompacted { session_id, result } = event else {
+            panic!("expected a compact answer");
+        };
+        assert_eq!(session_id, "ses_oc");
+        assert!(result.is_ok(), "the fake compact succeeds");
+        let calls = calls.lock().expect("recorded calls");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == "compact:ses_oc:provider-1/model-1"),
+            "the adapter receives the tile's model, got {calls:?}"
+        );
     }
 
     #[test]

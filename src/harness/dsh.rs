@@ -546,7 +546,7 @@ impl Harness for DshHarness {
         }
     }
 
-    fn compact(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+    fn compact(&mut self, session: &SessionId, _model: Option<&str>) -> Result<(), HarnessError> {
         let handle = self.handle()?;
         let text = self.block_on(execute_command(&handle, session.as_str(), "/compact"))?;
         let _ = self.tx.try_send(HarnessEvent::CommandOutput {

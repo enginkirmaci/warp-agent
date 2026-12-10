@@ -505,6 +505,9 @@ pub struct Store {
     /// runs on a background executor, so the prompt stays in the tile until
     /// the adapter lands. The successful attach resumes it.
     pending_attached_sends: Vec<(String, HarnessId)>,
+    /// chats clicked while their attached adapter was still booting: the read
+    /// is the adapter's own, so it can only run once the attach lands.
+    pending_attached_opens: Vec<(HarnessId, String)>,
     /// workspaces started by Restore whose open-tile lists reload on ServerStarted
     pending_restores: Vec<(String, Vec<String>)>,
     /// chats requested while their workspace server was still starting
@@ -811,6 +814,7 @@ impl Store {
             pending_create_harness: std::collections::VecDeque::new(),
             pending_shared_drafts: Vec::new(),
             pending_attached_sends: Vec::new(),
+            pending_attached_opens: Vec::new(),
             pending_restores: Vec::new(),
             pending_opens: Vec::new(),
             pending_session_sends: Vec::new(),
@@ -2007,6 +2011,24 @@ impl Store {
         self.settings.chat_layout
     }
 
+    /// Switches the stage's arrangement. One writer for the settings control
+    /// and the title bar's cycle button, so a title-bar press and a Settings
+    /// pick cannot disagree; the next frame reads [`Self::chat_layout`].
+    pub fn set_chat_layout(&mut self, layout: crate::settings::ChatLayout, cx: &mut Context<Self>) {
+        if self.settings.chat_layout == layout {
+            return;
+        }
+        self.settings.chat_layout = layout;
+        self.settings.save();
+        self.repaint(cx);
+    }
+
+    /// The title bar's one button: the next arrangement in the published
+    /// order, wrapping at the end.
+    pub fn cycle_chat_layout(&mut self, cx: &mut Context<Self>) {
+        self.set_chat_layout(self.settings.chat_layout.next(), cx);
+    }
+
     /// The chat the focus layout shows: the focused tile when it is still
     /// open, else the first visible one. `None` only when no chat is open, so
     /// the caller draws its empty state instead of a focus pane with no chat.
@@ -2475,6 +2497,16 @@ impl Store {
                 for tile_key in parked {
                     self.send_from_tile(&tile_key, cx);
                 }
+                // chats clicked while the service booted: the adapter can read
+                // their history now
+                let parked_opens: Vec<String> = self
+                    .pending_attached_opens
+                    .extract_if(.., |(waiting, _)| waiting == &harness)
+                    .map(|(_, session_id)| session_id)
+                    .collect();
+                for session_id in parked_opens {
+                    self.open_attached_session(&session_id, cx);
+                }
                 self.repaint(cx);
             }
             AttachOutcome::Failed {
@@ -2510,6 +2542,10 @@ impl Store {
                         cx,
                     );
                 }
+                // no adapter will read these chats, so drop the parked clicks
+                // rather than letting them wait on a service that is not coming
+                self.pending_attached_opens
+                    .retain(|(waiting, _)| waiting != &harness);
                 if let Some(tile) = self.focused_tile.clone() {
                     self.tile_note(
                         &tile,
@@ -3593,6 +3629,15 @@ impl Store {
     pub fn set_auto_allow(&mut self, allowed: bool, cx: &mut Context<Self>) {
         self.auto_allow = allowed;
         self.settings.auto_allow_always = Some(allowed);
+        self.settings.save();
+        self.repaint(cx);
+    }
+
+    /// The Settings page's "Allow immediately" switch, beside the shield's own
+    /// switch in the Permissions section. It writes the setting the page and
+    /// the permission path read, so the toggle and every later save agree.
+    pub fn set_auto_allow_instant(&mut self, instant: bool, cx: &mut Context<Self>) {
+        self.settings.auto_allow_instant = instant;
         self.settings.save();
         self.repaint(cx);
     }
@@ -5555,5 +5600,106 @@ mod harness_settings_tests {
             starts.is_empty(),
             "a disabled workspace harness must not be started: {starts:?}"
         );
+    }
+
+    /// A click on an attached chat opens it through the adapter's own message
+    /// log. The old path routed it to the workspace's opencode v1 server: with
+    /// v1 disabled `start_workspace` parked the click forever, and with it
+    /// enabled the wrong backend was asked for the session.
+    #[gpui_kit::gpui::test]
+    fn an_attached_chat_opens_through_its_adapter(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        let harness = HarnessId::new("opencode-v2");
+        store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+            store
+                .workspace_by_session
+                .insert("s1".into(), folder.clone());
+            store
+                .ui
+                .harness_by_session
+                .insert("s1".into(), harness.clone());
+            store
+                .title_by_session
+                .insert("s1".into(), "Attached chat".into());
+            if let Some(ws) = store.workspace_by_path_mut(&folder) {
+                ws.state.sessions.push("s1".into());
+            }
+            store.attached.insert(
+                harness.clone(),
+                Box::new(FakeHarness::with_transcript(
+                    "opencode-v2",
+                    vec![
+                        crate::harness::HistoryMessage {
+                            message: crate::harness::MessageSnapshot {
+                                id: "m1".into(),
+                                session: crate::harness::SessionId::new("s1"),
+                                role: crate::harness::MessageRole::User,
+                                created_ms: 1,
+                                completed_ms: None,
+                                provider: None,
+                                model: None,
+                                error: None,
+                                tokens: None,
+                                cost_micros: None,
+                            },
+                            parts: vec![crate::harness::HistoryPart {
+                                id: "m1:text".into(),
+                                payload: crate::harness::PartPayload::Text("hello".into()),
+                            }],
+                        },
+                        crate::harness::HistoryMessage {
+                            message: crate::harness::MessageSnapshot {
+                                id: "m2".into(),
+                                session: crate::harness::SessionId::new("s1"),
+                                role: crate::harness::MessageRole::Assistant,
+                                created_ms: 2,
+                                completed_ms: Some(3),
+                                provider: Some("provider-1".into()),
+                                model: Some("model-1".into()),
+                                error: None,
+                                tokens: None,
+                                cost_micros: None,
+                            },
+                            parts: vec![crate::harness::HistoryPart {
+                                id: "m2:text".into(),
+                                payload: crate::harness::PartPayload::Text("hi".into()),
+                            }],
+                        },
+                    ],
+                )),
+            );
+        });
+
+        store.update(cx, |store, cx| store.select_session("s1", cx));
+
+        store.read_with(cx, |store, _| {
+            let key = store
+                .tile_by_session
+                .get("s1")
+                .expect("the attached chat opened a tile")
+                .clone();
+            let tile = store.tile_by_key(&key).expect("the tile exists");
+            assert_eq!(tile.harness, harness, "the tile keeps its own backend");
+            assert!(
+                tile.items.iter().any(|item| matches!(
+                    item.as_ref(),
+                    ChatItem::UserMessage { text, .. } if text == "hello"
+                )),
+                "the user message restores"
+            );
+            assert!(
+                tile.items.iter().any(|item| matches!(
+                    item.as_ref(),
+                    ChatItem::AssistantText { text, .. } if text == "hi"
+                )),
+                "the answer restores"
+            );
+        });
     }
 }

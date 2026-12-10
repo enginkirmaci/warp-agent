@@ -193,6 +193,15 @@ impl ChatLayout {
             .find(|layout| layout.as_str() == value.trim())
             .unwrap_or_default()
     }
+
+    /// The layout after this one in [`ChatLayout::ALL`], wrapping. The title
+    /// bar's cycle button walks this order, so a third layout needs only a
+    /// row in `ALL` and its own arm above.
+    pub fn next(self) -> Self {
+        let all = Self::ALL;
+        let index = all.iter().position(|layout| *layout == self).unwrap_or(0);
+        all[(index + 1) % all.len()]
+    }
 }
 
 fn default_executable() -> String {
@@ -736,6 +745,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The title bar's one button walks the same order the settings control
+    /// lists and wraps at the end, so both speak one vocabulary.
+    #[test]
+    fn the_layout_cycle_visits_every_layout_and_wraps() {
+        let mut seen = Vec::new();
+        let mut layout = ChatLayout::Grid;
+        for _ in 0..ChatLayout::ALL.len() {
+            seen.push(layout);
+            layout = layout.next();
+        }
+        assert_eq!(seen, ChatLayout::ALL.to_vec());
+        assert_eq!(layout, ChatLayout::Grid, "the cycle wraps");
     }
 
     #[test]

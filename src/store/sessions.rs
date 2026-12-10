@@ -778,7 +778,10 @@ impl Store {
             let route = self
                 .net_key_for_session(&id)
                 .unwrap_or_else(|| ws_key.to_string());
-            if self.is_shared_key(&route) && !self.runtimes.contains_key(&route) {
+            if self.session_is_attached(&id) {
+                // attached chats have no net route; their adapter reads them
+                self.open_attached_session(&id, cx);
+            } else if self.is_shared_key(&route) && !self.runtimes.contains_key(&route) {
                 self.ensure_shared_server(cx);
                 self.pending_opens.push((route, id.clone()));
             } else {

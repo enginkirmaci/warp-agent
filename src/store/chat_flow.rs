@@ -555,9 +555,7 @@ impl Store {
             );
         }
         let tile = self.tile_by_key(tile_key).unwrap();
-        let model = tile.selected_model.clone();
-        let agent = tile.selected_agent.clone();
-        let variant = tile.selected_variant.clone();
+        let choice = attached_choice(tile);
         let directory = self
             .draft_workspace(tile_key)
             .or_else(|| self.tile_ws_key(tile_key))
@@ -573,11 +571,7 @@ impl Store {
                     title: Some(DRAFT_TITLE.into()),
                     parent: None,
                     directory,
-                    choice: crate::harness::ModelChoice {
-                        model,
-                        agent,
-                        variant,
-                    },
+                    choice,
                 });
                 let Ok(summary) = created else {
                     let detail = created.unwrap_err().to_string();
@@ -1429,11 +1423,36 @@ fn seed_model_for_harness(
         .map(str::to_string)
 }
 
+/// The tile's pill choices as a session's choice.
+///
+/// A pill's placeholder row (`(default build)`, `(server default)`,
+/// `(default)`) is a sentinel, not a name. Sending one is not harmless: the
+/// attached service created the session on `"(default build)"` and then
+/// answered `Agent not found`, so a brand-new opencode v2 chat died before a
+/// single token streamed.
+fn attached_choice(tile: &ChatTile) -> crate::harness::ModelChoice {
+    crate::harness::ModelChoice {
+        model: tile
+            .selected_model
+            .clone()
+            .filter(|model| model != DEFAULT_MODEL_ENTRY),
+        agent: tile
+            .selected_agent
+            .clone()
+            .filter(|agent| agent != DEFAULT_AGENT_ENTRY),
+        variant: tile
+            .selected_variant
+            .clone()
+            .filter(|variant| variant != DEFAULT_VARIANT_ENTRY),
+    }
+}
+
 #[cfg(test)]
 mod seed_tests {
-    use super::seed_model_for_harness;
+    use super::{attached_choice, seed_model_for_harness};
     use crate::harness::HarnessId;
     use crate::oc::ModelInfo;
+    use crate::store::{ChatTile, DEFAULT_AGENT_ENTRY, DEFAULT_MODEL_ENTRY, DEFAULT_VARIANT_ENTRY};
 
     fn info(key: &str, harness: HarnessId) -> ModelInfo {
         ModelInfo {
@@ -1442,6 +1461,26 @@ mod seed_tests {
             variants: Vec::new(),
             context_limit: 0,
         }
+    }
+
+    /// A placeholder pill row must never become a session's model or agent:
+    /// the attached service rejects `(default build)` by name and the whole
+    /// turn dies before a token streams.
+    #[test]
+    fn a_placeholder_pill_is_sent_as_no_choice() {
+        let mut tile = ChatTile::new("t1".to_string(), None, None, None);
+        tile.selected_model = Some(DEFAULT_MODEL_ENTRY.into());
+        tile.selected_agent = Some(DEFAULT_AGENT_ENTRY.into());
+        tile.selected_variant = Some(DEFAULT_VARIANT_ENTRY.into());
+        let choice = attached_choice(&tile);
+        assert!(choice.model.is_none() && choice.agent.is_none() && choice.variant.is_none());
+
+        // a real pick still rides
+        tile.selected_model = Some("opencode/glm".into());
+        tile.selected_agent = Some("build".into());
+        let choice = attached_choice(&tile);
+        assert_eq!(choice.model.as_deref(), Some("opencode/glm"));
+        assert_eq!(choice.agent.as_deref(), Some("build"));
     }
 
     #[test]

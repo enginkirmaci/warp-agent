@@ -342,7 +342,7 @@ yüzden yukarıdaki ölçüm `auto-allow` üzerinden.
 | — | **Durum kelimesi gerçekten kaydırıyor**: `TileView::reveal_pending` en eski bekleyen karta gider. Birinci turdaki "kaydırıyor" iddiam **yanlıştı** — o zaman yalnız halka rengi değişiyordu, fonksiyon yoktu | `tile_head_probe` |
 | 5 | **"Son görüldü" işareti**: başlığın ikinci satırında `2h` gibi yaş; yalnız **oturmuş** sohbette (çalışırken "Running" var, yaş onunla çelişir) | `tile_head_probe` |
 | 6 | **Diff için "tam genişlik"**: izin kartının katlaması açıkken başlığın yanında bir toggle; kart okuma sütunundan karonun tam ölçüsüne açılıyor. Açık değilken toggle yok (kapalı katlamanın ölçüsü olmaz) | `tile_overlay_probe` |
-| 7 | **Composer kuyruk modu satırı**: tur çalışırken "Send queues it — sent when this turn ends". Bugün Send her iki durumda da aynı dolu accent'i çiziyordu | `tile_overlay_probe` |
+| 7 | ~~**Composer kuyruk modu satırı**~~: tur çalışırken "Send queues it — sent when this turn ends" eklenmişti. Kuyruk şeridi parktaki mesajları zaten söylediği ve satır composer'ı gereksiz uzattığı için **kullanıcı isteğiyle kaldırıldı**; Send düğmesi tek başına kaldı | — |
 
 ### Bu turda bulunan iki kendi hatam
 

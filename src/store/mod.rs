@@ -576,6 +576,11 @@ pub struct Store {
     /// workspace whose chat never opened), held for the window to draw as a
     /// banner. `(text, is_error)`; the window takes and clears it.
     pending_banner: Option<(String, bool)>,
+    /// A press on a transcript picture: `(file name, png)` for the window to
+    /// draw at full size. A one-shot like the banner — the opened view belongs
+    /// to the window, not here, and the bytes are the tile's own `Arc`, so the
+    /// press copies nothing.
+    pending_image_preview: Option<(String, Arc<Vec<u8>>)>,
     /// The silent-agent alert service: the toast stack (newest last, capped;
     /// the window overlay renders it and the per-second tick expires it) plus
     /// the desktop/chime routing. `push_alert` calls into it.
@@ -830,6 +835,7 @@ impl Store {
             stream_dirty: Vec::new(),
             tile_placeholder: None,
             pending_banner: None,
+            pending_image_preview: None,
             notices: crate::notices::Notices::default(),
             window_focused: None,
             ipc_runs: HashMap::new(),

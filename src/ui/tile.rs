@@ -2432,14 +2432,59 @@ impl TileView {
                 // decoded once per item; PNG decode on every repaint dominated
                 // long transcripts with screenshots
                 let render = self.image_for(item_id, png);
-                let mut image_el = div().child(div());
+                // A picture keeps the column's measure: its band is the card's
+                // content width, at most the picture's own height and never
+                // over 240. Both sizes are definite, so the element cannot
+                // grow past the card the way an intrinsic-size image could;
+                // the picture is fitted inside the band, never cropped, and a
+                // press opens it at full size.
+                let band = render
+                    .as_ref()
+                    .map(|image| u32::from(image.size(0).height) as f32)
+                    .unwrap_or(240.)
+                    .clamp(1., 240.);
+                let mut image_el: gpui::AnyElement = div().into_any_element();
                 if let Some(render) = render {
-                    image_el = div().child(
-                        img(render)
-                            .max_w(relative(1.))
-                            .max_h(px(240.))
-                            .object_fit(gpui::ObjectFit::Contain),
-                    );
+                    let preview_store = self.store.clone();
+                    let preview_name = file_name.clone();
+                    let preview_png = png.clone();
+                    let a11y_store = preview_store.clone();
+                    let a11y_name = preview_name.clone();
+                    let a11y_png = preview_png.clone();
+                    image_el = div()
+                        .id(SharedString::from(format!("image-open-{item_id}")))
+                        .debug_selector(|| "image-thumb".into())
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Open {file_name} at full size")))
+                        .cursor_pointer()
+                        .w_full()
+                        .h(px(band))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(move |_, _, cx| {
+                            preview_store.update(cx, |store, cx| {
+                                store.request_image_preview(
+                                    preview_name.clone(),
+                                    preview_png.clone(),
+                                    cx,
+                                )
+                            });
+                        })
+                        // the same press from assistive tech: the band is a
+                        // button, so it must answer Click without a pointer
+                        .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                            a11y_store.update(cx, |store, cx| {
+                                store.request_image_preview(a11y_name.clone(), a11y_png.clone(), cx)
+                            });
+                        })
+                        .child(
+                            img(render)
+                                .size_full()
+                                .object_fit(gpui::ObjectFit::ScaleDown),
+                        )
+                        .into_any_element();
                 }
                 let menu_png = png.clone();
                 div()
@@ -2448,6 +2493,7 @@ impl TileView {
                     .justify_end()
                     .child(
                         div()
+                            .debug_selector(|| "image-card".into())
                             // An image is what the person pasted, so it keeps
                             // the column's measure rather than a width of
                             // its own: a screenshot and the sentence that
@@ -2456,6 +2502,10 @@ impl TileView {
                             .rounded_lg()
                             .bg(theme::raised())
                             .p_2()
+                            // nothing a picture draws may leave the card: the
+                            // band already fits it, and the clip keeps a
+                            // future size rule honest
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -5833,35 +5883,6 @@ impl TileView {
             .flex_col()
             .gap_2()
             .child(attachments_el)
-            // What pressing Send will do, while a turn is already running:
-            // the message is parked, not sent. The queue strip above the
-            // composer says how many are parked, but nothing on the composer
-            // said that *this* text is joining them — and Send looks exactly
-            // the same either way.
-            .when(snap.is_busy && snap.density.head_state_word(), |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "composer-queue-mode".into())
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(crate::ui::icon(
-                            "icons/icon-clock.svg",
-                            px(fonts.icon_tiny),
-                            theme::text_muted(),
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(fonts.font_micro))
-                                .text_color(theme::text_muted())
-                                // the wording is the whole point: "queued" alone
-                                // leaves "and then what?" open
-                                .child("Send queues it — sent when this turn ends"),
-                        ),
-                )
-            })
             .child(
                 div()
                     // Concept 1's field: a 10 radius and the accent ink while it

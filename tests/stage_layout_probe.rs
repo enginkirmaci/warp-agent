@@ -23,7 +23,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use warp_agent::store::{ChatItem, ChatLayout, ChatState, PermissionItem, Store};
-use warp_agent::ui::window::{STRIP_TIERS, StripRow, WarpWindow, sort_strip_rows};
+use warp_agent::ui::window::{
+    STRIP_STATUS_RAIL, STRIP_TIERS, StripRow, WarpWindow, sort_strip_rows,
+};
 
 static HOME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -288,6 +290,28 @@ fn focus_layout_keeps_the_strip_beside_the_chat(cx: &mut TestAppContext) {
         STRIP_TIERS.iter().any(|tier| (drawn - tier).abs() <= 1.0),
         "the strip draws at a published tier: {drawn} px, tiers {STRIP_TIERS:?}"
     );
+
+    // A card is the column's width, not the width of whatever its title
+    // happened to be: every card tier pads 8 px on each side, so widening the
+    // window widens the card. The first cut centred the *widest* tier instead,
+    // and a short title drew a 116 px card floating in a 288 px column.
+    if strip_tier_is_card(drawn) {
+        for key in &keys[1..] {
+            let card = strip_card_box(cx, key).expect("every open chat draws a card");
+            assert!(
+                (card.size.width.as_f32() - (drawn - 16.)).abs() <= 1.5,
+                "the card fills the strip's padded width: card {card:?}, strip {strip:?}"
+            );
+        }
+    }
+}
+
+/// Whether a strip width is one of the card tiers (the rail is the badge tier).
+fn strip_tier_is_card(width: f32) -> bool {
+    STRIP_TIERS
+        .iter()
+        .position(|tier| (width - tier).abs() <= 1.0)
+        .is_some_and(|tier| tier < STRIP_STATUS_RAIL)
 }
 
 /// Odak + Şerit with one open chat draws no strip: the "Open chats" column
@@ -637,5 +661,90 @@ fn the_layout_chord_cycles_the_stage(cx: &mut TestAppContext) {
         window.read_with(cx, |window, cx| window.chat_layout_for_probe(cx)),
         ChatLayout::Grid,
         "the chord wraps"
+    );
+}
+
+/// A running chat turns in the strip, the way its sidebar row does.
+///
+/// The strip repeats the sidebar's state, so it has to repeat its motion: the
+/// card used to lead with a still refresh arrow while the same chat's row in
+/// the sidebar turned, and the two columns read as two different facts. The
+/// probe reads the spinner's painted box inside the running card, and its
+/// absence from an idle one, so a view that falls back to the flat glyph fails
+/// here.
+#[gpui::test]
+fn a_running_strip_chat_turns_and_an_idle_one_holds_still(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("stage-strip-motion");
+    let (window, _keys, cx) = window_with(cx, &home, 1, ChatLayout::FocusStrip);
+
+    let folder = home.home.join("workspace").to_string_lossy().to_string();
+    let line = || {
+        vec![ChatItem::UserMessage {
+            key: 0,
+            text: "A line the strip can preview.".into(),
+            created_ms: 2,
+        }]
+    };
+    let (running, idle) = window.update(cx, |window, cx| {
+        window.store.update(cx, |store, cx| {
+            let running =
+                store.seed_probe_tile(&folder, "probe-running", "Running chat", line(), true, cx);
+            let idle = store.seed_probe_tile(&folder, "probe-idle", "Idle chat", line(), false, cx);
+            (running, idle)
+        })
+    });
+    draw(cx);
+
+    let spin = cx
+        .debug_bounds("strip-running-spin")
+        .expect("a running card leads with the family's spinner");
+    let running_box = strip_card_box(cx, &running).expect("the running chat draws a card");
+    let idle_box = strip_card_box(cx, &idle).expect("the idle chat draws a card");
+    let inside = |card: Bounds<Pixels>| {
+        spin.left() >= card.left()
+            && spin.right() <= card.right()
+            && spin.top() >= card.top()
+            && spin.bottom() <= card.bottom()
+    };
+    assert!(
+        inside(running_box),
+        "the spinner is inside the running card: spinner {spin:?}, card {running_box:?}"
+    );
+    assert!(
+        !inside(idle_box),
+        "an idle card keeps its still glyph: spinner {spin:?}, idle card {idle_box:?}"
+    );
+}
+
+/// The badge tier is the one that centres: 40 px badges in a 60 px rail.
+///
+/// The rail is the strip's narrowest step, and it used to hug the left edge
+/// while the *widest* tier was the one centred — the two halves of one rule
+/// were swapped, which is why a wide strip drew the smallest card.
+#[gpui::test]
+fn the_status_rail_centres_its_badges(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("stage-strip-rail");
+    let (_window, keys, cx) = window_with(cx, &home, 2, ChatLayout::FocusStrip);
+
+    // narrow enough that the strip steps all the way down to the badge tier
+    cx.simulate_resize(gpui::size(gpui::px(700.), gpui::px(700.)));
+    draw(cx);
+
+    let strip = cx
+        .debug_bounds("focus-strip")
+        .expect("the strip draws at the rail");
+    assert_eq!(
+        strip.size.width.as_f32(),
+        STRIP_TIERS[STRIP_STATUS_RAIL],
+        "the narrow window draws the badge tier: {strip:?}"
+    );
+    let card = strip_card_box(cx, &keys[1]).expect("the other chat still draws a badge");
+    let gap = (card.center().x.as_f32() - strip.center().x.as_f32()).abs();
+    assert!(
+        gap <= 0.75,
+        "the badge is centred in the rail, not pushed to its left edge (off by {gap} px): \
+         badge {card:?}, rail {strip:?}"
     );
 }

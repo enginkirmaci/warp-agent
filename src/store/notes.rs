@@ -33,6 +33,25 @@ impl Store {
         self.pending_banner.take()
     }
 
+    /// A press on a transcript picture asks the window for the full view. The
+    /// tile owns the decoded image and the window owns the overlay, so the
+    /// hand-off is the picture's bytes, taken once and cleared like the banner.
+    pub fn request_image_preview(
+        &mut self,
+        name: String,
+        png: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_image_preview = Some((name, png));
+        self.repaint(cx);
+    }
+
+    /// Takes that request — `(file name, png)` — clearing it so a redraw cannot
+    /// open the same view twice.
+    pub fn take_image_preview(&mut self) -> Option<(String, Arc<Vec<u8>>)> {
+        self.pending_image_preview.take()
+    }
+
     /// Same note, but only into a tile that actually talks to `ws_key` — a
     /// server's connect/status notes must not surface in a chat that runs on
     /// another server (a dsh draft must not greet with opencode's note).

@@ -12,11 +12,12 @@ use gpui::prelude::*;
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, MouseButton, Render, Role,
     ScrollStrategy, SharedString, StyleRefinement, UniformListScrollHandle, Window,
-    WindowControlArea, canvas, div, px, uniform_list,
+    WindowControlArea, canvas, div, img, px, uniform_list,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use warpui_kit_core::A11y as _;
 use warpui_kit_core::about;
 use warpui_kit_core::list_nav;
@@ -411,6 +412,47 @@ pub fn sort_strip_rows(rows: &mut [StripRow]) {
     });
 }
 
+/// The glyph a strip card leads with: a running chat turns, the rest hold
+/// still.
+///
+/// The strip repeats the sidebar's state, so it repeats the sidebar's motion
+/// too: the sidebar's running row is the family's spinner, and the same chat
+/// frozen as a refresh arrow in the strip read as a second, different fact.
+/// The id is the chat's key, so a redraw keeps the frame the turn was on
+/// instead of restarting it every paint; reduced motion leaves the arc standing
+/// and the card's word still says "running".
+fn strip_state_glyph(
+    key: &str,
+    state: ChatState,
+    size: gpui::Pixels,
+    ink: impl Into<gpui::Hsla>,
+) -> gpui::AnyElement {
+    let ink = ink.into();
+    if state != ChatState::Running {
+        return crate::ui::icon(state.icon(), size, ink).into_any_element();
+    }
+    // the sidebar's running row, verbatim: the family's spinner, named for a
+    // screen reader, with the word beside it carrying the state when motion is
+    // off
+    tip(
+        div()
+            .id(SharedString::from(format!("strip-status-{key}")))
+            .debug_selector(|| "strip-running-spin".into())
+            .role(Role::Status)
+            .aria_label("Running")
+            .flex()
+            .items_center()
+            .child(warpui_kit_core::motion::spinner(
+                SharedString::from(format!("strip-spin-{key}")),
+                "icons/icon-spinner.svg",
+                size,
+                ink,
+            )),
+        "Running",
+    )
+    .into_any_element()
+}
+
 /// One card in the focus layout's strip.
 ///
 /// The three tiers draw the same chat three ways: the full card (title,
@@ -468,14 +510,14 @@ fn strip_card(
             .size(px(shell::scaled(40.)))
             .items_center()
             .justify_center()
-            .child(crate::ui::icon(state.icon(), px(fonts.icon_small), ink));
+            .child(strip_state_glyph(key, state, px(fonts.icon_small), ink));
     }
     card = card.p_2p5().gap_1();
     let head = div()
         .flex()
         .items_center()
         .gap_1p5()
-        .child(crate::ui::icon(state.icon(), px(fonts.icon_tiny), ink))
+        .child(strip_state_glyph(key, state, px(fonts.icon_tiny), ink))
         .child(
             div()
                 .flex_1()
@@ -701,6 +743,13 @@ fn chat_menu_rows(store: &Store, id: &str) -> Vec<SideMenuAction> {
     ]
 }
 
+/// A transcript picture held open over the window: the file it came from and
+/// the window's own decoded copy of it.
+struct ImagePreview {
+    name: String,
+    image: Arc<gpui::RenderImage>,
+}
+
 pub struct WarpWindow {
     pub store: Entity<Store>,
     tile_views: HashMap<String, Entity<TileView>>,
@@ -801,6 +850,13 @@ pub struct WarpWindow {
     /// because a message that vanishes on the next repaint is a message nobody
     /// read — the same reason a tile's own note is not a toast.
     banner: Option<(String, bool)>,
+    /// A transcript picture opened at full size, over every pane. The decoded
+    /// copy is the window's own: the tile may close (and drop its atlas
+    /// entries) while the overlay is still up.
+    image_preview: Option<ImagePreview>,
+    /// The overlay takes the keys while it is up, so a keystroke does not fall
+    /// through to the composer behind it.
+    image_preview_focus: FocusHandle,
     /// The sidebar's keyboard cursor and focus, and the offset that keeps a
     /// stepped row in view.
     sidebar_cursor: Option<SidebarCursor>,
@@ -921,6 +977,8 @@ impl WarpWindow {
             splitter_drag: std::rc::Rc::new(std::cell::Cell::new(None)),
             delete_armed: None,
             banner: None,
+            image_preview: None,
+            image_preview_focus: cx.focus_handle(),
             sidebar_cursor: None,
             sidebar_focus: cx.focus_handle(),
             sidebar_scroll: UniformListScrollHandle::default(),
@@ -1070,6 +1128,13 @@ impl Render for WarpWindow {
             self.banner = Some(taken);
         }
 
+        // a press on a transcript picture asks for the full view; the window
+        // decodes its own copy once, so a chat closing behind the overlay
+        // cannot free what it paints
+        if let Some((name, png)) = self.store.update(cx, |store, _| store.take_image_preview()) {
+            self.open_image_preview(name, &png, window, cx);
+        }
+
         let fonts = self.store.read(cx).fonts;
         let sidebar_visible = self.store.read(cx).sidebar_visible;
         // Settings brings its own section list; the chat tree steps aside
@@ -1126,6 +1191,15 @@ impl Render for WarpWindow {
                     && (event.keystroke.key_char.as_deref() == Some("?")
                         || key == "?"
                         || (key == "/" && (modifiers.shift || modifiers.control)));
+                // The full-size picture is modal: Escape closes it, and no
+                // other chord reaches the panes behind it.
+                if this.image_preview.is_some() {
+                    if key == "escape" {
+                        this.close_image_preview(window, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.shortcuts_open {
                     if key == "escape" || help_key {
                         this.close_shortcuts(window, cx);
@@ -1437,6 +1511,11 @@ impl Render for WarpWindow {
         // not be buried under a page that happens to be open
         if let Some(toasts) = self.render_toasts(cx) {
             root = root.child(toasts);
+        }
+
+        // the full-size picture paints over every pane, under the tooltips
+        if let Some(preview) = self.render_image_preview(window, cx) {
+            root = root.child(preview);
         }
 
         // tooltips paint above everything, menus included
@@ -1795,6 +1874,106 @@ impl WarpWindow {
             stack = stack.child(warpui_kit_core::motion::enter(("toast-enter", id), card));
         }
         Some(stack.into_any_element())
+    }
+
+    /// Decodes the pressed picture into the window's own copy and raises it.
+    ///
+    /// The tile hands over the bytes, not its decoded image: the tile may close
+    /// while the overlay is up, and its cache eviction drops atlas entries.
+    fn open_image_preview(
+        &mut self,
+        name: String,
+        png: &[u8],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(image) = warpui_kit_core::decode_png_render(png) else {
+            return;
+        };
+        if let Some(old) = self.image_preview.replace(ImagePreview { name, image }) {
+            cx.drop_image(old.image, Some(window));
+        }
+        window.focus(&self.image_preview_focus, cx);
+        cx.notify();
+    }
+
+    /// Takes the full view down and hands the keys back to the window root.
+    fn close_image_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = self.image_preview.take() {
+            cx.drop_image(preview.image, Some(window));
+        }
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    /// The full view itself: the picture fitted to the window over a dimmed
+    /// backdrop. A press anywhere, or Escape, closes it; the overlay's own
+    /// focus keeps the keys from reaching the composer behind it.
+    fn render_image_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let preview = self.image_preview.as_ref()?;
+        let viewport = window.viewport_size();
+        let margin = shell::scaled(32.);
+        let free_w = (viewport.width.as_f32() - margin * 2.).max(1.);
+        let free_h = (viewport.height.as_f32() - margin * 2.).max(1.);
+        let intrinsic = preview.image.size(0);
+        let image_w = u32::from(intrinsic.width).max(1) as f32;
+        let image_h = u32::from(intrinsic.height).max(1) as f32;
+        let scale = (free_w / image_w).min(free_h / image_h);
+        let (width, height) = (image_w * scale, image_h * scale);
+        let label = SharedString::from(format!("{} — full size", preview.name));
+        Some(
+            div()
+                .id("image-preview")
+                .debug_selector(|| "image-preview".into())
+                .track_focus(&self.image_preview_focus)
+                .role(Role::Dialog)
+                .aria_label(label)
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui::rgba(0x000000e6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_image_preview(window, cx);
+                }))
+                .child(
+                    img(preview.image.clone())
+                        .w(px(width))
+                        .h(px(height))
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .id("image-preview-close")
+                        .debug_selector(|| "image-preview-close".into())
+                        .role(Role::Button)
+                        .aria_label("Close image")
+                        .absolute()
+                        .top(px(16.))
+                        .right(px(16.))
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(theme::panel())
+                        .hover(|style| style.bg(theme::raised()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_image_preview(window, cx);
+                        }))
+                        .child(crate::ui::icon(
+                            "icons/icon-close.svg",
+                            px(16.),
+                            theme::text(),
+                        )),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The running panel, hanging under the title bar's activity chip: every
@@ -4688,10 +4867,16 @@ impl WarpWindow {
             .overflow_y_scroll()
             .flex()
             .flex_col();
-        if tier > 0 {
-            list = list.p(px(8.)).gap_1p5();
-        } else {
+        // The rail is a column of fixed-size badges, so it centres them; every
+        // card tier stretches, because a card is the column's width and never
+        // the width of whatever its title happened to be. Inverted (the first
+        // cut centred the widest tier instead), widening the window made the
+        // card narrower — a 116 px card floating in a 288 px column — and only
+        // the narrow tiers filled their row.
+        if tier == STRIP_STATUS_RAIL {
             list = list.py(px(8.)).items_center().gap_1p5();
+        } else {
+            list = list.p(px(8.)).gap_1p5();
         }
         for (key, title, workspace, state, last, created) in strip {
             let store = store.clone();

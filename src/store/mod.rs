@@ -2041,6 +2041,21 @@ impl Store {
             .or_else(|| visible().next().map(|t| t.key.clone()))
     }
 
+    /// Whether the focus layout draws its strip: the strip has a row when a
+    /// chat is open beside the focused one. With no other chat the column
+    /// would be an empty frame, so the layout drops it and the focus pane
+    /// keeps the whole stage. The renderer draws exactly the rows this counts,
+    /// so the column's presence and the density ladder's room cannot disagree.
+    pub fn focus_strip_shown(&self) -> bool {
+        let Some(focus) = self.focus_layout_tile_key() else {
+            return false;
+        };
+        self.open_tiles
+            .iter()
+            .filter(|tile| !tile.background)
+            .any(|tile| tile.key != focus)
+    }
+
     /// The title a tile draws, including a draft's placeholder. Public so the
     /// focus layout's strip names a chat the same way its head does.
     pub fn title_for_tile(&self, tile_key: &str) -> String {

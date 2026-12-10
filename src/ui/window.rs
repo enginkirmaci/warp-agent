@@ -4313,7 +4313,17 @@ impl WarpWindow {
         // before its layout gives up a track.
         let pane_width = match layout {
             ChatLayout::Grid => tile_drawn_width(stage_width, tile_columns),
-            ChatLayout::FocusStrip => focus_pane_width(stage_width),
+            // The strip is room the focus pane gives up, but only when it has
+            // a chat to draw: with no other open chat the layout drops the
+            // strip (`render_focus_strip`), so the pane measures the whole
+            // stage instead of a column that is not there.
+            ChatLayout::FocusStrip => {
+                if self.store.read(cx).focus_strip_shown() {
+                    focus_pane_width(stage_width)
+                } else {
+                    stage_width
+                }
+            }
         };
         let density = TileDensity::for_width(pane_width, shell::scaled(1.));
         // Height is the other half of the room: the grid's rows split the
@@ -4547,6 +4557,12 @@ impl WarpWindow {
     /// `STRIP_TIERS[3]` it is a column of status badges, and the chat still
     /// keeps its column. Nothing here stacks the strip beneath the chat, which
     /// is what the old narrow-window behaviour effectively did to the tiles.
+    ///
+    /// With no other open chat the strip is not drawn: the column would be an
+    /// empty frame beside the chat, so the focused chat keeps the whole stage.
+    /// [`crate::store::Store::focus_strip_shown`] is the same decision the
+    /// density ladder measures against, so the column's presence and the pane's
+    /// room cannot disagree.
     fn render_focus_strip(
         &mut self,
         stage_width: f32,
@@ -4601,6 +4617,20 @@ impl WarpWindow {
                     .grid_rows(1)
                     .child(view.cached(StyleRefinement::default())),
             );
+        }
+
+        // The strip is the other open chats, and with none of them the column
+        // would be an empty frame beside the chat: the layout drops it and the
+        // focus pane keeps the whole stage.
+        if strip.is_empty() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .overflow_hidden()
+                .child(main)
+                .into_any_element();
         }
 
         let store = self.store.clone();

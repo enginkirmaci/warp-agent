@@ -10,6 +10,8 @@
 //! the chat at every width, its width follows the published tiers, and it
 //! never takes the chat's whole column — which is what a stacking layout would
 //! look like from the outside.
+//! And with no other open chat there is no strip at all: a lone chat draws no
+//! empty column and keeps the whole stage.
 //!
 //! The last scenario draws the strip's order: the column used to repeat the
 //! chats' open order, so the one chat blocked on a person could sit under ten
@@ -285,6 +287,63 @@ fn focus_layout_keeps_the_strip_beside_the_chat(cx: &mut TestAppContext) {
     assert!(
         STRIP_TIERS.iter().any(|tier| (drawn - tier).abs() <= 1.0),
         "the strip draws at a published tier: {drawn} px, tiers {STRIP_TIERS:?}"
+    );
+}
+
+/// Odak + Şerit with one open chat draws no strip: the "Open chats" column
+/// would be an empty frame beside the chat, so the layout drops it and the
+/// chat keeps the whole stage. Seeding a second chat brings the column back
+/// and takes room from the chat — the strip never had width of its own.
+#[gpui::test]
+fn focus_layout_draws_no_strip_with_one_chat(cx: &mut TestAppContext) {
+    let _lock = lock();
+    let home = HomeGuard::new("stage-focus-solo");
+    let (window, keys, cx) = window_with(cx, &home, 1, ChatLayout::FocusStrip);
+
+    assert!(
+        cx.debug_bounds("focus-strip").is_none(),
+        "one open chat leaves nothing to list, so the strip draws no column"
+    );
+    let solo = tile_box(cx, &window, &keys[0]);
+    assert!(solo.w > 0., "the focused chat still draws: {solo:?}");
+
+    // The second chat is the strip's first row.
+    let workspace = home.home.join("workspace");
+    let folder = workspace.to_string_lossy().to_string();
+    window.update(cx, |window, cx| {
+        window.store.update(cx, |store, cx| {
+            store.seed_probe_tile(
+                &folder,
+                "probe-chat-1",
+                "Probe chat 1",
+                vec![ChatItem::UserMessage {
+                    key: 0,
+                    text: "One message, so the transcript has a row to lay out.".into(),
+                    created_ms: 2,
+                }],
+                false,
+                cx,
+            );
+        })
+    });
+    draw(cx);
+
+    let strip = cx
+        .debug_bounds("focus-strip")
+        .expect("the strip returns with its first chat to draw");
+    let paired = tile_box(cx, &window, &keys[0]);
+    assert!(
+        solo.w > paired.w,
+        "the strip takes room from the chat once it has a row: {} px vs {} px",
+        solo.w,
+        paired.w
+    );
+    // The chat keeps the reading measure: it stays wider than the strip.
+    assert!(
+        paired.w > strip.size.width.as_f32(),
+        "the chat stays wider than the strip: {} px vs {} px",
+        paired.w,
+        strip.size.width.as_f32()
     );
 }
 

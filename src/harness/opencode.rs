@@ -203,6 +203,7 @@ impl OpenCodeV1Harness {
         let health = Arc::clone(&self.health);
         let pending = Arc::clone(&self.pending);
         let stream_down = Arc::clone(&self.stream_down);
+        let stream_state = Arc::new(Mutex::new(V1StreamState::default()));
         let task = self.runtime.spawn(async move {
             let mut attempts = 0u32;
             let mut delay = RECONNECT_INITIAL;
@@ -212,8 +213,13 @@ impl OpenCodeV1Harness {
                 let on_event = {
                     let tx = tx.clone();
                     let pending = Arc::clone(&pending);
+                    let stream_state = Arc::clone(&stream_state);
                     move |event: Value| {
-                        if let Some(typed) = translate_event(&event) {
+                        let typed = {
+                            let mut state = stream_state.lock().expect("v1 stream state");
+                            translate_stream_event(&event, &mut state)
+                        };
+                        if let Some(typed) = typed {
                             pending.observe(&typed);
                             let _ = tx.try_send(typed);
                         }
@@ -832,6 +838,115 @@ impl Drop for OpenCodeV1Harness {
     }
 }
 
+/// The live text the v1 stream is growing.
+///
+/// v1 sends a part's first and last states as `message.part.updated` snapshots
+/// and everything between as `message.part.delta` frames. The typed stream
+/// carries full snapshots only, so the pump folds the deltas back into one —
+/// exactly what the v2 adapter does with its own deltas. Without this the text
+/// lands in one jump when the part completes.
+#[derive(Default)]
+struct V1StreamState {
+    parts: HashMap<String, V1StreamPart>,
+}
+
+struct V1StreamPart {
+    session: SessionId,
+    message_id: String,
+    reasoning: bool,
+    text: String,
+}
+
+/// Translate one frame with the live-text state in hand. `message.part.updated`
+/// starts or settles a part and is forwarded whole; `message.part.delta` grows
+/// the tracked text into the same full snapshot.
+fn translate_stream_event(event: &Value, state: &mut V1StreamState) -> Option<HarnessEvent> {
+    let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+    let properties = event.get("properties").unwrap_or(event);
+    match kind {
+        "message.part.updated" => {
+            remember_stream_part(properties, state);
+            translate_event(event)
+        }
+        "message.part.delta" => grow_stream_part(properties, state),
+        _ => translate_event(event),
+    }
+}
+
+fn remember_stream_part(properties: &Value, state: &mut V1StreamState) {
+    let Some(part) = properties.get("part") else {
+        return;
+    };
+    let Some(id) = part.get("id").and_then(Value::as_str) else {
+        return;
+    };
+    let reasoning = match part.get("type").and_then(Value::as_str) {
+        Some("text") => false,
+        Some("reasoning") => true,
+        // a tool or step part does not stream text
+        _ => return,
+    };
+    let Some(session) = part
+        .get("sessionID")
+        .and_then(Value::as_str)
+        .or_else(|| properties.get("sessionID").and_then(Value::as_str))
+        .map(SessionId::new)
+    else {
+        return;
+    };
+    state.parts.insert(
+        id.to_string(),
+        V1StreamPart {
+            session,
+            message_id: part
+                .get("messageID")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            reasoning,
+            text: part
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        },
+    );
+}
+
+fn grow_stream_part(properties: &Value, state: &mut V1StreamState) -> Option<HarnessEvent> {
+    // v1's live frame is flat (`partID`/`field`/`delta` next to the session);
+    // the nested `part` spelling is accepted too, like the dsh stream's.
+    let part = properties.get("part").unwrap_or(properties);
+    let id = part
+        .get("partID")
+        .and_then(Value::as_str)
+        .or_else(|| part.get("id").and_then(Value::as_str))?;
+    if part.get("field").and_then(Value::as_str).unwrap_or("text") != "text" {
+        return None;
+    }
+    let delta = part.get("delta").and_then(Value::as_str)?;
+    if delta.is_empty() {
+        return None;
+    }
+    // a part whose start this pump never saw cannot be guessed as text or
+    // reasoning: wait for the part's own full snapshot instead
+    let tracked = state.parts.get_mut(id)?;
+    tracked.text.push_str(delta);
+    let payload = if tracked.reasoning {
+        PartPayload::Reasoning(tracked.text.clone())
+    } else {
+        PartPayload::Text(tracked.text.clone())
+    };
+    Some(HarnessEvent::PartSnapshot {
+        part: PartSnapshot {
+            id: id.to_string(),
+            session: tracked.session.clone(),
+            message_id: tracked.message_id.clone(),
+            payload,
+        },
+    })
+}
+
 /// Translate one opencode v1 `/event` frame into the typed vocabulary.
 ///
 /// Unknown events (todos, logs, plugin chatter) are ignored; the adapter's
@@ -1297,7 +1412,9 @@ fn read_strings(value: Option<&Value>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LadderStep, OpenCodeV1Harness, translate_event};
+    use super::{
+        LadderStep, OpenCodeV1Harness, V1StreamState, translate_event, translate_stream_event,
+    };
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessId, HealthState, MessageRole,
         PartPayload, PermissionDecision, SessionId, SessionState, TaskStatus, Todo, ToolState,
@@ -1613,6 +1730,104 @@ mod tests {
         assert_eq!(todos[0].status, TaskStatus::Pending);
     }
 
+    /// opencode v1 streams a part as start snapshot, then deltas, then a last
+    /// snapshot. The typed stream must carry each delta as a growing full
+    /// snapshot, or the answer lands in one jump when the part completes.
+    #[test]
+    fn v1_text_deltas_stream_through_the_typed_stream() {
+        let mut state = V1StreamState::default();
+        let start = translate_stream_event(
+            &json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "part": {
+                        "id": "prt_1",
+                        "sessionID": "ses_1",
+                        "messageID": "msg_1",
+                        "type": "text",
+                        "text": "",
+                    },
+                },
+            }),
+            &mut state,
+        )
+        .expect("the start snapshot translates");
+        assert!(matches!(
+            start,
+            HarnessEvent::PartSnapshot { part }
+                if part.payload == PartPayload::Text(String::new())
+        ));
+
+        let part = |delta: &str| {
+            json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "messageID": "msg_1",
+                    "partID": "prt_1",
+                    "field": "text",
+                    "delta": delta,
+                },
+            })
+        };
+        let first = translate_stream_event(&part("hel"), &mut state).expect("the first delta");
+        assert!(matches!(
+            first,
+            HarnessEvent::PartSnapshot { part }
+                if part.id == "prt_1"
+                    && part.message_id == "msg_1"
+                    && part.payload == PartPayload::Text("hel".into())
+        ));
+        let second = translate_stream_event(&part("lo"), &mut state).expect("the second delta");
+        assert!(matches!(
+            second,
+            HarnessEvent::PartSnapshot { part }
+                if part.payload == PartPayload::Text("hello".into())
+        ));
+
+        // the part's last snapshot is authoritative and replaces the fold
+        let end = translate_stream_event(
+            &json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "part": {
+                        "id": "prt_1",
+                        "sessionID": "ses_1",
+                        "messageID": "msg_1",
+                        "type": "text",
+                        "text": "hello!",
+                    },
+                },
+            }),
+            &mut state,
+        )
+        .expect("the end snapshot translates");
+        assert!(matches!(
+            end,
+            HarnessEvent::PartSnapshot { part }
+                if part.payload == PartPayload::Text("hello!".into())
+        ));
+
+        // a delta for a part this pump never saw a start for is dropped: its
+        // kind (text or reasoning) cannot be guessed
+        let orphan = translate_stream_event(
+            &json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "messageID": "msg_1",
+                    "partID": "prt_missing",
+                    "field": "text",
+                    "delta": "tail",
+                },
+            }),
+            &mut state,
+        );
+        assert!(orphan.is_none());
+    }
+
     #[test]
     fn an_unknown_event_is_ignored() {
         assert!(translate_event(&json!({ "type": "todo.updated" })).is_none());
@@ -1678,6 +1893,39 @@ mod tests {
                         "sessionID": "ses_1",
                         "messageID": "msg_1",
                         "type": "text",
+                        "text": "",
+                    },
+                },
+            }),
+            json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "messageID": "msg_1",
+                    "partID": "prt_1",
+                    "field": "text",
+                    "delta": "hello ",
+                },
+            }),
+            json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "messageID": "msg_1",
+                    "partID": "prt_1",
+                    "field": "text",
+                    "delta": "from opencode v1",
+                },
+            }),
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "part": {
+                        "id": "prt_1",
+                        "sessionID": "ses_1",
+                        "messageID": "msg_1",
+                        "type": "text",
                         "text": "hello from opencode v1",
                     },
                 },
@@ -1687,22 +1935,47 @@ mod tests {
                 "properties": { "sessionID": "ses_1" },
             }),
         ];
-        store.update(cx, |store, cx| {
-            for frame in frames {
-                if let Some(event) = translate_event(&frame) {
+        // the row after each frame that touches the transcript: a streamed
+        // answer must grow in place, not land only once the part completes
+        let expected = [
+            None,              // session.created
+            None,              // session.updated
+            None,              // message.updated
+            Some(""),          // the part's start snapshot
+            Some("hello "),    // first delta
+            Some("hello from opencode v1"), // second delta
+            Some("hello from opencode v1"), // the authoritative end snapshot
+            None,              // session.idle
+        ];
+        let text = |cx: &mut gpui::TestAppContext| {
+            store.read_with(cx, |store, _| {
+                store
+                    .tile_by_key(&key)
+                    .and_then(|tile| {
+                        tile.items.iter().find_map(|item| match item.as_ref() {
+                            ChatItem::AssistantText { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                    })
+            })
+        };
+        let mut state = V1StreamState::default();
+        for (index, frame) in frames.iter().enumerate() {
+            let event = translate_stream_event(frame, &mut state);
+            if let Some(event) = event {
+                store.update(cx, |store, cx| {
                     store
                         .ingest_harness_event(&HarnessId::new("opencode"), event, cx)
                         .expect("the typed event ingests");
-                }
+                });
             }
-        });
+            if let Some(expected) = expected[index] {
+                assert_eq!(text(cx), Some(expected.to_string()), "after frame {index}");
+            }
+        }
         store.read_with(cx, |store, _| {
             let tile = store.tile_by_key(&key).expect("the tile is open");
             assert_eq!(tile.title, "V1 chat");
-            assert!(tile.items.iter().any(|item| matches!(
-                item.as_ref(),
-                ChatItem::AssistantText { text, .. } if text == "hello from opencode v1"
-            )));
             assert!(!store.is_busy("ses_1"));
         });
     }

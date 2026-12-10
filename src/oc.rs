@@ -1571,10 +1571,10 @@ pub enum UiEvent {
     },
     SessionsLoaded {
         ws_key: String,
-        /// True when the reply came from the shared app-wide server (such a
-        /// list must never prune a workspace server's chats, and vice versa);
-        /// carried on the event so replies can never be misattributed
-        shared: bool,
+        /// The adapter that answered. A list may only prune the chats its own
+        /// server owns, and the tag chooses the client a chat reopens with, so
+        /// the reply carries its source instead of guessing from the ws key.
+        harness: HarnessId,
         result: Result<Vec<SessionInfo>>,
     },
     MessagesLoaded {
@@ -2071,9 +2071,6 @@ async fn net_loop(
                 let Some((harness, directory, handle)) = target else {
                     continue;
                 };
-                let app_scope = registry.get(&harness).is_some_and(|descriptor| {
-                    descriptor.scope == crate::harness::InstanceScope::App
-                });
                 let event_tx = event_tx.clone();
                 let ws_key = ws_key.clone();
                 tokio::spawn(async move {
@@ -2083,7 +2080,6 @@ async fn net_loop(
                             &handle,
                             &harness,
                             directory.as_deref(),
-                            app_scope,
                             &target_ws,
                             request,
                         )
@@ -2385,7 +2381,6 @@ fn dispatch_request(
     handle: &HarnessHandle,
     harness: &HarnessId,
     directory: Option<&std::path::Path>,
-    app_scope: bool,
     ws_key: &str,
     request: ApiRequest,
 ) -> Option<UiEvent> {
@@ -2395,7 +2390,7 @@ fn dispatch_request(
     match request {
         ApiRequest::ListSessions => Some(UiEvent::SessionsLoaded {
             ws_key: ws_key.to_string(),
-            shared: app_scope,
+            harness: harness.clone(),
             result: typed(instance.sessions())
                 .map(|sessions| sessions.into_iter().map(bridge::session_info).collect()),
         }),
@@ -2413,7 +2408,7 @@ fn dispatch_request(
             });
             Some(UiEvent::SessionsLoaded {
                 ws_key: folder,
-                shared: true,
+                harness: harness.clone(),
                 result,
             })
         }
@@ -2757,21 +2752,20 @@ mod tests {
             &handle,
             &HarnessId::new("opencode"),
             Some(std::path::Path::new("/tmp/ws")),
-            false,
             "/tmp/ws",
             ApiRequest::ListSessions,
         )
         .expect("a sessions answer");
         let UiEvent::SessionsLoaded {
             ws_key,
-            shared,
+            harness,
             result,
         } = event
         else {
             panic!("expected a sessions answer");
         };
         assert_eq!(ws_key, "/tmp/ws");
-        assert!(!shared);
+        assert_eq!(harness, HarnessId::new("opencode"));
         let sessions = result.expect("the adapter lists sessions");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "s1");
@@ -2797,7 +2791,6 @@ mod tests {
             &handle,
             &HarnessId::new("dsh"),
             None,
-            true,
             "dsh",
             ApiRequest::ListSessionsIn {
                 folder: "/tmp/ws".into(),
@@ -2806,14 +2799,18 @@ mod tests {
         .expect("a sessions answer");
         let UiEvent::SessionsLoaded {
             ws_key,
-            shared,
+            harness,
             result,
         } = event
         else {
             panic!("expected a sessions answer");
         };
         assert_eq!(ws_key, "/tmp/ws");
-        assert!(shared, "an app-wide instance's folder list is shared");
+        assert_eq!(
+            harness,
+            HarnessId::new("dsh"),
+            "the reply names the adapter that answered"
+        );
         let sessions = result.expect("the adapter lists sessions");
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "mine");
@@ -2831,7 +2828,6 @@ mod tests {
             &handle,
             &HarnessId::new("dsh"),
             None,
-            true,
             "dsh",
             ApiRequest::CreateSessionIn {
                 folder: "/tmp/ws".into(),
@@ -2871,7 +2867,6 @@ mod tests {
             &handle,
             &HarnessId::new("opencode"),
             Some(std::path::Path::new("/tmp/ws")),
-            false,
             "/tmp/ws",
             ApiRequest::ListCommands,
         )
@@ -2899,7 +2894,6 @@ mod tests {
             &handle,
             &HarnessId::new("dsh"),
             None,
-            true,
             "dsh",
             ApiRequest::ExecuteCommand {
                 session_id: "s1".into(),

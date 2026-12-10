@@ -2478,6 +2478,7 @@ fn flush_live(
     let Some(live) = state.live.as_mut() else {
         return;
     };
+    let pending = live.pending_bytes;
     live.pending_bytes = 0;
     live.last_flush = Some(Instant::now());
     let message_id = live.message_id.clone();
@@ -2560,6 +2561,13 @@ fn flush_live(
     }
     parts.sort_by_key(|(index, _)| *index);
     deltas.sort_by_key(|(index, _)| *index);
+    // one line per flush is the only way to see the stream's real cadence in a
+    // log: a stalled answer is a run of flushes that carry nothing
+    tracing::debug!(
+        "[dsh] live flush {message_id}: {} snapshots, {} deltas, {pending} bytes, force={force}",
+        parts.len(),
+        deltas.len()
+    );
     for (_, part) in parts {
         let id = part["id"].as_str().unwrap_or_default().to_string();
         if !live.emitted.iter().any(|sent| sent == &id) {

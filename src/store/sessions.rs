@@ -3,11 +3,96 @@ use super::*;
 impl Store {
     // ---- session list maintenance ----
 
+    /// Reads an attached adapter's own chat list and files it under the
+    /// workspace folders it names.
+    ///
+    /// An attached adapter (opencode v2) is one app-wide service with no
+    /// per-workspace child, so none of the events that pull a workspace
+    /// server's list ever fire for it: without this read the sections only
+    /// fill from live `session.created` events, and every chat that existed
+    /// before this launch stays invisible. The adapter lives in the store, not
+    /// on the net thread, which is why the read happens here — one call per
+    /// attach or section open, the way the catalog is read.
+    ///
+    /// `folder` narrows the refresh to one workspace's section; None seeds
+    /// every workspace at once.
+    pub fn refresh_attached_session_lists(&mut self, folder: Option<&str>, cx: &mut Context<Self>) {
+        let harnesses: Vec<HarnessId> = self
+            .attached
+            .keys()
+            .filter(|id| crate::harness::attached(id))
+            .cloned()
+            .collect();
+        for harness in harnesses {
+            let Some(mut adapter) = self.attached.remove(&harness) else {
+                continue;
+            };
+            let listed = adapter.sessions();
+            self.attached.insert(harness.clone(), adapter);
+            let summaries = match listed {
+                Ok(summaries) => summaries,
+                Err(err) => {
+                    tracing::debug!("{harness} session list failed: {err}");
+                    continue;
+                }
+            };
+            let rows: Vec<(String, crate::oc::SessionInfo)> = summaries
+                .into_iter()
+                .filter_map(|summary| {
+                    let directory = summary.directory.as_ref()?.to_string_lossy().to_string();
+                    Some((directory, crate::harness::bridge::session_info(summary)))
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let folders: Vec<String> = match folder {
+                Some(folder) => vec![folder.to_string()],
+                None => self
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.folder_path().to_string())
+                    .collect(),
+            };
+            for folder in folders {
+                let ours: Vec<crate::oc::SessionInfo> = rows
+                    .iter()
+                    .filter(|(directory, _)| directory == &folder)
+                    .map(|(_, info)| info.clone())
+                    .collect();
+                if ours.is_empty() {
+                    continue;
+                }
+                self.apply_session_list(&folder, ours, &harness, cx);
+            }
+        }
+    }
+
+    /// Boots every enabled attached adapter so its chats can be listed.
+    ///
+    /// The section asks for a folder's chats the moment it opens, but an
+    /// attached service has to be discovered first; without this the first
+    /// ask finds no adapter and nothing retries until someone opens a chat on
+    /// it. The ready answer seeds every workspace again
+    /// ([`Store::refresh_attached_session_lists`]), so a service that is still
+    /// starting loses nothing.
+    pub fn warm_attached_harnesses(&mut self, cx: &mut Context<Self>) {
+        let enabled: Vec<HarnessId> = crate::harness::registry()
+            .iter()
+            .filter(|descriptor| crate::harness::attached(&descriptor.id))
+            .map(|descriptor| descriptor.id.clone())
+            .filter(|id| self.settings.harness_enabled(id.as_str()))
+            .collect();
+        for harness in enabled {
+            self.ensure_attached(&harness, cx);
+        }
+    }
+
     pub(super) fn apply_session_list(
         &mut self,
         ws_key: &str,
         sessions: Vec<SessionInfo>,
-        is_shared_list: bool,
+        owner: &HarnessId,
         cx: &mut Context<Self>,
     ) {
         // a deleted chat can still ride a server list (the shared server archives
@@ -21,13 +106,14 @@ impl Store {
         // out of every sidebar list below. dsh's own web client draws the same
         // line, and opencode's CLI lists top-level sessions only.
         self.note_subagent_chats(ws_key, &sessions);
-        if is_shared_list {
-            for s in &sessions {
-                self.ui.harness_by_session.insert(
-                    s.id.clone(),
-                    crate::harness::shared_server_id().unwrap_or_default(),
-                );
-            }
+        // every row this list carries belongs to the adapter that answered:
+        // without the tag the store guesses the workspace's harness, so a chat
+        // from an app-wide adapter (dsh, opencode v2) reopens through the
+        // wrong client and the lists fight over which of them own it
+        for s in &sessions {
+            self.ui
+                .harness_by_session
+                .insert(s.id.clone(), owner.clone());
         }
         // A row the harness marks `origin: subagent` is a child even when its
         // parent link is missing: the sidebar must not grow a chat row for a
@@ -86,10 +172,10 @@ impl Store {
             .into_iter()
             .filter(|s| !children.contains(&s.id))
             .collect();
-        // a shared-server list's entries are its chats by definition: mark them and
-        // track the ones this workspace doesn't know yet (revealed here by
-        // cwd, e.g. created from another window)
-        if is_shared_list {
+        // An app-wide server (dsh, opencode v2) is not per workspace: its list
+        // reveals the chats this folder has not seen yet by their own cwd
+        let app_wide = crate::harness::shared_server(owner) || crate::harness::attached(owner);
+        if app_wide {
             let unknown: Vec<SessionInfo> = {
                 let known = self
                     .workspaces
@@ -165,7 +251,7 @@ impl Store {
                     .unwrap_or_default();
                 existing
                     .into_iter()
-                    .filter(|chat| self.session_is_shared(&chat.id) != is_shared_list)
+                    .filter(|chat| self.session_harness(&chat.id) != *owner)
                     .filter(|chat| !self.is_subagent_chat(&chat.id))
                     .collect()
             };
@@ -199,14 +285,11 @@ impl Store {
         });
         let alive: HashSet<String> = mine.iter().map(|s| s.id.clone()).collect();
         // drop chats that no longer exist on the server — only the ones this
-        // list's server owns (a shared list knows nothing about workspace sessions)
+        // list's server owns (another harness's list knows nothing about them)
         let gone: Vec<String> = state
             .sessions
             .iter()
-            .filter(|id| {
-                let shared = self.session_is_shared(id);
-                shared == is_shared_list && !alive.contains(*id)
-            })
+            .filter(|id| self.session_harness(id) == *owner && !alive.contains(*id))
             .cloned()
             .collect();
         if !gone.is_empty() {
@@ -256,7 +339,7 @@ impl Store {
                 .unwrap_or_default();
             existing
                 .into_iter()
-                .filter(|item| self.session_is_shared(&item.id) != is_shared_list)
+                .filter(|item| self.session_harness(&item.id) != *owner)
                 .filter(|item| !self.is_subagent_chat(&item.id))
                 .collect()
         };
@@ -749,7 +832,12 @@ mod reconcile_tests {
                 running: false,
                 origin: None,
             };
-            store.apply_session_list(&folder, vec![idle], false, cx);
+            store.apply_session_list(
+                &folder,
+                vec![idle],
+                &crate::harness::workspace_harness().unwrap_or_default(),
+                cx,
+            );
             assert!(
                 !store.is_busy("session-stuck"),
                 "the list is the authority: a row that is not running clears the set"
@@ -766,8 +854,93 @@ mod reconcile_tests {
                 running: true,
                 origin: None,
             };
-            store.apply_session_list(&folder, vec![busy], false, cx);
+            store.apply_session_list(
+                &folder,
+                vec![busy],
+                &crate::harness::workspace_harness().unwrap_or_default(),
+                cx,
+            );
             assert!(store.is_busy("session-busy"));
+        });
+    }
+
+    /// An attached adapter (opencode v2) is one app-wide service: its list
+    /// carries a folder's chats but must never prune the ones dsh's own list
+    /// put in the same section, and each chat has to keep the harness that
+    /// listed it — that tag is what a reopen uses to pick the client.
+    #[gpui_kit::gpui::test]
+    fn an_attached_list_fills_its_section_beside_the_shared_one(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let home = HomeGuard::new();
+        let folder = home.home.join("workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+
+        let store = cx.update(Store::for_probe);
+        store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+        });
+        let row = |id: &str, title: &str| crate::oc::SessionInfo {
+            id: id.into(),
+            title: title.into(),
+            updated_ms: 2,
+            created_ms: 1,
+            parent_id: None,
+            running: false,
+            origin: None,
+        };
+        let shared = crate::harness::shared_server_id().expect("a shared harness");
+        let attached = crate::harness::attached_id().expect("an attached harness");
+
+        // the attached service's list lands first: the section learns the chat
+        store.update(cx, |store, cx| {
+            store.apply_session_list(&folder, vec![row("ses_v2", "v2 chat")], &attached, cx);
+        });
+        store.read_with(cx, |store, _| {
+            let ws = store
+                .workspaces
+                .iter()
+                .find(|ws| ws.folder_path() == folder)
+                .expect("workspace");
+            assert_eq!(ws.state.sessions, vec!["ses_v2".to_string()]);
+            assert_eq!(store.session_harness("ses_v2"), attached);
+        });
+
+        // dsh's list for the same folder knows nothing about it, and must keep
+        // it: the section holds both servers' chats
+        store.update(cx, |store, cx| {
+            store.apply_session_list(&folder, vec![row("ses_dsh", "dsh chat")], &shared, cx);
+        });
+        store.read_with(cx, |store, _| {
+            let ws = store
+                .workspaces
+                .iter()
+                .find(|ws| ws.folder_path() == folder)
+                .expect("workspace");
+            assert!(
+                ws.state.sessions.iter().any(|id| id == "ses_v2"),
+                "the attached chat survives another harness's list"
+            );
+            assert!(ws.state.sessions.iter().any(|id| id == "ses_dsh"));
+            assert_eq!(store.session_harness("ses_v2"), attached);
+            assert_eq!(store.session_harness("ses_dsh"), shared);
+            let ids: Vec<&str> = ws.chats.iter().map(|chat| chat.id.as_str()).collect();
+            assert!(ids.contains(&"ses_v2") && ids.contains(&"ses_dsh"));
+        });
+
+        // an attached chat that the service no longer has is the one its own
+        // list may drop; the dsh chat stays
+        store.update(cx, |store, cx| {
+            store.apply_session_list(&folder, Vec::new(), &attached, cx);
+        });
+        store.read_with(cx, |store, _| {
+            let ws = store
+                .workspaces
+                .iter()
+                .find(|ws| ws.folder_path() == folder)
+                .expect("workspace");
+            assert!(!ws.state.sessions.iter().any(|id| id == "ses_v2"));
+            assert!(ws.state.sessions.iter().any(|id| id == "ses_dsh"));
         });
     }
 }

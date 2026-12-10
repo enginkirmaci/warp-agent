@@ -373,13 +373,13 @@ impl Store {
             }
             UiEvent::SessionsLoaded {
                 ws_key,
-                shared,
+                harness,
                 result,
             } => match result {
                 // the event names its own source: a shared-server list
                 // carries the workspace folder and must never prune the same
                 // workspace's per-workspace chats — and vice versa
-                Ok(sessions) => self.apply_session_list(&ws_key, sessions, shared, cx),
+                Ok(sessions) => self.apply_session_list(&ws_key, sessions, &harness, cx),
                 Err(err) => tracing::debug!("session list refresh failed: {err:#}"),
             },
             UiEvent::MessagesLoaded {

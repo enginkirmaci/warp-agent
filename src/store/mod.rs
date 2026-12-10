@@ -2449,6 +2449,10 @@ impl Store {
                 self.attached.insert(harness.clone(), adapter);
                 self.attached_status.remove(&harness);
                 self.load_attached_catalog(&harness, cx);
+                // the service is up for the first time: seed every section
+                // with the chats its own store already holds, because no child
+                // process will ever announce them
+                self.refresh_attached_session_lists(None, cx);
                 let id = harness.clone();
                 cx.spawn(async move |store, cx| {
                     while let Ok(event) = events.recv().await {
@@ -3370,6 +3374,10 @@ impl Store {
                 },
             });
         }
+        // an attached adapter has no child of its own to announce itself, so
+        // its service is booted and the folder's chats are read directly
+        self.warm_attached_harnesses(cx);
+        self.refresh_attached_session_lists(Some(path), cx);
         if !running {
             return;
         }
@@ -3429,6 +3437,10 @@ impl Store {
             // the list (and every pending open) flows once ServerStarted lands
             self.ensure_shared_server(cx);
         }
+        // the same for an attached adapter: its service is app-wide, so the
+        // expanded section is the one thing that reads this folder's chats
+        self.warm_attached_harnesses(cx);
+        self.refresh_attached_session_lists(Some(path), cx);
     }
     // ---- attachments ----
 
@@ -4202,7 +4214,7 @@ mod command_flow_tests {
             store.on_net_event(
                 UiEvent::SessionsLoaded {
                     ws_key: folder.clone(),
-                    shared: true,
+                    harness: crate::harness::shared_server_id().unwrap_or_default(),
                     result: Ok(vec![
                         SessionInfo {
                             id: "session-root".into(),

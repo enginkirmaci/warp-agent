@@ -1925,6 +1925,77 @@ mod tests {
         });
     }
 
+    /// A harness announces a session it has only just added as idle before
+    /// its first turn starts (dsh folds `api-session/added` with
+    /// running=false into `session.idle`). Settling a parked door run on that
+    /// idle answered it with no text and retired the background chat, which
+    /// aborted the turn the run was waiting for; the run must wait for the
+    /// turn it was started for.
+    #[gpui_kit::gpui::test]
+    fn an_added_sessions_idle_leaves_the_door_run_parked(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let home = crate::store::test_support::HomeGuard::new();
+        let folder = home.home.join("door-workspace");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(Store::for_probe);
+        let (reply, mut received) = tokio::sync::oneshot::channel();
+        let run = 21;
+        store.update(cx, |store, cx| {
+            store.add_workspace(&folder, cx);
+            let tile_key = store.seed_probe_tile(&folder, "s1", "probe", Vec::new(), false, cx);
+            store.ipc_runs.insert(
+                run,
+                IpcRun {
+                    workspace: folder.clone(),
+                    tile_key,
+                    session_id: Some("s1".into()),
+                    background: true,
+                    reply,
+                },
+            );
+            store.on_harness_event(
+                &HarnessId::from("dsh"),
+                None,
+                HarnessEvent::SessionStatus {
+                    session: SessionId::new("s1"),
+                    state: SessionState::Idle,
+                },
+                cx,
+            );
+            assert!(
+                store.ipc_runs.contains_key(&run),
+                "the add-time idle keeps the run waiting for its turn"
+            );
+        });
+        assert!(
+            received.try_recv().is_err(),
+            "no answer goes out for a turn that has not run"
+        );
+
+        // the turn starts and then ends: its own idle settles the run
+        store.update(cx, |store, cx| {
+            for state in [SessionState::Busy, SessionState::Idle] {
+                store.on_harness_event(
+                    &HarnessId::from("dsh"),
+                    None,
+                    HarnessEvent::SessionStatus {
+                        session: SessionId::new("s1"),
+                        state,
+                    },
+                    cx,
+                );
+            }
+        });
+        let answer = received
+            .try_recv()
+            .expect("the turn's own idle answers the run");
+        assert!(answer.is_ok());
+        store.read_with(cx, |store, _| {
+            assert!(!store.ipc_runs.contains_key(&run));
+        });
+    }
+
     /// `harness start` parks on the app's own server-start bookkeeping and
     /// answers when the runner reports the boot.
     #[gpui_kit::gpui::test]

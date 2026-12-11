@@ -157,6 +157,15 @@ impl Store {
             "session.idle" => {
                 let idle_session = read_session_id(data);
                 if let Some(sid) = idle_session {
+                    // a harness reports a session it has only just added as
+                    // idle before its first turn starts (dsh folds
+                    // `api-session/added` with running=false into this event).
+                    // Settling a door run on that idle answers it with no text
+                    // and retires the background chat, which aborts the very
+                    // turn the run is waiting for, so only a session that
+                    // actually ran — or one that already has text — may answer
+                    // it below.
+                    let turn_ran = self.running_by_session.contains(sid);
                     self.set_running(Some(sid), false);
                     self.set_subagent_running(sid, false);
                     // the turn is over: the status note must not outlive it
@@ -213,12 +222,23 @@ impl Store {
                         .map(|(run, _)| *run)
                         .collect();
                     for run in done {
+                        // the answer is read before the run leaves the map: an
+                        // add-time idle settles nothing and leaves the run for
+                        // the turn's own idle
+                        let text = {
+                            let Some(entry) = self.ipc_runs.get(&run) else {
+                                continue;
+                            };
+                            self.ipc_run_answer_text(&sid, &entry.tile_key)
+                        };
+                        if !turn_ran && text.is_empty() {
+                            continue;
+                        }
                         // the latch exists only for a run that may still be
                         // cancelled: a settled run must not leave one behind,
                         // or the map grows with every completed door run
                         self.ipc_forget_cancelled_run(run);
                         if let Some(entry) = self.ipc_runs.remove(&run) {
-                            let text = self.ipc_run_answer_text(&sid, &entry.tile_key);
                             let _ = entry.reply.send(Ok(serde_json::json!({"text": text})));
                             if entry.background {
                                 self.retire_background_run(&sid, cx);

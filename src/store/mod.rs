@@ -2798,14 +2798,29 @@ impl Store {
     }
 
     /// Re-reads one harness's model catalog for the settings picker. Starts
-    /// the backend when it is not up; `ModelsLoaded` refreshes the rows. The
-    /// dsh path shares the one `dsh web` server; opencode uses the built-in
-    /// General workspace, the same place the door's first models request goes.
+    /// the backend when it is not up; a managed server answers with
+    /// `ModelsLoaded`, while an attached adapter (opencode v2) loads its
+    /// catalog synchronously once it is in. The dsh path shares the one
+    /// `dsh web` server; opencode uses the built-in General workspace, the
+    /// same place the door's first models request goes.
     pub fn refresh_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         // the picker's refresh button spins until the catalog lands
         self.models_refreshing = Some(harness.clone());
         if crate::harness::attached(&harness) {
+            // an adapter that is already in makes `ensure_attached` a no-op,
+            // and an attached catalog read emits no `ModelsLoaded` — without
+            // the synchronous re-read here the button spins forever and the
+            // rows keep the catalog they had. The door's `refresh` path
+            // (`Store::ipc_models`) answers the same way.
+            let attached = self.attached.contains_key(&harness);
             self.ensure_attached(&harness, cx);
+            if attached {
+                self.load_attached_catalog(&harness, cx);
+            } else if !self.is_attaching(&harness) {
+                // the attach never started (a disabled harness, an unknown id,
+                // no factory): no answer is coming to clear the spinner
+                self.models_refreshing = None;
+            }
         } else if crate::harness::shared_server(&harness) {
             let shared = self.shared_key();
             let running = self.runtimes.contains_key(&shared);
@@ -5511,6 +5526,96 @@ mod harness_settings_tests {
             flags_stopped.load(std::sync::atomic::Ordering::SeqCst),
             "the dropped adapter is stopped, so its child cannot outlive the drop"
         );
+    }
+
+    /// B: refreshing an attached harness re-reads its catalog and ends the
+    /// spin.
+    ///
+    /// `refresh_models` called `ensure_attached` and stopped there. Once the
+    /// adapter is in that call is a no-op, and an attached catalog read emits
+    /// no `ModelsLoaded`: the settings refresh button spun forever while the
+    /// rows kept the catalog it never re-read.
+    #[gpui_kit::gpui::test]
+    fn refreshing_an_attached_harness_rereads_its_catalog(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let store = cx.update(Store::for_probe);
+        let harness = HarnessId::new("opencode-v2");
+        store.update(cx, |store, _| {
+            store.settings.harnesses.insert(
+                "opencode-v2".into(),
+                crate::settings::HarnessEntry::new(true, "opencode"),
+            );
+            store.attached.insert(
+                harness.clone(),
+                Box::new(FakeHarness::with_models(
+                    "opencode-v2",
+                    vec![crate::harness::Model {
+                        key: "provider/fresh".into(),
+                        provider: "provider".into(),
+                        variants: vec!["high".into()],
+                        context_limit: 1000,
+                    }],
+                )),
+            );
+        });
+
+        store.update(cx, |store, cx| {
+            store.refresh_models(harness.clone(), cx);
+        });
+
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.models_refreshing.is_none(),
+                "the refresh spinner clears as soon as the attached catalog lands"
+            );
+            assert!(
+                store.models_live.contains(&harness),
+                "the re-read catalog counts as live, so the Variant rows stop \
+                 saying the catalog was never read"
+            );
+            assert!(store.models.contains(&"provider/fresh".to_string()));
+            assert_eq!(
+                store.variants_for(&harness, "provider/fresh"),
+                vec!["high".to_string()]
+            );
+        });
+    }
+
+    /// B: a refresh the attach cannot answer must end the spin too.
+    ///
+    /// A disabled attached harness never gets an adapter, so no later event
+    /// would clear `models_refreshing`: the picker's refresh button would spin
+    /// for the rest of the session.
+    #[gpui_kit::gpui::test]
+    fn refreshing_a_disabled_attached_harness_clears_the_spinner(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let store = cx.update(Store::for_probe);
+        let harness = HarnessId::new("opencode-v2");
+        store.update(cx, |store, _| {
+            store.settings.harnesses.insert(
+                "opencode-v2".into(),
+                crate::settings::HarnessEntry::new(false, "opencode"),
+            );
+        });
+
+        store.update(cx, |store, cx| {
+            store.refresh_models(harness.clone(), cx);
+        });
+
+        store.read_with(cx, |store, _| {
+            assert!(
+                store.models_refreshing.is_none(),
+                "no attach is coming to clear the spinner, so the refresh clears \
+                 it itself"
+            );
+            let detail = store.attached_status(&harness).cloned().unwrap_or_default();
+            assert!(
+                detail.contains("disabled"),
+                "the row names why nothing was read: {detail:?}"
+            );
+        });
     }
 
     #[gpui_kit::gpui::test]

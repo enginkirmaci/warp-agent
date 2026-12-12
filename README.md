@@ -11,6 +11,8 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
+![Warp Agent: a DeepSeek Harness chat answering from the repository](docs/screenshots/chat.png)
+
 ## Run
 
 ```sh

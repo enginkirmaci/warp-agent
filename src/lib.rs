@@ -70,9 +70,6 @@ async fn stop_with_deadline(waited: std::sync::mpsc::Receiver<()>, timeout: std:
 /// The app's one startup: net thread, store, shared bootstrap, key bindings,
 /// the window and its shutdown hook.
 pub fn run() {
-    // the data folder moved into the shared ~/.warp tree: absorb ~/.warp-agent
-    // (and its logs) before logging decides where its file goes
-    paths::AppPaths::migrate_legacy_layout();
     let _log_guard = logging::initialize();
     services::install_panic_hook();
 

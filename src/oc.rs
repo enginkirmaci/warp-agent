@@ -1782,7 +1782,7 @@ async fn net_main(
         flow_rx,
     ));
 
-    // the DevTools door rides this runtime; a bind failure logs and the app
+    // the warp-agent door rides this runtime; a bind failure logs and the app
     // keeps working — the door is an integration, not a dependency
     let (door_tx, _) = tokio::sync::broadcast::channel::<String>(64);
     let door = match crate::ipc::start(event_tx.clone(), door_tx.clone()).await {

@@ -11,15 +11,20 @@ and `run()`, `src/main.rs` only carries the Windows console attribute and calls
 `warp_agent::run()`. The boundary exists so a probe can open the real
 `WarpWindow`.
 
+The app's files live at the current suite layout only: `~/.warp/agent` for
+settings, UI state, the model cache, the General workspace and the door
+endpoint, and `~/.warp/logs` for logs. `settings.json`, `ui.json` and the model
+cache are versioned documents at the current `schema_version`; an unversioned,
+older-schema or non-object file is unsupported — load logs it, reads defaults
+and leaves the file untouched, with no importer.
+
 ## Startup order
 
-1. `paths::AppPaths::migrate_legacy_layout()` — absorb `~/.warp-agent` before
-   logging chooses its file.
-2. `logging::initialize()`; keep the guard. Then
+1. `logging::initialize()`; keep the guard. Then
    `services::install_panic_hook()`.
-3. `ipc::try_forward(&folders)` — a live instance takes the launch folders and
+2. `ipc::try_forward(&folders)` — a live instance takes the launch folders and
    this process exits; a second launch never opens a second window.
-4. `Store::new`, `bootstrap::init` (the retheme closure re-derives
+3. `Store::new`, `bootstrap::init` (the retheme closure re-derives
    `store.fonts` and `store.accent`), then the composer key bindings, the
    launch folders, the net-event pump and the countdown loop.
 

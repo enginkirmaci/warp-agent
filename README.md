@@ -24,8 +24,8 @@ The first build fetches GPUI from the zed git repository and takes a while. It
 needs the usual Wayland/Vulkan development packages.
 
 Warp Agent needs a harness to talk to: `opencode` on your `PATH`, or `dsh` for
-DeepSeek Harness chats. The app works fully standalone; its door is only an
-integration surface for the other warp apps.
+DeepSeek Harness chats. The app works fully standalone; its door is the
+warp-agent door, with Warp Station as its client.
 
 ## What it does
 
@@ -64,9 +64,15 @@ integration surface for the other warp apps.
 | `~/.warp/agent/ipc.port`, `ipc.token` | the loopback door endpoint |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 
-The door is a token-authenticated NDJSON server on `127.0.0.1` that the other
-warp apps drive: `ping`, `open-workspace`, `new-chat`, `run-prompt`, `cancel`,
-`models`, `status`, and the `harness`/`subscribe`/`unsubscribe` namespace.
+Settings, UI state and the model cache are versioned JSON at the current
+schema. An unversioned, older-schema or non-object file is unsupported: the app
+logs it, reads defaults and leaves the file untouched. These are the only
+locations the app reads and writes; there is no migration from an older layout.
+
+The warp-agent door is a token-authenticated NDJSON server on `127.0.0.1` that
+Warp Station drives: `ping`, `open-workspace`, `new-chat`, `run-prompt`,
+`cancel`, `models`, `status`, and the `harness`/`subscribe`/`unsubscribe`
+namespace.
 Changing its commands, fields, file names or location is a cross-app contract
 change. A `run-prompt` answer carries the client's request id in `id` and the
 door-minted run id in `run`; a client may cancel and filter with either.

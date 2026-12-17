@@ -539,7 +539,7 @@ pub struct Store {
     /// tiles whose transcript changed since the last stream flush; flushed
     /// as per-tile revision bumps, never as a store-level notify
     stream_dirty: Vec<String>,
-    /// one-shot prompts DevTools runs through the door, keyed by wire id
+    /// one-shot prompts Warp Station runs through the warp-agent door, keyed by wire id
     ipc_runs: HashMap<u64, ipc::IpcRun>,
     /// Runs a door client cancelled before their session existed. The run's
     /// entry leaves `ipc_runs` at once — that is what answers "cancelled" —
@@ -685,18 +685,8 @@ impl Store {
         net: crate::oc::NetSender,
         flow_tx: crate::flow::FlowSender,
     ) -> Entity<Self> {
-        let mut settings = AppSettings::load();
+        let settings = AppSettings::load();
         let mut ui = UiState::load();
-        // one-time migration: the pre-settings auto-allow choice moves into
-        // settings.json, which owns the switch from then on. The ui key is
-        // read here and never again.
-        let legacy_auto_allow = ui.auto_allow_always.take();
-        if settings.auto_allow_always.is_none()
-            && let Some(legacy) = legacy_auto_allow
-        {
-            settings.auto_allow_always = Some(legacy);
-            settings.save();
-        }
         let fonts = theme::active_tokens();
         let auto_allow = settings.auto_allow_always.unwrap_or(true);
 
@@ -855,7 +845,7 @@ impl Store {
             mcp_disabled: ui.mcp_disabled_workspaces.iter().cloned().collect(),
         };
 
-        // heal paths saved by older builds: fs::canonicalize used to leak the
+        // normalize stored workspace paths: fs::canonicalize can leak the
         // Windows verbatim `\\?\` prefix into stored workspaces, which explorer
         // and Windows Terminal reject
         for ws in &mut store.ui.workspaces {
@@ -886,9 +876,8 @@ impl Store {
         }
         let _ = std::fs::create_dir_all(&general_path);
 
-        // favorites are workspace-level now; an old ui.json stored session ids
-        // in the same map (chats use pins), so drop everything that is not a
-        // known workspace path
+        // favorites are workspace paths only (chats use pins), so drop
+        // everything that is not a known workspace path
         let workspace_paths: HashSet<String> =
             store.ui.workspaces.iter().map(|w| w.path.clone()).collect();
         store

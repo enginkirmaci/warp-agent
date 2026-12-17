@@ -1,5 +1,5 @@
-//! The DevTools door: a token-authenticated NDJSON server on the net
-//! thread's runtime. DevTools (or a second launch of this app) opens
+//! The warp-agent door: a token-authenticated NDJSON server on the net
+//! thread's runtime. Warp Station (or a second launch of this app) opens
 //! workspaces, starts chats and runs one-shot prompts through it. The app
 //! itself never depends on a client — commands relay to the store through
 //! the UiEvent pump and answers ride a oneshot back to the wire.

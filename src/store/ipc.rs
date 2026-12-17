@@ -1,4 +1,4 @@
-//! Store side of the DevTools door: every [`IpcCommand`] the net thread
+//! Store side of the warp-agent door: every [`IpcCommand`] the net thread
 //! relays lands here. Runs ride the normal chat flow — a real tile the user
 //! can watch — with a watcher that answers the door when the turn idles.
 //! A background run executes on the same pipeline but holds a hidden tile:
@@ -30,7 +30,7 @@ enum HarnessAnswer {
     Pending(u64),
 }
 
-/// One door-run: a prompt DevTools wants executed and answered. Bound to a
+/// One door-run: a prompt Warp Station wants executed and answered. Bound to a
 /// draft tile key until the session exists, then to the session id.
 pub struct IpcRun {
     pub workspace: String,
@@ -1018,9 +1018,9 @@ impl Store {
         self.ipc_models_waiters.push((harness, reply));
     }
 
-    /// One `models` answer: the legacy flat key list plus the harness and
-    /// variant metadata the settings pickers need. A requested harness only
-    /// sees its own catalog; without one every known model is included.
+    /// One `models` answer: the flat key list plus the harness and variant
+    /// metadata the settings pickers need. A requested harness only sees its
+    /// own catalog; without one every known model is included.
     pub(super) fn models_payload(&self, harness: Option<HarnessId>) -> Value {
         let enabled = self.settings.enabled_harness_ids();
         models_payload(&self.model_infos, harness, &enabled)

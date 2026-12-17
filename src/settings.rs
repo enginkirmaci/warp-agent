@@ -1,16 +1,16 @@
 //! settings.json (user preferences) + ui.json (client-side chat state).
-//! Both are versioned snake_case documents. The pre-versioning PascalCase
-//! files are imported once at the edge; the live types never see them.
+//! Both are versioned snake_case documents at the current schema; an
+//! unversioned or older-schema file is unsupported, left untouched and read
+//! as defaults.
 
 use crate::harness::{HarnessId, HarnessRegistry};
 use crate::paths::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use warpui_kit_platform::config::{Error, KeyMap, Store, rename_legacy_keys};
+use warpui_kit_platform::config::{Error, KeyMap, Store};
 
 pub const DEFAULT_EXECUTABLE: &str = "opencode";
-pub const DEFAULT_DSH_EXECUTABLE: &str = "dsh";
 
 /// One registry harness's user settings: whether the app may use it and the
 /// executable the managed connection spawns.
@@ -87,10 +87,6 @@ pub struct AppSettings {
     pub harnesses: BTreeMap<String, HarnessEntry>,
     /// The silent-agent alerts: which events reach the desktop and the chime.
     pub notifications: NotificationSettings,
-    #[serde(default = "default_executable")]
-    pub opencode_executable: String,
-    #[serde(default = "default_dsh_executable")]
-    pub dsh_executable: String,
     /// Harness new chats start on (the composer pill can switch per chat).
     pub default_harness: HarnessId,
     pub default_model: Option<String>,
@@ -98,8 +94,8 @@ pub struct AppSettings {
     pub default_variant_highest: bool,
     pub default_agent: Option<String>,
     /// The one owner of the auto-allow switch: the composer shield and the
-    /// Settings switch both write this key. `None` until the first save or the
-    /// one-time migration from `ui.json`.
+    /// Settings switch both write this key. `None` until the first save, and
+    /// reads as the default (true) until then.
     pub auto_allow_always: Option<bool>,
     pub auto_allow_instant: bool,
     #[serde(default = "d1")]
@@ -211,9 +207,6 @@ fn default_executable() -> String {
 fn default_harness_id() -> HarnessId {
     HarnessRegistry::builtin().default_id()
 }
-fn default_dsh_executable() -> String {
-    DEFAULT_DSH_EXECUTABLE.into()
-}
 
 fn default_harnesses() -> BTreeMap<String, HarnessEntry> {
     crate::harness::HarnessRegistry::builtin()
@@ -266,8 +259,6 @@ fn tru() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            opencode_executable: default_executable(),
-            dsh_executable: default_dsh_executable(),
             harnesses: default_harnesses(),
             notifications: NotificationSettings::default(),
             default_harness: default_harness_id(),
@@ -341,32 +332,20 @@ impl AppSettings {
             .unwrap_or_else(|| registry.default_id())
     }
 
-    /// Fill the harness map from the defaults and the pre-map executable
-    /// fields, then keep the "one enabled harness" and default invariants.
-    /// Returns true when anything changed, so load can persist the migration.
-    pub fn migrate_harnesses(&mut self) -> bool {
+    /// Fill the harness map from the registry defaults and keep the "one
+    /// enabled harness" and default invariants. Returns true when anything
+    /// changed, so load can persist the normalization.
+    pub fn normalize_harnesses(&mut self) -> bool {
         let defaults = default_harnesses();
-        let was_empty = self.harnesses.is_empty();
-        let mut changed = was_empty;
-        if was_empty {
+        let mut changed = false;
+        if self.harnesses.is_empty() {
             self.harnesses = defaults.clone();
+            changed = true;
         }
         for (id, entry) in &defaults {
             if !self.harnesses.contains_key(id) {
                 self.harnesses.insert(id.clone(), entry.clone());
                 changed = true;
-            }
-        }
-        if was_empty {
-            if let Some(entry) = self.harnesses.get_mut("opencode")
-                && !self.opencode_executable.trim().is_empty()
-            {
-                entry.executable = self.opencode_executable.trim().to_string();
-            }
-            if let Some(entry) = self.harnesses.get_mut("dsh")
-                && !self.dsh_executable.trim().is_empty()
-            {
-                entry.executable = self.dsh_executable.trim().to_string();
             }
         }
         for (id, entry) in &mut self.harnesses {
@@ -403,32 +382,27 @@ impl AppSettings {
             self.default_harness = self.default_harness_id();
             changed = true;
         }
-        self.sync_legacy_executables();
         changed
     }
 
-    fn sync_legacy_executables(&mut self) {
-        self.opencode_executable = self.harness_executable("opencode");
-        self.dsh_executable = self.harness_executable("dsh");
-    }
-
     pub fn load() -> Self {
-        AppPaths::migrate_legacy_file("settings.json");
         let path = AppPaths::settings_file();
         let store = Store::<AppSettings>::new(path.clone()).preserving_unknown();
         let mut settings = match store.load() {
             Ok(settings) => settings,
-            Err(err) if err.needs_import() => {
-                let settings = import_settings(&path).unwrap_or_default();
-                let _ = store.save(&settings);
-                settings
-            }
             Err(err @ Error::Newer { .. }) => {
                 tracing::warn!(
                     "{} was written by a newer build ({err}); leaving it alone",
                     path.display()
                 );
-                Self::default()
+                return Self::default();
+            }
+            Err(err) if unsupported_schema(&err) => {
+                tracing::warn!(
+                    "{} has an unsupported schema ({err}); leaving it alone, using defaults",
+                    path.display()
+                );
+                return Self::default();
             }
             Err(err) => {
                 // move the corrupt file aside: falling back to defaults and
@@ -440,54 +414,44 @@ impl AppSettings {
                     err
                 );
                 let _ = fs::rename(&path, path.with_extension("json.bad"));
-                Self::default()
+                return Self::default();
             }
         };
-        if settings.migrate_harnesses() {
+        if settings.normalize_harnesses() {
             settings.save();
         }
         settings
     }
 
     pub fn save(&self) {
-        let mut settings = self.clone();
-        settings.sync_legacy_executables();
         if let Err(err) = Store::<AppSettings>::new(AppPaths::settings_file())
             .preserving_unknown()
-            .save(&settings)
+            .save(self)
         {
             tracing::warn!("could not save settings: {err}");
         }
     }
 }
 
-/// The old PascalCase settings file, translated once. The live type is
-/// tolerant; this is the only place that knows the old spelling.
-fn import_settings(path: &std::path::Path) -> Option<AppSettings> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-    rename_legacy_keys(&mut value, &[]).ok()?;
-    move_key(&mut value, "open_code_executable", "opencode_executable");
-    move_key(&mut value, "font_scale", "text_size");
-    move_key(&mut value, "show_tool_tips", "show_tooltips");
-    move_key(
-        &mut value,
-        "server_idle_stop_min",
-        "server_idle_stop_minutes",
-    );
-    serde_json::from_value(value).ok()
+/// Whether the document's schema predates this build or is not a versioned
+/// object, so the live store cannot read it.
+fn unsupported_schema(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Unversioned | Error::Older { .. } | Error::NotAnObject
+    )
 }
 
-/// `ui.json` carries user keys inside maps: session ids under `pins`, `drafts`
-/// and `harness_by_session`, folder paths under `favorites`. Rename the
-/// containers, never the keys inside them.
+/// `ui.json`'s maps carry user keys: session ids under `pins`, `drafts` and
+/// `harness_by_session`, folder paths under `favorites`. Keys are opaque; only
+/// the top-level fields use snake_case.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct UiState {
     pub pins: KeyMap<bool>,
     /// Favorite workspace folder paths (the station repos list's star). Chats
-    /// are kept by pins, not favorites. Legacy files may still carry session
-    /// ids here; the store prunes everything that is not a workspace path.
+    /// are kept by pins, not favorites; the store prunes anything that is not
+    /// a workspace path.
     pub favorites: KeyMap<bool>,
     pub workspaces: Vec<WorkspaceState>,
     pub active_workspace: Option<String>,
@@ -495,9 +459,6 @@ pub struct UiState {
     pub variant: Option<String>,
     pub agent: Option<String>,
     pub folder: Option<String>,
-    /// The pre-settings auto-allow switch: read once by the startup migration
-    /// into `settings.json`, never written or read after that.
-    pub auto_allow_always: Option<bool>,
     pub sidebar_width: Option<f64>,
     pub sidebar_visible: Option<bool>,
     /// Unsent composer text per open chat, keyed by session id; restored when
@@ -525,19 +486,20 @@ pub struct UiState {
 
 impl UiState {
     pub fn load() -> Self {
-        AppPaths::migrate_legacy_file("ui.json");
         let path = AppPaths::ui_state_file();
         let store = Store::<UiState>::new(path.clone()).preserving_unknown();
         match store.load() {
             Ok(ui) => ui,
-            Err(err) if err.needs_import() => {
-                let ui = import_ui(&path).unwrap_or_default();
-                let _ = store.save(&ui);
-                ui
-            }
             Err(err @ Error::Newer { .. }) => {
                 tracing::warn!(
                     "{} was written by a newer build ({err}); leaving it alone",
+                    path.display()
+                );
+                Self::default()
+            }
+            Err(err) if unsupported_schema(&err) => {
+                tracing::warn!(
+                    "{} has an unsupported schema ({err}); leaving it alone, using defaults",
                     path.display()
                 );
                 Self::default()
@@ -567,18 +529,6 @@ impl UiState {
     }
 }
 
-fn import_ui(path: &std::path::Path) -> Option<UiState> {
-    let mut value: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
-    rename_legacy_keys(
-        &mut value,
-        &["pins", "favorites", "drafts", "harness_by_session"],
-    )
-    .ok()?;
-    move_key(&mut value, "mcp_disabled", "mcp_disabled_workspaces");
-    serde_json::from_value(value).ok()
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct WorkspaceState {
@@ -591,20 +541,6 @@ pub struct WorkspaceState {
     pub collapsed: bool,
 }
 
-/// Rename one top-level key when the target is absent. The old file's keys
-/// already went through [`rename_legacy_keys`], so both use snake spelling.
-fn move_key(value: &mut serde_json::Value, old: &str, new: &str) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let Some(moved) = object.remove(old) else {
-        return;
-    };
-    if !object.contains_key(new) {
-        object.insert(new.to_string(), moved);
-    }
-}
-
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct ModelsCache {
@@ -613,58 +549,31 @@ struct ModelsCache {
 
 /// The last model catalog this app saw, carrying each model's harness and
 /// variants so pickers (and the door's client) keep working before a server
-/// starts. The released cache was a flat `["provider/model"]` list; that
-/// shape still loads as opencode entries with no known variants.
+/// starts.
 pub fn load_models_cache() -> Vec<crate::oc::ModelInfo> {
     let path = AppPaths::models_cache_file();
     let store = Store::<ModelsCache>::new(path.clone());
     match store.load() {
         Ok(cache) => cache.models,
-        Err(err) if err.needs_import() => {
-            let models = fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| parse_legacy_models(&text))
-                .unwrap_or_default();
-            if !models.is_empty() {
-                let _ = store.save(&ModelsCache {
-                    models: models.clone(),
-                });
-            }
-            models
+        Err(err @ Error::Newer { .. }) => {
+            tracing::warn!(
+                "{} was written by a newer build ({err}); leaving it alone",
+                path.display()
+            );
+            Vec::new()
+        }
+        Err(err) if unsupported_schema(&err) => {
+            tracing::warn!(
+                "{} has an unsupported schema ({err}); leaving it alone, using no models",
+                path.display()
+            );
+            Vec::new()
         }
         Err(err) => {
             tracing::warn!("could not read {}: {err}", path.display());
             Vec::new()
         }
     }
-}
-
-/// The released model cache predates harness ids: its entries are the
-/// per-workspace harness's.
-fn legacy_harness_id() -> HarnessId {
-    HarnessRegistry::builtin()
-        .workspace_id()
-        .unwrap_or_else(|| HarnessRegistry::builtin().default_id())
-}
-
-fn parse_legacy_models(text: &str) -> Option<Vec<crate::oc::ModelInfo>> {
-    if let Ok(models) = serde_json::from_str::<Vec<crate::oc::ModelInfo>>(text) {
-        return Some(models);
-    }
-    let keys = serde_json::from_str::<Vec<String>>(text).ok()?;
-    Some(
-        keys.into_iter()
-            .filter_map(|key| {
-                let key = key.trim().to_string();
-                (!key.is_empty() && !key.starts_with('(')).then_some(crate::oc::ModelInfo {
-                    key,
-                    harness: legacy_harness_id(),
-                    variants: Vec::new(),
-                    context_limit: 0,
-                })
-            })
-            .collect(),
-    )
 }
 
 pub fn save_models_cache(models: &[crate::oc::ModelInfo]) {
@@ -695,6 +604,7 @@ pub fn save_models_cache(models: &[crate::oc::ModelInfo]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::test_support::{HomeGuard, lock_home};
 
     /// The alert section is newer than every shipped settings file: a document
     /// written before it existed carries no `notifications` key at all, and
@@ -702,9 +612,7 @@ mod tests {
     /// field — would reset a person's whole settings page on upgrade.
     #[test]
     fn a_settings_file_from_before_the_alerts_parses_with_their_defaults() {
-        let legacy = r#"{
-            "opencode_executable": "opencode",
-            "dsh_executable": "dsh",
+        let without_alerts = r#"{
             "default_harness": "dsh",
             "show_tooltips": true,
             "reduce_motion": false,
@@ -715,7 +623,7 @@ mod tests {
             "off_hours_start_hour": 18,
             "workday_start_hour": 8
         }"#;
-        let parsed: AppSettings = serde_json::from_str(legacy).expect("a legacy file parses");
+        let parsed: AppSettings = serde_json::from_str(without_alerts).expect("the file parses");
         assert_eq!(
             parsed.notifications,
             NotificationSettings::default(),
@@ -779,27 +687,30 @@ mod tests {
     }
 
     #[test]
-    fn the_harness_map_defaults_and_migrates_the_old_executables() {
+    fn the_harness_map_defaults_and_normalizes_missing_rows() {
         let settings = AppSettings::default();
         assert!(settings.harness_enabled("opencode"));
         assert!(settings.harness_enabled("dsh"));
         assert!(!settings.harness_enabled("opencode-v2"));
         assert_eq!(settings.harness_executable("opencode"), DEFAULT_EXECUTABLE);
-        assert_eq!(settings.harness_executable("dsh"), DEFAULT_DSH_EXECUTABLE);
+        assert_eq!(settings.harness_executable("dsh"), "dsh");
 
-        let mut old: AppSettings = serde_json::from_str(
+        let mut partial: AppSettings = serde_json::from_str(
             r#"{
-                "opencode_executable": "/tmp/oc",
-                "dsh_executable": "/tmp/dsh",
-                "default_harness": "dsh"
+                "harnesses": {
+                    "opencode": {"enabled": false, "executable": "/tmp/oc"}
+                },
+                "default_harness": "opencode"
             }"#,
         )
         .unwrap();
-        assert!(old.migrate_harnesses());
-        assert_eq!(old.harness_executable("opencode"), "/tmp/oc");
-        assert_eq!(old.harness_executable("dsh"), "/tmp/dsh");
-        assert_eq!(old.default_harness, HarnessId::new("dsh"));
-        assert!(!old.harness_enabled("opencode-v2"));
+        assert!(partial.normalize_harnesses());
+        assert_eq!(partial.harness_executable("opencode"), "/tmp/oc");
+        assert!(!partial.harness_enabled("opencode"));
+        assert_eq!(partial.harness_executable("dsh"), "dsh");
+        assert!(partial.harness_enabled("dsh"));
+        assert!(!partial.harness_enabled("opencode-v2"));
+        assert_eq!(partial.default_harness, HarnessId::new("dsh"));
     }
 
     #[test]
@@ -808,13 +719,13 @@ mod tests {
         for entry in settings.harnesses.values_mut() {
             entry.enabled = false;
         }
-        assert!(settings.migrate_harnesses());
+        assert!(settings.normalize_harnesses());
         assert!(settings.harness_enabled("opencode"));
 
         let mut settings = AppSettings::default();
         settings.harnesses.get_mut("opencode").unwrap().enabled = false;
         settings.default_harness = HarnessId::new("opencode");
-        assert!(settings.migrate_harnesses());
+        assert!(settings.normalize_harnesses());
         assert_eq!(settings.default_harness, HarnessId::new("dsh"));
     }
 
@@ -833,39 +744,40 @@ mod tests {
         assert_eq!(settings.default_harness_id(), id);
     }
 
+    /// A pre-versioning, older-schema or non-object document is unsupported:
+    /// load falls back to defaults, leaves the file exactly as it found it and
+    /// never moves it aside or rewrites it.
     #[test]
-    fn the_old_settings_file_keeps_its_values_under_new_keys() {
-        let dir = scratch("settings");
-        let path = dir.join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "open_code_executable": "/bin/opencode",
-                "DefaultHarness": "dsh",
-                "DefaultModel": "opencode-go/x",
-                "ServerIdleStopMin": 25,
-                "FontScale": "large",
-                "ShowToolTips": false,
-                "McpDisabled": true
-            }"#,
-        )
-        .unwrap();
-
-        let settings = import_settings(&path).expect("imports");
-        assert_eq!(settings.opencode_executable, "/bin/opencode");
-        assert_eq!(settings.default_harness, HarnessId::new("dsh"));
-        assert_eq!(settings.default_model.as_deref(), Some("opencode-go/x"));
-        assert_eq!(settings.server_idle_stop_minutes, 25);
-        assert_eq!(settings.text_size.as_deref(), Some("large"));
-        assert!(!settings.show_tooltips);
-        assert!(settings.mcp_disabled);
-
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("\"opencode_executable\""));
-        assert!(json.contains("\"text_size\""));
-        assert!(json.contains("\"show_tooltips\""));
-        assert!(!json.contains("DefaultHarness"));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn an_unsupported_settings_file_is_ignored_and_left_untouched() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::settings_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("settings folder");
+        for document in [
+            r#"{"show_tooltips":false,"default_harness":"dsh"}"#,
+            r#"{"schema_version":0,"show_tooltips":false,"default_harness":"dsh"}"#,
+            r#"[]"#,
+        ] {
+            std::fs::write(&path, document).unwrap();
+            let settings = AppSettings::load();
+            assert!(
+                settings.show_tooltips,
+                "the unsupported file reads as defaults"
+            );
+            assert_eq!(
+                settings.default_harness,
+                AppSettings::default().default_harness
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                document,
+                "the unsupported file is left exactly as it was"
+            );
+            assert!(
+                !path.with_extension("json.bad").exists(),
+                "an unsupported file is not moved aside"
+            );
+        }
     }
 
     #[test]
@@ -895,23 +807,18 @@ mod tests {
     }
 
     #[test]
-    fn the_old_ui_file_keeps_opaque_map_keys() {
-        let dir = scratch("ui");
-        let path = dir.join("ui.json");
-        std::fs::write(
-            &path,
+    fn the_current_ui_state_keeps_opaque_map_keys() {
+        let ui: UiState = serde_json::from_str(
             r#"{
-                "Pins": {"ses_UPPER": true},
-                "Favorites": {"/mnt/Repo": true},
-                "Drafts": {"ses_DRAFT": "hello"},
-                "HarnessBySession": {"ses_HARNESS": "dsh"},
-                "McpDisabled": ["/mnt/Repo"],
-                "Workspaces": [{"Path": "/mnt/Repo", "Sessions": ["ses_UPPER"]}]
+                "pins": {"ses_UPPER": true},
+                "favorites": {"/mnt/Repo": true},
+                "drafts": {"ses_DRAFT": "hello"},
+                "harness_by_session": {"ses_HARNESS": "dsh"},
+                "mcp_disabled_workspaces": ["/mnt/Repo"],
+                "workspaces": [{"path": "/mnt/Repo", "sessions": ["ses_UPPER"]}]
             }"#,
         )
         .unwrap();
-
-        let ui = import_ui(&path).expect("imports");
         assert_eq!(ui.pins.get("ses_UPPER"), Some(&true));
         assert_eq!(ui.favorites.get("/mnt/Repo"), Some(&true));
         assert_eq!(
@@ -930,11 +837,38 @@ mod tests {
         assert!(json.contains("\"pins\""));
         assert!(json.contains("\"ses_UPPER\""));
         assert!(json.contains("\"mcp_disabled_workspaces\""));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-versioning, older-schema or non-object ui file is unsupported, so
+    /// load reads defaults and leaves it untouched.
+    #[test]
+    fn an_unsupported_ui_file_is_ignored_and_left_untouched() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+        for document in [
+            r#"{"Pins":{"ses_old":true},"Workspaces":[]}"#,
+            r#"{"schema_version":0,"pins":{"ses_old":true}}"#,
+            r#"[]"#,
+        ] {
+            std::fs::write(&path, document).unwrap();
+            let ui = UiState::load();
+            assert!(ui.pins.is_empty(), "the unsupported file reads as defaults");
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                document,
+                "the unsupported file is left exactly as it was"
+            );
+            assert!(
+                !path.with_extension("json.bad").exists(),
+                "an unsupported file is not moved aside"
+            );
+        }
     }
 
     #[test]
-    fn every_legacy_harness_value_still_loads() {
+    fn every_harness_id_value_still_loads() {
         let ui: UiState = serde_json::from_str(
             r#"{
                 "harness_by_session": {
@@ -968,14 +902,55 @@ mod tests {
     }
 
     #[test]
-    fn the_flat_model_list_loads_as_opencode_entries() {
-        let models = parse_legacy_models(r#"["a/x", "b/y", ""]"#).expect("legacy list");
-        assert_eq!(models.len(), 2);
-        assert!(
-            models
-                .iter()
-                .all(|model| model.harness == legacy_harness_id())
-        );
-        assert!(models.iter().all(|model| model.variants.is_empty()));
+    fn a_current_models_cache_round_trips() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let model = crate::oc::ModelInfo {
+            key: "opencode/x".into(),
+            harness: HarnessId::new("opencode"),
+            variants: vec!["fast".into()],
+            context_limit: 1000,
+        };
+        save_models_cache(std::slice::from_ref(&model));
+        let loaded = load_models_cache();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].key, "opencode/x");
+        assert_eq!(loaded[0].harness, HarnessId::new("opencode"));
+        assert_eq!(loaded[0].variants, vec!["fast"]);
+        assert_eq!(loaded[0].context_limit, 1000);
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(AppPaths::models_cache_file()).unwrap())
+                .unwrap();
+        assert_eq!(saved["schema_version"], 1);
+    }
+
+    /// A flat pre-versioning model list, an unversioned document and an older
+    /// schema are all unsupported: the cache reads empty and the file stays put.
+    #[test]
+    fn an_unsupported_models_cache_is_ignored_and_left_untouched() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::models_cache_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("cache folder");
+        for document in [
+            r#"["a/x", "b/y"]"#,
+            r#"{"models":[{"key":"a/x"}]}"#,
+            r#"{"schema_version":0,"models":[]}"#,
+        ] {
+            std::fs::write(&path, document).unwrap();
+            assert!(
+                load_models_cache().is_empty(),
+                "the unsupported cache reads as empty"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                document,
+                "the unsupported cache is left exactly as it was"
+            );
+            assert!(
+                !path.with_extension("json.bad").exists(),
+                "an unsupported cache is not moved aside"
+            );
+        }
     }
 }

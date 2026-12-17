@@ -607,7 +607,7 @@ pub struct TileView {
 }
 
 /// Bidi embedding/override controls (U+202A–U+202E, U+2066–U+2069) reorder
-/// glyphs without appearing. gpui-pre's line splitter underflows on the
+/// glyphs without appearing. gpui's line splitter can underflow on the
 /// resulting unordered line (`LineLayout::split_at`), which crashed the tile
 /// on a reply containing U+202E. They carry no visible content, so strip them
 /// from display text; real RTL text and directional marks stay.

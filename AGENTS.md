@@ -228,7 +228,8 @@ press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
 
 ## Do not
 
-- Add the real crates.io `gpui`; use the `gpui-pre` remap.
+- Swap the official crates.io `gpui`/`gpui_platform`/`gpui-kit` pins for a
+  fork or remap; keep them in step with the suite's pins.
 - Move network work onto the UI thread or make the store block on a request.
 - Change the door contract without Warp Station in the same commit.
 - Add a second markdown renderer or diff renderer; the kit owns both.

@@ -206,6 +206,7 @@ pub fn run() {
             services::init_font_scale(&store, cx);
 
             let bounds = Bounds::centered(None, size(px(1500.), px(960.)), cx);
+            let window_store = store.clone();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -220,12 +221,9 @@ pub fn run() {
                     ..Default::default()
                 },
                 cx,
-                |_, cx| {
-                    let window_store = store.clone();
-                    cx.new(|cx| WarpWindow::new(window_store, cx))
-                },
+                move |_, cx| cx.new(|cx| WarpWindow::new(window_store, cx)),
             )
-            .unwrap();
+            .detach_and_log_err(cx);
 
             // a quit that does not go through the window must still stop the
             // long-lived children: on non-Linux builds nothing kills them with

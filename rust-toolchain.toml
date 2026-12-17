@@ -9,4 +9,4 @@
 # passes it as the action's toolchain input (with its components). Bumping the
 # channel is still a one-file edit.
 [toolchain]
-channel = "1.99"
+channel = "1.100"

@@ -1,8 +1,11 @@
 name: release
 
-# Tag the commit whose version.toml says v<version>. The two platform jobs
-# build the app from this repository alone; the release job combines their
-# assets.
+# Tag the commit whose version.toml says v<version>. The shared release
+# pipeline lives in enginkirmaci/warp-suite at main (the only ref carrying the
+# unreleased reusable workflow); this release becomes runnable once those suite
+# changes are pushed. It builds and packages this repository alone through the
+# warp-installer engine's standalone build. Triggers, permissions and concurrency
+# stay here.
 on:
   push:
     tags:
@@ -16,150 +19,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install GPUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config jq \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
-            libvulkan-dev libfontconfig1-dev
-
-      - name: Check the tag against version.toml
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          actual=$(python3 scripts/version.py show --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          test "$tag" = "$actual" || {
-            echo "::error::version.toml says $actual, the tag says $tag"
-            exit 1
-          }
-
-      - name: Read the pinned channel
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-        id: toolchain
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Stamp the build facts (commit, channel, released)
-        run: >
-          python3 scripts/version.py show --json
-          | python3 -c 'import json,sys; f=json.load(sys.stdin); [print(f"WARP_SUITE_{k.upper()}={f[k]}") for k in ("commit", "channel", "released")]'
-          >> "$GITHUB_ENV"
-
-      - name: cargo build --release
-        run: cargo build --release --locked
-
-      - name: Stage the Linux bundle
-        run: |
-          version=$(python3 scripts/version.py show --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          stage="dist/warp-agent-$version-linux"
-          mkdir -p "$stage/bin" "$stage/applications" "$stage/icons/hicolor"
-          cp target/release/warp-agent "$stage/bin/"
-          for f in packaging/linux/icons/warpagent-*.png; do
-            size=$(basename "$f" | sed -E 's/.*-([0-9]+)\.png/\1/')
-            install -Dm644 "$f" "$stage/icons/hicolor/${size}x${size}/apps/warpagent.png"
-          done
-          install -Dm644 packaging/linux/icons/warpagent.svg "$stage/icons/hicolor/scalable/apps/warpagent.svg"
-          cp packaging/linux/warp-agent.desktop "$stage/applications/"
-          tar -czf "dist/warp-agent-$version-linux.tar.gz" -C dist "warp-agent-$version-linux"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-linux
-          path: dist/*.tar.gz
-          if-no-files-found: error
-          compression-level: 0
-
-  windows:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Check the tag against version.toml
-        shell: bash
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          actual=$(python scripts/version.py show --json | python -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          test "$tag" = "$actual" || {
-            echo "::error::version.toml says $actual, the tag says $tag"
-            exit 1
-          }
-
-      - name: Read the pinned channel
-        shell: bash
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-        id: toolchain
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Stamp the build facts (commit, channel, released)
-        shell: bash
-        run: >
-          python scripts/version.py show --json
-          | python -c 'import json,sys; f=json.load(sys.stdin); [print(f"WARP_SUITE_{k.upper()}={f[k]}") for k in ("commit", "channel", "released")]'
-          >> "$GITHUB_ENV"
-
-      - name: cargo build --release
-        run: cargo build --release --locked
-
-      - name: Stage, zip and install
-        run: |
-          $version = (python scripts/version.py show --json | ConvertFrom-Json).version
-          $stage = Join-Path $PWD "dist/warp-agent-$version-windows-x64"
-          $out = Join-Path $PWD "dist"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/warp-agent.exe $stage
-          if (Test-Path packaging/windows/settings) {
-            Copy-Item packaging/windows/settings $stage -Recurse
-          }
-          Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip"
-          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
-            choco install innosetup -y --no-progress
-          }
-          iscc "/DMyAppVersion=$version" "/DMySourceDir=$stage" "/DMyOutputDir=$out" "packaging/windows/warp-agent.iss"
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-windows
-          path: |
-            dist/*.zip
-            dist/*-setup-x64.exe
-          if-no-files-found: error
-          compression-level: 0
-
   release:
-    needs: [linux, windows]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Write checksums
-        run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS
-
-      - uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: warp-agent ${{ github.ref_name }}
-          body: |
-            Linux bundle (binary, desktop entry, hicolor icons) and the Windows
-            portable zip plus the Inno Setup installer.
-          files: |
-            artifacts/*
+    uses: enginkirmaci/warp-suite/.github/workflows/app-release.yml@main
+    with:
+      app: warp-agent

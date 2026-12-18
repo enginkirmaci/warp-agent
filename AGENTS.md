@@ -233,4 +233,5 @@ press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
 - Move network work onto the UI thread or make the store block on a request.
 - Change the door contract without Warp Station in the same commit.
 - Add a second markdown renderer or diff renderer; the kit owns both.
-- Add a per-app build script or installer; the suite's `scripts/` owns those.
+- Add a per-app build script or installer; the warp-installer engine and its shared
+  installer template own those.

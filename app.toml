@@ -4,7 +4,6 @@ package = "warp-agent"
 display_name = "Warp Agent"
 icon_prefix = "warpagent"
 scalable_svg = "packaging/linux/icons/warpagent.svg"
-windows_app_id = "9E6B4C7A-3D2F-4E18-A7C5-1F0B9D8E6A32"
 notes = """
 Chat client over opencode serve and dsh web. Owns the loopback door protocol
 (~/.warp/agent/ipc.port + ipc.token) Warp Station consumes: changing door

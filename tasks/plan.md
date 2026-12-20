@@ -130,7 +130,7 @@ implementation tasks.
 - [x] T03 — Decouple the Flow sheet client from the agent net thread
 - [x] T04 — Extract UI-free runtime cluster into `warp-agent-core`
 - [x] T05 — Headless harness host, catalogs and session service
-- [ ] T06 — Runtime-owned prompt turns and cancellation
+- [x] T06 — Runtime-owned prompt turns and cancellation
 - [ ] T07 — Permissions, questions and auto-allow scheduler
 - [ ] T08 — Runtime-owned settings and model cache
 - [ ] T09 — Durable runtime state, run journal and idempotency

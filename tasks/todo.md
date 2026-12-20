@@ -324,27 +324,59 @@ sessions}.rs` (new), core harness host/transport helpers, new core tests.
 
 ## T06 — Runtime-owned prompt turns and cancellation
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Implement the runtime-owned prompt path: create or target a
 session, submit a prompt through an adapter, stream its events, collect the
 final assistant text, track busy/idle, cancel before/after session creation,
 retire hidden background sessions, and record session/run ownership.
 
 **Acceptance criteria:**
-- [ ] A fake-harness test runs a prompt to completion headlessly, streams
+- [x] A fake-harness test runs a prompt to completion headlessly, streams
       events, returns final text, and creates a `created_by: runtime` session;
       external `harness create` sessions stay external and are not deleted or
       auto-prompted.
-- [ ] Cancellation before session creation is latched and fires when legal;
+- [x] Cancellation before session creation is latched and fires when legal;
       after creation it interrupts the session and settles the run; a
       background run retires its hidden session while preserving its result.
-- [ ] Ownership records and event payloads are sufficient for the door/recovery
+- [x] Ownership records and event payloads are sufficient for the door/recovery
       layers; no GPUI type or GUI tick is required.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (new fake-harness prompt/cancel/
-      ownership probes)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 147 unit +
+      4 core_extraction + 27 runtime_prompt + 18 runtime_service passed; `-p`
+      same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      app regression tests pass.
+
+**Evidence and notes (2026-12-20):**
+- New `runtime/{runs,turns}.rs`: `RunId`, `RunState`, `RunOwnership`,
+  `RunRecord`, `RunEvent` and `TurnTracker`; `RuntimeService` adds
+  `submit_prompt`, `get_run`, `list_runs`, `wait_run`, `cancel_run`,
+  `run_prompt`; runtime events gain `Run(RunEvent)`; typed `SessionBusy` and
+  `Invalid` errors. External follow-ups are refused; unmanaged follow-ups adopt
+  Runtime; runtime-created sessions are Runtime. Final text is the last
+  assistant message with text, not concatenated narration.
+- Cancellation latches before creation, commits-to-send under the state lock,
+  interrupts post-send, keeps observing until Idle/terminal evidence,
+  re-interrupts on Busy, and is idempotent for terminal/pending repeats.
+  Background runs tombstone/remove runtime-created sessions before adapter
+  delete, preserve the completed result and attach retirement failures to the
+  run error; pre-existing/external sessions are never retired. External-id
+  create collisions are refused before prompting/deleting.
+- Run tasks are tracked and aborted/joined on stop/shutdown; send gate checks
+  phase and instance membership; Exited/Disconnected/server/session Errors
+  settle runs; graceful shutdown settles active runs Interrupted (T09 replaces
+  with durable recovery). T05 tests remain green.
+- Independent review `t06-review` failed three passes: lifecycle/pump/send
+  races, busy-follow-up/cancel-before-busy correlation, background
+  tombstones/collision/final-text contract, then a follow-up-error liveness
+  hole; all fixed with deterministic tests and the final re-review returned
+  PASS. Deferred to later tasks: durable fields/idempotency/recovery hooks
+  (T09/T10), waiting/ask hooks (T07), hidden-session/raw-event projection and
+  typed fork/rename/delete routing (T12).
 
 **Dependencies:** T05.  
 **Files likely touched:** `crates/warp-agent-core/src/runtime/{turns,runs,

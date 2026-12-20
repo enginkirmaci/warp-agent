@@ -23,6 +23,14 @@ pub struct FakeStopGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `create_session` waits on: it signals `entered` and returns
+/// only after the test sends on `release`, so a probe can hold session creation
+/// in flight while it cancels the run.
+pub struct FakeCreateGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
 ///
@@ -39,6 +47,11 @@ pub struct FakeHarness {
     start_error: Option<HarnessError>,
     stop_errors: Vec<HarnessError>,
     stop_gate: Option<FakeStopGate>,
+    create_error: Option<HarnessError>,
+    send_error: Option<HarnessError>,
+    interrupt_error: Option<HarnessError>,
+    delete_error: Option<HarnessError>,
+    create_gate: Option<FakeCreateGate>,
     call_threads: Option<FakeCallThreadLog>,
     script: Vec<HarnessEvent>,
     sessions: Vec<SessionSummary>,
@@ -52,6 +65,14 @@ pub struct FakeHarness {
     pub prompts: Arc<std::sync::Mutex<Vec<Prompt>>>,
     /// Every command the fake accepted, in order.
     pub commands_run: Arc<std::sync::Mutex<Vec<CommandRun>>>,
+    /// Every create_session spec, in order.
+    pub create_calls: Arc<std::sync::Mutex<Vec<NewSession>>>,
+    /// Every send_prompt call as `(session, prompt)`, in order.
+    pub prompt_calls: Arc<std::sync::Mutex<Vec<(SessionId, Prompt)>>>,
+    /// Every interrupt call, in order.
+    pub interrupts: Arc<std::sync::Mutex<Vec<SessionId>>>,
+    /// Every delete_session call, in order.
+    pub deleted_sessions: Arc<std::sync::Mutex<Vec<SessionId>>>,
 }
 
 impl FakeHarness {
@@ -106,6 +127,36 @@ impl FakeHarness {
     /// after the gate so a probe can control when the attempt finishes.
     pub fn with_stop_gate(mut self, gate: FakeStopGate) -> Self {
         self.stop_gate = Some(gate);
+        self
+    }
+
+    /// Make `create_session` return this error unless a create gate is used.
+    pub fn failing_create(mut self, error: HarnessError) -> Self {
+        self.create_error = Some(error);
+        self
+    }
+
+    /// Make `send_prompt` return this error without emitting scripted events.
+    pub fn failing_send(mut self, error: HarnessError) -> Self {
+        self.send_error = Some(error);
+        self
+    }
+
+    /// Make `interrupt` return this error after recording the call.
+    pub fn failing_interrupt(mut self, error: HarnessError) -> Self {
+        self.interrupt_error = Some(error);
+        self
+    }
+
+    /// Make `delete_session` return this error after recording the call.
+    pub fn failing_delete(mut self, error: HarnessError) -> Self {
+        self.delete_error = Some(error);
+        self
+    }
+
+    /// Hold `create_session` until the gate is released.
+    pub fn with_create_gate(mut self, gate: FakeCreateGate) -> Self {
+        self.create_gate = Some(gate);
         self
     }
 
@@ -270,18 +321,55 @@ macro_rules! impl_fake_harness {
                 &mut self,
                 spec: NewSession,
             ) -> Result<SessionSummary, HarnessError> {
+                self.record_thread("create_session");
+                if let Some(gate) = &self.create_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
+                if let Some(error) = &self.create_error {
+                    return Err(error.clone());
+                }
                 let mut summary = self
                     .sessions
                     .first()
                     .cloned()
                     .ok_or(HarnessError::Unsupported("create_session"))?;
-                if let Some(title) = spec.title {
+                if let Some(title) = spec.title.clone() {
                     summary.title = title;
                 }
                 if spec.directory.is_some() {
-                    summary.directory = spec.directory;
+                    summary.directory = spec.directory.clone();
                 }
+                self.create_calls
+                    .lock()
+                    .expect("recorded create calls")
+                    .push(spec);
                 Ok(summary)
+            }
+
+            fn delete_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+                self.record_thread("delete_session");
+                self.deleted_sessions
+                    .lock()
+                    .expect("recorded deletions")
+                    .push(session.clone());
+                if let Some(error) = &self.delete_error {
+                    return Err(error.clone());
+                }
+                self.sessions.retain(|summary| &summary.id != session);
+                Ok(())
+            }
+
+            fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+                self.record_thread("interrupt");
+                self.interrupts
+                    .lock()
+                    .expect("recorded interrupts")
+                    .push(session.clone());
+                if let Some(error) = &self.interrupt_error {
+                    return Err(error.clone());
+                }
+                Ok(())
             }
 
             fn find_files(&mut self, _query: &str) -> Result<Vec<String>, HarnessError> {
@@ -298,13 +386,21 @@ macro_rules! impl_fake_harness {
 
             fn send_prompt(
                 &mut self,
-                _session: &SessionId,
+                session: &SessionId,
                 prompt: Prompt,
             ) -> Result<(), HarnessError> {
+                self.record_thread("send_prompt");
+                self.prompt_calls
+                    .lock()
+                    .expect("recorded prompt calls")
+                    .push((session.clone(), prompt.clone()));
                 self.prompts
                     .lock()
                     .expect("recorded prompts")
-                    .push(prompt);
+                    .push(prompt.clone());
+                if let Some(error) = &self.send_error {
+                    return Err(error.clone());
+                }
                 if let Some(tx) = &self.tx {
                     for event in self.script.drain(..) {
                         let _ = tx.try_send(event);
@@ -350,8 +446,6 @@ impl_fake_harness! {
     session(session: &SessionId) -> SessionSummary;
     fork_session(session: &SessionId, before: Option<&str>) -> SessionSummary;
     rename_session(session: &SessionId, title: &str) -> ();
-    delete_session(session: &SessionId) -> ();
-    interrupt(session: &SessionId) -> ();
     compact(session: &SessionId, model: Option<&str>) -> ();
     activate_skill(session: &SessionId, skill: &str) -> ();
     permissions(session: &SessionId) -> Vec<PermissionRequest>;

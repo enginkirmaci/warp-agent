@@ -6,11 +6,15 @@
 //! [`SessionIndex`] is the pure state behind its session view, ready for the
 //! prompt/ownership and durable-state work that builds on it.
 
+mod runs;
 mod service;
 mod sessions;
+mod turns;
 
+pub use runs::{RunEvent, RunId, RunOwnership, RunRecord, RunState};
 pub use service::{
     HarnessAvailability, HarnessMetadata, LifecycleEvent, RuntimeEvent, RuntimeService,
     RuntimeServiceConfig, ServiceError,
 };
 pub use sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
+pub use turns::RunPromptRequest;

@@ -24,22 +24,35 @@
 //! [`RuntimeService::register_instance`] is the seam for an already-built
 //! adapter (tests, or a host that built its own), still tracked and stopped by
 //! this service.
+//!
+//! Prompt runs settle with the lifecycle of their instance: an explicit
+//! `stop_harness` or `shutdown` interrupts active runs, while a harness
+//! `Exited`/`Disconnected` or a server-level error fails them. A run's send
+//! gate re-checks the service phase and instance ownership, so a run between
+//! start and send cannot send after the service began closing or its instance
+//! was removed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::runs::{
+    RunEvent, RunId, RunOutcome, RunOwnership, RunRecord, RunState, next_run_id, now_ms,
+};
 use super::sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
+use super::turns::{RunPromptRequest, TurnTracker};
 use crate::harness::call::Call;
 use crate::harness::{
     ConnectionKind, Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessHandle,
-    HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model, NewSession,
-    SessionId,
+    HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model, ModelChoice,
+    NewSession, SessionId, SessionState,
 };
 
 type InstanceKey = (HarnessId, Option<PathBuf>);
@@ -58,6 +71,22 @@ pub enum ServiceError {
     UnknownSession {
         harness: HarnessId,
         session: SessionId,
+    },
+    /// That session already has a turn in flight; T06 refuses a concurrent
+    /// follow-up instead of guessing which turn an event belongs to.
+    SessionBusy {
+        harness: HarnessId,
+        session: SessionId,
+    },
+    /// A request value is not legal for the runtime's ownership rules.
+    Invalid(String),
+    /// No run matches that id.
+    UnknownRun(RunId),
+    /// A convenience wait ended in a non-completed terminal state.
+    RunTerminated {
+        run: RunId,
+        state: RunState,
+        error: Option<String>,
     },
     /// The service has been shut down and accepts no further work.
     Shutdown,
@@ -79,6 +108,18 @@ impl fmt::Display for ServiceError {
             Self::UnknownSession { harness, session } => {
                 write!(formatter, "unknown: session {session} in harness {harness}")
             }
+            Self::SessionBusy { harness, session } => {
+                write!(
+                    formatter,
+                    "unavailable: session {session} in harness {harness} is already running"
+                )
+            }
+            Self::Invalid(message) => write!(formatter, "invalid: {message}"),
+            Self::UnknownRun(run) => write!(formatter, "unknown: run {run}"),
+            Self::RunTerminated { run, state, error } => match error {
+                Some(error) => write!(formatter, "unavailable: run {run} {state}: {error}"),
+                None => write!(formatter, "unavailable: run {run} {state}"),
+            },
             Self::Shutdown => formatter.write_str("unavailable: runtime service is shut down"),
         }
     }
@@ -164,6 +205,8 @@ pub enum RuntimeEvent {
     /// A session index change, whether caused by an adapter event, a refresh or
     /// an explicit create through the service.
     Session(SessionEvent),
+    /// A runtime-owned prompt run was submitted or changed state.
+    Run(RunEvent),
     /// A service lifecycle fact.
     Lifecycle(LifecycleEvent),
 }
@@ -180,6 +223,106 @@ struct RunningInstance {
     pump: Option<JoinHandle<()>>,
 }
 
+struct RunEntry {
+    record: RunRecord,
+    watch: watch::Sender<RunRecord>,
+    /// The driving task, so stop/shutdown can abort and join it.
+    task: Option<JoinHandle<()>>,
+    turn: TurnTracker,
+    /// Cross-thread gate checked by the blocking send just before it calls the
+    /// adapter; stop/shutdown/cancel set it so a committed send that has not
+    /// yet reached the adapter cannot fire.
+    send_abort: Arc<AtomicBool>,
+    prompt_sent: bool,
+    prompt_sending: bool,
+    session_created_by_run: bool,
+    /// A follow-up waits for the next Busy/Retry before reading its turn, so
+    /// late events from the previous turn cannot win the new run. A
+    /// session-scoped Error still fails it (async prompts can fail without a
+    /// turn start), and Idle is terminal while cancellation is pending.
+    awaiting_turn_start: bool,
+    cancel_requested: bool,
+    interrupt_error: Option<String>,
+    settling: bool,
+}
+
+impl RunEntry {
+    /// Background runs retire only sessions they created; a follow-up in an
+    /// existing session never deletes it.
+    fn needs_background_retirement(&self) -> bool {
+        self.session_created_by_run && self.record.background && self.record.session.is_some()
+    }
+
+    fn prompt_active(&self) -> bool {
+        self.prompt_sent || self.prompt_sending
+    }
+}
+
+struct RunPlan {
+    harness: HarnessId,
+    key: InstanceKey,
+    directory: Option<PathBuf>,
+    session: Option<SessionId>,
+    new_session: NewSession,
+    prompt: crate::harness::Prompt,
+    background: bool,
+}
+
+struct RunSettlement {
+    run: RunId,
+    outcome: RunOutcome,
+}
+
+enum RunAction {
+    Settlement(RunSettlement),
+    Interrupt {
+        run: RunId,
+        handle: HarnessHandle,
+        session: SessionId,
+    },
+}
+
+enum SendCommit {
+    Skip,
+    Cancel,
+    Stop,
+    Send(Arc<AtomicBool>),
+}
+
+enum SendOutcome {
+    Sent(Result<(), HarnessError>),
+    Skipped,
+}
+
+enum SendFollowUp {
+    Skip,
+    SkippedCancelled,
+    SkippedStopped,
+    Sent {
+        result: Result<(), ServiceError>,
+        cancel_after: bool,
+    },
+}
+
+#[derive(Default)]
+struct StateUpdates {
+    events: Vec<RuntimeEvent>,
+    watches: Vec<(RunId, RunRecord)>,
+}
+
+impl StateUpdates {
+    fn event(&mut self, event: RuntimeEvent) {
+        self.events.push(event);
+    }
+
+    fn settled(&mut self, record: RunRecord) -> RunRecord {
+        self.events
+            .push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
+        self.watches.push((record.id.clone(), record.clone()));
+        record
+    }
+}
+
 struct ServiceState {
     sessions: SessionIndex,
     subscribers: Vec<Sender<RuntimeEvent>>,
@@ -190,6 +333,12 @@ struct ServiceState {
     /// the host. Tracked so shutdown can stop and retry them without needing a
     /// host-wide iterator.
     pending: BTreeSet<InstanceKey>,
+    /// Prompt runs by stable id. T06 keeps them in memory; T09 adds the
+    /// durable journal behind the same record shape.
+    runs: BTreeMap<RunId, RunEntry>,
+    /// Sessions retired from the index (normally hidden background sessions).
+    /// Late harness events and refreshes cannot recreate a tombstoned id.
+    retired_sessions: BTreeSet<(HarnessId, SessionId)>,
     phase: ServicePhase,
 }
 
@@ -252,7 +401,13 @@ fn spawn_pump(
             let Some(shared) = weak.upgrade() else {
                 break;
             };
-            shared.publish_harness_event(&key, event);
+            let service = RuntimeService {
+                shared: Arc::clone(&shared),
+            };
+            let actions = shared.publish_harness_event(&key, event);
+            if !actions.is_empty() {
+                service.handle_run_actions(actions).await;
+            }
         }
     })
 }
@@ -270,6 +425,136 @@ fn task_failure(operation: &str, error: &tokio::task::JoinError) -> ServiceError
     )))
 }
 
+fn instance_key_for(
+    registry: &HarnessRegistry,
+    harness: &HarnessId,
+    directory: Option<&Path>,
+) -> InstanceKey {
+    match registry.get(harness).map(|descriptor| descriptor.scope) {
+        Some(InstanceScope::Workspace) => (harness.clone(), directory.map(Path::to_path_buf)),
+        _ => (harness.clone(), None),
+    }
+}
+
+fn run_on_instance(record: &RunRecord, key: &InstanceKey) -> bool {
+    record.harness == key.0
+        && match &key.1 {
+            Some(directory) => record.directory.as_ref() == Some(directory),
+            None => true,
+        }
+}
+
+fn event_session_id(event: &HarnessEvent) -> Option<&SessionId> {
+    match event {
+        HarnessEvent::SessionCreated { session, .. }
+        | HarnessEvent::SessionChanged { session, .. }
+        | HarnessEvent::SessionStatus { session, .. }
+        | HarnessEvent::SessionDeleted { session, .. } => Some(session),
+        _ => None,
+    }
+}
+
+/// Hide a session from the index permanently for this service lifetime and
+/// return the removal fact for subscribers. The tombstone is recorded even
+/// when the adapter delete later fails.
+fn tombstone_session(
+    state: &mut ServiceState,
+    harness: &HarnessId,
+    session: &SessionId,
+) -> Option<SessionEvent> {
+    state
+        .retired_sessions
+        .insert((harness.clone(), session.clone()));
+    state.sessions.record_event(
+        harness,
+        None,
+        &HarnessEvent::SessionDeleted {
+            session: session.clone(),
+        },
+    )
+}
+
+/// Apply a terminal outcome to an entry without touching its watch channel;
+/// the caller publishes the run event first and wakes waiters afterwards so a
+/// `wait_run` return always has the terminal event queued for subscribers.
+fn settle_entry_now(entry: &mut RunEntry, outcome: RunOutcome) -> RunRecord {
+    entry.record.state = outcome.state();
+    entry.record.result = outcome.result();
+    entry.record.error = outcome.error();
+    entry.record.updated_ms = now_ms();
+    entry.settling = false;
+    entry.record.clone()
+}
+
+fn settle_entry_with_retirement_error(
+    entry: &mut RunEntry,
+    outcome: RunOutcome,
+    retirement_error: Option<String>,
+) -> RunRecord {
+    let mut record = settle_entry_now(entry, outcome);
+    if let Some(error) = retirement_error
+        && record.error.is_none()
+    {
+        record.error = Some(error.clone());
+        entry.record.error = Some(error);
+    }
+    record
+}
+
+fn publish_state_updates(state: &mut ServiceState, updates: StateUpdates) {
+    publish_events(state, &updates.events);
+    for (run, record) in updates.watches {
+        if let Some(entry) = state.runs.get(&run) {
+            let _ = entry.watch.send_replace(record);
+        }
+    }
+}
+
+/// Settle every active run the predicate matches. Background sessions created
+/// by those runs are tombstoned and removed from the index; their driving
+/// tasks are taken out so the caller can abort and join them.
+fn settle_active_runs(
+    state: &mut ServiceState,
+    outcome: &RunOutcome,
+    matches: impl Fn(&RunRecord) -> bool,
+    updates: &mut StateUpdates,
+) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    let mut hidden = Vec::new();
+    for entry in state.runs.values_mut() {
+        if entry.record.is_terminal() || !matches(&entry.record) {
+            continue;
+        }
+        entry.send_abort.store(true, Ordering::SeqCst);
+        if entry.record.background
+            && entry.session_created_by_run
+            && let Some(session) = &entry.record.session
+        {
+            hidden.push((entry.record.harness.clone(), session.clone()));
+        }
+        let record = settle_entry_now(entry, outcome.clone());
+        updates.settled(record);
+        if let Some(task) = entry.task.take() {
+            tasks.push(task);
+        }
+    }
+    for (harness, session) in hidden {
+        if let Some(event) = tombstone_session(state, &harness, &session) {
+            updates.event(RuntimeEvent::Session(event));
+        }
+    }
+    tasks
+}
+
+async fn abort_run_tasks(tasks: Vec<JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
 impl ServiceShared {
     fn emit(&self, event: RuntimeEvent) {
         let mut state = lock_state(self);
@@ -280,19 +565,189 @@ impl ServiceShared {
         self.emit(RuntimeEvent::Lifecycle(event));
     }
 
-    /// Apply one adapter event to the session index and forward it, together
-    /// with any session change, in one ordered publish. A pump that woke after
-    /// its instance was removed or its service started closing drops the event
-    /// here instead of resurrecting a cleared record.
-    fn publish_harness_event(&self, key: &InstanceKey, event: HarnessEvent) {
+    /// Apply one adapter event to the session index and the active runs, and
+    /// forward it with any session/run changes in one ordered publish. A pump
+    /// that woke after its instance was removed or its service started closing
+    /// drops the event here instead of resurrecting a cleared record.
+    ///
+    /// Tombstoned (retired/hidden background) sessions are permanently absent
+    /// from the session index, including on late session events and refreshes.
+    /// Their raw harness event is still forwarded on this transparent stream;
+    /// the T12 visibility/door layer must filter raw events by the durable
+    /// hidden-session marker until T09/T12 own that projection.
+    ///
+    /// Returns the run actions (background retirement or a re-triggered
+    /// interrupt) the pump must finish after this publish.
+    fn publish_harness_event(&self, key: &InstanceKey, event: HarnessEvent) -> Vec<RunAction> {
         let mut state = lock_state(self);
         if state.phase != ServicePhase::Open || !state.instances.contains_key(key) {
-            return;
+            return Vec::new();
         }
-        let session_event = state
-            .sessions
-            .record_event(&key.0, key.1.as_deref(), &event);
-        let mut events = Vec::with_capacity(2);
+        let instance_handle = state
+            .instances
+            .get(key)
+            .map(|entry| Arc::clone(&entry.handle));
+        let retired_event = event_session_id(&event).is_some_and(|session| {
+            state
+                .retired_sessions
+                .contains(&(key.0.clone(), session.clone()))
+        });
+        let session_event = if retired_event {
+            None
+        } else {
+            state
+                .sessions
+                .record_event(&key.0, key.1.as_deref(), &event)
+        };
+        let instance_outcome = match &event {
+            HarnessEvent::Exited => Some(RunOutcome::Failed(format!(
+                "unavailable: harness {} exited",
+                key.0
+            ))),
+            HarnessEvent::Disconnected { reason } => Some(RunOutcome::Failed(match reason {
+                Some(reason) => format!("unavailable: harness {} disconnected: {reason}", key.0),
+                None => format!("unavailable: harness {} disconnected", key.0),
+            })),
+            HarnessEvent::Error {
+                session: None,
+                message,
+                ..
+            } => Some(RunOutcome::Failed(message.clone())),
+            _ => None,
+        };
+        let mut actions = Vec::new();
+        let mut run_events = Vec::new();
+        let mut watches = Vec::new();
+        for entry in state.runs.values_mut() {
+            if entry.record.is_terminal() || entry.settling {
+                continue;
+            }
+            if !run_on_instance(&entry.record, key) {
+                continue;
+            }
+            if let Some(outcome) = &instance_outcome {
+                entry.send_abort.store(true, Ordering::SeqCst);
+                let outcome = outcome.clone();
+                if entry.needs_background_retirement() {
+                    entry.settling = true;
+                    actions.push(RunAction::Settlement(RunSettlement {
+                        run: entry.record.id.clone(),
+                        outcome,
+                    }));
+                } else {
+                    let record = settle_entry_now(entry, outcome);
+                    run_events.push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
+                    watches.push((record.id.clone(), record));
+                }
+                continue;
+            }
+            if !entry.prompt_active() {
+                continue;
+            }
+            let Some(run_session) = entry.record.session.clone() else {
+                continue;
+            };
+            let mut outcome = None;
+            match &event {
+                HarnessEvent::SessionStatus { session, state } if session == &run_session => {
+                    let is_start = matches!(state, SessionState::Busy | SessionState::Retry);
+                    if entry.awaiting_turn_start {
+                        if is_start {
+                            entry.awaiting_turn_start = false;
+                            entry.turn.observe_status(*state);
+                            if entry.cancel_requested
+                                && let Some(handle) = &instance_handle
+                            {
+                                actions.push(RunAction::Interrupt {
+                                    run: entry.record.id.clone(),
+                                    handle: Arc::clone(handle),
+                                    session: run_session.clone(),
+                                });
+                            }
+                        } else if *state == SessionState::Idle && entry.cancel_requested {
+                            // A cancelled follow-up may stop before Busy; Idle
+                            // is then its terminal evidence. A non-cancelled
+                            // follow-up still ignores Idle here so a late idle
+                            // from the previous turn cannot win the new run.
+                            outcome = Some(RunOutcome::Cancelled {
+                                error: entry.interrupt_error.clone(),
+                            });
+                        }
+                    } else {
+                        entry.turn.observe_status(*state);
+                        if is_start {
+                            if entry.cancel_requested
+                                && let Some(handle) = &instance_handle
+                            {
+                                actions.push(RunAction::Interrupt {
+                                    run: entry.record.id.clone(),
+                                    handle: Arc::clone(handle),
+                                    session: run_session.clone(),
+                                });
+                            }
+                        } else if *state == SessionState::Idle {
+                            if entry.cancel_requested {
+                                outcome = Some(RunOutcome::Cancelled {
+                                    error: entry.interrupt_error.clone(),
+                                });
+                            } else if entry.turn.can_settle_on_idle() {
+                                outcome = Some(RunOutcome::Completed(entry.turn.final_text()));
+                            }
+                        }
+                    }
+                }
+                HarnessEvent::MessageSnapshot { message } if message.session == run_session => {
+                    if !entry.awaiting_turn_start {
+                        entry.turn.observe_message(message);
+                    }
+                }
+                HarnessEvent::PartSnapshot { part } if part.session == run_session => {
+                    if !entry.awaiting_turn_start {
+                        entry.turn.observe_part(part);
+                    }
+                }
+                HarnessEvent::PartRemoved { session, part_id } if session == &run_session => {
+                    if !entry.awaiting_turn_start {
+                        entry.turn.observe_part_removed(part_id);
+                    }
+                }
+                HarnessEvent::Error {
+                    session: Some(session),
+                    message,
+                    ..
+                } if session == &run_session => {
+                    // A session-scoped error is terminal evidence even before
+                    // Busy: adapters can fail an async prompt without ever
+                    // announcing a turn start.
+                    if entry.cancel_requested {
+                        outcome = Some(RunOutcome::Cancelled {
+                            error: entry
+                                .interrupt_error
+                                .clone()
+                                .or_else(|| Some(message.clone())),
+                        });
+                    } else {
+                        outcome = Some(RunOutcome::Failed(message.clone()));
+                    }
+                }
+                _ => {}
+            }
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            if entry.needs_background_retirement() {
+                entry.settling = true;
+                actions.push(RunAction::Settlement(RunSettlement {
+                    run: entry.record.id.clone(),
+                    outcome,
+                }));
+            } else {
+                let record = settle_entry_now(entry, outcome);
+                run_events.push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
+                watches.push((record.id.clone(), record));
+            }
+        }
+        let mut events = Vec::with_capacity(2 + run_events.len());
         events.push(RuntimeEvent::Harness {
             harness: key.0.clone(),
             directory: key.1.clone(),
@@ -301,7 +756,14 @@ impl ServiceShared {
         if let Some(session_event) = session_event {
             events.push(RuntimeEvent::Session(session_event));
         }
+        events.extend(run_events);
         publish_events(&mut state, &events);
+        for (run, record) in watches {
+            if let Some(entry) = state.runs.get(&run) {
+                let _ = entry.watch.send_replace(record);
+            }
+        }
+        actions
     }
 }
 
@@ -326,6 +788,8 @@ impl RuntimeService {
                     subscribers: Vec::new(),
                     instances: BTreeMap::new(),
                     pending: BTreeSet::new(),
+                    runs: BTreeMap::new(),
+                    retired_sessions: BTreeSet::new(),
                     phase: ServicePhase::Open,
                 }),
             }),
@@ -455,10 +919,23 @@ impl RuntimeService {
     ) -> Result<(), ServiceError> {
         let key = self.resolve_key(harness, directory, false)?;
         let _lifecycle = self.shared.lifecycle.lock().await;
-        let entry = {
+        let (entry, run_tasks) = {
             let mut state = lock_state(&self.shared);
-            state.instances.remove(&key)
+            let mut updates = StateUpdates::default();
+            let outcome = RunOutcome::Interrupted {
+                error: Some(format!("unavailable: harness {} stopped", key.0)),
+            };
+            let tasks = settle_active_runs(
+                &mut state,
+                &outcome,
+                |record| run_on_instance(record, &key),
+                &mut updates,
+            );
+            let entry = state.instances.remove(&key);
+            publish_state_updates(&mut state, updates);
+            (entry, tasks)
         };
+        abort_run_tasks(run_tasks).await;
         let Some(mut entry) = entry else {
             // A pre-registered adapter that never started (or a stop retried
             // after shutdown) is still the host's; keep it there until stop
@@ -661,6 +1138,23 @@ impl RuntimeService {
         if state.phase != ServicePhase::Open {
             return Err(ServiceError::Shutdown);
         }
+        if state
+            .retired_sessions
+            .contains(&(key.0.clone(), session.clone()))
+        {
+            return Err(ServiceError::Invalid(format!(
+                "session {session} was retired and cannot be recreated"
+            )));
+        }
+        if ownership == SessionOwnership::Runtime
+            && let Some(existing) = state.sessions.get(&key.0, &session)
+            && existing.ownership == SessionOwnership::External
+        {
+            // Preserve the T05 ownership rule: an explicit runtime create
+            // never claims or alters an external record. The prompt path then
+            // verifies the returned ownership before it binds/prompts.
+            return Ok(existing.clone());
+        }
         let event = state
             .sessions
             .record_created(&key.0, summary, record_directory, ownership);
@@ -738,6 +1232,293 @@ impl RuntimeService {
             })
     }
 
+    /// Submit a runtime-owned prompt turn and return its queued snapshot
+    /// immediately. A new-session run creates a `runtime` session; a follow-up
+    /// targets an existing `runtime` session or adopts an `unmanaged` one.
+    /// An `external` session is refused with an `invalid:` error. The prompt
+    /// and session work continue without any subscriber.
+    pub async fn submit_prompt(
+        &self,
+        request: RunPromptRequest,
+    ) -> Result<RunRecord, ServiceError> {
+        let key = self.resolve_key(&request.harness, request.directory.as_deref(), true)?;
+        let background = request.background || request.prompt.background;
+        let mut prompt = request.prompt.clone();
+        prompt.background = background;
+        let run_id = next_run_id();
+        let record = {
+            let mut state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            let mut events = Vec::new();
+            let mut workspace_directory = request.directory.clone().or_else(|| key.1.clone());
+            let awaiting_turn_start = request.session.is_some();
+            if let Some(session) = &request.session {
+                let Some(existing) = state.sessions.get(&request.harness, session).cloned() else {
+                    return Err(ServiceError::UnknownSession {
+                        harness: request.harness.clone(),
+                        session: session.clone(),
+                    });
+                };
+                if existing.ownership == SessionOwnership::External {
+                    return Err(ServiceError::Invalid(format!(
+                        "session {session} is external and cannot be prompted by the runtime"
+                    )));
+                }
+                let active_run = state.runs.values().any(|entry| {
+                    !entry.record.is_terminal()
+                        && entry.record.harness == request.harness
+                        && entry.record.session.as_ref() == Some(session)
+                });
+                if existing.running || active_run {
+                    return Err(ServiceError::SessionBusy {
+                        harness: request.harness.clone(),
+                        session: session.clone(),
+                    });
+                }
+                match existing.ownership {
+                    SessionOwnership::Unmanaged => {
+                        if let Some(event) = state.sessions.set_ownership(
+                            &request.harness,
+                            session,
+                            SessionOwnership::Runtime,
+                        ) {
+                            events.push(RuntimeEvent::Session(event));
+                        }
+                    }
+                    SessionOwnership::External | SessionOwnership::Runtime => {}
+                }
+                if workspace_directory.is_none() {
+                    workspace_directory = existing.directory.clone();
+                }
+            }
+            let mut new_session = request.new_session.clone();
+            if new_session.directory.is_none() {
+                new_session.directory = workspace_directory.clone();
+            }
+            if new_session.choice == ModelChoice::default() {
+                new_session.choice = prompt.choice.clone();
+            }
+            let now = now_ms();
+            let record = RunRecord {
+                id: run_id.clone(),
+                state: RunState::Queued,
+                owner: RunOwnership::Runtime,
+                harness: request.harness.clone(),
+                directory: workspace_directory.clone(),
+                session: request.session.clone(),
+                session_ownership: Some(SessionOwnership::Runtime),
+                prompt: prompt.clone(),
+                result: None,
+                error: None,
+                background,
+                created_ms: now,
+                updated_ms: now,
+            };
+            let (watch, _receiver) = watch::channel(record.clone());
+            state.runs.insert(
+                run_id.clone(),
+                RunEntry {
+                    record: record.clone(),
+                    watch,
+                    task: None,
+                    turn: TurnTracker::default(),
+                    send_abort: Arc::new(AtomicBool::new(false)),
+                    prompt_sent: false,
+                    prompt_sending: false,
+                    session_created_by_run: false,
+                    awaiting_turn_start,
+                    cancel_requested: false,
+                    interrupt_error: None,
+                    settling: false,
+                },
+            );
+            events.push(RuntimeEvent::Run(RunEvent::Submitted(record.clone())));
+            publish_events(&mut state, &events);
+            let plan = RunPlan {
+                harness: request.harness.clone(),
+                key,
+                directory: workspace_directory,
+                session: request.session.clone(),
+                new_session,
+                prompt,
+                background,
+            };
+            let service = self.clone();
+            let task_run = run_id.clone();
+            let task = tokio::spawn(async move {
+                service.drive_run(task_run, plan).await;
+            });
+            if let Some(entry) = state.runs.get_mut(&run_id) {
+                entry.task = Some(task);
+            }
+            record
+        };
+        Ok(record)
+    }
+
+    /// One run by its stable id.
+    pub async fn get_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
+        let state = lock_state(&self.shared);
+        state
+            .runs
+            .get(run)
+            .map(|entry| entry.record.clone())
+            .ok_or_else(|| ServiceError::UnknownRun(run.clone()))
+    }
+
+    /// Every run, newest first by creation time then id.
+    pub async fn list_runs(&self) -> Result<Vec<RunRecord>, ServiceError> {
+        let state = lock_state(&self.shared);
+        let mut runs: Vec<RunRecord> = state
+            .runs
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect();
+        runs.sort_by(|a, b| {
+            b.created_ms
+                .cmp(&a.created_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(runs)
+    }
+
+    /// Wait until a run reaches a terminal state and return its record.
+    pub async fn wait_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
+        let mut watch = {
+            let state = lock_state(&self.shared);
+            state
+                .runs
+                .get(run)
+                .map(|entry| entry.watch.subscribe())
+                .ok_or_else(|| ServiceError::UnknownRun(run.clone()))?
+        };
+        loop {
+            let record = watch.borrow_and_update().clone();
+            if record.is_terminal() {
+                return Ok(record);
+            }
+            if watch.changed().await.is_err() {
+                return Ok(watch.borrow().clone());
+            }
+        }
+    }
+
+    /// Cancel a run. A terminal run is returned unchanged, and a repeated
+    /// cancel while the request is already pending returns the current record
+    /// without interrupting again. Before the prompt is sent the cancel is
+    /// latched (no prompt is sent afterwards) and the run settles `cancelled`
+    /// once any in-flight session creation finishes. A prompt that is already
+    /// in flight finishes its send before cancellation acts. Once the prompt
+    /// is sent the session is interrupted, but the run keeps observing until
+    /// the turn actually stops (`Idle`, a session error, or stop/shutdown);
+    /// only then does it settle `cancelled` (with an interrupt failure
+    /// recorded if one occurred). Waiters can always use [`Self::wait_run`]
+    /// for the terminal record.
+    pub async fn cancel_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
+        enum Decision {
+            Wait,
+            Return(RunRecord),
+            Interrupt {
+                handle: Option<HarnessHandle>,
+                session: SessionId,
+            },
+        }
+        let decision = {
+            let mut state = lock_state(&self.shared);
+            let (
+                settling,
+                cancel_requested,
+                harness,
+                directory,
+                session,
+                prompt_sent,
+                prompt_sending,
+                record,
+            ) = {
+                let Some(entry) = state.runs.get(run) else {
+                    return Err(ServiceError::UnknownRun(run.clone()));
+                };
+                if entry.record.is_terminal() {
+                    return Ok(entry.record.clone());
+                }
+                (
+                    entry.settling,
+                    entry.cancel_requested,
+                    entry.record.harness.clone(),
+                    entry.record.directory.clone(),
+                    entry.record.session.clone(),
+                    entry.prompt_sent,
+                    entry.prompt_sending,
+                    entry.record.clone(),
+                )
+            };
+            if settling {
+                Decision::Wait
+            } else if cancel_requested {
+                Decision::Return(record)
+            } else {
+                let interrupt_now = prompt_sent && !prompt_sending && session.is_some();
+                let handle = if interrupt_now {
+                    let key =
+                        instance_key_for(&self.shared.registry, &harness, directory.as_deref());
+                    state
+                        .instances
+                        .get(&key)
+                        .map(|entry| Arc::clone(&entry.handle))
+                } else {
+                    None
+                };
+                let entry = state.runs.get_mut(run).expect("run was looked up");
+                entry.cancel_requested = true;
+                entry.send_abort.store(true, Ordering::SeqCst);
+                let record = entry.record.clone();
+                if interrupt_now {
+                    Decision::Interrupt {
+                        handle,
+                        session: session.expect("the session was checked"),
+                    }
+                } else {
+                    Decision::Return(record)
+                }
+            }
+        };
+        match decision {
+            Decision::Wait => self.wait_run(run).await,
+            Decision::Return(record) => Ok(record),
+            Decision::Interrupt { handle, session } => {
+                if let Some(handle) = handle {
+                    let interrupt_error = self
+                        .interrupt_session(&handle, &session)
+                        .await
+                        .err()
+                        .map(|error| ServiceError::from(error).to_string());
+                    if let Some(error) = interrupt_error {
+                        self.record_interrupt_error(run, error);
+                    }
+                }
+                self.get_run(run).await
+            }
+        }
+    }
+
+    /// Submit a runtime-owned prompt, wait for its terminal record and return
+    /// the final assistant text. A run that did not complete returns the
+    /// terminal state/error as a typed [`ServiceError::RunTerminated`].
+    pub async fn run_prompt(&self, request: RunPromptRequest) -> Result<String, ServiceError> {
+        let submitted = self.submit_prompt(request).await?;
+        let terminal = self.wait_run(&submitted.id).await?;
+        match terminal.state {
+            RunState::Completed => Ok(terminal.result.clone().unwrap_or_default()),
+            state => Err(ServiceError::RunTerminated {
+                run: terminal.id,
+                state,
+                error: terminal.error,
+            }),
+        }
+    }
+
     /// Pull the adapter's session list into the index, starting the harness on
     /// demand. Newly discovered sessions are `unmanaged`; a recorded ownership
     /// is preserved. A list row's missing parent/origin or empty title leaves
@@ -755,14 +1536,20 @@ impl RuntimeService {
             .await
             .map_err(|error| task_failure("sessions", &error))?
             .map_err(ServiceError::from)?;
-        let session_ids: Vec<SessionId> =
-            summaries.iter().map(|summary| summary.id.clone()).collect();
         let mut state = lock_state(&self.shared);
         if state.phase != ServicePhase::Open {
             return Err(ServiceError::Shutdown);
         }
+        let mut session_ids = Vec::new();
         let mut events = Vec::new();
         for summary in summaries {
+            if state
+                .retired_sessions
+                .contains(&(key.0.clone(), summary.id.clone()))
+            {
+                continue;
+            }
+            session_ids.push(summary.id.clone());
             if let Some(event) = state
                 .sessions
                 .record_summary(&key.0, summary, key.1.clone())
@@ -790,17 +1577,24 @@ impl RuntimeService {
     /// receivers are closed. The call is idempotent after it has completed.
     pub async fn shutdown(&self) -> Result<(), ServiceError> {
         let _lifecycle = self.shared.lifecycle.lock().await;
-        let (entries, pending) = {
+        let (entries, pending, run_tasks) = {
             let mut state = lock_state(&self.shared);
             if state.phase == ServicePhase::Closed {
                 return Ok(());
             }
             state.phase = ServicePhase::Closing;
+            let mut updates = StateUpdates::default();
+            let outcome = RunOutcome::Interrupted {
+                error: Some("unavailable: runtime service is shut down".into()),
+            };
+            let tasks = settle_active_runs(&mut state, &outcome, |_| true, &mut updates);
             let entries: Vec<(InstanceKey, RunningInstance)> =
                 std::mem::take(&mut state.instances).into_iter().collect();
             let pending: Vec<InstanceKey> = state.pending.iter().cloned().collect();
-            (entries, pending)
+            publish_state_updates(&mut state, updates);
+            (entries, pending, tasks)
         };
+        abort_run_tasks(run_tasks).await;
         let mut first_error: Option<ServiceError> = None;
         for (key, mut entry) in entries {
             abort_pump(entry.pump.take()).await;
@@ -987,15 +1781,15 @@ impl RuntimeService {
 
     async fn start_key(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
         let _lifecycle = self.shared.lifecycle.lock().await;
-        {
+        let already_running = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
                 return Err(ServiceError::Shutdown);
             }
-            if state.instances.contains_key(&key) {
-                drop(state);
-                return self.metadata_for_key(&key).await;
-            }
+            state.instances.contains_key(&key)
+        };
+        if already_running {
+            return self.metadata_for_key(&key).await;
         }
         let executable = self
             .shared
@@ -1039,9 +1833,8 @@ impl RuntimeService {
                 return Err(error);
             }
         };
-        let mut state = lock_state(&self.shared);
-        if state.phase != ServicePhase::Open {
-            drop(state);
+        let closing = { lock_state(&self.shared).phase != ServicePhase::Open };
+        if closing {
             let shared = Arc::clone(&self.shared);
             let stop_key = key;
             let _ = tokio::task::spawn_blocking(move || {
@@ -1055,23 +1848,25 @@ impl RuntimeService {
         }
         // Spawn the pump while this state lock is held: its first event can
         // only publish after the started fact and the instance entry land.
-        let pump = spawn_pump(&self.shared, key.clone(), events);
-        state.instances.insert(
-            key.clone(),
-            RunningInstance {
-                handle: handle.clone(),
-                pump: Some(pump),
-            },
-        );
-        state.pending.remove(&key);
-        publish_events(
-            &mut state,
-            std::slice::from_ref(&RuntimeEvent::Lifecycle(LifecycleEvent::HarnessStarted {
-                harness: key.0.clone(),
-                directory: key.1.clone(),
-            })),
-        );
-        drop(state);
+        {
+            let mut state = lock_state(&self.shared);
+            let pump = spawn_pump(&self.shared, key.clone(), events);
+            state.instances.insert(
+                key.clone(),
+                RunningInstance {
+                    handle: handle.clone(),
+                    pump: Some(pump),
+                },
+            );
+            state.pending.remove(&key);
+            publish_events(
+                &mut state,
+                std::slice::from_ref(&RuntimeEvent::Lifecycle(LifecycleEvent::HarnessStarted {
+                    harness: key.0.clone(),
+                    directory: key.1.clone(),
+                })),
+            );
+        }
         self.metadata_for_key(&key).await
     }
 
@@ -1118,6 +1913,506 @@ impl RuntimeService {
         }
         let mut state = lock_state(&self.shared);
         state.pending.remove(key);
+    }
+
+    fn update_state<R>(&self, update: impl FnOnce(&mut ServiceState) -> (StateUpdates, R)) -> R {
+        let mut state = lock_state(&self.shared);
+        let (updates, result) = update(&mut state);
+        publish_state_updates(&mut state, updates);
+        result
+    }
+
+    async fn handle_run_actions(&self, actions: Vec<RunAction>) {
+        for action in actions {
+            match action {
+                RunAction::Settlement(settlement) => {
+                    self.finish_retiring_settlement(settlement).await;
+                }
+                RunAction::Interrupt {
+                    run,
+                    handle,
+                    session,
+                } => {
+                    if let Err(error) = self.interrupt_session(&handle, &session).await {
+                        self.record_interrupt_error(&run, ServiceError::from(error).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    async fn finish_retiring_settlement(&self, settlement: RunSettlement) {
+        let RunSettlement { run, outcome } = settlement;
+        let retire = {
+            let state = lock_state(&self.shared);
+            let Some(entry) = state.runs.get(&run) else {
+                return;
+            };
+            if entry.record.is_terminal() {
+                return;
+            }
+            entry.record.session.clone().map(|session| {
+                (
+                    entry.record.harness.clone(),
+                    entry.record.directory.clone(),
+                    session,
+                )
+            })
+        };
+        let retirement_error = if let Some((harness, directory, session)) = retire {
+            self.retire_session(&harness, directory.as_deref(), &session)
+                .await
+        } else {
+            None
+        };
+        self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(&run) else {
+                return (updates, ());
+            };
+            if entry.record.is_terminal() {
+                return (updates, ());
+            }
+            let record = settle_entry_with_retirement_error(entry, outcome, retirement_error);
+            updates.settled(record);
+            (updates, ())
+        });
+    }
+
+    async fn settle_run(
+        &self,
+        run: &RunId,
+        outcome: RunOutcome,
+        retire_created: bool,
+    ) -> Result<RunRecord, ServiceError> {
+        let mut retire = None;
+        let mut wait = false;
+        let initial = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(run) else {
+                return (updates, Err(ServiceError::UnknownRun(run.clone())));
+            };
+            if entry.record.is_terminal() {
+                return (updates, Ok(Some(entry.record.clone())));
+            }
+            if entry.settling {
+                wait = true;
+                return (updates, Ok(None));
+            }
+            entry.settling = true;
+            let should_retire = entry.session_created_by_run
+                && entry.record.session.is_some()
+                && (entry.record.background || retire_created);
+            if should_retire {
+                let session = entry.record.session.clone().expect("session was checked");
+                retire = Some((
+                    entry.record.harness.clone(),
+                    entry.record.directory.clone(),
+                    session,
+                ));
+                return (updates, Ok(None));
+            }
+            let record = settle_entry_now(entry, outcome.clone());
+            updates.settled(record.clone());
+            (updates, Ok(Some(record)))
+        });
+        if let Some(record) = initial? {
+            return Ok(record);
+        }
+        if wait {
+            return self.wait_run(run).await;
+        }
+        let retirement_error = if let Some((harness, directory, session)) = retire {
+            self.retire_session(&harness, directory.as_deref(), &session)
+                .await
+        } else {
+            None
+        };
+        self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(run) else {
+                return (updates, Err(ServiceError::UnknownRun(run.clone())));
+            };
+            if entry.record.is_terminal() {
+                return (updates, Ok(entry.record.clone()));
+            }
+            let record = settle_entry_with_retirement_error(entry, outcome, retirement_error);
+            updates.settled(record.clone());
+            (updates, Ok(record))
+        })
+    }
+
+    async fn retire_session(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        session: &SessionId,
+    ) -> Option<String> {
+        {
+            let mut state = lock_state(&self.shared);
+            if let Some(event) = tombstone_session(&mut state, harness, session) {
+                publish_events(
+                    &mut state,
+                    std::slice::from_ref(&RuntimeEvent::Session(event)),
+                );
+            }
+        }
+        let key = instance_key_for(&self.shared.registry, harness, directory);
+        let handle = {
+            let state = lock_state(&self.shared);
+            state
+                .instances
+                .get(&key)
+                .map(|entry| Arc::clone(&entry.handle))
+        };
+        let handle = handle?;
+        let session_for_delete = session.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).delete_session(&session_for_delete)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => {
+                let message = ServiceError::from(error).to_string();
+                tracing::warn!("background session retirement failed: {message}");
+                Some(message)
+            }
+            Err(error) => {
+                let message = task_failure("delete session", &error).to_string();
+                tracing::warn!("background session retirement task failed: {message}");
+                Some(message)
+            }
+        }
+    }
+
+    async fn interrupt_session(
+        &self,
+        handle: &HarnessHandle,
+        session: &SessionId,
+    ) -> Result<(), HarnessError> {
+        let handle = Arc::clone(handle);
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || lock_harness(&handle).interrupt(&session))
+            .await
+            .map_err(|error| {
+                HarnessError::Unavailable(format!("harness interrupt task failed: {error}"))
+            })?
+    }
+
+    fn run_cancel_requested(&self, run: &RunId) -> bool {
+        let state = lock_state(&self.shared);
+        state
+            .runs
+            .get(run)
+            .is_some_and(|entry| entry.cancel_requested)
+    }
+
+    fn record_interrupt_error(&self, run: &RunId, error: String) {
+        let mut state = lock_state(&self.shared);
+        if let Some(entry) = state.runs.get_mut(run)
+            && !entry.record.is_terminal()
+        {
+            entry.interrupt_error = Some(error);
+        }
+    }
+
+    async fn drive_run(&self, run_id: RunId, plan: RunPlan) {
+        let early_cancel = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(&run_id) else {
+                return (updates, true);
+            };
+            if entry.cancel_requested {
+                let record = settle_entry_now(entry, RunOutcome::Cancelled { error: None });
+                updates.settled(record);
+                return (updates, true);
+            }
+            if entry.record.state == RunState::Queued {
+                entry.record.state = RunState::Running;
+                entry.record.updated_ms = now_ms();
+                let record = entry.record.clone();
+                updates.event(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
+                updates.watches.push((run_id.clone(), record));
+            }
+            (updates, false)
+        });
+        if early_cancel {
+            return;
+        }
+
+        let session = match plan.session.clone() {
+            Some(session) => session,
+            None => {
+                let mut spec = plan.new_session.clone();
+                if spec.directory.is_none() {
+                    spec.directory = plan.directory.clone();
+                }
+                if spec.choice == ModelChoice::default() {
+                    spec.choice = plan.prompt.choice.clone();
+                }
+                let created = match self
+                    .create_session_with_ownership(
+                        &plan.harness,
+                        plan.directory.as_deref(),
+                        spec,
+                        SessionOwnership::Runtime,
+                    )
+                    .await
+                {
+                    Ok(created) => created,
+                    Err(error) => {
+                        let cancelled = self.run_cancel_requested(&run_id);
+                        let outcome = if cancelled {
+                            RunOutcome::Cancelled { error: None }
+                        } else {
+                            RunOutcome::Failed(error.to_string())
+                        };
+                        let _ = self.settle_run(&run_id, outcome, false).await;
+                        return;
+                    }
+                };
+                if created.ownership != SessionOwnership::Runtime {
+                    let error = ServiceError::Invalid(format!(
+                        "session {} is external and cannot be prompted by the runtime",
+                        created.id
+                    ));
+                    let cancelled = self.run_cancel_requested(&run_id);
+                    let outcome = if cancelled {
+                        RunOutcome::Cancelled { error: None }
+                    } else {
+                        RunOutcome::Failed(error.to_string())
+                    };
+                    let _ = self.settle_run(&run_id, outcome, false).await;
+                    return;
+                }
+                let session = created.id.clone();
+                let bound = self.update_state(|state| {
+                    let mut updates = StateUpdates::default();
+                    let Some(entry) = state.runs.get_mut(&run_id) else {
+                        return (updates, false);
+                    };
+                    if entry.record.is_terminal() || entry.settling {
+                        return (updates, false);
+                    }
+                    entry.record.session = Some(session.clone());
+                    entry.record.session_ownership = Some(created.ownership);
+                    entry.session_created_by_run = true;
+                    entry.record.updated_ms = now_ms();
+                    let record = entry.record.clone();
+                    updates.event(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
+                    updates.watches.push((run_id.clone(), record));
+                    (updates, true)
+                });
+                if !bound {
+                    {
+                        let mut state = lock_state(&self.shared);
+                        if let Some(event) =
+                            tombstone_session(&mut state, &plan.harness, &created.id)
+                        {
+                            publish_events(
+                                &mut state,
+                                std::slice::from_ref(&RuntimeEvent::Session(event)),
+                            );
+                        }
+                    }
+                    let _ = self
+                        .settle_run(
+                            &run_id,
+                            RunOutcome::Interrupted {
+                                error: Some(format!(
+                                    "unavailable: harness {} stopped",
+                                    plan.harness
+                                )),
+                            },
+                            false,
+                        )
+                        .await;
+                    return;
+                }
+                let cancelled = self.run_cancel_requested(&run_id);
+                if cancelled {
+                    let _ = self
+                        .settle_run(&run_id, RunOutcome::Cancelled { error: None }, true)
+                        .await;
+                    return;
+                }
+                session
+            }
+        };
+
+        let handle = match self.ensure_started_key(plan.key.clone()).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let cancelled = self.run_cancel_requested(&run_id);
+                let outcome = if cancelled {
+                    RunOutcome::Cancelled { error: None }
+                } else {
+                    RunOutcome::Failed(error.to_string())
+                };
+                let _ = self.settle_run(&run_id, outcome, false).await;
+                return;
+            }
+        };
+        let supports_background = self
+            .shared
+            .registry
+            .get(&plan.harness)
+            .is_some_and(|descriptor| descriptor.capabilities.background_sessions);
+        let mut adapter_prompt = plan.prompt.clone();
+        // The runtime owns the hidden-run lifecycle; an adapter receives the
+        // prompt background flag only when its capability advertises support
+        // (some adapters reject a plain background prompt outright).
+        adapter_prompt.background = plan.background && supports_background;
+
+        let commit = self.update_state(|state| {
+            let updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(&run_id) else {
+                return (updates, SendCommit::Skip);
+            };
+            if entry.record.is_terminal() || entry.settling {
+                return (updates, SendCommit::Skip);
+            }
+            if state.phase != ServicePhase::Open || !state.instances.contains_key(&plan.key) {
+                return (updates, SendCommit::Stop);
+            }
+            if entry.cancel_requested {
+                return (updates, SendCommit::Cancel);
+            }
+            entry.prompt_sending = true;
+            (updates, SendCommit::Send(Arc::clone(&entry.send_abort)))
+        });
+        let send_abort = match commit {
+            SendCommit::Skip => return,
+            SendCommit::Cancel => {
+                let _ = self
+                    .settle_run(&run_id, RunOutcome::Cancelled { error: None }, true)
+                    .await;
+                return;
+            }
+            SendCommit::Stop => {
+                let _ = self
+                    .settle_run(
+                        &run_id,
+                        RunOutcome::Interrupted {
+                            error: Some(format!(
+                                "unavailable: harness {} is not running",
+                                plan.harness
+                            )),
+                        },
+                        true,
+                    )
+                    .await;
+                return;
+            }
+            SendCommit::Send(send_abort) => send_abort,
+        };
+
+        let send_session = session.clone();
+        let send_handle = Arc::clone(&handle);
+        let send_result = tokio::task::spawn_blocking(move || {
+            let mut harness = lock_harness(&send_handle);
+            if send_abort.load(Ordering::SeqCst) {
+                return SendOutcome::Skipped;
+            }
+            SendOutcome::Sent(harness.send_prompt(&send_session, adapter_prompt))
+        })
+        .await;
+        let send_outcome = match send_result {
+            Ok(outcome) => outcome,
+            Err(error) => SendOutcome::Sent(Err(HarnessError::Unavailable(format!(
+                "harness send prompt task failed: {error}"
+            )))),
+        };
+        let after_send = self.update_state(|state| {
+            let updates = StateUpdates::default();
+            let Some(entry) = state.runs.get_mut(&run_id) else {
+                return (updates, SendFollowUp::Skip);
+            };
+            entry.prompt_sending = false;
+            if entry.record.is_terminal() || entry.settling {
+                return (updates, SendFollowUp::Skip);
+            }
+            match send_outcome {
+                SendOutcome::Skipped => {
+                    if entry.cancel_requested {
+                        (updates, SendFollowUp::SkippedCancelled)
+                    } else {
+                        (updates, SendFollowUp::SkippedStopped)
+                    }
+                }
+                SendOutcome::Sent(Ok(())) => {
+                    entry.prompt_sent = true;
+                    entry.record.updated_ms = now_ms();
+                    let cancel_after = entry.cancel_requested;
+                    (
+                        updates,
+                        SendFollowUp::Sent {
+                            result: Ok(()),
+                            cancel_after,
+                        },
+                    )
+                }
+                SendOutcome::Sent(Err(error)) => {
+                    let cancel_after = entry.cancel_requested;
+                    (
+                        updates,
+                        SendFollowUp::Sent {
+                            result: Err(ServiceError::from(error)),
+                            cancel_after,
+                        },
+                    )
+                }
+            }
+        });
+        match after_send {
+            SendFollowUp::Skip => {}
+            SendFollowUp::SkippedCancelled => {
+                let _ = self
+                    .settle_run(&run_id, RunOutcome::Cancelled { error: None }, true)
+                    .await;
+            }
+            SendFollowUp::SkippedStopped => {
+                let _ = self
+                    .settle_run(
+                        &run_id,
+                        RunOutcome::Interrupted {
+                            error: Some(format!(
+                                "unavailable: harness {} stopped before the prompt was sent",
+                                plan.harness
+                            )),
+                        },
+                        false,
+                    )
+                    .await;
+            }
+            SendFollowUp::Sent {
+                result: Ok(()),
+                cancel_after,
+            } => {
+                if cancel_after {
+                    let interrupt_error = self
+                        .interrupt_session(&handle, &session)
+                        .await
+                        .err()
+                        .map(|error| ServiceError::from(error).to_string());
+                    if let Some(error) = interrupt_error {
+                        self.record_interrupt_error(&run_id, error);
+                    }
+                }
+            }
+            SendFollowUp::Sent {
+                result: Err(error),
+                cancel_after,
+            } => {
+                let outcome = if cancel_after {
+                    RunOutcome::Cancelled { error: None }
+                } else {
+                    RunOutcome::Failed(error.to_string())
+                };
+                let _ = self.settle_run(&run_id, outcome, cancel_after).await;
+            }
+        }
     }
 }
 

@@ -337,7 +337,9 @@ impl Harness for DshHarness {
 
     fn providers(&mut self) -> Result<Vec<Provider>, HarnessError> {
         let handle = self.handle()?;
-        let value = self.block_on(handle.rpc("session/modelCatalog", json!({})))?;
+        // the model catalog moved from the session namespace to `models` in
+        // dsh 0.2.3-alpha.3; the old route answers a plain-text 404
+        let value = self.block_on(handle.rpc("models/catalog", json!({})))?;
         let mut providers = BTreeMap::new();
         for group in value
             .get("groups")

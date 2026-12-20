@@ -137,7 +137,7 @@ pub struct DshSessionState {
     pub seqs_by_message: HashMap<String, Vec<i64>>,
     /// The routed model's real context capacity, in tokens, from the
     /// `contextPressure` projection. dsh's catalog lists no window of its own
-    /// (`session/modelCatalog` carries id/name/reasoning only), so the live
+    /// (`models/catalog` carries id/name/reasoning only), so the live
     /// projection is the only place this number exists. `None` until a
     /// snapshot names it, and `0` never stands in for "unknown": a missing
     /// window must not read as a full one.
@@ -735,7 +735,7 @@ impl DshHandle {
 
     /// Every model key whose window a followed session has named, taken from
     /// each session's own `modelSelection`. The catalog RPC carries no window,
-    /// so this is how the learned capacity reaches `session/modelCatalog`'s
+    /// so this is how the learned capacity reaches `models/catalog`'s
     /// rows; the most recent session to name a key wins.
     pub fn learned_windows(&self) -> HashMap<String, i64> {
         let sessions = self.inner.sessions.lock().expect("dsh sessions");
@@ -1230,8 +1230,11 @@ pub(crate) fn projection_title(value: &Value) -> Option<&str> {
 }
 
 pub(crate) async fn model_catalog(handle: &DshHandle) -> Result<Vec<ModelInfo>> {
-    let value = handle.rpc("session/modelCatalog", json!({})).await?;
-    // `session/modelCatalog` lists id, name and reasoning efforts only — no
+    // dsh renamed this RPC from `session/modelCatalog` to `models/catalog` in
+    // 0.2.3-alpha.3; the old route now answers a plain-text 404 ("not found"),
+    // which is why a refresh kept the cached list and reported no JSON answer.
+    let value = handle.rpc("models/catalog", json!({})).await?;
+    // `models/catalog` lists id, name and reasoning efforts only — no
     // window. The capacity a ticket needs comes from the `contextPressure`
     // projection of a followed session, and the routed model is the one that
     // session last used, so the window learned there is stamped on that key.
@@ -3792,7 +3795,7 @@ mod tests {
         );
     }
 
-    /// `session/modelCatalog` lists no context window, so a dsh chat's readout
+    /// `models/catalog` lists no context window, so a dsh chat's readout
     /// used to collapse to a bare token count. The follow snapshot's
     /// `contextPressure` names the window and the routed model; both must be
     /// kept, and a window of 0 must never be reported as a real one.
@@ -4112,6 +4115,23 @@ mod tests {
                                 "projections":{"values":{"title":"Child chat"}},
                             },
                         ]}}}),
+                        "models/catalog" => json!({"result":{"ok":true,"value":{
+                            "default":{"provider":"deepseek-official","model":"deepseek-flash"},
+                            "routableProviders":["deepseek-official"],
+                            "groups":[{
+                                "id":"deepseek-official",
+                                "name":"DeepSeek",
+                                "models":[{
+                                    "id":"deepseek-flash",
+                                    "name":"DeepSeek Flash",
+                                    "reasoning":{"efforts":[
+                                        {"id":"high","name":"High"},
+                                        {"id":"low","name":"Low"},
+                                    ]},
+                                }],
+                            }],
+                            "failures":[],
+                        }}}),
                         _ => {
                             json!({"result":{"ok":false,"error":{"message":"unknown","code":"test"}}})
                         }
@@ -4158,6 +4178,27 @@ mod tests {
                 .pointer("/payload/args/request/sessionId")
                 .and_then(Value::as_str),
             Some("ses_test")
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_reads_the_models_namespace() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let base = fake_dsh(Arc::clone(&seen)).await;
+        let (tx, _rx) = async_channel::bounded(4);
+        let handle = DshHandle::new(&base, "token", tx);
+
+        let models = model_catalog(&handle).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].key, "deepseek-official/deepseek-flash");
+        assert_eq!(
+            models[0].variants,
+            vec!["low".to_string(), "high".to_string()]
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0].0, "models/catalog",
+            "the catalog moved to the models namespace; the old session route is a 404"
         );
     }
 

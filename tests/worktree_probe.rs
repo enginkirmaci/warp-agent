@@ -676,6 +676,161 @@ fn the_sidebar_new_chat_button_reaches_a_worktree(cx: &mut TestAppContext) {
     let _ = home;
 }
 
+/// A chat started in a linked worktree (Warp Station's "Chat here") names the
+/// repository, that it is a worktree, and its branch in the head; a click
+/// copies the worktree's full path.
+#[gpui_kit::gpui::test]
+fn a_worktree_chat_names_its_repo_and_branch_in_the_head(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (home, workspace, store) = setup(cx, "worktree-head");
+    let repo = workspace.to_string_lossy().to_string();
+    let worktree = workspace.join(".worktrees").join("agent-one");
+    std::fs::create_dir_all(&worktree).expect("worktree folder");
+    let worktree = worktree.to_string_lossy().to_string();
+
+    store.update(cx, |store, cx| {
+        // the door opens the checkout as a workspace before any session exists
+        store.new_chat_in_folder(&worktree, cx);
+        store.on_net_event(
+            UiEvent::RepositoryProbed {
+                folder: worktree.clone(),
+                repository: Some(repo.clone()),
+                worktrees: vec![(worktree.clone(), "agent/one".into())],
+            },
+            cx,
+        );
+    });
+    let key = store.read_with(cx, |store, _| {
+        store.focused_tile.clone().expect("a focused draft")
+    });
+    let identity = store
+        .read_with(cx, |store, _| store.tile_worktree_identity(&key))
+        .expect("the Chat here draft is in a worktree");
+    assert_eq!(identity.repo, "workspace");
+    assert_eq!(identity.branch, "agent/one");
+    assert_eq!(identity.path, worktree);
+
+    let (_window, cx) =
+        cx.add_window_view(|_, cx| warp_agent::ui::window::WarpWindow::new(store.clone(), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+
+    assert!(
+        cx.debug_bounds("tile-workspace").is_some(),
+        "the head keeps its second line"
+    );
+    let line = cx
+        .debug_bounds("tile-worktree")
+        .expect("the worktree identity draws in the head");
+    let repo_box = cx
+        .debug_bounds("tile-worktree-repo")
+        .expect("the repository name draws");
+    let word_box = cx
+        .debug_bounds("tile-worktree-word")
+        .expect("the worktree word draws");
+    let branch_box = cx
+        .debug_bounds("tile-worktree-branch")
+        .expect("the branch draws");
+    assert!(
+        repo_box.right() <= word_box.left()
+            && word_box.right() <= branch_box.left()
+            && line.left() <= repo_box.left()
+            && branch_box.right() <= line.right() + px(0.5),
+        "the line reads repo › worktree · branch: {line:?} / {repo_box:?} / {word_box:?} / {branch_box:?}"
+    );
+    assert!(
+        branch_box.size.width > px(20.),
+        "the branch stays readable ({branch_box:?})"
+    );
+    assert!(
+        cx.debug_bounds("tile-worktree-copied").is_none(),
+        "no copied marker before the click"
+    );
+
+    cx.simulate_click(line.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .unwrap_or_default();
+    assert_eq!(
+        copied, worktree,
+        "the click copies the worktree's full path"
+    );
+    assert!(
+        cx.debug_bounds("tile-worktree-copied").is_some(),
+        "the copied state flashes its check"
+    );
+
+    // Once the chat has a session, the identity still comes from the
+    // session's workspace rather than from the draft's selected folder.
+    let session_key = store.update(cx, |store, cx| {
+        store.seed_probe_tile(
+            &worktree,
+            "worktree-session",
+            "Worktree chat",
+            Vec::new(),
+            false,
+            cx,
+        )
+    });
+    let session_identity = store
+        .read_with(cx, |store, _| store.tile_worktree_identity(&session_key))
+        .expect("the session in the worktree keeps its identity");
+    assert_eq!(session_identity, identity);
+    let _ = home;
+}
+
+/// A worktree this app created carries its draft branch before the repository
+/// probe answers, so the head has a name to show in that gap too.
+#[gpui_kit::gpui::test]
+fn a_composer_worktree_names_its_draft_branch_before_the_probe(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (home, workspace, store) = setup(cx, "worktree-head-draft-branch");
+    std::fs::create_dir_all(workspace.join(".git")).expect("repository marker");
+    let repo = workspace.to_string_lossy().to_string();
+    let worktree = workspace.join(".worktrees").join("agent-one");
+    std::fs::create_dir_all(&worktree).expect("worktree folder");
+    let worktree = worktree.to_string_lossy().to_string();
+    let key = store.update(cx, |store, cx| {
+        store.add_workspace(&repo, cx);
+        let key = store.seed_probe_tile(
+            &worktree,
+            "worktree-chat",
+            "Worktree chat",
+            Vec::new(),
+            false,
+            cx,
+        );
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.worktree = Some(warp_agent::store::WorktreeDraft {
+                enabled: true,
+                branch: "agent/one".into(),
+                folder: Some(worktree.clone()),
+                creating: false,
+                pending_send: false,
+                missing: false,
+            });
+        }
+        key
+    });
+
+    let identity = store
+        .read_with(cx, |store, _| store.tile_worktree_identity(&key))
+        .expect("the draft branch names the worktree before the probe");
+    assert_eq!(identity.repo, "workspace");
+    assert_eq!(identity.branch, "agent/one");
+    assert_eq!(identity.path, worktree);
+    let _ = home;
+}
+
 #[gpui_kit::gpui::test]
 fn a_missing_worktree_blocks_the_send_and_offers_a_restore(cx: &mut TestAppContext) {
     let _lock = HOME_LOCK

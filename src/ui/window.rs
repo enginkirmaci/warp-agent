@@ -905,6 +905,25 @@ pub struct WarpWindow {
 
 impl WarpWindow {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&store, move |this, _, cx| {
+            // a door command (Warp Station's Chat here, Open in Warp, a second
+            // launch) asks the app to come forward; activate the window itself,
+            // not the app, because App::activate is a Linux no-op
+            if this.store.update(cx, |s, _| s.take_focus_request()) {
+                // defer: this observer already holds WarpWindow's lease, and
+                // update_window re-enters the same root view
+                if let Some(handle) = cx.windows().into_iter().next() {
+                    cx.defer(move |cx| {
+                        if let Err(err) = cx.update_window(handle, |_, window, _| {
+                            window.activate_window();
+                        }) {
+                            tracing::warn!("focus request could not activate the window: {err}");
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
         let (menu_tx, menu_rx) = async_channel::unbounded::<MenuState>();
         let (folder_tx, folder_rx) = async_channel::unbounded::<String>();
         let settings_buffers = SettingsBuffers::from_settings(&store.read(cx).settings);
@@ -1384,6 +1403,7 @@ impl Render for WarpWindow {
         // context menu overlay
         if let Some(menu) = self.menu.clone() {
             let store_handle = self.store.clone();
+            let window_handle = cx.entity();
             let mut rows = div().flex().flex_col();
             for (i, row) in menu.rows.iter().enumerate() {
                 let action = row.clone();
@@ -1409,6 +1429,7 @@ impl Render for WarpWindow {
                     fonts.font_heading,
                     {
                         let store_handle = store_handle.clone();
+                        let window_handle = window_handle.clone();
                         let key = key.clone();
                         move |_, _, cx| {
                             // the design's second click: a destructive row arms
@@ -1427,6 +1448,14 @@ impl Render for WarpWindow {
                             }
                             store_handle.update(cx, |s, _| s.menu_armed = None);
                             execute_menu_action(&store_handle, &action, cx);
+                            // menu rows stop the mouse-down, so the card's
+                            // `on_click` never fires for a press on a row: a
+                            // row that ran has to close the menu itself, or
+                            // the stale menu stays up over the changed list
+                            window_handle.update(cx, |this, cx| {
+                                this.menu = None;
+                                cx.notify();
+                            });
                         }
                     },
                 ));
@@ -1451,17 +1480,16 @@ impl Render for WarpWindow {
                             popover_card()
                                 .id("menu-card")
                                 .min_w(px(180.))
-                                // A row click bubbles up here; stop it before
-                                // the full-screen catcher sees it. A destructive
-                                // row's first click only arms the row (Confirm),
-                                // so keep the menu mounted then; any other action
-                                // has run by now and the menu closes.
+                                // A press on the card's own padding closes the
+                                // menu. Row presses never reach this listener:
+                                // menu rows stop the mouse-down, so their
+                                // `on_click` is not paired and the row closes
+                                // the menu itself once its action has run.
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.store.read(cx).menu_armed.is_none() {
-                                        this.menu = None;
-                                        cx.notify();
-                                    }
+                                    this.menu = None;
+                                    this.store.update(cx, |s, _| s.menu_armed = None);
+                                    cx.notify();
                                 }))
                                 .child(rows),
                         ),
@@ -3533,11 +3561,13 @@ impl WarpWindow {
         let ws_store_fav = self.store.clone();
         let path_fav = path.clone();
 
+        let row_selector = format!("workspace-row:{path}");
         div()
             .id(gpui::ElementId::NamedInteger(
                 "ws".into(),
                 TileView::hash(&path),
             ))
+            .debug_selector(move || row_selector.clone())
             .role(Role::Button)
             .aria_label(SharedString::from(ws.name.clone()))
             .aria_expanded(ws.is_expanded())
@@ -5172,10 +5202,20 @@ impl WarpWindow {
                 );
             }
             SettingsSection::ChatDefaults => {
+                // one catalog refresh for the whole harness: Model, Variant
+                // and Agent all come from the selected harness's catalog, so
+                // the button beside the selector that scopes them re-reads all
+                // three instead of three duplicate buttons inside the pickers
+                let harness_control = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.harness_choices_control(fonts, cx))
+                    .child(self.catalog_refresh_control(fonts, cx));
                 rows.push(kit::row(
                     "settings-row-Harness",
                     "Harness",
-                    self.harness_choices_control(fonts, cx),
+                    harness_control,
                     rows.is_empty(),
                 ));
                 if let Some(picker) = self.settings_model_picker.clone() {
@@ -5674,6 +5714,80 @@ impl WarpWindow {
         )
     }
 
+    /// The Chat defaults catalog refresh: one control beside the Harness
+    /// selector, because Model, Variant and Agent are all read from the
+    /// selected harness's catalog. Spins while the re-read is in flight.
+    fn catalog_refresh_control(
+        &self,
+        fonts: &theme::FontTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let harness = self.settings_buffers.harness();
+        let refreshing = self.store.read(cx).models_refreshing.as_ref() == Some(&harness);
+        let store = self.store.clone();
+        let label = if refreshing {
+            "Refreshing models, variants and agents"
+        } else {
+            "Refresh models, variants and agents"
+        };
+        let glyph = if refreshing {
+            warpui_kit_core::motion::spinner(
+                SharedString::from("settings-refresh-spin"),
+                "icons/icon-refresh.svg",
+                px(fonts.icon_small),
+                theme::text_dim(),
+            )
+            .into_any_element()
+        } else {
+            crate::ui::icon(
+                "icons/icon-refresh.svg",
+                px(fonts.icon_small),
+                theme::text_dim(),
+            )
+            .into_any_element()
+        };
+        let button = div()
+            .id("settings-refresh-catalog")
+            .debug_selector(|| "settings-refresh-catalog".into())
+            .role(Role::Button)
+            .aria_label(label)
+            .h(px(34.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::line_strong())
+            .when(refreshing, |button| button.opacity(0.6))
+            .when(!refreshing, |button| button.cursor_pointer())
+            .when(!refreshing, |button| {
+                button.hover(|s| s.bg(theme::raised()))
+            })
+            .on_click(move |_, _, cx| {
+                // a second click while the first is in flight would queue a
+                // duplicate backend read
+                if refreshing {
+                    return;
+                }
+                store.update(cx, |store, cx| {
+                    store.refresh_catalog(harness.clone(), cx);
+                });
+            })
+            .child(glyph)
+            .child(
+                div()
+                    .text_size(px(fonts.font_control))
+                    .text_color(theme::text())
+                    .child("Refresh"),
+            );
+        tip(
+            button,
+            "Reload models, variants and agents for the selected harness",
+        )
+        .into_any_element()
+    }
+
     /// Persists the settings page: text fields land in the buffers, then the
     /// buffers parse and push into live state. Runs debounced from field
     /// keystrokes and at once from the toggles, so every mutation lands on
@@ -5808,8 +5922,8 @@ fn settings_model_picker(
         icons: PICKER_ICONS,
         trigger_icon: None,
         provider_badge: true,
-        refresh: true,
-        refresh_label: "Refresh models",
+        refresh: false,
+        refresh_label: "",
         stop_trigger_mousedown: false,
         visible_rows: 10,
         selected_accent: false,
@@ -5869,12 +5983,6 @@ fn settings_model_picker(
             window,
             cx,
         );
-        let refresh_store = store.clone();
-        let refresh_harness = harness.clone();
-        picker.set_on_refresh(Box::new(move |cx| {
-            let harness = refresh_harness.read(cx).0.clone();
-            refresh_store.update(cx, |store, cx| store.refresh_models(harness, cx));
-        }));
         picker.observe_entity(&store, cx);
         picker.observe_entity(&state, cx);
         picker.observe_entity(&harness, cx);
@@ -6004,10 +6112,9 @@ fn settings_agent_picker(
         icons: PICKER_ICONS,
         trigger_icon: None,
         provider_badge: false,
-        // the preset list arrives with the harness catalog; without the
-        // refresh a cold start dead-ends on "no agents"
-        refresh: true,
-        refresh_label: "Refresh agents",
+        // the Chat defaults Harness row owns the one catalog refresh
+        refresh: false,
+        refresh_label: "",
         stop_trigger_mousedown: false,
         visible_rows: 10,
         selected_accent: false,
@@ -6050,13 +6157,6 @@ fn settings_agent_picker(
             window,
             cx,
         );
-        let refresh_store = store.clone();
-        picker.set_on_refresh(Box::new(move |cx| {
-            // the preset list rides the harness catalog, so a refresh re-reads
-            // that harness's models
-            let harness = crate::harness::workspace_harness().unwrap_or_default();
-            refresh_store.update(cx, |store, cx| store.refresh_models(harness, cx));
-        }));
         picker.observe_entity(&store, cx);
         picker.observe_entity(&state, cx);
         picker
@@ -6128,9 +6228,10 @@ fn settings_variant_picker(
         trigger_icon: None,
         provider_badge: false,
         // a catalog read before the backend knew its efforts (or replayed
-        // from the cache) would otherwise dead-end on "no variants"
-        refresh: true,
-        refresh_label: "Refresh variants",
+        // from the cache) would otherwise dead-end on "no variants"; the
+        // Harness row's refresh re-reads it
+        refresh: false,
+        refresh_label: "",
         stop_trigger_mousedown: false,
         visible_rows: 10,
         selected_accent: false,
@@ -6183,12 +6284,6 @@ fn settings_variant_picker(
             window,
             cx,
         );
-        let refresh_store = store.clone();
-        let refresh_harness = harness.clone();
-        picker.set_on_refresh(Box::new(move |cx| {
-            let harness = refresh_harness.read(cx).0.clone();
-            refresh_store.update(cx, |store, cx| store.refresh_models(harness, cx));
-        }));
         picker.observe_entity(&store, cx);
         picker.observe_entity(&state, cx);
         picker.observe_entity(&model, cx);

@@ -103,7 +103,7 @@ pub enum IpcCommand {
         /// that backend when it has no models yet and answers when loaded.
         harness: Option<HarnessId>,
         /// Ask the backend for a fresh list instead of answering from the
-        /// in-memory catalog. The settings refresh button sets it.
+        /// in-memory catalog. A door client's refresh request sets it.
         refresh: bool,
         reply: Reply,
     },

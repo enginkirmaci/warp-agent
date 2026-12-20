@@ -435,7 +435,7 @@ impl Store {
                     tile.rev = Some(cx.new(|_| ()));
                     self.open_tiles.push(tile);
                     // dsh names its model's context window in the follow
-                    // snapshot, not in `session/modelCatalog`, so the catalog
+                    // snapshot, not in `models/catalog`, so the catalog
                     // read at connect cannot know it yet. Re-read it now that
                     // this chat has taught us the window, or the readout stays
                     // a bare token count for the whole session.

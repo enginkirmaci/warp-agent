@@ -72,6 +72,17 @@ pub struct WorktreeEntry {
     pub branch: String,
 }
 
+/// Where a chat runs when its workspace is a linked worktree: the repository
+/// it belongs to, the branch checked out there, and the worktree's folder.
+/// The tile head names this instead of the workspace name, and a click copies
+/// `path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreeIdentity {
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+}
+
 /// The title a draft's branch name derives from: the chat's own title when it
 /// has one, else the first line the user typed.
 fn draft_title(tile: &ChatTile) -> String {
@@ -429,6 +440,10 @@ pub struct Store {
     pub menu_armed: Option<String>,
     pub show_restore_prompt: bool,
     pub restore_prompt_text: String,
+    /// A door client asked warp-agent to come forward (Warp Station's
+    /// worktree "Chat here", "Open in Warp", a second launch). The window
+    /// takes the request once and clears it.
+    focus_requested: bool,
 
     pub sidebar_shown_width: f32,
     pub sidebar_visible: bool,
@@ -477,7 +492,7 @@ pub struct Store {
     /// clients see real variants instead of the cache's empty ones.
     models_live: HashSet<HarnessId>,
     /// The harness whose settings refresh is waiting on `ModelsLoaded`; the
-    /// picker's refresh button spins until the event clears it.
+    /// Chat defaults refresh control spins until the event clears it.
     pub models_refreshing: Option<HarnessId>,
     variants_by_model: HashMap<String, Vec<String>>,
     context_limit_by_model: HashMap<String, i64>,
@@ -764,6 +779,7 @@ impl Store {
             menu_armed: None,
             show_restore_prompt: false,
             restore_prompt_text: String::new(),
+            focus_requested: false,
             sidebar_shown_width: ui
                 .sidebar_width
                 .unwrap_or(theme::SIDEBAR_DEFAULT_WIDTH as f64)
@@ -1720,6 +1736,12 @@ impl Store {
         cx.notify();
     }
 
+    /// Takes a pending "bring the window forward" request from the door; the
+    /// window activates itself and clears it.
+    pub fn take_focus_request(&mut self) -> bool {
+        std::mem::take(&mut self.focus_requested)
+    }
+
     /// Seeds one open chat tile and its session mapping for a real-view probe.
     /// It does not focus the tile and sends nothing on the net channel.
     #[doc(hidden)]
@@ -2614,6 +2636,7 @@ impl Store {
                 self.models_refreshing = None;
                 self.attached_status.remove(id);
                 self.load_attached_commands(id, cx);
+                self.load_attached_agents(id, cx);
                 // An attached catalog loads here, synchronously: no
                 // `ModelsLoaded` event follows, so the door `models` replies
                 // parked on this harness would otherwise time out even though
@@ -2629,6 +2652,28 @@ impl Store {
                 self.repaint(cx);
             }
         }
+    }
+
+    /// Reads an attached adapter's agent presets and hands them to the same
+    /// `AgentsLoaded` path a managed server uses. Called with the catalog so a
+    /// settings refresh re-reads the Agent picker too, not only models.
+    fn load_attached_agents(&mut self, id: &HarnessId, cx: &mut Context<Self>) {
+        let Some(agents) = self
+            .attached
+            .get_mut(id)
+            .and_then(|adapter| adapter.agents().ok())
+        else {
+            return;
+        };
+        let agents = agents
+            .into_iter()
+            .map(|agent| crate::oc::AgentInfo {
+                name: agent.name,
+                mode: agent.mode,
+                hidden: agent.hidden,
+            })
+            .collect();
+        self.on_net_event(UiEvent::AgentsLoaded { result: Ok(agents) }, cx);
     }
 
     /// Loads the attached harness's commands and skills once its catalog is
@@ -2780,20 +2825,20 @@ impl Store {
         self.save_state();
         self.ipc_push_status();
         if enabled && let Some(harness) = HarnessId::from_wire(id) {
-            self.refresh_models(harness, cx);
+            self.refresh_catalog(harness, cx);
         }
         self.repaint(cx);
         Ok(())
     }
 
-    /// Re-reads one harness's model catalog for the settings picker. Starts
-    /// the backend when it is not up; a managed server answers with
-    /// `ModelsLoaded`, while an attached adapter (opencode v2) loads its
-    /// catalog synchronously once it is in. The dsh path shares the one
-    /// `dsh web` server; opencode uses the built-in General workspace, the
-    /// same place the door's first models request goes.
-    pub fn refresh_models(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
-        // the picker's refresh button spins until the catalog lands
+    /// Re-reads one harness's settings catalogs: models (and their variants)
+    /// and the agent presets. Starts the backend when it is not up; a managed
+    /// server answers with `ModelsLoaded`/`AgentsLoaded`, while an attached
+    /// adapter (opencode v2) loads both synchronously once it is in. The dsh
+    /// path shares the one `dsh web` server; opencode uses the built-in General
+    /// workspace, the same place the door's first models request goes.
+    pub fn refresh_catalog(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        // the Chat defaults refresh control spins until the catalog lands
         self.models_refreshing = Some(harness.clone());
         if crate::harness::attached(&harness) {
             // an adapter that is already in makes `ensure_attached` a no-op,
@@ -2816,8 +2861,12 @@ impl Store {
             self.ensure_shared_server(cx);
             if running {
                 self.net.send(NetCommand::Request {
-                    ws_key: shared,
+                    ws_key: shared.clone(),
                     request: ApiRequest::ListModels,
+                });
+                self.net.send(NetCommand::Request {
+                    ws_key: shared,
+                    request: ApiRequest::ListAgents,
                 });
             }
             // otherwise ServerStarted asks for the list on its own
@@ -2837,8 +2886,12 @@ impl Store {
             }
             if self.runtimes.contains_key(&general) {
                 self.net.send(NetCommand::Request {
-                    ws_key: general,
+                    ws_key: general.clone(),
                     request: ApiRequest::ListModels,
+                });
+                self.net.send(NetCommand::Request {
+                    ws_key: general,
+                    request: ApiRequest::ListAgents,
                 });
             } else {
                 self.start_workspace(&general, cx);
@@ -3101,6 +3154,53 @@ impl Store {
         }
     }
 
+    /// The linked worktree a tile runs in, when its workspace is one. A chat
+    /// started through Warp Station's "Chat here" has no `WorktreeDraft`, so
+    /// the folder comes from the session's workspace and the branch from the
+    /// repository's probe; a worktree this app just created falls back to its
+    /// draft branch while the probe is still catching up. None means the tile
+    /// is not in a known worktree and the head keeps the workspace name.
+    pub fn tile_worktree_identity(&self, tile_key: &str) -> Option<WorktreeIdentity> {
+        let tile = self.tile_by_key(tile_key)?;
+        let folder = tile
+            .worktree
+            .as_ref()
+            .and_then(|worktree| worktree.folder.clone())
+            .or_else(|| match tile.session_id.as_deref() {
+                Some(session) => self.effective_workspace_path(session),
+                None => self.draft_workspace(tile_key),
+            })?;
+        let (root, branch) = match self.worktree_entry_of(&folder) {
+            Some((root, branch)) => (root.to_string(), branch),
+            None => {
+                // a worktree this app just created carries its branch before
+                // the repository probe answers; the folder's ancestors still
+                // find the main checkout
+                let worktree = tile.worktree.as_ref()?;
+                let branch = worktree.branch.trim();
+                if branch.is_empty() {
+                    return None;
+                }
+                let root = repository_of(&folder)?;
+                (root.to_string_lossy().into_owned(), branch.to_string())
+            }
+        };
+        let repo = self
+            .workspace_name_of_folder(&root)
+            .or_else(|| {
+                std::path::Path::new(&root)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| root.clone());
+        Some(WorktreeIdentity {
+            repo,
+            branch,
+            path: folder,
+        })
+    }
+
     /// The workspace name a folder belongs to. A linked worktree resolves to
     /// the workspace that owns it (its parent folder), because the worktree's
     /// own row is hidden from the list and its folder name is git's, not the
@@ -3126,6 +3226,19 @@ impl Store {
             .iter()
             .find(|(_, children)| children.iter().any(|entry| entry.folder == folder))
             .map(|(root, _)| root.as_str())
+    }
+
+    /// The parent checkout and branch of a linked worktree from the last
+    /// probe, or None when the folder is not (or not yet) known as one.
+    fn worktree_entry_of(&self, folder: &str) -> Option<(&str, String)> {
+        self.worktrees_by_parent
+            .iter()
+            .find_map(|(root, children)| {
+                children
+                    .iter()
+                    .find(|entry| entry.folder == folder)
+                    .map(|entry| (root.as_str(), entry.branch.clone()))
+            })
     }
 
     fn title_for(&self, session_id: &str) -> String {
@@ -5520,7 +5633,7 @@ mod harness_settings_tests {
     /// B: refreshing an attached harness re-reads its catalog and ends the
     /// spin.
     ///
-    /// `refresh_models` called `ensure_attached` and stopped there. Once the
+    /// `refresh_catalog` called `ensure_attached` and stopped there. Once the
     /// adapter is in that call is a no-op, and an attached catalog read emits
     /// no `ModelsLoaded`: the settings refresh button spun forever while the
     /// rows kept the catalog it never re-read.
@@ -5550,7 +5663,7 @@ mod harness_settings_tests {
         });
 
         store.update(cx, |store, cx| {
-            store.refresh_models(harness.clone(), cx);
+            store.refresh_catalog(harness.clone(), cx);
         });
 
         store.read_with(cx, |store, _| {
@@ -5574,7 +5687,7 @@ mod harness_settings_tests {
     /// B: a refresh the attach cannot answer must end the spin too.
     ///
     /// A disabled attached harness never gets an adapter, so no later event
-    /// would clear `models_refreshing`: the picker's refresh button would spin
+    /// would clear `models_refreshing`: the settings refresh control would spin
     /// for the rest of the session.
     #[gpui_kit::gpui::test]
     fn refreshing_a_disabled_attached_harness_clears_the_spinner(cx: &mut gpui::TestAppContext) {
@@ -5590,7 +5703,7 @@ mod harness_settings_tests {
         });
 
         store.update(cx, |store, cx| {
-            store.refresh_models(harness.clone(), cx);
+            store.refresh_catalog(harness.clone(), cx);
         });
 
         store.read_with(cx, |store, _| {

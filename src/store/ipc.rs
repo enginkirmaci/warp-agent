@@ -75,6 +75,7 @@ impl Store {
     pub fn handle_ipc(&mut self, command: IpcCommand, cx: &mut Context<Self>) {
         match command {
             IpcCommand::OpenWorkspace { path, reply } => {
+                self.focus_requested = true;
                 let _ = reply.send(self.open_workspace_at(&path, cx));
             }
             IpcCommand::NewChat {
@@ -84,6 +85,7 @@ impl Store {
                 model,
                 reply,
             } => {
+                self.focus_requested = true;
                 let _ = reply.send(self.ipc_new_chat(&workspace, prefill, auto_send, model, cx));
             }
             IpcCommand::RunPrompt {
@@ -94,6 +96,9 @@ impl Store {
                 background,
                 reply,
             } => {
+                if !background {
+                    self.focus_requested = true;
+                }
                 self.ipc_run_prompt(run, &workspace, prompt, model, background, reply, cx);
             }
             IpcCommand::CancelRun { run, reply } => {
@@ -1484,6 +1489,49 @@ mod tests {
             assert!(
                 store.ipc_cancel_pending.is_empty(),
                 "forgetting a settled run drops its latch"
+            );
+        });
+    }
+
+    /// Warp Station's "Chat here" is a door `new-chat`; it has to bring the
+    /// Warp Agent window forward, not merely create the chat behind it.
+    #[gpui_kit::gpui::test]
+    fn a_door_chat_command_requests_the_window_forward(cx: &mut gpui::TestAppContext) {
+        let _lock = crate::store::test_support::lock_home();
+        let home = crate::store::test_support::HomeGuard::new();
+        let folder = home.home.join("door-focus");
+        std::fs::create_dir_all(&folder).expect("workspace");
+        let folder = folder.to_string_lossy().to_string();
+        let store = cx.update(crate::store::Store::for_probe);
+        store.update(cx, |store, cx| {
+            let (reply, _received) = tokio::sync::oneshot::channel();
+            store.handle_ipc(
+                IpcCommand::OpenWorkspace {
+                    path: folder.clone(),
+                    reply,
+                },
+                cx,
+            );
+            assert!(
+                store.take_focus_request(),
+                "open-workspace brings the window forward"
+            );
+            assert!(!store.take_focus_request(), "the request is one-shot");
+
+            let (reply, _received) = tokio::sync::oneshot::channel();
+            store.handle_ipc(
+                IpcCommand::NewChat {
+                    workspace: folder,
+                    prefill: String::new(),
+                    auto_send: false,
+                    model: DoorModel::default(),
+                    reply,
+                },
+                cx,
+            );
+            assert!(
+                store.take_focus_request(),
+                "new-chat (Chat here) brings the window forward"
             );
         });
     }

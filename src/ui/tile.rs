@@ -3,7 +3,9 @@
 
 use crate::harness::{HarnessId, TaskStatus, ToolStatus};
 use crate::oc::CommandInfo;
-use crate::store::{ChatItem, DEFAULT_MODEL_ENTRY, QuestionEntry, Store, ToolItem, at_token_start};
+use crate::store::{
+    ChatItem, DEFAULT_MODEL_ENTRY, QuestionEntry, Store, ToolItem, WorktreeIdentity, at_token_start,
+};
 use crate::theme;
 use crate::ui::{BtnKind, menu_row, popover_card};
 use warpui_kit_picker::{
@@ -41,6 +43,8 @@ const SEND_SIZE: f32 = 40.;
 /// 10/20/16, and the head keeps the same 20 at each edge.
 const TILE_PAD_X: f32 = 20.;
 const TRANSCRIPT_PAD_Y: f32 = 16.;
+/// The copied-flash key of the head's worktree line.
+const WORKTREE_COPY_KEY: &str = "worktree-path";
 /// A message bubble's radius and padding, concept 1's `14` and `14/16`. The
 /// prompt is the narrower box on the right, the answer the wider one on the
 /// left: the prompt is what was asked, the answer what was said.
@@ -3680,6 +3684,9 @@ struct TileSnap {
     /// The chat's workspace name, the head's second line (concept 1's
     /// `.tile-ws`). Empty for a chat whose session has no workspace yet.
     workspace: String,
+    /// The linked worktree the chat runs in, when it is one; the head's second
+    /// line names this instead of the workspace name.
+    worktree: Option<WorktreeIdentity>,
     ctx: String,
     ctx_frac: f32,
     has_ctx: bool,
@@ -3896,6 +3903,121 @@ impl TileView {
             .map(|(word, pending)| (word, pending, true))
             .or(snap.working.then_some(("Running", 0, false)));
 
+        let head_line: Option<gpui::AnyElement> = if let Some(worktree) = snap.worktree.clone() {
+            let copied = self.copied_flash.as_deref() == Some(WORKTREE_COPY_KEY);
+            let tooltip = if copied {
+                "Worktree path copied".to_string()
+            } else {
+                format!("Copy worktree path: {}", worktree.path)
+            };
+            let aria = format!(
+                "Worktree {} in {}. Copy the worktree path.",
+                worktree.branch, worktree.repo
+            );
+            let path = worktree.path.clone();
+            let flash_key = WORKTREE_COPY_KEY.to_string();
+            let id =
+                gpui::ElementId::NamedInteger("tile-worktree".into(), TileView::hash(&self.key));
+            let (icon_path, icon_color) = if copied {
+                ("icons/icon-check.svg", snap.accent)
+            } else {
+                ("icons/icon-branch.svg", theme::BRANCH)
+            };
+            Some(
+                tip(
+                    div()
+                        .id(id)
+                        .debug_selector(|| "tile-worktree".into())
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(aria))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w_0()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::raised()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
+                            this.flash_copied(flash_key.clone(), cx);
+                        })),
+                    tooltip,
+                )
+                .child(crate::ui::icon(icon_path, px(fonts.icon_tiny), icon_color))
+                .child(
+                    div()
+                        .debug_selector(|| "tile-worktree-repo".into())
+                        .flex_shrink(100.)
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(fonts.font_micro))
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(worktree.repo.clone())),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(fonts.font_micro))
+                        .text_color(theme::text_dim())
+                        .child("›"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "tile-worktree-word".into())
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(fonts.font_micro))
+                        .text_color(theme::text_dim())
+                        .child("worktree"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(theme::code_font())
+                        .text_size(px(fonts.font_micro))
+                        .text_color(theme::text_dim())
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "tile-worktree-branch".into())
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .truncate()
+                        .font_family(theme::code_font())
+                        .text_size(px(fonts.font_micro))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::text())
+                        .child(SharedString::from(worktree.branch.clone())),
+                )
+                .when(copied, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "tile-worktree-copied".into())
+                            .size(px(0.)),
+                    )
+                })
+                .into_any_element(),
+            )
+        } else if !snap.workspace.is_empty() {
+            Some(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(theme::code_font())
+                    .text_size(px(fonts.font_micro))
+                    .text_color(theme::text_muted())
+                    .child(SharedString::from(snap.workspace.clone()))
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         div()
             .debug_selector(|| "tile-head".into())
             // The head publishes the room it drew at, so a probe reads the
@@ -3968,9 +4090,8 @@ impl TileView {
                             .truncate()
                             .child(SharedString::from(snap.title.clone())),
                     )
-                    .when(
-                        !snap.workspace.is_empty() && snap.room.head_workspace(),
-                        |d| {
+                    .when(snap.room.head_workspace(), |d| {
+                        d.when_some(head_line, |d, line| {
                             d.child(
                                 div()
                                     .debug_selector(|| "tile-workspace".into())
@@ -3978,15 +4099,7 @@ impl TileView {
                                     .items_center()
                                     .gap_2()
                                     .min_w_0()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(theme::code_font())
-                                            .text_size(px(fonts.font_micro))
-                                            .text_color(theme::text_muted())
-                                            .child(SharedString::from(snap.workspace.clone())),
-                                    )
+                                    .child(line)
                                     // How long ago this chat last moved. A chat
                                     // that landed while a person was reading
                                     // another tile reads exactly like one that
@@ -4015,8 +4128,8 @@ impl TileView {
                                         },
                                     ),
                             )
-                        },
-                    ),
+                        })
+                    }),
             )
             .when_some(state, |d, (word, pending, needs_you)| {
                 // The role is a value, not two branches: the node and the probe
@@ -6185,6 +6298,7 @@ impl Render for TileView {
                 is_focused: tile.is_focused,
                 title: tile.title.clone(),
                 workspace: store.tile_workspace_name(&self.key),
+                worktree: store.tile_worktree_identity(&self.key),
                 ctx: tile.context_text.clone().unwrap_or_default(),
                 ctx_frac: tile.context_frac,
                 has_ctx: tile.has_context(),

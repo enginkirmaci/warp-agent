@@ -133,7 +133,7 @@ implementation tasks.
 - [x] T06 — Runtime-owned prompt turns and cancellation
 - [x] T07 — Permissions, questions and auto-allow scheduler
 - [x] T08 — Runtime-owned settings and model cache
-- [ ] T09 — Durable runtime state, run journal and idempotency
+- [x] T09 — Durable runtime state, run journal and idempotency
 - [ ] T10 — Recovery reconciliation and adapter turn observation
 - [ ] T11 — Managed-child adoption, reaper handoff and reattach
 

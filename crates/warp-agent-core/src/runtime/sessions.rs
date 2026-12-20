@@ -66,7 +66,7 @@ pub enum SessionEvent {
 /// serves. A per-workspace harness keeps its folders isolated in the service's
 /// instance map; its backend-generated session ids are the session identity
 /// the runtime records, and callers must not reuse one id across folders.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionIndex {
     records: BTreeMap<(HarnessId, SessionId), SessionRecord>,
 }
@@ -74,6 +74,13 @@ pub struct SessionIndex {
 impl SessionIndex {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Insert a session restored from the durable runtime index without
+    /// emitting an event. Used only during the runtime's initial load.
+    pub(super) fn restore(&mut self, record: SessionRecord) {
+        self.records
+            .insert((record.harness.clone(), record.id.clone()), record);
     }
 
     /// Every tracked session, ordered by harness then session id.

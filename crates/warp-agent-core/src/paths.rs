@@ -26,6 +26,14 @@ impl AppPaths {
     pub fn models_cache_file() -> PathBuf {
         Self::config_dir().join("cache").join("models.json")
     }
+    /// Durable workspaces/session index/run index/idempotency map.
+    pub fn runtime_state_file() -> PathBuf {
+        Self::config_dir().join("runtime.json")
+    }
+    /// Per-run durable journal records, one `<run-id>.json` each.
+    pub fn runs_dir() -> PathBuf {
+        Self::config_dir().join("runs")
+    }
     /// Cwd of the built-in General workspace: general-purpose chats that belong
     /// to no project folder. The server still needs a directory; this one is ours.
     pub fn general_workspace_path() -> PathBuf {

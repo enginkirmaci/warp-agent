@@ -1,10 +1,8 @@
 //! Runtime-owned prompt runs: stable opaque ids, explicit states and the
 //! record/event shapes the door and recovery layers consume.
 //!
-//! T06 keeps these records in memory. The journal seam for T09 is deliberately
-//! absent here: a `RunRecord` carries the fields a durable record will need
-//! (id, ownership, workspace, session, prompt, result/error, background and
-//! timestamps) without depending on persistence or idempotency yet.
+//! T09 persists these records under `runs/<id>.json`; the in-memory record is
+//! the same shape the journal, door and recovery layers consume.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -14,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use super::sessions::SessionOwnership;
-use crate::harness::{HarnessId, Prompt, SessionId};
+use crate::harness::{HarnessId, NewSession, Prompt, SessionId};
 
 /// Stable opaque id of one runtime-owned prompt run.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -94,16 +92,34 @@ pub struct RunRecord {
     pub state: RunState,
     pub owner: RunOwnership,
     pub harness: HarnessId,
+    /// The resolution captured from the prompt choice for door/recovery views.
+    pub model: Option<String>,
+    pub variant: Option<String>,
+    pub agent: Option<String>,
     /// The workspace folder the run targets, when it has one.
     pub directory: Option<PathBuf>,
     /// The session created for the run or targeted by it.
     pub session: Option<SessionId>,
     /// The session's `created_by` ownership recorded for this run.
     pub session_ownership: Option<SessionOwnership>,
+    pub new_session: NewSession,
     pub prompt: Prompt,
+    pub prompt_fingerprint: String,
+    pub idempotency_key: Option<String>,
+    pub recovery_attempts: u32,
+    /// Last observed turn/progress marker (`sent`, `status:busy`,
+    /// `message:<id>`, `part:<id>`, ...); T10 bounds recovery with it.
+    pub last_progress: Option<String>,
+    /// The session accepted the prompt (turn started or activity arrived).
+    pub accepted: bool,
+    /// The adapter's send call succeeded.
+    pub sent: bool,
+    pub session_created_by_run: bool,
+    pub background: bool,
+    /// Persisted before any interrupt/interrupt settlement; wins over recovery.
+    pub cancel_requested: bool,
     pub result: Option<String>,
     pub error: Option<String>,
-    pub background: bool,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -167,13 +183,34 @@ impl RunOutcome {
     }
 }
 
+/// Apply a terminal outcome to a copy of the record without mutating it; the
+/// service persists this candidate before swapping it into memory.
+pub(super) fn settled_record(record: &RunRecord, outcome: &RunOutcome) -> RunRecord {
+    let mut next = record.clone();
+    next.state = outcome.state();
+    next.result = outcome.result();
+    next.error = outcome.error();
+    next.updated_ms = now_ms();
+    next
+}
+
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
-/// Mint an in-memory opaque run id. T09 replaces this with the durable
-/// journal's id allocation; nothing else depends on its shape.
+/// Mint a durable opaque filesystem-safe run id. The timestamp/nanos/pid and
+/// process-local counter make collisions across restarts practically
+/// impossible while keeping the id usable as `<run-id>.json`.
 pub(super) fn next_run_id() -> RunId {
     let counter = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
-    RunId::new(format!("run_{:016x}_{counter:016x}", now_ms()))
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    RunId::new(format!(
+        "run_{:x}_{:x}_{:x}",
+        nanos,
+        std::process::id(),
+        counter
+    ))
 }
 
 pub(super) fn now_ms() -> i64 {

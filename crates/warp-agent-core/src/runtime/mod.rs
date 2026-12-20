@@ -6,11 +6,14 @@
 //! [`SessionIndex`] is the pure state behind its session view, ready for the
 //! prompt/ownership and durable-state work that builds on it.
 
+mod journal;
 mod permissions;
+mod persistence;
 mod runs;
 mod service;
 mod sessions;
 mod settings;
+mod state;
 mod turns;
 
 pub use crate::settings::ModelInfo;
@@ -25,4 +28,8 @@ pub use service::{
 };
 pub use sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
 pub use settings::{RuntimeDefaults, RuntimePaths};
+pub use state::{
+    JournalFaults, MAX_IDEMPOTENCY_KEY_LEN, RuntimeDiagnostic, RuntimeDiagnosticKind,
+    WorkspaceRecord,
+};
 pub use turns::RunPromptRequest;

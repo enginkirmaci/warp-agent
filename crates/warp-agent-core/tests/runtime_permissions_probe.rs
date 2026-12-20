@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use warp_agent_core::harness::{
 use warp_agent_core::runtime::{
     AskEvent, AskFailure, AskKind, AskOutcome, AskRecord, AskRequest, AskResolution, AskResolvedBy,
     AutoAllowClock, AutoAllowPolicy, RunEvent, RunPromptRequest, RunState, RuntimeEvent,
-    RuntimeService, ServiceError,
+    RuntimePaths, RuntimeService, ServiceError,
 };
 use warp_agent_core::settings::AppSettings;
 
@@ -127,11 +127,21 @@ impl AutoAllowClock for TestClock {
     }
 }
 
+fn scratch_paths() -> RuntimePaths {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "warp-agent-runtime-permissions-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    RuntimePaths::under(root)
+}
+
 fn service_with(policy: AutoAllowPolicy, clock: Arc<TestClock>) -> (RuntimeService, HarnessId) {
     let (registry, workspace) = workspace_registry();
     let clock: Arc<dyn AutoAllowClock> = clock;
     (
-        RuntimeService::with_auto_allow(registry, policy, clock),
+        RuntimeService::with_auto_allow_at(registry, scratch_paths(), policy, clock),
         workspace,
     )
 }

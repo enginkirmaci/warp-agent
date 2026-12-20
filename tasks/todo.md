@@ -516,26 +516,63 @@ defaults), keep atomic private writes, and keep `UiState`/`ui.json` GUI-owned.
 
 ## T09 — Durable runtime state, run journal and idempotency
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Add versioned `runtime.json` and `runs/<run-id>.json` with
 atomic private persistence, stable opaque run ids, client idempotency keys,
 durable workspace/session/run ownership and persist-before-send/terminal-event
 ordering. Add settings/run query data needed by the door.
 
 **Acceptance criteria:**
-- [ ] A runtime-owned run is persisted before prompt send and terminal state is
+- [x] A runtime-owned run is persisted before prompt send and terminal state is
       persisted before any completion event; duplicate idempotency key returns
       the existing run and never starts a second turn.
-- [ ] Run/session ownership survives a fresh runtime load; unsupported/corrupt
+- [x] Run/session ownership survives a fresh runtime load; unsupported/corrupt
       documents are left untouched, named in diagnostics and not imported.
-- [ ] Files are atomic/private and tests cover crash seams around write/send/
+- [x] Files are atomic/private and tests cover crash seams around write/send/
       terminal persistence, cancel intent, and a fresh runtime reading the same
       run/session records.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (durable-state/journal/idempotency
-      probes)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 156 unit +
+      4 core + 27 journal + 25 permissions + 27 prompt + 18 service + 20
+      settings passed; `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      app regression passed; version `0.1.120 is consistent`.
+
+**Evidence and notes (2026-12-21):**
+- New `runtime/{state,persistence,journal}.rs`: schema-1 `runtime.json`
+  (workspaces, durable session ownership, run index, idempotency map) and
+  `runs/<run-id>.json` (full run/prompt/new-session/ownership/recovery fields,
+  stable ASCII-safe ids). Shared private-atomic writer (0600 temp+rename);
+  strict writer refuses corrupt/unsupported/older/newer runtime-state docs and
+  records diagnostics; current-schema unknown keys preserved. Fresh load
+  restores runs/sessions/ownership/workspaces/idempotency and reports corrupt,
+  unsupported, missing-run and orphan/conflict diagnostics.
+- Idempotency keys (non-empty, ≤128 bytes, no control chars) dedupe active,
+  terminal, orphan-run and post-restart submissions without a second session/
+  turn; duplicate check precedes body resolution. Pending joins retry active
+  runs. `RuntimePaths` carries state/run paths and all runtime probes use
+  scratch paths via the extended guard.
+- Ordering/failures: submit persists run file then runtime.json before
+  ack/spawn; session bind, accepted/progress, cancel intent and terminal states
+  persist before events/interrupt/wake; progress updates only the run file.
+  Central `transact` stages/persists off the state lock, applies/publishes only
+  on success and rolls back via snapshots; stop/shutdown journal failures leave
+  state open/retryable. A dedicated ordered `journal.rs` OS thread plus
+  `journal_gate` keeps fsync off async workers and state mutex. Targeted
+  fault/barrier hooks avoid global one-shot flakiness. T06 shutdown remains
+  terminal `Interrupted` until T10/T11 own recovery/clean-stop policy.
+- Independent review `t09-review` failed on real-home T07 writes, idempotency
+  lost on orphan run files, corrupt runtime.json overwritten by later writes,
+  incomplete multi-file rollback and fsync-on-async-worker under the state
+  lock; all fixed with targeted tests (27 journal probes) and re-reviewed PASS.
+  Schema tightened so incomplete run records/unknown owner are rejected, never
+  imported as active Runtime runs. Non-blocking follow-ups: full-state cloning
+  cost, ask/policy mutators vs journal gate interleaving, corrupt-state repair
+  guidance for T14 doctor, parent-dir fsync/dir mode parity.
 
 **Dependencies:** T06.  
 **Files likely touched:** `crates/warp-agent-core/src/runtime/{state,journal,

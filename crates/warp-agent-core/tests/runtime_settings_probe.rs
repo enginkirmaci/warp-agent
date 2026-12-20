@@ -601,6 +601,7 @@ async fn invalid_candidate_and_save_failure_change_nothing() {
     let blocked_paths = RuntimePaths {
         settings_file: blocker.join("settings.json"),
         models_cache_file: blocked_root.join("cache").join("models.json"),
+        ..RuntimePaths::under(&blocked_root)
     };
     let (registry, _workspace) = workspace_registry();
     let blocked = RuntimeService::with_paths(registry, blocked_paths.clone());
@@ -899,6 +900,7 @@ async fn a_model_cache_save_failure_changes_nothing() {
     let paths = RuntimePaths {
         settings_file: root.join("settings.json"),
         models_cache_file: blocker.join("cache").join("models.json"),
+        ..RuntimePaths::under(&root)
     };
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
@@ -1188,6 +1190,7 @@ async fn save_failed_settings_leave_harness_availability_and_executable_unchange
     let paths = RuntimePaths {
         settings_file: blocker.join("settings.json"),
         models_cache_file: root.join("cache").join("models.json"),
+        ..RuntimePaths::under(&root)
     };
     clear_captured_executables(&directory);
     let (registry, id) = custom_registry();
@@ -1386,6 +1389,7 @@ async fn refresh_models_save_failure_leaves_memory_and_disk_unchanged() {
     let paths = RuntimePaths {
         settings_file: root.join("settings.json"),
         models_cache_file: blocker.join("cache").join("models.json"),
+        ..RuntimePaths::under(&root)
     };
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
@@ -1512,19 +1516,54 @@ async fn shutdown_refuses_settings_and_cache_mutations() {
 #[test]
 fn runtime_tests_never_use_default_paths() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Split the banned spellings so this guard's own source does not trip it.
+    let banned_new = ["RuntimeService::", "new("].concat();
+    let banned_auto = ["RuntimeService::", "with_auto_allow("].concat();
+    let banned_app_defaults = ["RuntimePaths::", "app_defaults()"].concat();
+    let banned_default = ["RuntimePaths::", "default()"].concat();
     for relative in [
         "tests/runtime_service_probe.rs",
         "tests/runtime_prompt_probe.rs",
-        "src/runtime/service.rs",
+        "tests/runtime_permissions_probe.rs",
+        "tests/runtime_settings_probe.rs",
+        "tests/runtime_journal_probe.rs",
     ] {
         let text = std::fs::read_to_string(manifest.join(relative)).expect("runtime source reads");
         assert!(
-            !text.contains("RuntimeService::new("),
+            !text.contains(&banned_new),
             "{relative} must inject scratch RuntimePaths instead of using RuntimeService::new"
         );
+        assert!(
+            !text.contains(&banned_auto),
+            "{relative} must use with_auto_allow_at with scratch RuntimePaths, never the default-path auto-allow constructor"
+        );
+        assert!(
+            !text.contains(&banned_app_defaults),
+            "{relative} must not construct default RuntimePaths in a test"
+        );
+        assert!(
+            !text.contains(&banned_default),
+            "{relative} must not construct default RuntimePaths in a test"
+        );
+        if text.contains("RuntimeServiceConfig::default()") {
+            assert!(
+                text.contains(".paths ="),
+                "{relative} must replace config.paths before constructing a service"
+            );
+        }
         assert!(
             text.contains("RuntimePaths::under("),
             "{relative} must construct scratch RuntimePaths for its services"
         );
     }
+    let service_text =
+        std::fs::read_to_string(manifest.join("src/runtime/service.rs")).expect("service reads");
+    assert!(
+        !service_text.contains(&banned_new),
+        "src/runtime/service.rs tests must inject scratch RuntimePaths instead of using RuntimeService::new"
+    );
+    assert!(
+        !service_text.contains(&banned_auto),
+        "src/runtime/service.rs tests must use with_auto_allow_at with scratch RuntimePaths"
+    );
 }

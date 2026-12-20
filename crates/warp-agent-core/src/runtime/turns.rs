@@ -30,6 +30,9 @@ pub struct RunPromptRequest {
     /// Runtime-level background semantics: retire the runtime-created session
     /// after the turn settles while keeping the run record and result.
     pub background: bool,
+    /// Optional client idempotency key, validated and persisted before the
+    /// run is acknowledged; a duplicate key returns the existing run.
+    pub idempotency_key: Option<String>,
 }
 
 impl RunPromptRequest {
@@ -49,6 +52,7 @@ impl RunPromptRequest {
             new_session,
             prompt,
             background,
+            idempotency_key: None,
         }
     }
 
@@ -73,6 +77,11 @@ impl RunPromptRequest {
     pub fn with_background(mut self, background: bool) -> Self {
         self.background = background;
         self.prompt.background = background;
+        self
+    }
+
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
         self
     }
 }

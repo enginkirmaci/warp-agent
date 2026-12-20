@@ -131,7 +131,7 @@ implementation tasks.
 - [x] T04 — Extract UI-free runtime cluster into `warp-agent-core`
 - [x] T05 — Headless harness host, catalogs and session service
 - [x] T06 — Runtime-owned prompt turns and cancellation
-- [ ] T07 — Permissions, questions and auto-allow scheduler
+- [x] T07 — Permissions, questions and auto-allow scheduler
 - [ ] T08 — Runtime-owned settings and model cache
 - [ ] T09 — Durable runtime state, run journal and idempotency
 - [ ] T10 — Recovery reconciliation and adapter turn observation

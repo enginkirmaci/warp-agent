@@ -387,6 +387,8 @@ sessions}.rs` (new) and tests.
 
 ## T07 — Permissions, questions and auto-allow scheduler
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Move ask handling out of the GPUI store into the runtime:
 hold pending permissions/questions, emit asks/resolutions, accept replies, and
 run the existing auto-allow policy headlessly (countdown range by working/away
@@ -394,22 +396,52 @@ hours, instant mode, `always` answer, off parks). Questions always wait; Flow's
 own workflow gates are not auto-answered.
 
 **Acceptance criteria:**
-- [ ] A fake-harness test receives a permission ask, auto-answers `always` only
+- [x] A fake-harness test receives a permission ask, auto-answers `always` only
       when enabled and due (injectable clock/countdown), and parks it when
       auto-allow is off or the ask is a question.
-- [ ] Manual reply paths resolve asks and remove countdowns; pending asks
+- [x] Manual reply paths resolve asks and remove countdowns; pending asks
       survive with no GUI subscribed; questions are never auto-answered.
-- [ ] Policy behavior matches the current GUI rules (including instant,
+- [x] Policy behavior matches the current GUI rules (including instant,
       working-hours/away range and subagent owner behavior); Flow workflow
       gates/approval files remain outside the runtime's auto-allow policy.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (new permission/question/clock
-      policy tests)
-- [ ] `cargo test --locked -p warp-agent` (moved/ported settings-permission
-      probes that still use the legacy path)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 150 unit +
+      4 core + 25 permissions + 27 prompt + 18 service passed; `-p` same.
+- [x] `cargo test --locked -p warp-agent` — legacy settings/permission probes
+      still pass.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      version check `0.1.118 is consistent`.
+
+**Evidence and notes (2026-12-20):**
+- New `runtime/permissions.rs` with `AutoAllowPolicy` (mirrors AppSettings
+  auto-allow fields/workday/lunch/off-hours), injectable `AutoAllowClock`,
+  pending `AskRecord`/`AskEvent`/`AskResolution`/`AskFailure` types, and
+  `RuntimeService` APIs `with_auto_allow`, policy/clock getters+setters,
+  `pending_asks`, `get_ask`, `reply_permission`, `reply_question`,
+  `tick_auto_allow`; `RuntimeEvent::Ask`.
+- Scheduler parity: enabled default from `auto_allow_always.unwrap_or(true)`,
+  instant zero countdown, working/away random range with inclusive roll,
+  answers `Always` only when enabled+due, live disable clears countdowns and
+  parks, re-enable does not retroactively arm parked asks, questions never
+  arm/auto-answer, subagent asks use bounded root-owner lineage and unhosted
+  roots park, Flow gates stay outside. T14 is to drive the 1 Hz tick.
+- Manual replies run on `spawn_blocking`; success removes pending/countdown and
+  emits Resolved before resumed run events; failures keep ask parked with
+  typed error/ReplyFailed; duplicate in-flight replies refused; harness
+  resolutions arriving during an in-flight reply are buffered and win on reply
+  failure. Stop/shutdown/instance death and background retirement withdraw
+  asks.
+- Run integration: pending asks put the rooted run in `RunState::Waiting`,
+  Idle is remembered and does not complete while blocked, last resolution
+  resumes/completes; cancel+Idle settles Cancelled even with pending asks.
+- Independent review `t07-review` failed on cancel-during-Waiting-after-Idle
+  and lost in-flight harness resolutions; fixes and added tests (live
+  re-enable, shutdown/death withdrawal, off-worker replies, races) re-reviewed
+  PASS. Non-blocking T12 notes: empty FormAnswer dismissal summary may need
+  normalization at the door boundary.
 
 **Dependencies:** T06.  
 **Files likely touched:** `crates/warp-agent-core/src/runtime/permissions.rs`,

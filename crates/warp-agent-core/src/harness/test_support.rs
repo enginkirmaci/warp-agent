@@ -31,6 +31,13 @@ pub struct FakeCreateGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `reply_permission`/`reply_form` waits on: it signals
+/// `entered` and returns only after the test sends on `release`.
+pub struct FakeReplyGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
 ///
@@ -51,7 +58,10 @@ pub struct FakeHarness {
     send_error: Option<HarnessError>,
     interrupt_error: Option<HarnessError>,
     delete_error: Option<HarnessError>,
+    permission_reply_error: Option<HarnessError>,
+    form_reply_error: Option<HarnessError>,
     create_gate: Option<FakeCreateGate>,
+    reply_gate: Option<FakeReplyGate>,
     call_threads: Option<FakeCallThreadLog>,
     script: Vec<HarnessEvent>,
     sessions: Vec<SessionSummary>,
@@ -73,6 +83,10 @@ pub struct FakeHarness {
     pub interrupts: Arc<std::sync::Mutex<Vec<SessionId>>>,
     /// Every delete_session call, in order.
     pub deleted_sessions: Arc<std::sync::Mutex<Vec<SessionId>>>,
+    /// Every reply_permission call as `(session, request, decision)`.
+    pub permission_replies: Arc<std::sync::Mutex<Vec<(SessionId, String, PermissionDecision)>>>,
+    /// Every reply_form call as `(session, form, answer)`.
+    pub form_replies: Arc<std::sync::Mutex<Vec<(SessionId, String, FormAnswer)>>>,
 }
 
 impl FakeHarness {
@@ -154,9 +168,27 @@ impl FakeHarness {
         self
     }
 
+    /// Make `reply_permission` return this error after recording the attempt.
+    pub fn failing_permission_reply(mut self, error: HarnessError) -> Self {
+        self.permission_reply_error = Some(error);
+        self
+    }
+
+    /// Make `reply_form` return this error after recording the attempt.
+    pub fn failing_form_reply(mut self, error: HarnessError) -> Self {
+        self.form_reply_error = Some(error);
+        self
+    }
+
     /// Hold `create_session` until the gate is released.
     pub fn with_create_gate(mut self, gate: FakeCreateGate) -> Self {
         self.create_gate = Some(gate);
+        self
+    }
+
+    /// Hold permission/form replies until the gate is released.
+    pub fn with_reply_gate(mut self, gate: FakeReplyGate) -> Self {
+        self.reply_gate = Some(gate);
         self
     }
 
@@ -177,6 +209,13 @@ impl FakeHarness {
             && let Ok(mut log) = log.lock()
         {
             log.push((call, std::thread::current().id()));
+        }
+    }
+
+    fn wait_reply_gate(&self) {
+        if let Some(gate) = &self.reply_gate {
+            let _ = gate.entered.send_blocking(());
+            let _ = gate.release.recv_blocking();
         }
     }
 
@@ -421,12 +460,39 @@ macro_rules! impl_fake_harness {
                 Ok(())
             }
 
+            fn reply_permission(
+                &mut self,
+                session: &SessionId,
+                request: &str,
+                decision: PermissionDecision,
+            ) -> Result<(), HarnessError> {
+                self.record_thread("reply_permission");
+                self.permission_replies
+                    .lock()
+                    .expect("recorded permission replies")
+                    .push((session.clone(), request.to_string(), decision));
+                self.wait_reply_gate();
+                if let Some(error) = &self.permission_reply_error {
+                    return Err(error.clone());
+                }
+                Ok(())
+            }
+
             fn reply_form(
                 &mut self,
-                _session: &SessionId,
-                _form: &str,
-                _answer: FormAnswer,
+                session: &SessionId,
+                form: &str,
+                answer: FormAnswer,
             ) -> Result<(), HarnessError> {
+                self.record_thread("reply_form");
+                self.form_replies
+                    .lock()
+                    .expect("recorded form replies")
+                    .push((session.clone(), form.to_string(), answer));
+                self.wait_reply_gate();
+                if let Some(error) = &self.form_reply_error {
+                    return Err(error.clone());
+                }
                 Ok(())
             }
 
@@ -449,7 +515,6 @@ impl_fake_harness! {
     compact(session: &SessionId, model: Option<&str>) -> ();
     activate_skill(session: &SessionId, skill: &str) -> ();
     permissions(session: &SessionId) -> Vec<PermissionRequest>;
-    reply_permission(session: &SessionId, request: &str, decision: PermissionDecision) -> ();
     forms(session: &SessionId) -> Vec<FormRequest>;
     diff(session: &SessionId) -> Vec<FileDiff>;
     inbox(session: &SessionId) -> Vec<InboxItem>;

@@ -43,6 +43,11 @@ use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::permissions::{
+    AskEvent, AskFailure, AskKind, AskOutcome, AskRecord, AskRequest, AskResolution, AskResolvedBy,
+    AutoAllowClock, AutoAllowPolicy, AutoAllowTick, SystemAutoAllowClock, form_answer_summary,
+    owner_session_id,
+};
 use super::runs::{
     RunEvent, RunId, RunOutcome, RunOwnership, RunRecord, RunState, next_run_id, now_ms,
 };
@@ -50,9 +55,9 @@ use super::sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecor
 use super::turns::{RunPromptRequest, TurnTracker};
 use crate::harness::call::Call;
 use crate::harness::{
-    ConnectionKind, Harness, HarnessCapabilities, HarnessError, HarnessEvent, HarnessHandle,
-    HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model, ModelChoice,
-    NewSession, SessionId, SessionState,
+    ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessError, HarnessEvent,
+    HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model,
+    ModelChoice, NewSession, PermissionDecision, SessionId, SessionState,
 };
 
 type InstanceKey = (HarnessId, Option<PathBuf>);
@@ -82,6 +87,8 @@ pub enum ServiceError {
     Invalid(String),
     /// No run matches that id.
     UnknownRun(RunId),
+    /// No pending permission/question ask matches that id.
+    UnknownAsk(String),
     /// A convenience wait ended in a non-completed terminal state.
     RunTerminated {
         run: RunId,
@@ -116,6 +123,7 @@ impl fmt::Display for ServiceError {
             }
             Self::Invalid(message) => write!(formatter, "invalid: {message}"),
             Self::UnknownRun(run) => write!(formatter, "unknown: run {run}"),
+            Self::UnknownAsk(ask) => write!(formatter, "unknown: ask {ask}"),
             Self::RunTerminated { run, state, error } => match error {
                 Some(error) => write!(formatter, "unavailable: run {run} {state}: {error}"),
                 None => write!(formatter, "unavailable: run {run} {state}"),
@@ -207,6 +215,8 @@ pub enum RuntimeEvent {
     Session(SessionEvent),
     /// A runtime-owned prompt run was submitted or changed state.
     Run(RunEvent),
+    /// A pending permission/question ask changed or resolved.
+    Ask(AskEvent),
     /// A service lifecycle fact.
     Lifecycle(LifecycleEvent),
 }
@@ -243,6 +253,8 @@ struct RunEntry {
     awaiting_turn_start: bool,
     cancel_requested: bool,
     interrupt_error: Option<String>,
+    /// Idle arrived while asks held the run; resolving the last ask completes it.
+    idle_seen: bool,
     settling: bool,
 }
 
@@ -271,6 +283,29 @@ struct RunPlan {
 struct RunSettlement {
     run: RunId,
     outcome: RunOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AskKey {
+    harness: HarnessId,
+    session: SessionId,
+    kind: AskKind,
+    id: String,
+}
+
+#[derive(Clone)]
+struct AskEntry {
+    record: AskRecord,
+    auto_eligible: bool,
+    replying: bool,
+    /// A harness resolve/reply arriving while a local reply is in flight. It is
+    /// applied if that reply fails and discarded if it succeeds.
+    deferred_resolution: Option<AskOutcome>,
+}
+
+enum AskReplyFailureOutcome {
+    Parked(AskFailure),
+    Deferred(AskResolution),
 }
 
 enum RunAction {
@@ -315,11 +350,15 @@ impl StateUpdates {
         self.events.push(event);
     }
 
-    fn settled(&mut self, record: RunRecord) -> RunRecord {
+    fn updated(&mut self, record: RunRecord) -> RunRecord {
         self.events
             .push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
         self.watches.push((record.id.clone(), record.clone()));
         record
+    }
+
+    fn settled(&mut self, record: RunRecord) -> RunRecord {
+        self.updated(record)
     }
 }
 
@@ -339,6 +378,10 @@ struct ServiceState {
     /// Sessions retired from the index (normally hidden background sessions).
     /// Late harness events and refreshes cannot recreate a tombstoned id.
     retired_sessions: BTreeSet<(HarnessId, SessionId)>,
+    /// Pending permission/question asks, keyed by harness/session/kind/id.
+    asks: BTreeMap<AskKey, AskEntry>,
+    auto_allow_policy: AutoAllowPolicy,
+    auto_allow_clock: Arc<dyn AutoAllowClock>,
     phase: ServicePhase,
 }
 
@@ -555,6 +598,383 @@ async fn abort_run_tasks(tasks: Vec<JoinHandle<()>>) {
     }
 }
 
+fn ask_roots(ask: &AskRecord) -> Vec<(HarnessId, SessionId)> {
+    let mut roots = vec![(ask.harness.clone(), ask.session.clone())];
+    if let Some(owner) = &ask.owner_session
+        && owner != &ask.session
+    {
+        roots.push((ask.harness.clone(), owner.clone()));
+    }
+    roots
+}
+
+fn pending_ask_roots(asks: &BTreeMap<AskKey, AskEntry>) -> BTreeSet<(HarnessId, SessionId)> {
+    asks.values()
+        .flat_map(|entry| ask_roots(&entry.record))
+        .collect()
+}
+
+fn ask_on_instance(record: &AskRecord, key: &InstanceKey) -> bool {
+    record.harness == key.0
+        && match &key.1 {
+            Some(directory) => record.directory.as_ref() == Some(directory),
+            None => true,
+        }
+}
+
+fn withdraw_asks_for_instance(
+    state: &mut ServiceState,
+    key: &InstanceKey,
+    updates: &mut StateUpdates,
+) {
+    let keys: Vec<AskKey> = state
+        .asks
+        .iter()
+        .filter(|(_, entry)| ask_on_instance(&entry.record, key))
+        .map(|(ask_key, _)| ask_key.clone())
+        .collect();
+    for ask_key in keys {
+        if let Some(entry) = state.asks.remove(&ask_key) {
+            let resolution = make_ask_resolution(
+                &entry.record,
+                AskOutcome::Withdrawn,
+                AskResolvedBy::Runtime,
+                false,
+            );
+            updates.event(RuntimeEvent::Ask(AskEvent::Resolved(resolution)));
+        }
+    }
+}
+
+fn withdraw_all_asks(state: &mut ServiceState, updates: &mut StateUpdates) {
+    let entries: Vec<AskEntry> = std::mem::take(&mut state.asks).into_values().collect();
+    for entry in entries {
+        let resolution = make_ask_resolution(
+            &entry.record,
+            AskOutcome::Withdrawn,
+            AskResolvedBy::Runtime,
+            false,
+        );
+        updates.event(RuntimeEvent::Ask(AskEvent::Resolved(resolution)));
+    }
+}
+
+fn find_ask_key_for_event(
+    asks: &BTreeMap<AskKey, AskEntry>,
+    harness: &HarnessId,
+    session: Option<&SessionId>,
+    id: &str,
+    kind: AskKind,
+) -> Option<AskKey> {
+    asks.keys()
+        .find(|key| {
+            &key.harness == harness
+                && key.kind == kind
+                && key.id == id
+                && session.is_none_or(|session| &key.session == session)
+        })
+        .cloned()
+}
+
+fn find_ask_key_by_id(
+    asks: &BTreeMap<AskKey, AskEntry>,
+    id: &str,
+    kind: AskKind,
+) -> Result<AskKey, ServiceError> {
+    let mut matches = asks.keys().filter(|key| key.id == id && key.kind == kind);
+    let Some(first) = matches.next() else {
+        if asks.keys().any(|key| key.id == id) {
+            return Err(ServiceError::Invalid(format!(
+                "ask {id} is not a {}",
+                kind.as_wire()
+            )));
+        }
+        return Err(ServiceError::UnknownAsk(id.to_string()));
+    };
+    if matches.next().is_some() {
+        return Err(ServiceError::Invalid(format!(
+            "ask id {id} is ambiguous across sessions"
+        )));
+    }
+    Ok(first.clone())
+}
+
+fn make_ask_resolution(
+    record: &AskRecord,
+    outcome: AskOutcome,
+    resolved_by: AskResolvedBy,
+    auto_answered: bool,
+) -> AskResolution {
+    AskResolution {
+        id: record.id.clone(),
+        kind: record.kind,
+        harness: record.harness.clone(),
+        directory: record.directory.clone(),
+        session: record.session.clone(),
+        owner_session: record.owner_session.clone(),
+        outcome,
+        resolved_by,
+        auto_answered,
+    }
+}
+
+fn arm_auto_allow_countdown(
+    policy: &AutoAllowPolicy,
+    clock: &dyn AutoAllowClock,
+    eligible: bool,
+) -> Option<i64> {
+    if !eligible || !policy.enabled {
+        return None;
+    }
+    if policy.instant {
+        return Some(0);
+    }
+    let hour = clock.hour();
+    let (min, max) = policy.range_at(hour);
+    let roll = clock.roll(max - min);
+    Some(min + roll.clamp(0, max - min))
+}
+
+fn settle_run_entry_from_reconcile(
+    entry: &mut RunEntry,
+    outcome: RunOutcome,
+    actions: &mut Vec<RunAction>,
+    updates: &mut StateUpdates,
+) {
+    if entry.needs_background_retirement() {
+        entry.settling = true;
+        actions.push(RunAction::Settlement(RunSettlement {
+            run: entry.record.id.clone(),
+            outcome,
+        }));
+    } else {
+        let record = settle_entry_now(entry, outcome);
+        updates.settled(record);
+    }
+}
+
+/// Keep run Waiting state in step with the pending ask set. An ask holds every
+/// active run rooted at its session (directly or through subagent lineage) in
+/// Waiting; resolving the last ask either resumes observation or completes a
+/// turn whose Idle already arrived while it was blocked.
+fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> Vec<RunAction> {
+    let pending = pending_ask_roots(&state.asks);
+    let mut actions = Vec::new();
+    for entry in state.runs.values_mut() {
+        if entry.record.is_terminal() || entry.settling || !entry.prompt_active() {
+            continue;
+        }
+        let Some(run_session) = entry.record.session.clone() else {
+            continue;
+        };
+        if entry.cancel_requested && entry.idle_seen {
+            // Cancel wins even while asks are still pending once the turn has
+            // already idled. Background runs keep their retirement settlement
+            // path on the way to Cancelled.
+            let outcome = RunOutcome::Cancelled {
+                error: entry.interrupt_error.clone(),
+            };
+            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates);
+            continue;
+        }
+        let blocked = pending.contains(&(entry.record.harness.clone(), run_session));
+        if blocked {
+            if !entry.cancel_requested && entry.record.state != RunState::Waiting {
+                entry.record.state = RunState::Waiting;
+                entry.record.updated_ms = now_ms();
+                let record = entry.record.clone();
+                updates.updated(record);
+            }
+            continue;
+        }
+        if entry.record.state != RunState::Waiting {
+            continue;
+        }
+        if entry.cancel_requested {
+            entry.record.state = RunState::Running;
+            entry.record.updated_ms = now_ms();
+            let record = entry.record.clone();
+            updates.updated(record);
+        } else if entry.idle_seen {
+            let outcome = RunOutcome::Completed(entry.turn.final_text());
+            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates);
+        } else {
+            entry.record.state = RunState::Running;
+            entry.record.updated_ms = now_ms();
+            let record = entry.record.clone();
+            updates.updated(record);
+        }
+    }
+    actions
+}
+
+fn push_asked_ask(
+    state: &mut ServiceState,
+    key: &InstanceKey,
+    kind: AskKind,
+    id: &str,
+    session: &SessionId,
+    request: AskRequest,
+    ask_events: &mut Vec<RuntimeEvent>,
+) {
+    if state
+        .retired_sessions
+        .contains(&(key.0.clone(), session.clone()))
+    {
+        return;
+    }
+    let ask_key = AskKey {
+        harness: key.0.clone(),
+        session: session.clone(),
+        kind,
+        id: id.to_string(),
+    };
+    if let Some(existing) = state.asks.get(&ask_key) {
+        ask_events.push(RuntimeEvent::Ask(AskEvent::Asked(existing.record.clone())));
+        return;
+    }
+    let directory = state
+        .sessions
+        .get(&key.0, session)
+        .and_then(|record| record.directory.clone())
+        .or_else(|| key.1.clone());
+    let (owner, hosted) = owner_session_id(&state.sessions, &key.0, session);
+    let owner_session = if state.sessions.get(&key.0, session).is_some() {
+        Some(owner)
+    } else {
+        None
+    };
+    let auto_eligible = kind == AskKind::Permission && hosted;
+    let auto_countdown = if auto_eligible {
+        arm_auto_allow_countdown(
+            &state.auto_allow_policy,
+            state.auto_allow_clock.as_ref(),
+            true,
+        )
+    } else {
+        None
+    };
+    let record = AskRecord {
+        id: id.to_string(),
+        kind,
+        harness: key.0.clone(),
+        directory,
+        session: session.clone(),
+        owner_session,
+        request,
+        auto_countdown,
+        created_ms: now_ms(),
+    };
+    state.asks.insert(
+        ask_key,
+        AskEntry {
+            record: record.clone(),
+            auto_eligible,
+            replying: false,
+            deferred_resolution: None,
+        },
+    );
+    ask_events.push(RuntimeEvent::Ask(AskEvent::Asked(record)));
+}
+
+/// Fold a harness ask/resolution event into the pending-ask state and collect
+/// the typed ask event(s). Normal harness/session/run publication still happens
+/// in the caller, so the event order is Harness, Session, Ask, Run.
+fn observe_ask_event(
+    state: &mut ServiceState,
+    key: &InstanceKey,
+    event: &HarnessEvent,
+    ask_events: &mut Vec<RuntimeEvent>,
+) {
+    match event {
+        HarnessEvent::PermissionAsked { request } => {
+            push_asked_ask(
+                state,
+                key,
+                AskKind::Permission,
+                &request.id,
+                &request.session,
+                AskRequest::Permission(request.clone()),
+                ask_events,
+            );
+        }
+        HarnessEvent::QuestionAsked { request } => {
+            push_asked_ask(
+                state,
+                key,
+                AskKind::Question,
+                &request.id,
+                &request.session,
+                AskRequest::Question(request.clone()),
+                ask_events,
+            );
+        }
+        HarnessEvent::PermissionReplied {
+            session,
+            request,
+            decision,
+        } => {
+            if let Some(ask_key) = find_ask_key_for_event(
+                &state.asks,
+                &key.0,
+                session.as_ref(),
+                request,
+                AskKind::Permission,
+            ) {
+                let replying = state.asks.get(&ask_key).is_some_and(|entry| entry.replying);
+                if replying {
+                    if let Some(entry) = state.asks.get_mut(&ask_key) {
+                        entry.deferred_resolution = Some(AskOutcome::Permission(*decision));
+                    }
+                } else if let Some(entry) = state.asks.remove(&ask_key) {
+                    let resolution = make_ask_resolution(
+                        &entry.record,
+                        AskOutcome::Permission(*decision),
+                        AskResolvedBy::Harness,
+                        false,
+                    );
+                    ask_events.push(RuntimeEvent::Ask(AskEvent::Resolved(resolution)));
+                }
+            }
+        }
+        HarnessEvent::QuestionResolved {
+            session,
+            request,
+            summary,
+        } => {
+            if let Some(ask_key) = find_ask_key_for_event(
+                &state.asks,
+                &key.0,
+                session.as_ref(),
+                request,
+                AskKind::Question,
+            ) {
+                let replying = state.asks.get(&ask_key).is_some_and(|entry| entry.replying);
+                if replying {
+                    if let Some(entry) = state.asks.get_mut(&ask_key) {
+                        entry.deferred_resolution = Some(AskOutcome::Question {
+                            answer: None,
+                            summary: summary.clone(),
+                        });
+                    }
+                } else if let Some(entry) = state.asks.remove(&ask_key) {
+                    let resolution = make_ask_resolution(
+                        &entry.record,
+                        AskOutcome::Question {
+                            answer: None,
+                            summary: summary.clone(),
+                        },
+                        AskResolvedBy::Harness,
+                        false,
+                    );
+                    ask_events.push(RuntimeEvent::Ask(AskEvent::Resolved(resolution)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ServiceShared {
     fn emit(&self, event: RuntimeEvent) {
         let mut state = lock_state(self);
@@ -616,8 +1036,13 @@ impl ServiceShared {
             _ => None,
         };
         let mut actions = Vec::new();
-        let mut run_events = Vec::new();
-        let mut watches = Vec::new();
+        let mut updates = StateUpdates::default();
+        let mut ask_events = Vec::new();
+        observe_ask_event(&mut state, key, &event, &mut ask_events);
+        if instance_outcome.is_some() {
+            withdraw_asks_for_instance(&mut state, key, &mut updates);
+        }
+        let pending_roots = pending_ask_roots(&state.asks);
         for entry in state.runs.values_mut() {
             if entry.record.is_terminal() || entry.settling {
                 continue;
@@ -636,8 +1061,7 @@ impl ServiceShared {
                     }));
                 } else {
                     let record = settle_entry_now(entry, outcome);
-                    run_events.push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
-                    watches.push((record.id.clone(), record));
+                    updates.settled(record);
                 }
                 continue;
             }
@@ -654,6 +1078,7 @@ impl ServiceShared {
                     if entry.awaiting_turn_start {
                         if is_start {
                             entry.awaiting_turn_start = false;
+                            entry.idle_seen = false;
                             entry.turn.observe_status(*state);
                             if entry.cancel_requested
                                 && let Some(handle) = &instance_handle
@@ -676,6 +1101,7 @@ impl ServiceShared {
                     } else {
                         entry.turn.observe_status(*state);
                         if is_start {
+                            entry.idle_seen = false;
                             if entry.cancel_requested
                                 && let Some(handle) = &instance_handle
                             {
@@ -690,6 +1116,13 @@ impl ServiceShared {
                                 outcome = Some(RunOutcome::Cancelled {
                                     error: entry.interrupt_error.clone(),
                                 });
+                            } else if pending_roots
+                                .contains(&(entry.record.harness.clone(), run_session.clone()))
+                            {
+                                // The turn stopped while a permission/question
+                                // is still pending. Remember the idle; resolving
+                                // the last ask completes the run.
+                                entry.idle_seen = true;
                             } else if entry.turn.can_settle_on_idle() {
                                 outcome = Some(RunOutcome::Completed(entry.turn.final_text()));
                             }
@@ -743,11 +1176,11 @@ impl ServiceShared {
                 }));
             } else {
                 let record = settle_entry_now(entry, outcome);
-                run_events.push(RuntimeEvent::Run(RunEvent::Updated(record.clone())));
-                watches.push((record.id.clone(), record));
+                updates.settled(record);
             }
         }
-        let mut events = Vec::with_capacity(2 + run_events.len());
+        actions.extend(reconcile_run_asks(&mut state, &mut updates));
+        let mut events = Vec::with_capacity(3 + ask_events.len() + updates.events.len());
         events.push(RuntimeEvent::Harness {
             harness: key.0.clone(),
             directory: key.1.clone(),
@@ -756,9 +1189,10 @@ impl ServiceShared {
         if let Some(session_event) = session_event {
             events.push(RuntimeEvent::Session(session_event));
         }
-        events.extend(run_events);
+        events.extend(ask_events);
+        events.extend(updates.events);
         publish_events(&mut state, &events);
-        for (run, record) in watches {
+        for (run, record) in updates.watches {
             if let Some(entry) = state.runs.get(&run) {
                 let _ = entry.watch.send_replace(record);
             }
@@ -776,6 +1210,31 @@ impl RuntimeService {
 
     /// Start a service with an explicit availability policy.
     pub fn with_config(registry: HarnessRegistry, config: RuntimeServiceConfig) -> Self {
+        Self::with_config_and_auto_allow(
+            registry,
+            config,
+            AutoAllowPolicy::default(),
+            Arc::new(SystemAutoAllowClock),
+        )
+    }
+
+    /// Start a service with an explicit auto-allow policy and clock/random
+    /// source. Production hosts use `new`/`with_config` and update the policy
+    /// live; tests inject a deterministic clock here.
+    pub fn with_auto_allow(
+        registry: HarnessRegistry,
+        policy: AutoAllowPolicy,
+        clock: Arc<dyn AutoAllowClock>,
+    ) -> Self {
+        Self::with_config_and_auto_allow(registry, RuntimeServiceConfig::default(), policy, clock)
+    }
+
+    fn with_config_and_auto_allow(
+        registry: HarnessRegistry,
+        config: RuntimeServiceConfig,
+        auto_allow_policy: AutoAllowPolicy,
+        auto_allow_clock: Arc<dyn AutoAllowClock>,
+    ) -> Self {
         let host = HarnessHost::new(registry.clone());
         Self {
             shared: Arc::new(ServiceShared {
@@ -790,6 +1249,9 @@ impl RuntimeService {
                     pending: BTreeSet::new(),
                     runs: BTreeMap::new(),
                     retired_sessions: BTreeSet::new(),
+                    asks: BTreeMap::new(),
+                    auto_allow_policy,
+                    auto_allow_clock,
                     phase: ServicePhase::Open,
                 }),
             }),
@@ -812,6 +1274,39 @@ impl RuntimeService {
     /// Whether shutdown has been requested (the service is closing or closed).
     pub fn is_shutdown(&self) -> bool {
         lock_state(&self.shared).phase != ServicePhase::Open
+    }
+
+    /// The live auto-allow policy. T08 will call [`Self::set_auto_allow_policy`]
+    /// after validating a settings mutation.
+    pub fn auto_allow_policy(&self) -> AutoAllowPolicy {
+        lock_state(&self.shared).auto_allow_policy.clone()
+    }
+
+    /// Replace the live auto-allow policy. Turning it off is visible at once:
+    /// pending permission countdowns are cleared and an `AskEvent::Updated`
+    /// parks each affected ask for a person. Turning it on does not retroactively
+    /// arm asks that were already parked. Existing asks and countdowns are
+    /// otherwise preserved.
+    pub fn set_auto_allow_policy(&self, policy: AutoAllowPolicy) {
+        let mut state = lock_state(&self.shared);
+        let disabled = !policy.enabled;
+        state.auto_allow_policy = policy;
+        if !disabled {
+            return;
+        }
+        let mut updates = StateUpdates::default();
+        for entry in state.asks.values_mut() {
+            if entry.record.kind == AskKind::Permission && entry.record.auto_countdown.is_some() {
+                entry.record.auto_countdown = None;
+                updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
+            }
+        }
+        publish_state_updates(&mut state, updates);
+    }
+
+    /// Replace the clock/random source used when arming a new countdown.
+    pub fn set_auto_allow_clock(&self, clock: Arc<dyn AutoAllowClock>) {
+        lock_state(&self.shared).auto_allow_clock = clock;
     }
 
     /// Take ownership of an adapter the caller already built. The descriptor
@@ -931,6 +1426,7 @@ impl RuntimeService {
                 |record| run_on_instance(record, &key),
                 &mut updates,
             );
+            withdraw_asks_for_instance(&mut state, &key, &mut updates);
             let entry = state.instances.remove(&key);
             publish_state_updates(&mut state, updates);
             (entry, tasks)
@@ -1331,6 +1827,7 @@ impl RuntimeService {
                     awaiting_turn_start,
                     cancel_requested: false,
                     interrupt_error: None,
+                    idle_seen: false,
                     settling: false,
                 },
             );
@@ -1414,8 +1911,11 @@ impl RuntimeService {
     /// is sent the session is interrupted, but the run keeps observing until
     /// the turn actually stops (`Idle`, a session error, or stop/shutdown);
     /// only then does it settle `cancelled` (with an interrupt failure
-    /// recorded if one occurred). Waiters can always use [`Self::wait_run`]
-    /// for the terminal record.
+    /// recorded if one occurred). When a `Waiting` run already saw `Idle` while
+    /// its asks were pending, cancelling settles it `Cancelled` immediately
+    /// (still through the background-retirement path when applicable) and
+    /// reconciles the run so `wait_run` returns. Waiters can always use
+    /// [`Self::wait_run`] for the terminal record.
     pub async fn cancel_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
         enum Decision {
             Wait,
@@ -1486,7 +1986,10 @@ impl RuntimeService {
         };
         match decision {
             Decision::Wait => self.wait_run(run).await,
-            Decision::Return(record) => Ok(record),
+            Decision::Return(_record) => {
+                self.reconcile_asks_now().await;
+                self.get_run(run).await
+            }
             Decision::Interrupt { handle, session } => {
                 if let Some(handle) = handle {
                     let interrupt_error = self
@@ -1498,6 +2001,7 @@ impl RuntimeService {
                         self.record_interrupt_error(run, error);
                     }
                 }
+                self.reconcile_asks_now().await;
                 self.get_run(run).await
             }
         }
@@ -1517,6 +2021,224 @@ impl RuntimeService {
                 error: terminal.error,
             }),
         }
+    }
+
+    /// Pending permission/question asks, in deterministic harness/session/id
+    /// order. Pending state lives in the service, not in a subscriber.
+    pub async fn pending_asks(&self) -> Result<Vec<AskRecord>, ServiceError> {
+        let state = lock_state(&self.shared);
+        Ok(state
+            .asks
+            .values()
+            .map(|entry| entry.record.clone())
+            .collect())
+    }
+
+    /// One pending ask by its request id. Duplicate ids across sessions are
+    /// reported as ambiguous instead of guessing.
+    pub async fn get_ask(&self, id: &str) -> Result<AskRecord, ServiceError> {
+        let state = lock_state(&self.shared);
+        let mut matches = state.asks.values().filter(|entry| entry.record.id == id);
+        let Some(first) = matches.next() else {
+            return Err(ServiceError::UnknownAsk(id.to_string()));
+        };
+        if matches.next().is_some() {
+            return Err(ServiceError::Invalid(format!(
+                "ask id {id} is ambiguous across sessions"
+            )));
+        }
+        Ok(first.record.clone())
+    }
+
+    /// Manually answer a pending permission ask. The reply goes through the
+    /// adapter on a blocking worker; on success the pending ask and countdown
+    /// are removed and a resolved event lands before any resumed run event. On
+    /// adapter failure the ask stays pending, parked with no countdown, a
+    /// `ReplyFailed` ask event is emitted and the typed error is returned so a
+    /// person can retry instead of facing a silent stuck card. Exception: if a
+    /// harness `PermissionReplied` arrived while this reply was in flight, that
+    /// deferred harness resolution wins instead (the ask is removed and a
+    /// single `resolved_by: Harness` event lands; this call still returns the
+    /// adapter error).
+    pub async fn reply_permission(
+        &self,
+        id: &str,
+        decision: PermissionDecision,
+    ) -> Result<AskResolution, ServiceError> {
+        let (key, saved, handle) = self.begin_ask_reply(id, AskKind::Permission)?;
+        let error = match handle {
+            Some(handle) => self
+                .call_reply_permission(&handle, &saved.session, &saved.id, decision)
+                .await
+                .err(),
+            None => Some(ServiceError::from(HarnessError::Unavailable(format!(
+                "harness {} is not running",
+                saved.harness
+            )))),
+        };
+        if let Some(error) = error {
+            let error_text = error.to_string();
+            let _ = self
+                .record_ask_failure(&key, &saved, false, error_text)
+                .await;
+            return Err(error);
+        }
+        let resolution = make_ask_resolution(
+            &saved,
+            AskOutcome::Permission(decision),
+            AskResolvedBy::Runtime,
+            false,
+        );
+        self.finish_ask_success(&key, &resolution).await;
+        Ok(resolution)
+    }
+
+    /// Manually answer a pending question/form with a field-id-keyed
+    /// [`FormAnswer`]. Questions never auto-answer; adapter failure keeps the
+    /// ask pending, parked, with a `ReplyFailed` event and a typed error,
+    /// unless a harness `QuestionResolved` arrived while the reply was in
+    /// flight; that deferred resolution then wins (the call still returns the
+    /// adapter error).
+    pub async fn reply_question(
+        &self,
+        id: &str,
+        answer: FormAnswer,
+    ) -> Result<AskResolution, ServiceError> {
+        let (key, saved, handle) = self.begin_ask_reply(id, AskKind::Question)?;
+        let error = match handle {
+            Some(handle) => self
+                .call_reply_form(&handle, &saved.session, &saved.id, answer.clone())
+                .await
+                .err(),
+            None => Some(ServiceError::from(HarnessError::Unavailable(format!(
+                "harness {} is not running",
+                saved.harness
+            )))),
+        };
+        if let Some(error) = error {
+            let error_text = error.to_string();
+            let _ = self
+                .record_ask_failure(&key, &saved, false, error_text)
+                .await;
+            return Err(error);
+        }
+        let resolution = make_ask_resolution(
+            &saved,
+            AskOutcome::Question {
+                summary: Some(form_answer_summary(&answer)),
+                answer: Some(answer),
+            },
+            AskResolvedBy::Runtime,
+            false,
+        );
+        self.finish_ask_success(&key, &resolution).await;
+        Ok(resolution)
+    }
+
+    /// One explicit headless auto-allow tick (normally 1 Hz, driven by the
+    /// host/T14 rather than a GUI timer). Decrements armed permission
+    /// countdowns, publishes updated countdown facts, and answers due asks with
+    /// `Always` only while auto-allow remains enabled. Questions are never
+    /// armed or answered. Due adapter failures keep the ask pending with no
+    /// countdown, emit `ReplyFailed` and appear in [`AutoAllowTick::failed`];
+    /// a harness resolution deferred while that reply was in flight instead
+    /// wins and appears in [`AutoAllowTick::resolved`].
+    pub async fn tick_auto_allow(&self) -> Result<AutoAllowTick, ServiceError> {
+        struct DueAsk {
+            key: AskKey,
+            record: AskRecord,
+        }
+        let mut due = Vec::new();
+        {
+            let mut state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            let policy = state.auto_allow_policy.clone();
+            let mut updates = StateUpdates::default();
+            for (key, entry) in state.asks.iter_mut() {
+                let Some(left) = entry.record.auto_countdown else {
+                    continue;
+                };
+                let next = left - 1;
+                if entry.replying {
+                    continue;
+                }
+                if next > 0 {
+                    entry.record.auto_countdown = Some(next);
+                    updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
+                    continue;
+                }
+                if !policy.enabled || !entry.auto_eligible {
+                    entry.record.auto_countdown = None;
+                    updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
+                    continue;
+                }
+                entry.record.auto_countdown = None;
+                entry.replying = true;
+                due.push(DueAsk {
+                    key: key.clone(),
+                    record: entry.record.clone(),
+                });
+            }
+            publish_state_updates(&mut state, updates);
+        }
+        let mut result = AutoAllowTick::default();
+        for due in due {
+            let still_enabled = { lock_state(&self.shared).auto_allow_policy.enabled };
+            if !still_enabled {
+                self.park_ask(&due.key).await;
+                continue;
+            }
+            let handle = {
+                let state = lock_state(&self.shared);
+                let instance_key = instance_key_for(
+                    &self.shared.registry,
+                    &due.record.harness,
+                    due.record.directory.as_deref(),
+                );
+                state
+                    .instances
+                    .get(&instance_key)
+                    .map(|entry| Arc::clone(&entry.handle))
+            };
+            let error = match handle {
+                Some(handle) => self
+                    .call_reply_permission(
+                        &handle,
+                        &due.record.session,
+                        &due.record.id,
+                        PermissionDecision::Always,
+                    )
+                    .await
+                    .err(),
+                None => Some(ServiceError::from(HarnessError::Unavailable(format!(
+                    "harness {} is not running",
+                    due.record.harness
+                )))),
+            };
+            if let Some(error) = error {
+                match self
+                    .record_ask_failure(&due.key, &due.record, true, error.to_string())
+                    .await
+                {
+                    AskReplyFailureOutcome::Deferred(resolution) => {
+                        result.resolved.push(resolution)
+                    }
+                    AskReplyFailureOutcome::Parked(failure) => result.failed.push(failure),
+                }
+                continue;
+            }
+            let resolution = make_ask_resolution(
+                &due.record,
+                AskOutcome::Permission(PermissionDecision::Always),
+                AskResolvedBy::AutoAllow,
+                true,
+            );
+            self.finish_ask_success(&due.key, &resolution).await;
+            result.resolved.push(resolution);
+        }
+        Ok(result)
     }
 
     /// Pull the adapter's session list into the index, starting the harness on
@@ -1588,6 +2310,7 @@ impl RuntimeService {
                 error: Some("unavailable: runtime service is shut down".into()),
             };
             let tasks = settle_active_runs(&mut state, &outcome, |_| true, &mut updates);
+            withdraw_all_asks(&mut state, &mut updates);
             let entries: Vec<(InstanceKey, RunningInstance)> =
                 std::mem::take(&mut state.instances).into_iter().collect();
             let pending: Vec<InstanceKey> = state.pending.iter().cloned().collect();
@@ -1915,6 +2638,157 @@ impl RuntimeService {
         state.pending.remove(key);
     }
 
+    fn begin_ask_reply(
+        &self,
+        id: &str,
+        kind: AskKind,
+    ) -> Result<(AskKey, AskRecord, Option<HarnessHandle>), ServiceError> {
+        let mut state = lock_state(&self.shared);
+        let key = find_ask_key_by_id(&state.asks, id, kind)?;
+        if state.phase != ServicePhase::Open {
+            return Err(ServiceError::Shutdown);
+        }
+        let saved = {
+            let entry = state.asks.get_mut(&key).expect("ask was looked up");
+            if entry.replying {
+                return Err(ServiceError::Invalid(format!(
+                    "ask {id} is already being answered"
+                )));
+            }
+            entry.replying = true;
+            entry.record.auto_countdown = None;
+            entry.record.clone()
+        };
+        let instance_key = instance_key_for(
+            &self.shared.registry,
+            &saved.harness,
+            saved.directory.as_deref(),
+        );
+        let handle = state
+            .instances
+            .get(&instance_key)
+            .map(|entry| Arc::clone(&entry.handle));
+        Ok((key, saved, handle))
+    }
+
+    async fn call_reply_permission(
+        &self,
+        handle: &HarnessHandle,
+        session: &SessionId,
+        request: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), ServiceError> {
+        let handle = Arc::clone(handle);
+        let session = session.clone();
+        let request = request.to_string();
+        tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).reply_permission(&session, &request, decision)
+        })
+        .await
+        .map_err(|error| task_failure("reply permission", &error))?
+        .map_err(ServiceError::from)
+    }
+
+    async fn call_reply_form(
+        &self,
+        handle: &HarnessHandle,
+        session: &SessionId,
+        request: &str,
+        answer: FormAnswer,
+    ) -> Result<(), ServiceError> {
+        let handle = Arc::clone(handle);
+        let session = session.clone();
+        let request = request.to_string();
+        tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).reply_form(&session, &request, answer)
+        })
+        .await
+        .map_err(|error| task_failure("reply form", &error))?
+        .map_err(ServiceError::from)
+    }
+
+    async fn finish_ask_success(&self, key: &AskKey, resolution: &AskResolution) {
+        let key = key.clone();
+        let resolution = resolution.clone();
+        let actions = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            if state.asks.remove(&key).is_some() {
+                updates.event(RuntimeEvent::Ask(AskEvent::Resolved(resolution.clone())));
+            }
+            let actions = reconcile_run_asks(state, &mut updates);
+            (updates, actions)
+        });
+        self.handle_run_actions(actions).await;
+    }
+
+    async fn record_ask_failure(
+        &self,
+        key: &AskKey,
+        saved: &AskRecord,
+        auto_attempt: bool,
+        error: String,
+    ) -> AskReplyFailureOutcome {
+        let key = key.clone();
+        let saved = saved.clone();
+        let mut outcome_out = None;
+        let actions = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let deferred = state
+                .asks
+                .get(&key)
+                .and_then(|entry| entry.deferred_resolution.clone());
+            if let Some(outcome) = deferred {
+                let entry = state.asks.remove(&key).expect("ask was looked up");
+                let resolution =
+                    make_ask_resolution(&entry.record, outcome, AskResolvedBy::Harness, false);
+                updates.event(RuntimeEvent::Ask(AskEvent::Resolved(resolution.clone())));
+                outcome_out = Some(AskReplyFailureOutcome::Deferred(resolution));
+            } else {
+                let existed = if let Some(entry) = state.asks.get_mut(&key) {
+                    entry.replying = false;
+                    entry.record.auto_countdown = None;
+                    true
+                } else {
+                    false
+                };
+                let mut ask_record = state
+                    .asks
+                    .get(&key)
+                    .map(|entry| entry.record.clone())
+                    .unwrap_or(saved);
+                ask_record.auto_countdown = None;
+                let failure = AskFailure {
+                    ask: ask_record,
+                    auto_attempt,
+                    error,
+                };
+                if existed {
+                    updates.event(RuntimeEvent::Ask(AskEvent::ReplyFailed(failure.clone())));
+                }
+                outcome_out = Some(AskReplyFailureOutcome::Parked(failure));
+            }
+            let actions = reconcile_run_asks(state, &mut updates);
+            (updates, actions)
+        });
+        self.handle_run_actions(actions).await;
+        outcome_out.expect("failure outcome was recorded")
+    }
+
+    async fn park_ask(&self, key: &AskKey) {
+        let key = key.clone();
+        let actions = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            if let Some(entry) = state.asks.get_mut(&key) {
+                entry.replying = false;
+                entry.record.auto_countdown = None;
+                updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
+            }
+            let actions = reconcile_run_asks(state, &mut updates);
+            (updates, actions)
+        });
+        self.handle_run_actions(actions).await;
+    }
+
     fn update_state<R>(&self, update: impl FnOnce(&mut ServiceState) -> (StateUpdates, R)) -> R {
         let mut state = lock_state(&self.shared);
         let (updates, result) = update(&mut state);
@@ -2050,12 +2924,30 @@ impl RuntimeService {
     ) -> Option<String> {
         {
             let mut state = lock_state(&self.shared);
+            let mut updates = StateUpdates::default();
             if let Some(event) = tombstone_session(&mut state, harness, session) {
-                publish_events(
-                    &mut state,
-                    std::slice::from_ref(&RuntimeEvent::Session(event)),
-                );
+                updates.event(RuntimeEvent::Session(event));
             }
+            let ask_keys: Vec<AskKey> = state
+                .asks
+                .iter()
+                .filter(|(_, entry)| {
+                    &entry.record.harness == harness && &entry.record.session == session
+                })
+                .map(|(ask_key, _)| ask_key.clone())
+                .collect();
+            for ask_key in ask_keys {
+                if let Some(entry) = state.asks.remove(&ask_key) {
+                    let resolution = make_ask_resolution(
+                        &entry.record,
+                        AskOutcome::Withdrawn,
+                        AskResolvedBy::Runtime,
+                        false,
+                    );
+                    updates.event(RuntimeEvent::Ask(AskEvent::Resolved(resolution)));
+                }
+            }
+            publish_state_updates(&mut state, updates);
         }
         let key = instance_key_for(&self.shared.registry, harness, directory);
         let handle = {
@@ -2115,6 +3007,15 @@ impl RuntimeService {
         {
             entry.interrupt_error = Some(error);
         }
+    }
+
+    async fn reconcile_asks_now(&self) {
+        let actions = self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let actions = reconcile_run_asks(state, &mut updates);
+            (updates, actions)
+        });
+        self.handle_run_actions(actions).await;
     }
 
     async fn drive_run(&self, run_id: RunId, plan: RunPlan) {

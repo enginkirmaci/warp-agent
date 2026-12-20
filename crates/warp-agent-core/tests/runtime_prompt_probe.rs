@@ -3,6 +3,7 @@
 //! sent, retire background sessions, and finish without a subscriber.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,11 +17,23 @@ use warp_agent_core::harness::{
     SessionSummary,
 };
 use warp_agent_core::runtime::{
-    RunEvent, RunId, RunOwnership, RunPromptRequest, RunState, RuntimeEvent, RuntimeService,
-    ServiceError, SessionEvent, SessionOwnership,
+    RunEvent, RunId, RunOwnership, RunPromptRequest, RunState, RuntimeEvent, RuntimePaths,
+    RuntimeService, ServiceError, SessionEvent, SessionOwnership,
 };
 
 const WORKSPACE: &str = "fake-prompt";
+
+static SCRATCH_SERVICE: AtomicU64 = AtomicU64::new(0);
+
+fn scratch_paths() -> RuntimePaths {
+    let root = std::env::temp_dir().join(format!(
+        "warp-agent-runtime-prompt-scratch-{}-{}",
+        std::process::id(),
+        SCRATCH_SERVICE.fetch_add(1, Ordering::SeqCst)
+    ));
+    debug_assert!(root.starts_with(std::env::temp_dir()));
+    RuntimePaths::under(root)
+}
 
 fn workspace_capabilities() -> HarnessCapabilities {
     let mut capabilities = HarnessCapabilities::OPENCODE_V1;
@@ -225,7 +238,7 @@ fn prompt(text: &str, choice: ModelChoice) -> Prompt {
 async fn a_new_session_run_streams_events_collects_final_text_and_records_runtime_ownership() {
     let directory = workspace_dir("new-run");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-1", "Seed", Some(&directory)))
@@ -385,7 +398,7 @@ async fn a_new_session_run_streams_events_collects_final_text_and_records_runtim
 async fn a_follow_up_adopts_an_unmanaged_session_and_keeps_runtime_ownership() {
     let directory = workspace_dir("follow-up");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-1", "Discovered", None))
@@ -467,7 +480,7 @@ async fn a_follow_up_adopts_an_unmanaged_session_and_keeps_runtime_ownership() {
 async fn an_external_session_is_refused_without_prompting_or_deleting() {
     let directory = workspace_dir("external");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-ext", "External chat", Some(&directory)));
@@ -538,7 +551,7 @@ async fn an_external_session_is_refused_without_prompting_or_deleting() {
 async fn a_background_run_retires_its_created_session_and_preserves_the_result() {
     let directory = workspace_dir("background");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-bg", "Background chat", Some(&directory)))
@@ -636,7 +649,7 @@ async fn a_background_run_retires_its_created_session_and_preserves_the_result()
 async fn a_background_run_does_not_delete_a_preexisting_session() {
     let directory = workspace_dir("background-existing");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-existing", "Existing chat", Some(&directory)))
@@ -685,7 +698,7 @@ async fn a_background_run_does_not_delete_a_preexisting_session() {
 async fn a_failed_turn_has_no_final_result() {
     let directory = workspace_dir("failed-turn");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let script = vec![
         HarnessEvent::SessionStatus {
             session: SessionId::new("s-fail"),
@@ -749,7 +762,7 @@ async fn a_failed_turn_has_no_final_result() {
 async fn a_send_failure_settles_the_run_failed() {
     let directory = workspace_dir("send-failure");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-send", "Send failure", Some(&directory)))
@@ -787,7 +800,7 @@ async fn a_send_failure_settles_the_run_failed() {
 async fn cancel_before_session_creation_latches_and_never_sends_the_prompt() {
     let directory = workspace_dir("cancel-before-create");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let (entered_tx, entered_rx) = async_channel::bounded(1);
     let (release_tx, release_rx) = async_channel::bounded(1);
     let fake = FakeHarness::new(WORKSPACE)
@@ -879,7 +892,7 @@ async fn cancel_before_session_creation_latches_and_never_sends_the_prompt() {
 async fn cancel_after_send_interrupts_the_session_and_settles_cancelled() {
     let directory = workspace_dir("cancel-after-send");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-cancel-send", "Running chat", Some(&directory)))
@@ -965,7 +978,7 @@ async fn cancel_after_send_interrupts_the_session_and_settles_cancelled() {
 async fn a_run_finishes_without_any_subscriber() {
     let directory = workspace_dir("no-subscriber");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-nosub", "Unobserved chat", Some(&directory)))
@@ -1005,7 +1018,7 @@ async fn a_run_finishes_without_any_subscriber() {
 async fn the_convenience_api_surfaces_a_failed_run_as_a_terminal_error() {
     let directory = workspace_dir("convenience-failure");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-conv", "Failing chat", Some(&directory)))
@@ -1044,7 +1057,7 @@ async fn the_convenience_api_surfaces_a_failed_run_as_a_terminal_error() {
 async fn shutdown_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
     let directory = workspace_dir("shutdown-mid-run");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let (entered_tx, entered_rx) = async_channel::bounded(1);
     let (release_tx, release_rx) = async_channel::bounded(1);
     let fake = FakeHarness::new(WORKSPACE)
@@ -1109,7 +1122,7 @@ async fn shutdown_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
 async fn stop_harness_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
     let directory = workspace_dir("stop-mid-run");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let (entered_tx, entered_rx) = async_channel::bounded(1);
     let (release_tx, release_rx) = async_channel::bounded(1);
     let fake = FakeHarness::new(WORKSPACE)
@@ -1187,7 +1200,7 @@ async fn stop_harness_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
 async fn shutdown_settles_a_running_turn_without_hanging() {
     let directory = workspace_dir("shutdown-running-turn");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-running", "Running chat", Some(&directory)))
@@ -1232,7 +1245,7 @@ async fn shutdown_settles_a_running_turn_without_hanging() {
 async fn stop_harness_settles_a_running_turn_without_hanging() {
     let directory = workspace_dir("stop-running-turn");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-stop-running", "Running chat", Some(&directory)))
@@ -1312,7 +1325,7 @@ async fn harness_death_and_server_errors_settle_active_runs() {
     for (tag, event, expected) in cases {
         let directory = workspace_dir(&format!("death-{tag}"));
         let (registry, workspace) = workspace_registry();
-        let service = RuntimeService::new(registry);
+        let service = RuntimeService::with_paths(registry, scratch_paths());
         let session = format!("s-{tag}");
         let fake = FakeHarness::new(WORKSPACE)
             .scoped(directory.clone())
@@ -1349,7 +1362,7 @@ async fn harness_death_and_server_errors_settle_active_runs() {
 async fn a_busy_session_refuses_a_follow_up() {
     let directory = workspace_dir("busy-follow-up");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let mut busy = summary("s-busy", "Busy chat", Some(&directory));
     busy.running = true;
     let fake = FakeHarness::new(WORKSPACE)
@@ -1391,7 +1404,7 @@ async fn a_busy_session_refuses_a_follow_up() {
 async fn events_from_an_old_turn_cannot_settle_a_new_follow_up() {
     let directory = workspace_dir("old-events");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-old", "Old turn", Some(&directory)))
@@ -1479,7 +1492,7 @@ async fn events_from_an_old_turn_cannot_settle_a_new_follow_up() {
 async fn delayed_busy_cancel_keeps_observing_until_idle() {
     let directory = workspace_dir("delayed-busy-cancel");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-delayed", "Delayed busy", Some(&directory)));
@@ -1609,7 +1622,7 @@ async fn delayed_busy_cancel_keeps_observing_until_idle() {
 async fn a_failed_interrupt_is_recorded_and_waits_for_idle() {
     let directory = workspace_dir("failed-interrupt");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-int", "Interrupt failure", Some(&directory)))
@@ -1667,7 +1680,7 @@ async fn a_failed_interrupt_is_recorded_and_waits_for_idle() {
 async fn late_events_after_background_retirement_do_not_resurrect_the_session() {
     let directory = workspace_dir("late-retired");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-late", "Late chat", Some(&directory)))
@@ -1754,7 +1767,7 @@ async fn late_events_after_background_retirement_do_not_resurrect_the_session() 
 async fn a_failed_background_delete_keeps_the_session_hidden_and_surfaces_the_error() {
     let directory = workspace_dir("failed-delete");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-fail-del", "Failed delete", Some(&directory)))
@@ -1855,7 +1868,7 @@ async fn a_failed_background_delete_keeps_the_session_hidden_and_surfaces_the_er
 async fn a_created_session_colliding_with_an_external_id_is_refused() {
     let directory = workspace_dir("external-collision");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-collide", "External chat", Some(&directory)));
@@ -1922,7 +1935,7 @@ async fn a_created_session_colliding_with_an_external_id_is_refused() {
 async fn a_run_uses_only_the_last_assistant_message_as_final_text() {
     let directory = workspace_dir("last-assistant-message");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let session = SessionId::new("s-multi");
     let script = vec![
         HarnessEvent::SessionStatus {
@@ -1985,7 +1998,7 @@ async fn a_run_uses_only_the_last_assistant_message_as_final_text() {
 async fn a_follow_up_error_without_busy_fails_the_run() {
     let directory = workspace_dir("follow-up-async-error");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-async", "Async failure", Some(&directory)));
@@ -2038,7 +2051,7 @@ async fn a_follow_up_error_without_busy_fails_the_run() {
 async fn cancel_before_busy_error_settles_cancelled() {
     let directory = workspace_dir("cancel-follow-up-error");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-cancel-error", "Cancel error", Some(&directory)));
@@ -2092,7 +2105,7 @@ async fn cancel_before_busy_error_settles_cancelled() {
 async fn cancel_before_busy_idle_settles_cancelled() {
     let directory = workspace_dir("cancel-follow-up-idle");
     let (registry, workspace) = workspace_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-cancel-idle", "Cancel idle", Some(&directory)));

@@ -132,7 +132,7 @@ implementation tasks.
 - [x] T05 — Headless harness host, catalogs and session service
 - [x] T06 — Runtime-owned prompt turns and cancellation
 - [x] T07 — Permissions, questions and auto-allow scheduler
-- [ ] T08 — Runtime-owned settings and model cache
+- [x] T08 — Runtime-owned settings and model cache
 - [ ] T09 — Durable runtime state, run journal and idempotency
 - [ ] T10 — Recovery reconciliation and adapter turn observation
 - [ ] T11 — Managed-child adoption, reaper handoff and reattach

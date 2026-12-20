@@ -452,25 +452,60 @@ ask/event projections, core tests.
 
 ## T08 — Runtime-owned settings and model cache
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Make the runtime the single writer of `settings.json` and
 `cache/models.json`: load/validate current-schema settings, expose a typed
 mutation API that applies changes live (including auto-allow and model
 defaults), keep atomic private writes, and keep `UiState`/`ui.json` GUI-owned.
 
 **Acceptance criteria:**
-- [ ] Runtime loads current settings or defaults, validates, applies and
+- [x] Runtime loads current settings or defaults, validates, applies and
       atomically saves mutations; invalid/save-failed mutations change nothing
       and return a named error.
-- [ ] Missing/unsupported settings remain untouched with defaults until an
+- [x] Missing/unsupported settings remain untouched with defaults until an
       explicit save; model cache is versioned, regenerable and runtime-owned;
       GUI/UI state is not in the runtime's settings path.
-- [ ] Tests cover round-trip, unsupported schema, atomic failure and live
+- [x] Tests cover round-trip, unsupported schema, atomic failure and live
       auto-allow/model-default application with no GUI.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (settings/model-cache tests)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 153 unit +
+      4 core + 25 permissions + 27 prompt + 18 service + 20 settings passed;
+      `-p` same.
+- [x] `cargo test --locked -p warp-agent` — app regression passed.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      version check `0.1.119 is consistent`.
+
+**Evidence and notes (2026-12-20):**
+- New `runtime/settings.rs`: injectable `RuntimePaths` (settings, models
+  cache; no ui.json), `RuntimeDefaults`, runtime settings store; service APIs
+  `settings`, `set_settings`, `runtime_defaults`, `model_cache`,
+  `save_model_cache`, `refresh_models`, `refresh_model_cache`. Loads defaults
+  for missing/invalid/unsupported/newer files without moving or writing them;
+  current-schema load normalizes in memory only. `set_settings` validates,
+  atomically writes (private 0600 temp + rename, preserves unknown keys,
+  refuses newer), then swaps memory/auto-allow policy; save failure/invalid
+  input changes nothing and returns `invalid:`/`unavailable:`.
+- Live settings now drive harness availability (explicit disabled config union
+  normalized settings rows; absent custom rows enabled) and launch executable
+  selection; auto-allow policy updates live; `RuntimeDefaults` exposes
+  harness/model/variant/agent for T12. Model cache is versioned/regenerable
+  runtime-owned; empty regeneration is deliberate and documented, refresh
+  merges per harness, unsupported/newer untouched until explicit save.
+- Private writes pre-create the temp 0600; settings/cache mutations serialize
+  with the lifecycle lock against shutdown. Tests inject scratch
+  `RuntimePaths` in T05/T06 probes and service unit tests (source guard), so
+  no runtime probe touches the real `~/.warp`.
+- Independent review `t08-review` failed on unapplied settings-driven
+  availability/executable, real-home reads in T05/T06 tests, and unspecified
+  empty-cache behavior; fixes plus private-write/shutdown/extra tests
+  re-reviewed PASS. Non-blocking follow-ups for T12/T22: optional custom
+  descriptor fallback to default_executable, stopping a running harness when
+  disabled, custom writer parent fsync/Windows retry parity, and scratch root
+  cleanup.
 
 **Dependencies:** T04, T05.  
 **Files likely touched:** `crates/warp-agent-core/src/{settings,model_cache}.rs`,
@@ -1060,10 +1095,12 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       `t04-review` confirmed the crate boundary
 
 ### Checkpoint C — After T05–T08 (headless runtime paths)
-- [ ] Fake-harness tests prove harness lifecycle/catalog, prompt/cancel,
+- [x] Fake-harness tests prove harness lifecycle/catalog, prompt/cancel,
       permissions/questions/auto-allow and settings/cache ownership
-- [ ] Core/no-GPUI, app smoke/probes, clippy and fmt pass
-- [ ] Human reviewed ownership/settings/auto-allow semantics
+- [x] Core/no-GPUI, app smoke/probes, clippy and fmt pass
+- [x] Independent reviews `t05-review`–`t08-review` confirmed ownership,
+      settings and auto-allow semantics (user approved the contract and asked
+      to continue without per-task approval)
 
 ### Checkpoint D — After T09–T11 (durability and recovery)
 - [ ] Journal/idempotency/adoption/recovery state-machine tests pass

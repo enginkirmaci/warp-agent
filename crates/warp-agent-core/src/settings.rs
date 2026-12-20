@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use warpui_kit_platform::config::{Error, Store};
 
+pub use crate::oc::ModelInfo;
+
 pub const DEFAULT_EXECUTABLE: &str = "opencode";
 
 /// One registry harness's user settings: whether the app may use it and the
@@ -80,7 +82,7 @@ impl Default for NotificationSettings {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", default)]
 pub struct AppSettings {
     /// Per-harness settings keyed by the stable wire id; the registry supplies

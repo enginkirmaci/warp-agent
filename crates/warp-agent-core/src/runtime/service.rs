@@ -52,6 +52,10 @@ use super::runs::{
     RunEvent, RunId, RunOutcome, RunOwnership, RunRecord, RunState, next_run_id, now_ms,
 };
 use super::sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
+use super::settings::{
+    RuntimeDefaults, RuntimePaths, load_model_cache_file, load_settings_file, normalize_settings,
+    save_model_cache_file, save_settings_file,
+};
 use super::turns::{RunPromptRequest, TurnTracker};
 use crate::harness::call::Call;
 use crate::harness::{
@@ -59,6 +63,7 @@ use crate::harness::{
     HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model,
     ModelChoice, NewSession, PermissionDecision, SessionId, SessionState,
 };
+use crate::settings::{AppSettings, ModelInfo};
 
 type InstanceKey = (HarnessId, Option<PathBuf>);
 
@@ -89,6 +94,9 @@ pub enum ServiceError {
     UnknownRun(RunId),
     /// No pending permission/question ask matches that id.
     UnknownAsk(String),
+    /// A runtime-owned persistence operation could not complete; memory state
+    /// was left unchanged.
+    Unavailable(String),
     /// A convenience wait ended in a non-completed terminal state.
     RunTerminated {
         run: RunId,
@@ -124,6 +132,7 @@ impl fmt::Display for ServiceError {
             Self::Invalid(message) => write!(formatter, "invalid: {message}"),
             Self::UnknownRun(run) => write!(formatter, "unknown: run {run}"),
             Self::UnknownAsk(ask) => write!(formatter, "unknown: ask {ask}"),
+            Self::Unavailable(message) => write!(formatter, "unavailable: {message}"),
             Self::RunTerminated { run, state, error } => match error {
                 Some(error) => write!(formatter, "unavailable: run {run} {state}: {error}"),
                 None => write!(formatter, "unavailable: run {run} {state}"),
@@ -150,9 +159,21 @@ pub enum HarnessAvailability {
 
 /// Per-service policy. The settings owner supplies the disabled set later;
 /// an empty set makes every registry descriptor with an adapter available.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RuntimeServiceConfig {
     pub disabled_harnesses: BTreeSet<HarnessId>,
+    /// Runtime-owned document locations. Production uses the app defaults;
+    /// probes inject scratch paths so no real `~/.warp` file is touched.
+    pub paths: RuntimePaths,
+}
+
+impl Default for RuntimeServiceConfig {
+    fn default() -> Self {
+        Self {
+            disabled_harnesses: BTreeSet::new(),
+            paths: RuntimePaths::app_defaults(),
+        }
+    }
 }
 
 impl RuntimeServiceConfig {
@@ -382,6 +403,10 @@ struct ServiceState {
     asks: BTreeMap<AskKey, AskEntry>,
     auto_allow_policy: AutoAllowPolicy,
     auto_allow_clock: Arc<dyn AutoAllowClock>,
+    /// The last current-schema settings snapshot loaded or saved.
+    settings: AppSettings,
+    /// The loaded/regenerated model cache (single-writer runtime state).
+    model_cache: Vec<ModelInfo>,
     phase: ServicePhase,
 }
 
@@ -390,6 +415,9 @@ struct ServiceShared {
     config: RuntimeServiceConfig,
     host: Mutex<HarnessHost>,
     lifecycle: tokio::sync::Mutex<()>,
+    /// Serializes settings/model-cache writes so the runtime stays the single
+    /// writer under concurrent mutations.
+    storage: tokio::sync::Mutex<()>,
     state: Mutex<ServiceState>,
 }
 
@@ -733,6 +761,33 @@ fn arm_auto_allow_countdown(
     let (min, max) = policy.range_at(hour);
     let roll = clock.roll(max - min);
     Some(min + roll.clamp(0, max - min))
+}
+
+fn apply_auto_allow_policy(
+    state: &mut ServiceState,
+    policy: AutoAllowPolicy,
+    updates: &mut StateUpdates,
+) {
+    let disabled = !policy.enabled;
+    state.auto_allow_policy = policy;
+    if !disabled {
+        return;
+    }
+    for entry in state.asks.values_mut() {
+        if entry.record.kind == AskKind::Permission && entry.record.auto_countdown.is_some() {
+            entry.record.auto_countdown = None;
+            updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
+        }
+    }
+}
+
+fn cached_model(harness: &HarnessId, model: Model) -> ModelInfo {
+    ModelInfo {
+        key: model.key,
+        harness: harness.clone(),
+        variants: model.variants,
+        context_limit: model.context_limit,
+    }
 }
 
 fn settle_run_entry_from_reconcile(
@@ -1210,12 +1265,15 @@ impl RuntimeService {
 
     /// Start a service with an explicit availability policy.
     pub fn with_config(registry: HarnessRegistry, config: RuntimeServiceConfig) -> Self {
-        Self::with_config_and_auto_allow(
-            registry,
-            config,
-            AutoAllowPolicy::default(),
-            Arc::new(SystemAutoAllowClock),
-        )
+        Self::with_config_inner(registry, config, None, Arc::new(SystemAutoAllowClock))
+    }
+
+    /// Start a service rooted at explicit runtime-owned document paths. This
+    /// is the scratch-path seam for probes and embedded hosts.
+    pub fn with_paths(registry: HarnessRegistry, paths: RuntimePaths) -> Self {
+        let mut config = RuntimeServiceConfig::default();
+        config.paths = paths;
+        Self::with_config(registry, config)
     }
 
     /// Start a service with an explicit auto-allow policy and clock/random
@@ -1226,15 +1284,45 @@ impl RuntimeService {
         policy: AutoAllowPolicy,
         clock: Arc<dyn AutoAllowClock>,
     ) -> Self {
-        Self::with_config_and_auto_allow(registry, RuntimeServiceConfig::default(), policy, clock)
+        Self::with_config_inner(
+            registry,
+            RuntimeServiceConfig::default(),
+            Some(policy),
+            clock,
+        )
     }
 
-    fn with_config_and_auto_allow(
+    fn with_config_inner(
         registry: HarnessRegistry,
         config: RuntimeServiceConfig,
-        auto_allow_policy: AutoAllowPolicy,
+        auto_allow_override: Option<AutoAllowPolicy>,
         auto_allow_clock: Arc<dyn AutoAllowClock>,
     ) -> Self {
+        let paths = config.paths.clone();
+        let (mut settings, model_cache) = if auto_allow_override.is_some() {
+            (AppSettings::default(), Vec::new())
+        } else {
+            (
+                load_settings_file(&paths.settings_file),
+                load_model_cache_file(&paths.models_cache_file),
+            )
+        };
+        let auto_allow_policy = match auto_allow_override {
+            Some(policy) => {
+                settings.auto_allow_always = Some(policy.enabled);
+                settings.auto_allow_instant = policy.instant;
+                settings.auto_allow_default_min_seconds = policy.default_min_seconds;
+                settings.auto_allow_default_max_seconds = policy.default_max_seconds;
+                settings.auto_allow_away_min_seconds = policy.away_min_seconds;
+                settings.auto_allow_away_max_seconds = policy.away_max_seconds;
+                settings.workday_start_hour = policy.workday_start_hour;
+                settings.lunch_start_hour = policy.lunch_start_hour;
+                settings.lunch_end_hour = policy.lunch_end_hour;
+                settings.off_hours_start_hour = policy.off_hours_start_hour;
+                policy
+            }
+            None => AutoAllowPolicy::from_settings(&settings),
+        };
         let host = HarnessHost::new(registry.clone());
         Self {
             shared: Arc::new(ServiceShared {
@@ -1242,6 +1330,7 @@ impl RuntimeService {
                 config,
                 host: Mutex::new(host),
                 lifecycle: tokio::sync::Mutex::new(()),
+                storage: tokio::sync::Mutex::new(()),
                 state: Mutex::new(ServiceState {
                     sessions: SessionIndex::new(),
                     subscribers: Vec::new(),
@@ -1252,6 +1341,8 @@ impl RuntimeService {
                     asks: BTreeMap::new(),
                     auto_allow_policy,
                     auto_allow_clock,
+                    settings,
+                    model_cache,
                     phase: ServicePhase::Open,
                 }),
             }),
@@ -1289,24 +1380,150 @@ impl RuntimeService {
     /// otherwise preserved.
     pub fn set_auto_allow_policy(&self, policy: AutoAllowPolicy) {
         let mut state = lock_state(&self.shared);
-        let disabled = !policy.enabled;
-        state.auto_allow_policy = policy;
-        if !disabled {
-            return;
-        }
         let mut updates = StateUpdates::default();
-        for entry in state.asks.values_mut() {
-            if entry.record.kind == AskKind::Permission && entry.record.auto_countdown.is_some() {
-                entry.record.auto_countdown = None;
-                updates.event(RuntimeEvent::Ask(AskEvent::Updated(entry.record.clone())));
-            }
-        }
+        apply_auto_allow_policy(&mut state, policy, &mut updates);
         publish_state_updates(&mut state, updates);
     }
 
     /// Replace the clock/random source used when arming a new countdown.
     pub fn set_auto_allow_clock(&self, clock: Arc<dyn AutoAllowClock>) {
         lock_state(&self.shared).auto_allow_clock = clock;
+    }
+
+    /// The current in-memory settings snapshot. Construction loads (or falls
+    /// back to defaults for) the runtime-owned settings document; this read
+    /// never touches the file.
+    pub async fn settings(&self) -> Result<AppSettings, ServiceError> {
+        Ok(lock_state(&self.shared).settings.clone())
+    }
+
+    /// Validate and normalize a full candidate settings document, write it
+    /// atomically to the runtime-owned path, and only then swap in the new
+    /// snapshot and live effects (auto-allow policy, defaults). Invalid input
+    /// or a save failure leaves both memory and disk untouched and returns a
+    /// typed `invalid:` / `unavailable:` error. The lifecycle lock serializes
+    /// this mutation against shutdown: a save that begins first completes and
+    /// is visible before shutdown, while one arriving after shutdown is
+    /// refused with [`ServiceError::Shutdown`] before any write or swap.
+    pub async fn set_settings(&self, candidate: AppSettings) -> Result<AppSettings, ServiceError> {
+        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _storage = self.shared.storage.lock().await;
+        if self.is_shutdown() {
+            return Err(ServiceError::Shutdown);
+        }
+        let normalized = normalize_settings(candidate)
+            .map_err(|message| ServiceError::Invalid(format!("settings: {message}")))?;
+        let path = self.shared.config.paths.settings_file.clone();
+        let to_save = normalized.clone();
+        tokio::task::spawn_blocking(move || save_settings_file(&path, &to_save))
+            .await
+            .map_err(|error| {
+                ServiceError::Unavailable(format!("settings save task failed: {error}"))
+            })?
+            .map_err(ServiceError::Unavailable)?;
+        self.update_state(|state| {
+            let mut updates = StateUpdates::default();
+            let policy = AutoAllowPolicy::from_settings(&normalized);
+            state.settings = normalized.clone();
+            apply_auto_allow_policy(state, policy, &mut updates);
+            (updates, ())
+        });
+        Ok(normalized)
+    }
+
+    /// The live default harness/model/variant/agent a prompt or door resolver
+    /// should use. Updated immediately by a successful [`Self::set_settings`].
+    pub fn runtime_defaults(&self) -> RuntimeDefaults {
+        let state = lock_state(&self.shared);
+        RuntimeDefaults::from_settings(&state.settings)
+    }
+
+    /// The runtime-owned model cache read API. Missing/unsupported/corrupt
+    /// documents read empty at construction and stay untouched until an
+    /// explicit save or regeneration.
+    pub async fn model_cache(&self) -> Result<Vec<ModelInfo>, ServiceError> {
+        Ok(lock_state(&self.shared).model_cache.clone())
+    }
+
+    /// Atomically replace the runtime-owned model cache and in-memory snapshot.
+    /// Entries are normalized (trimmed keys, placeholders and duplicates
+    /// dropped). A save failure leaves memory and disk unchanged. An explicit
+    /// empty save deliberately writes a valid empty current-schema cache and
+    /// the in-memory snapshot follows it (the legacy app helper keeps its
+    /// skip-empty behavior). Serialized against shutdown like `set_settings`.
+    pub async fn save_model_cache(
+        &self,
+        models: &[ModelInfo],
+    ) -> Result<Vec<ModelInfo>, ServiceError> {
+        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _storage = self.shared.storage.lock().await;
+        if self.is_shutdown() {
+            return Err(ServiceError::Shutdown);
+        }
+        self.persist_model_cache_entries(models.to_vec()).await
+    }
+
+    /// Fetch the harness model catalog, merge it into the cache (replacing
+    /// that harness's rows), atomically write the current-schema cache and
+    /// return the live models. T12/T14 use this single-writer refresh path.
+    /// An empty catalog removes that harness's rows and writes the merged
+    /// result even when that is an empty current-schema document; the
+    /// in-memory snapshot follows. The write is serialized against shutdown.
+    pub async fn refresh_models(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+    ) -> Result<Vec<Model>, ServiceError> {
+        let models = self.models(harness, directory).await?;
+        let infos: Vec<ModelInfo> = models
+            .iter()
+            .cloned()
+            .map(|model| cached_model(harness, model))
+            .collect();
+        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _storage = self.shared.storage.lock().await;
+        if self.is_shutdown() {
+            return Err(ServiceError::Shutdown);
+        }
+        let mut entries = {
+            let state = lock_state(&self.shared);
+            let mut entries = state.model_cache.clone();
+            entries.retain(|model| &model.harness != harness);
+            entries
+        };
+        entries.extend(infos);
+        self.persist_model_cache_entries(entries).await?;
+        Ok(models)
+    }
+
+    /// Refresh from the adapter and return the updated cache snapshot.
+    pub async fn refresh_model_cache(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+    ) -> Result<Vec<ModelInfo>, ServiceError> {
+        let _ = self.refresh_models(harness, directory).await?;
+        self.model_cache().await
+    }
+
+    async fn persist_model_cache_entries(
+        &self,
+        entries: Vec<ModelInfo>,
+    ) -> Result<Vec<ModelInfo>, ServiceError> {
+        if self.is_shutdown() {
+            return Err(ServiceError::Shutdown);
+        }
+        let path = self.shared.config.paths.models_cache_file.clone();
+        let to_save = entries;
+        let saved = tokio::task::spawn_blocking(move || save_model_cache_file(&path, &to_save))
+            .await
+            .map_err(|error| {
+                ServiceError::Unavailable(format!("model cache save task failed: {error}"))
+            })?
+            .map_err(ServiceError::Unavailable)?;
+        let mut state = lock_state(&self.shared);
+        state.model_cache = saved.clone();
+        Ok(saved)
     }
 
     /// Take ownership of an adapter the caller already built. The descriptor
@@ -2423,7 +2640,7 @@ impl RuntimeService {
             self.shared.registry.get(harness).ok_or_else(|| {
                 ServiceError::from(HarnessError::UnknownHarness(harness.to_string()))
             })?;
-        if check_disabled && self.shared.config.is_disabled(harness) {
+        if check_disabled && self.harness_disabled(harness) {
             return Err(ServiceError::from(HarnessError::Disabled(harness.clone())));
         }
         let directory = match descriptor.scope {
@@ -2443,7 +2660,7 @@ impl RuntimeService {
         let Some(descriptor) = self.shared.registry.get(harness) else {
             return HarnessAvailability::Unavailable(format!("unknown harness {harness}"));
         };
-        if self.shared.config.is_disabled(harness) {
+        if self.harness_disabled(harness) {
             return HarnessAvailability::Disabled;
         }
         if descriptor.factory.is_some() || registered {
@@ -2451,6 +2668,21 @@ impl RuntimeService {
         } else {
             HarnessAvailability::Unavailable(format!("harness {harness} has no adapter"))
         }
+    }
+
+    /// Effective availability policy: the explicit config disabled set is
+    /// unioned with the live normalized settings harness rows. A descriptor
+    /// absent from the settings map (a test/custom harness) stays enabled.
+    fn harness_disabled(&self, harness: &HarnessId) -> bool {
+        if self.shared.config.is_disabled(harness) {
+            return true;
+        }
+        let state = lock_state(&self.shared);
+        state
+            .settings
+            .harnesses
+            .get(harness.as_str())
+            .is_some_and(|entry| !entry.enabled)
     }
 
     async fn metadata_for_key(&self, key: &InstanceKey) -> Result<HarnessMetadata, ServiceError> {
@@ -2504,6 +2736,9 @@ impl RuntimeService {
 
     async fn start_key(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
         let _lifecycle = self.shared.lifecycle.lock().await;
+        if self.harness_disabled(&key.0) {
+            return Err(ServiceError::from(HarnessError::Disabled(key.0.clone())));
+        }
         let already_running = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
@@ -2514,12 +2749,19 @@ impl RuntimeService {
         if already_running {
             return self.metadata_for_key(&key).await;
         }
-        let executable = self
-            .shared
-            .registry
-            .get(&key.0)
-            .map(|descriptor| descriptor.default_executable.to_string())
-            .ok_or_else(|| ServiceError::from(HarnessError::UnknownHarness(key.0.to_string())))?;
+        if self.shared.registry.get(&key.0).is_none() {
+            return Err(ServiceError::from(HarnessError::UnknownHarness(
+                key.0.to_string(),
+            )));
+        }
+        // Every launch reads the live normalized settings executable. A custom
+        // descriptor absent from the settings map still stays enabled and gets
+        // the settings fallback executable.
+        let executable = {
+            lock_state(&self.shared)
+                .settings
+                .harness_executable(key.0.as_str())
+        };
         self.shared.emit_lifecycle(LifecycleEvent::HarnessStarting {
             harness: key.0.clone(),
             directory: key.1.clone(),
@@ -3322,10 +3564,21 @@ mod tests {
     use super::*;
     use crate::harness::HarnessRegistry;
     use async_channel::TryRecvError;
+    use std::sync::atomic::AtomicU64;
+
+    fn scratch_service(registry: HarnessRegistry) -> RuntimeService {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-runtime-service-unit-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        RuntimeService::with_paths(registry, RuntimePaths::under(root))
+    }
 
     #[tokio::test]
     async fn stale_events_are_dropped_when_untracked_or_closing() {
-        let service = RuntimeService::new(HarnessRegistry::new());
+        let service = scratch_service(HarnessRegistry::new());
         let events = service.subscribe();
         let key = (HarnessId::new("fake"), None);
         service.shared.publish_harness_event(
@@ -3370,7 +3623,7 @@ mod tests {
 
     #[tokio::test]
     async fn publish_prunes_a_dropped_subscriber() {
-        let service = RuntimeService::new(HarnessRegistry::new());
+        let service = scratch_service(HarnessRegistry::new());
         let live = service.subscribe();
         let dropped = service.subscribe();
         drop(dropped);
@@ -3382,5 +3635,37 @@ mod tests {
             Ok(RuntimeEvent::Lifecycle(LifecycleEvent::ServiceStopped))
         ));
         assert_eq!(lock_state(&service.shared).subscribers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn settings_and_cache_mutations_wait_for_lifecycle_before_closing() {
+        let service = scratch_service(HarnessRegistry::new());
+        let lifecycle = service.shared.lifecycle.lock().await;
+        {
+            let mut state = lock_state(&service.shared);
+            state.phase = ServicePhase::Closing;
+        }
+        let settings = {
+            let service = service.clone();
+            tokio::spawn(async move { service.set_settings(AppSettings::default()).await })
+        };
+        let cache = {
+            let service = service.clone();
+            tokio::spawn(async move { service.save_model_cache(&[]).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !settings.is_finished() && !cache.is_finished(),
+            "mutations wait behind the lifecycle lock that shutdown holds"
+        );
+        drop(lifecycle);
+        assert!(matches!(
+            settings.await.expect("settings task joins"),
+            Err(ServiceError::Shutdown)
+        ));
+        assert!(matches!(
+            cache.await.expect("cache task joins"),
+            Err(ServiceError::Shutdown)
+        ));
     }
 }

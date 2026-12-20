@@ -69,7 +69,7 @@ pub struct StoredMessage {
     pub parts: Vec<Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub key: String,
     /// Which backend serves the model; the catalogs overlap on some names, so

@@ -4,7 +4,7 @@
 //! typed event stream, ownership placeholders, shutdown and error prefixes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -18,13 +18,26 @@ use warp_agent_core::harness::{
     NewSession, SessionId, SessionState, SessionSummary,
 };
 use warp_agent_core::runtime::{
-    HarnessAvailability, LifecycleEvent, RuntimeEvent, RuntimeService, RuntimeServiceConfig,
-    ServiceError, SessionEvent, SessionIndex, SessionOwnership, SessionRecord,
+    HarnessAvailability, LifecycleEvent, RuntimeEvent, RuntimePaths, RuntimeService,
+    RuntimeServiceConfig, ServiceError, SessionEvent, SessionIndex, SessionOwnership,
+    SessionRecord,
 };
 
 const WORKSPACE: &str = "fake-ws";
 const SHARED: &str = "fake-shared";
 const ATTACHED: &str = "fake-attached";
+
+static SCRATCH_SERVICE: AtomicU64 = AtomicU64::new(0);
+
+fn scratch_paths() -> RuntimePaths {
+    let root = std::env::temp_dir().join(format!(
+        "warp-agent-runtime-service-scratch-{}-{}",
+        std::process::id(),
+        SCRATCH_SERVICE.fetch_add(1, Ordering::SeqCst)
+    ));
+    debug_assert!(root.starts_with(std::env::temp_dir()));
+    RuntimePaths::under(root)
+}
 
 fn workspace_factory(config: HarnessConfig) -> Box<dyn Harness> {
     let mut fake = FakeHarness::new(WORKSPACE);
@@ -207,7 +220,7 @@ async fn wait_for(
 async fn headless_service_starts_harnesses_reports_catalogs_and_tracks_sessions() {
     let directory = workspace_dir();
     let (registry, workspace, shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
 
     let workspace_started = Arc::new(AtomicBool::new(false));
     let workspace_stopped = Arc::new(AtomicBool::new(false));
@@ -452,7 +465,7 @@ async fn headless_service_starts_harnesses_reports_catalogs_and_tracks_sessions(
 async fn harness_events_update_the_session_index_and_reach_subscribers() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
 
     service
         .register_instance(Box::new(
@@ -647,7 +660,7 @@ async fn harness_events_update_the_session_index_and_reach_subscribers() {
 async fn refresh_sessions_starts_on_demand_and_preserves_ownership() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
 
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
@@ -733,6 +746,7 @@ async fn service_errors_keep_the_harness_prefix_vocabulary() {
     let (registry, workspace, shared, _attached) = fake_registry();
     let mut config = RuntimeServiceConfig::default();
     config.disabled_harnesses.insert(shared.clone());
+    config.paths = scratch_paths();
     let service = RuntimeService::with_config(registry, config);
     service
         .register_instance(Box::new(
@@ -825,7 +839,7 @@ async fn service_errors_keep_the_harness_prefix_vocabulary() {
 #[tokio::test]
 async fn attached_harness_state_is_owned_by_the_service() {
     let (registry, _workspace, _shared, attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
 
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
@@ -891,7 +905,7 @@ async fn attached_harness_state_is_owned_by_the_service() {
 async fn refresh_after_event_keeps_omitted_parent_and_title() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     service
         .register_instance(Box::new(
             FakeHarness::with_flags(
@@ -962,7 +976,7 @@ async fn refresh_after_event_keeps_omitted_parent_and_title() {
 async fn a_failed_stop_keeps_the_instance_and_a_later_stop_retries() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let fake = FakeHarness::with_flags(WORKSPACE, Arc::clone(&started), Arc::clone(&stopped))
@@ -1071,7 +1085,7 @@ async fn a_preregistered_never_started_adapter_stops_and_failure_is_retryable() 
         InstanceScope::Workspace,
         HarnessCapabilities::OPENCODE_V1,
     )]);
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let workspace = HarnessId::new(WORKSPACE);
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
@@ -1137,7 +1151,7 @@ async fn a_preregistered_never_started_adapter_stops_without_starting() {
         InstanceScope::Workspace,
         HarnessCapabilities::OPENCODE_V1,
     )]);
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let workspace = HarnessId::new(WORKSPACE);
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
@@ -1185,7 +1199,7 @@ async fn a_preregistered_never_started_adapter_stops_without_starting() {
 async fn a_failed_shutdown_keeps_failed_instances_and_retry_closes_cleanly() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let fake = FakeHarness::with_flags(WORKSPACE, Arc::clone(&started), Arc::clone(&stopped))
@@ -1286,7 +1300,7 @@ async fn a_failed_shutdown_keeps_failed_instances_and_retry_closes_cleanly() {
 async fn a_gated_stop_blocks_late_events_and_publishes_nothing_after_stop() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = async_channel::bounded(1);
@@ -1414,7 +1428,7 @@ async fn a_gated_stop_blocks_late_events_and_publishes_nothing_after_stop() {
 async fn adapter_health_and_events_run_off_the_caller_thread() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let log: FakeCallThreadLog = Arc::new(std::sync::Mutex::new(Vec::new()));
     service
         .register_instance(Box::new(
@@ -1480,7 +1494,7 @@ async fn a_harness_starts_through_its_factory_with_ordered_lifecycle() {
         HarnessCapabilities::NONE,
         factory_fake,
     )]);
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let id = HarnessId::new("factory-fake");
     let events = service.subscribe();
 
@@ -1543,7 +1557,7 @@ async fn a_failed_start_cleans_the_instance_and_reports_lifecycle() {
         InstanceScope::App,
         HarnessCapabilities::NONE,
     )]);
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     service
         .register_instance(Box::new(
             FakeHarness::with_flags(
@@ -1617,7 +1631,7 @@ async fn workspace_instances_are_isolated_and_indexed_by_directory() {
     let directory_a = base.join("a");
     let directory_b = base.join("b");
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let started_a = Arc::new(AtomicBool::new(false));
     let stopped_a = Arc::new(AtomicBool::new(false));
     let started_b = Arc::new(AtomicBool::new(false));
@@ -1740,7 +1754,7 @@ async fn workspace_instances_are_isolated_and_indexed_by_directory() {
 async fn concurrent_start_stop_and_shutdown_converge() {
     let directory = workspace_dir();
     let (registry, workspace, _shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     let started = Arc::new(AtomicBool::new(false));
     let stopped = Arc::new(AtomicBool::new(false));
     service
@@ -1805,7 +1819,7 @@ async fn concurrent_start_stop_and_shutdown_converge() {
 async fn service_ownership_operations_promote_unmanaged_and_preserve_recorded_owners() {
     let directory = workspace_dir();
     let (registry, workspace, shared, _attached) = fake_registry();
-    let service = RuntimeService::new(registry);
+    let service = RuntimeService::with_paths(registry, scratch_paths());
     service
         .register_instance(Box::new(
             FakeHarness::with_flags(

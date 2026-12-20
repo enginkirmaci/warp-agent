@@ -10,8 +10,10 @@ mod permissions;
 mod runs;
 mod service;
 mod sessions;
+mod settings;
 mod turns;
 
+pub use crate::settings::ModelInfo;
 pub use permissions::{
     AskEvent, AskFailure, AskKind, AskOutcome, AskRecord, AskRequest, AskResolution, AskResolvedBy,
     AutoAllowClock, AutoAllowPolicy, AutoAllowTick, SystemAutoAllowClock,
@@ -22,4 +24,5 @@ pub use service::{
     RuntimeServiceConfig, ServiceError,
 };
 pub use sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
+pub use settings::{RuntimeDefaults, RuntimePaths};
 pub use turns::RunPromptRequest;

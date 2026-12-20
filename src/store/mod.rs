@@ -380,8 +380,8 @@ pub struct Store {
     pub fonts: FontTokens,
     pub tool_tips_visible: bool,
     /// warp-flow's door as the Flow sheet sees it: the board, the moving runs
-    /// and this person's answers and run actions. Fed by the net thread's
-    /// `UiEvent` pump; the sheet only reads it.
+    /// and this person's answers and run actions. Fed through the app's
+    /// `UiEvent` pump by the GUI's own Flow runtime; the sheet only reads it.
     pub flow: FlowData,
 
     pub workspaces: Vec<WorkspaceItem>,
@@ -453,9 +453,13 @@ pub struct Store {
 
     // event handling maps (MainViewModel fields)
     net: crate::oc::NetSender,
-    /// The UI's end of the Flow client on the net thread. Commands are
-    /// non-blocking sends; every answer comes back through `UiEvent::Flow`.
+    /// The UI's end of the Flow client on the GUI's own background runtime.
+    /// Commands are non-blocking sends; every answer comes back through
+    /// `UiEvent::Flow`.
     flow_tx: crate::flow::FlowSender,
+    /// The GUI-owned Flow runtime while the app runs; probes that drive their
+    /// own client leave it absent.
+    flow_runtime: Option<crate::flow_runtime::FlowRuntime>,
     runtimes: HashMap<String, WorkspaceRuntime>,
     workspace_by_session: HashMap<String, String>,
     title_by_session: HashMap<String, String>,
@@ -792,6 +796,7 @@ impl Store {
             next_tile_key: 1,
             net,
             flow_tx,
+            flow_runtime: None,
             runtimes: HashMap::new(),
             workspace_by_session: HashMap::new(),
             title_by_session: HashMap::new(),
@@ -3450,6 +3455,11 @@ impl Store {
     }
 
     pub fn shutdown(&mut self) {
+        // the Flow client runs on the GUI's own background thread; stop it
+        // with the rest of the app's workers (Drop is the same backstop).
+        if let Some(mut runtime) = self.flow_runtime.take() {
+            runtime.stop();
+        }
         for path in self.runtimes.keys().cloned().collect::<Vec<_>>() {
             self.net.send(NetCommand::StopServer { ws_key: path });
         }

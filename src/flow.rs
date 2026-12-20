@@ -20,12 +20,12 @@
 //!
 //! ## Where it runs
 //!
-//! The driver is spawned on the net thread's tokio runtime (`crate::oc`), never
-//! on a second runtime and never on the UI thread. It reports through the
-//! app's one event pump as [`FlowEvent`]s; commands arrive over an
-//! `async_channel` the store owns ([`FlowSender`]). No file read, no connect
-//! and no socket wait happens in a render path: the render reads what the
-//! driver already put in the store.
+//! The driver is spawned on the GUI's own Flow runtime
+//! (`crate::flow_runtime`), never on the agent net thread and never on the UI
+//! thread. It reports through the app's one event pump as [`FlowEvent`]s;
+//! commands arrive over an `async_channel` the store owns ([`FlowSender`]). No
+//! file read, no connect and no socket wait happens in a render path: the
+//! render reads what the driver already put in the store.
 //!
 //! ## Absent is a first-class answer
 //!
@@ -990,8 +990,8 @@ impl FlowSender {
     }
 }
 
-/// Run the client until the app drops the command channel. Spawned on the net
-/// thread's runtime by `oc::net_main`.
+/// Run the client until the app drops the command channel. Spawned on the
+/// GUI's own Flow runtime (`crate::flow_runtime`), not on the agent net thread.
 pub async fn drive(
     endpoint: PathBuf,
     events: async_channel::Sender<FlowEvent>,

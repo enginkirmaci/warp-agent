@@ -29,7 +29,7 @@
 //! an `Input` context.
 //!
 //! The sheet never reads a file, opens a socket or waits on a lock: it draws
-//! what the net thread already put in the store (`Store::flow`).
+//! what the GUI's Flow runtime already put in the store (`Store::flow`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,8 +69,8 @@ const FLOW_PAGE: usize = 6;
 type QuestionKey = String;
 
 /// The sheet's own, per-frame state: the cursor, the drafts and the read-only
-/// editors. The data itself lives in the store (fed by the net thread), so a
-/// render never touches a socket or a file.
+/// editors. The data itself lives in the store (fed by the GUI's Flow runtime),
+/// so a render never touches a socket or a file.
 pub struct FlowSheet {
     store: Entity<Store>,
     /// The window root's handle: closing hands the keys back, as the keyboard

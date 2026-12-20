@@ -1677,9 +1677,10 @@ pub enum UiEvent {
         call_id: u64,
         result: Result<Value, String>,
     },
-    /// One event from warp-flow's door client (`crate::flow`): the board, a
-    /// pushed host run, the door's standing, or the answer to this person's
-    /// answer / run action.
+    /// One event from warp-flow's door client (`crate::flow`), relayed by the
+    /// GUI-owned Flow runtime (`crate::flow_runtime`): the board, a pushed host
+    /// run, the door's standing, or the answer to this person's answer / run
+    /// action.
     Flow {
         event: crate::flow::FlowEvent,
     },
@@ -1716,29 +1717,31 @@ impl NetSender {
 pub fn spawn_net_thread() -> (
     std::thread::JoinHandle<()>,
     NetSender,
+    async_channel::Sender<UiEvent>,
     async_channel::Receiver<UiEvent>,
-    crate::flow::FlowSender,
 ) {
     spawn_net_thread_with(crate::harness::HarnessRegistry::builtin())
 }
 
 /// The same thread over an explicit registry: the seam a test drives with the
 /// fake adapter instead of a real harness.
+///
+/// Returns the UI's command sender, the sender other GUI-owned producers
+/// (warp-flow's Flow runtime) use to reach the same `UiEvent` pump, and that
+/// pump's receiver. The agent net thread does not start warp-flow's client and
+/// needs no Flow command sender or receiver.
 #[doc(hidden)]
 pub fn spawn_net_thread_with(
     registry: crate::harness::HarnessRegistry,
 ) -> (
     std::thread::JoinHandle<()>,
     NetSender,
+    async_channel::Sender<UiEvent>,
     async_channel::Receiver<UiEvent>,
-    crate::flow::FlowSender,
 ) {
     let (command_tx, command_rx) = async_channel::unbounded::<NetCommand>();
     let (event_tx, event_rx) = async_channel::unbounded::<UiEvent>();
-    // The Flow client's command lane. The driver itself is spawned inside the
-    // runtime below, so warp-flow's door rides the net thread's one runtime and
-    // reports through the one event pump; the UI gets the sending end here.
-    let (flow_tx, flow_rx) = async_channel::unbounded::<crate::flow::FlowCommand>();
+    let net_events = event_tx.clone();
     let handle = std::thread::Builder::new()
         .name("net".into())
         .spawn(move || {
@@ -1746,42 +1749,17 @@ pub fn spawn_net_thread_with(
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(net_main(registry, command_rx, event_tx, flow_rx));
+            rt.block_on(net_main(registry, command_rx, net_events));
         })
         .expect("net thread");
-    (
-        handle,
-        NetSender(command_tx),
-        event_rx,
-        crate::flow::FlowSender(flow_tx),
-    )
+    (handle, NetSender(command_tx), event_tx, event_rx)
 }
 
 async fn net_main(
     registry: crate::harness::HarnessRegistry,
     command_rx: async_channel::Receiver<NetCommand>,
     event_tx: async_channel::Sender<UiEvent>,
-    flow_rx: async_channel::Receiver<crate::flow::FlowCommand>,
 ) {
-    // warp-flow's door client: one task on this runtime, one ask every few
-    // seconds, its events forwarded into the app's existing pump as UiEvents.
-    let (flow_events_tx, flow_events_rx) = async_channel::unbounded::<crate::flow::FlowEvent>();
-    {
-        let event_tx = event_tx.clone();
-        tokio::spawn(async move {
-            while let Ok(event) = flow_events_rx.recv().await {
-                if event_tx.send(UiEvent::Flow { event }).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    tokio::spawn(crate::flow::drive(
-        crate::flow::endpoint_dir(),
-        flow_events_tx,
-        flow_rx,
-    ));
-
     // the warp-agent door rides this runtime; a bind failure logs and the app
     // keeps working — the door is an integration, not a dependency
     let (door_tx, _) = tokio::sync::broadcast::channel::<String>(64);
@@ -2699,6 +2677,22 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::store::decode_base64;
+
+    /// The agent net thread returns no warp-flow command lane: the GUI's Flow
+    /// runtime owns the Flow client and its sender.
+    #[test]
+    fn spawning_the_net_thread_has_no_flow_lane() {
+        type Spawn = fn(
+            crate::harness::HarnessRegistry,
+        ) -> (
+            std::thread::JoinHandle<()>,
+            NetSender,
+            async_channel::Sender<UiEvent>,
+            async_channel::Receiver<UiEvent>,
+        );
+        let spawn: Spawn = spawn_net_thread_with;
+        let _ = spawn;
+    }
 
     #[test]
     fn base64_roundtrips_rfc4648_vectors() {

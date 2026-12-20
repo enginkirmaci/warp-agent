@@ -2,9 +2,10 @@
 //! the host runs its subscription pushes, and the state of the one person
 //! answering or driving a run.
 //!
-//! Everything here arrives already parsed from the client on the net thread
-//! (`crate::flow`), through the app's one `UiEvent` pump. A render only reads
-//! this struct, so the sheet never touches a socket, a file or a lock.
+//! Everything here arrives already parsed from the client (`crate::flow`) on
+//! the GUI's own background Flow runtime (`crate::flow_runtime`), through the
+//! app's one `UiEvent` pump. A render only reads this struct, so the sheet
+//! never touches a socket, a file or a lock.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -295,6 +296,12 @@ impl Store {
     /// The Flow state the sheet renders.
     pub fn flow(&self) -> &FlowData {
         &self.flow
+    }
+
+    /// Attach the GUI's background Flow runtime so shutdown stops it with the
+    /// rest of the store's workers. `run()` calls this once.
+    pub(crate) fn attach_flow_runtime(&mut self, runtime: crate::flow_runtime::FlowRuntime) {
+        self.flow_runtime = Some(runtime);
     }
 
     /// Ask the client for the board now (the sheet just opened, or Retry).

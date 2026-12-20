@@ -6,6 +6,7 @@
 mod assets;
 mod dsh;
 pub mod flow;
+pub mod flow_runtime;
 pub mod harness;
 pub mod ipc;
 mod logging;
@@ -94,8 +95,14 @@ pub fn run() {
     application()
         .with_assets(assets::EmbedAssets::new())
         .run(|cx: &mut App| {
-            let (net_handle, net_sender, event_rx, flow_sender) = oc::spawn_net_thread();
+            let (net_handle, net_sender, ui_events, event_rx) = oc::spawn_net_thread();
+            // warp-flow's door client is the GUI's own background worker (its
+            // own OS thread and tokio runtime), not part of the agent net
+            // thread. It still reports through the same UiEvent pump below.
+            let flow_runtime = flow_runtime::FlowRuntime::spawn(ui_events);
+            let flow_sender = flow_runtime.sender();
             let store = Store::new(cx, net_sender, flow_sender);
+            store.update(cx, |s, _| s.attach_flow_runtime(flow_runtime));
 
             // the shared startup: kit init, the shared text size (seeded from
             // this app's old setting) and palette, follow hooks, the first

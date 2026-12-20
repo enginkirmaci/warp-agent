@@ -137,29 +137,46 @@ the GUI.
 
 ## T03 — Decouple the Flow sheet client from the agent net thread
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Move the warp-flow door client's driver out of
 `oc::spawn_net_thread_with` into a GUI-owned background runtime/thread so the
 future headless agent core has no warp-flow dependency. Keep the Flow sheet's
 protocol, UI and behavior unchanged.
 
 **Acceptance criteria:**
-- [ ] Spawning the agent net thread no longer starts Flow or needs a Flow
+- [x] Spawning the agent net thread no longer starts Flow or needs a Flow
       command sender; the GUI starts/stops the Flow client on its own
       off-UI-thread runtime, with events reaching the existing store pump.
-- [ ] Flow sheet and Flow client probes still pass unchanged; the Flow door
+- [x] Flow sheet and Flow client probes still pass unchanged; the Flow door
       protocol and `src/flow.rs` client semantics are not modified.
-- [ ] The app builds and its existing non-Flow tests still pass with the
+- [x] The app builds and its existing non-Flow tests still pass with the
       legacy agent runtime intact.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent --test flow_client_probe --test flow_sheet_probe`
-- [ ] `cargo test --locked -p warp-agent`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent --test flow_runtime_probe --test flow_sheet_probe --test flow_client_probe`
+      — 3 + 2 + 8 passed.
+- [x] `cargo test --locked -p warp-agent` — full suite passed (lib 275 passed;
+      all probes and doctests green).
+- [x] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings` — passed.
+- [x] `cargo fmt --all --check` — passed.
+
+**Evidence (2026-12-20):**
+- RED: `flow_runtime_probe` failed to compile before the module/seam existed;
+  new behavioral guard then proved spawning the agent net thread alone does not
+  open a Flow connection or emit `UiEvent::Flow`.
+- `FlowRuntime` owns a dedicated `flow` OS thread/tokio runtime and stop lane;
+  `flow_events` map to the existing `UiEvent::Flow` pump; `Store::shutdown` and
+  `Drop` stop it without blocking the UI; Flow protocol/client/UI semantics are
+  unchanged (only doc comments touched).
+- Independent review `t03-review` passed; its weak-refresh assertion and stale
+  comment concerns were fixed, plus a real net-thread-no-Flow behavioral probe
+  was added. The existing legacy GUI runtime remains until T22.
 
 **Dependencies:** None.  
-**Files likely touched:** `src/oc.rs`, `src/lib.rs`, `src/flow.rs` (or new
-`src/flow_runtime.rs`), `src/store/mod.rs`/store pump wiring.  
+**Files likely touched:** `src/flow_runtime.rs` (new), `src/lib.rs`,
+`src/oc.rs`, `src/store/mod.rs`, `src/store/flow.rs`, `src/flow.rs`,
+`src/ui/flow.rs`, `tests/flow_runtime_probe.rs`, `tests/flow_sheet_probe.rs`.  
 **Estimated scope:** Medium.
 
 ---

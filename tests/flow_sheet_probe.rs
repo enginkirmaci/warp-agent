@@ -104,8 +104,8 @@ struct FlowProbe {
 }
 
 impl FlowProbe {
-    /// Start the real client against `door` on its own runtime, the way
-    /// `oc::net_main` spawns it on the app's.
+    /// Start the real client against `door` on its own runtime, the way the
+    /// GUI's `flow_runtime::FlowRuntime` runs the app's client.
     fn new(door: FakeDoor, commands: async_channel::Receiver<flow::FlowCommand>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

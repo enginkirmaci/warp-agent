@@ -160,11 +160,15 @@ attempt metadata. They do not include the stored prompt or transcript.
 ## Commands
 
 ```sh
-cargo test --locked -p warpui-kit-platform
+# warp-suite (no --locked: linked app checkouts extend its lockfile)
+cargo test -p warpui-kit-platform
+cargo clippy --all-targets -p warpui-kit-platform -- -D warnings
+
+# warp-agent
 cargo test --locked -p warp-agent-core
 cargo test --locked -p warp-agent --test door_probe
 cargo test --locked -p warp-agent
-cargo clippy --locked --all-targets -p warpui-kit-platform -p warp-agent-core -p warp-agent -- -D warnings
+cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings
 cargo fmt --all --check
 ```
 

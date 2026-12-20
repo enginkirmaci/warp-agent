@@ -108,8 +108,12 @@ The following choices were confirmed by the user before specification:
 
 ## Commands
 
-All commands are run from the repository root unless stated otherwise. Run the
-locked form in CI and release verification.
+All commands are run from the repository root unless stated otherwise. App
+repositories run cargo gates with `--locked`. warp-suite runs its gates without
+`--locked`: linked app checkouts extend its shared lockfile, and its CI does
+not commit that extension. When unrelated uncommitted work in a linked app
+checkout makes `cargo fmt --all --check` fail, run the touched package's scoped
+fmt check and record the excluded paths; never reformat unrelated files.
 
 ### Warp Agent
 
@@ -151,8 +155,8 @@ cargo run --locked --bin warp-flow-cli -- run <issue-dir> --dry-run
 ### warp-suite (shared contract and packaging)
 
 ```sh
-cargo test --locked -p warpui-kit-platform -p warp-installer
-cargo clippy --locked --all-targets -p warpui-kit-platform -p warp-installer -- -D warnings
+cargo test -p warpui-kit-platform -p warp-installer
+cargo clippy --all-targets -p warpui-kit-platform -p warp-installer -- -D warnings
 cargo fmt --all --check
 ```
 

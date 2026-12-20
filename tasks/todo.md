@@ -38,26 +38,44 @@ recorded manual check). Task numbers are in dependency order.
 
 ## T01 — Shared protocol 4 door contract
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Bump the shared suite door contract to protocol 4 and add the
 command constants needed by external clients (`run`, `runs`) while keeping
 existing framing/auth/endpoint helpers and command names unchanged.
 
 **Acceptance criteria:**
-- [ ] `warpui-kit-platform::door::PROTOCOL` is `4`; existing `cmd`
+- [x] `warpui-kit-platform::door::PROTOCOL` is `4`; existing `cmd`
       constants stay and `RUN`/`RUNS` are added.
-- [ ] Request/answer frame, auth, endpoint and token helpers are unchanged
+- [x] Request/answer frame, auth, endpoint and token helpers are unchanged
       in behaviour and tests.
-- [ ] The kit documents the v4 contract without adding agent-only GUI/settings
+- [x] The kit documents the v4 contract without adding agent-only GUI/settings
       command types to the shared crate.
 
 **Verification:**
-- [ ] `cd ../warp-suite && cargo test --locked -p warpui-kit-platform`
-- [ ] `cd ../warp-suite && cargo clippy --locked --all-targets -p warpui-kit-platform -- -D warnings`
-- [ ] `cd ../warp-suite && cargo fmt --all --check`
+- [x] `cd ../warp-suite && cargo test -p warpui-kit-platform` — 60 passed,
+      0 failed; 1 pre-existing ignored doctest.
+- [x] `cd ../warp-suite && cargo clippy --all-targets -p warpui-kit-platform -- -D warnings`
+      — passed.
+- [x] `cd ../warp-suite && cargo fmt -p warpui-kit-platform -- --check` — passed.
+
+**Evidence and environment notes (2026-12-20):**
+- RED: `protocol_is_v4` failed `left: 3, right: 4`; the command-vocabulary
+  test failed to compile until `cmd::RUN`/`cmd::RUNS` existed. GREEN: both
+  pass; full kit test suite 60 passed.
+- warp-suite commit `5089fc90` (`feat(door): move shared contract to protocol 4`).
+  The pre-commit hook additionally carried the repo's required version bump
+  (`Cargo.toml`, `Cargo.lock`, `version.toml` 0.2.213 → 0.2.214).
+- warp-suite follows its AGENTS rule: tests/clippy run without `--locked`
+  because linked app checkouts extend the shared lockfile; the local extension
+  was restored, not committed. `cargo fmt --all --check` fails locally only on
+  unrelated dirty files in linked `../warp-flow` (`src/ui/detail.rs`,
+  `run.rs`, `run_question.rs`, `run_rail.rs`, `run_record.rs`); the changed
+  package's fmt check passed. Full-suite fmt remains a CI/final-checkpoint gate.
 
 **Dependencies:** None.  
 **Files likely touched:** `warp-suite/kits/warpui-kit-platform/src/door.rs` and
-its inline tests.  
+its inline tests (plus hook-derived version files on commit).  
 **Estimated scope:** Small.
 
 ---
@@ -86,11 +104,11 @@ the GUI.
       thread. No GUI executable is launched.
 
 **Verification:**
-- [ ] `cd ../warp-suite && cargo test --locked -p warpui-kit-platform`
+- [ ] `cd ../warp-suite && cargo test -p warpui-kit-platform`
       (resolver no-fallback, fake companion spawn/ping, v3 rejection,
       single-flight/timeout tests)
-- [ ] `cd ../warp-suite && cargo clippy --locked --all-targets -p warpui-kit-platform -- -D warnings`
-- [ ] `cd ../warp-suite && cargo fmt --all --check`
+- [ ] `cd ../warp-suite && cargo clippy --all-targets -p warpui-kit-platform -- -D warnings`
+- [ ] `cd ../warp-suite && cargo fmt -p warpui-kit-platform -- --check`
 
 **Dependencies:** T01.  
 **Files likely touched:** `warp-suite/kits/warpui-kit-platform/src/agent.rs`
@@ -850,7 +868,9 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
 ## Checkpoints
 
 ### Checkpoint A — After T01–T02 (contract and bootstrap)
-- [ ] `cargo test --locked -p warpui-kit-platform`, clippy and fmt pass
+- [ ] `cargo test -p warpui-kit-platform`, clippy and the touched-package fmt
+      check pass in warp-suite (run without `--locked` per suite AGENTS; record
+      any unrelated dirty-linked-checkout fmt exclusions)
 - [ ] Protocol 4 constants/framing and companion resolve/ensure tests pass
       with fake executable and local fake door
 - [ ] No fallback to PATH/neighbours or GUI launch; human reviewed the

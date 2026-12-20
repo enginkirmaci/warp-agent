@@ -110,14 +110,15 @@ implementation tasks.
 ## Task List
 
 ### Phase 0 — Shared contract and companion bootstrap
-- [ ] T01 — Shared protocol 4 door contract
+- [x] T01 — Shared protocol 4 door contract
 - [ ] T02 — Companion CLI resolver and ensure-started helper
 
 ### Checkpoint: Contract and bootstrap
-- [ ] `cargo test --locked -p warpui-kit-platform` passes (including new
+- [ ] `cargo test -p warpui-kit-platform` passes (including new
       protocol/version, companion resolution, spawn and protocol-4 ping tests)
-- [ ] `cargo clippy --locked --all-targets -p warpui-kit-platform -- -D warnings`
-      and `cargo fmt --all --check` pass in warp-suite
+- [ ] `cargo clippy --all-targets -p warpui-kit-platform -- -D warnings` and
+      `cargo fmt -p warpui-kit-platform -- --check` pass in warp-suite (run
+      without `--locked`; linked app checkouts extend its lockfile)
 - [ ] No client falls back to PATH/arbitrary neighbours or launches the GUI to
       start the runtime
 - [ ] Human review of protocol 4 and the ensure-helper contract before clients

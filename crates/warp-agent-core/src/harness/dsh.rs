@@ -248,6 +248,35 @@ impl DshHarness {
     }
 }
 
+/// Turn evidence from dsh's follow state. A session can only be terminal,
+/// idle-continuable or never-accepted when the follow proves the current turn
+/// ended (or the session has no open turn and complete history); otherwise
+/// pending-ask state is unknown and the conservative outcome is Indeterminate.
+fn dsh_turn_observation(
+    history: &[HistoryMessage],
+    request: &TurnObservationRequest,
+    active: bool,
+    turn_done: Option<bool>,
+    history_complete: Option<bool>,
+    permissions: Vec<PermissionRequest>,
+    questions: Vec<FormRequest>,
+) -> TurnObservation {
+    let turn_completed = turn_done == Some(true);
+    let ask_state_known =
+        !permissions.is_empty() || !questions.is_empty() || turn_done == Some(true);
+    let allow_never_accepted = !active && turn_done == Some(true) && history_complete == Some(true);
+    super::observation::classify_turn_observation(super::observation::TurnEvidence {
+        history,
+        request,
+        active: Some(active),
+        turn_completed,
+        permissions,
+        questions,
+        allow_never_accepted,
+        ask_state_known,
+    })
+}
+
 impl Harness for DshHarness {
     fn id(&self) -> HarnessId {
         self.id.clone()
@@ -429,6 +458,37 @@ impl Harness for DshHarness {
         let handle = self.handle()?;
         let messages = self.block_on(handle.messages(session.as_str()))?;
         Ok(history_from_stored(session, messages))
+    }
+
+    fn observe_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        let summary = match self.session(session) {
+            Ok(summary) => summary,
+            Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
+                return Ok(TurnObservation::MissingSession);
+            }
+            Err(error) => return Err(error),
+        };
+        // Establish the follow/transcript first so its state is current
+        // before reading the in-memory ask trackers.
+        let history = self.transcript(session)?;
+        let permissions = self.permissions(session)?;
+        let questions = self.forms(session)?;
+        let handle = self.handle()?;
+        let turn_done = handle.session_turn_done(session.as_str());
+        let history_complete = handle.session_history_complete(session.as_str());
+        Ok(dsh_turn_observation(
+            &history,
+            request,
+            summary.running,
+            turn_done,
+            history_complete,
+            permissions,
+            questions,
+        ))
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -752,15 +812,79 @@ impl Drop for DshHarness {
 #[cfg(test)]
 mod tests {
     use super::{
-        DshHarness, archive_request, filediffs, interrupt_call, is_subagent_refusal,
-        translate_event,
+        DshHarness, archive_request, dsh_turn_observation, filediffs, interrupt_call,
+        is_subagent_refusal, translate_event,
     };
+    use crate::dsh::{DshHandle, MessageAcc};
     use crate::harness::{
-        FormFieldKind, Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState,
-        MessageRole, PartPayload, PermissionDecision, SessionId,
+        FormField, FormFieldKind, FormRequest, Harness, HarnessConfig, HarnessError, HarnessEvent,
+        HealthState, HistoryMessage, HistoryPart, MessageRole, MessageSnapshot, PartPayload,
+        PermissionDecision, PermissionRequest, SessionId, TurnObservation, TurnObservationRequest,
     };
     use crate::oc::StoredMessage;
     use serde_json::json;
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    fn history_message(
+        id: &str,
+        role: MessageRole,
+        text: &str,
+        completed_ms: Option<i64>,
+    ) -> HistoryMessage {
+        HistoryMessage {
+            message: MessageSnapshot {
+                id: id.into(),
+                session: SessionId::new("s1"),
+                role,
+                created_ms: 1,
+                completed_ms,
+                provider: None,
+                model: None,
+                error: None,
+                tokens: None,
+                cost_micros: None,
+            },
+            parts: vec![HistoryPart {
+                id: format!("{id}:part"),
+                payload: PartPayload::Text(text.into()),
+            }],
+        }
+    }
+
+    fn request() -> TurnObservationRequest {
+        TurnObservationRequest::new(vec!["original prompt".into()])
+    }
+
+    fn permission() -> PermissionRequest {
+        PermissionRequest {
+            id: "p1".into(),
+            session: SessionId::new("s1"),
+            action: "bash".into(),
+            resources: vec!["ls".into()],
+            message: None,
+            diff: None,
+        }
+    }
+
+    fn question() -> FormRequest {
+        FormRequest {
+            id: "f1".into(),
+            session: SessionId::new("s1"),
+            title: "Proceed?".into(),
+            fields: vec![FormField {
+                id: "choice".into(),
+                title: "Pick".into(),
+                kind: FormFieldKind::Text,
+                required: true,
+                options: Vec::new(),
+            }],
+        }
+    }
 
     #[test]
     fn a_missing_executable_reports_a_typed_start_failure() {
@@ -959,5 +1083,266 @@ mod tests {
             HarnessEvent::PartSnapshot { part }
                 if part.payload == PartPayload::Text("hello from dsh".into())
         ));
+    }
+
+    #[test]
+    fn dsh_observation_requires_follow_completion_and_pending_asks_win() {
+        let history = vec![
+            history_message("u1", MessageRole::User, "original prompt", None),
+            history_message("a1", MessageRole::Assistant, "the answer", None),
+        ];
+        // A followed turn with turn/end is terminal even though dsh stored
+        // messages carry no completed_ms.
+        assert_eq!(
+            dsh_turn_observation(
+                &history,
+                &request(),
+                false,
+                Some(true),
+                Some(true),
+                vec![],
+                vec![]
+            ),
+            TurnObservation::Completed {
+                result: "the answer".into(),
+                cursor: Some("a1".into())
+            }
+        );
+        // Active evidence or a pending ask beats terminal narration.
+        assert_eq!(
+            dsh_turn_observation(
+                &history,
+                &request(),
+                true,
+                Some(false),
+                Some(true),
+                vec![],
+                vec![]
+            ),
+            TurnObservation::Active {
+                cursor: Some("a1".into())
+            }
+        );
+        assert_eq!(
+            dsh_turn_observation(
+                &history,
+                &request(),
+                false,
+                Some(false),
+                Some(true),
+                vec![permission()],
+                vec![question()]
+            ),
+            TurnObservation::Waiting {
+                permissions: vec![permission()],
+                questions: vec![question()],
+                cursor: Some("a1".into())
+            }
+        );
+    }
+
+    #[test]
+    fn dsh_observation_without_follow_proof_is_indeterminate() {
+        let history = vec![history_message(
+            "u1",
+            MessageRole::User,
+            "original prompt",
+            None,
+        )];
+        // No turn/end marker: ask state is unknown, so idle narration must not
+        // become a continuation.
+        assert!(matches!(
+            dsh_turn_observation(
+                &history,
+                &request(),
+                false,
+                Some(false),
+                Some(false),
+                vec![],
+                vec![]
+            ),
+            TurnObservation::Indeterminate { ref reason } if reason.contains("ask")
+        ));
+        // Without a completed/quiet full transcript, prompt absence is not
+        // proof for NeverAccepted.
+        let empty = Vec::new();
+        assert!(matches!(
+            dsh_turn_observation(
+                &empty,
+                &request(),
+                false,
+                Some(true),
+                Some(false),
+                vec![],
+                vec![]
+            ),
+            TurnObservation::Indeterminate { .. }
+        ));
+        assert_eq!(
+            dsh_turn_observation(
+                &empty,
+                &request(),
+                false,
+                Some(true),
+                Some(true),
+                vec![],
+                vec![]
+            ),
+            TurnObservation::NeverAccepted
+        );
+    }
+
+    fn dsh_session_message(session: &str, id: &str, role: &str, text: &str) -> MessageAcc {
+        MessageAcc {
+            id: id.into(),
+            role: role.into(),
+            created_ms: 1,
+            info: json!({
+                "id": id,
+                "sessionID": session,
+                "role": role,
+                "time": { "created": 1 },
+            }),
+            parts: vec![json!({
+                "id": format!("{id}:part"),
+                "sessionID": session,
+                "messageID": id,
+                "type": "text",
+                "text": text,
+            })],
+            part_at: HashMap::new(),
+        }
+    }
+
+    struct FakeDshList {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeDshList {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("fake dsh listener");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buffer = [0u8; 4096];
+                            let _ = stream.read(&mut buffer);
+                            let body = json!({
+                                "result": {
+                                    "ok": true,
+                                    "value": {
+                                        "items": [
+                                            {"sessionId": "s1", "title": "Chat", "running": false},
+                                            {"sessionId": "s2", "title": "Done", "running": false},
+                                        ]
+                                    }
+                                }
+                            })
+                            .to_string();
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeDshList {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn dsh_harness_observation_reads_followed_state_and_in_memory_asks() {
+        let server = FakeDshList::start();
+        let (tx, _rx) = async_channel::unbounded();
+        let handle = DshHandle::new(&server.url, "token", tx);
+        handle.mark_archived_seeded();
+        handle.seed_session_for_test(
+            "s1",
+            vec![dsh_session_message("s1", "u1", "user", "original prompt")],
+            false,
+            true,
+        );
+        handle.seed_session_for_test(
+            "s2",
+            vec![
+                dsh_session_message("s2", "u2", "user", "original prompt"),
+                dsh_session_message("s2", "a2", "assistant", "done"),
+            ],
+            true,
+            true,
+        );
+        let mut harness = DshHarness::new(HarnessConfig::new("fake"));
+        harness.handle = Some(handle);
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        let s1 = SessionId::new("s1");
+
+        // An open turn with no known pending ask cannot prove ask-absence, so
+        // the followed idle-looking transcript must not become a continuation.
+        let unknown = harness
+            .observe_turn(&s1, &request)
+            .expect("followed state observation");
+        assert!(
+            matches!(unknown, TurnObservation::Indeterminate { ref reason } if reason.contains("ask")),
+            "open turn ask state must be indeterminate, got {unknown:?}"
+        );
+
+        harness.pending.observe(&HarnessEvent::PermissionAsked {
+            request: PermissionRequest {
+                id: "p-obs".into(),
+                session: s1.clone(),
+                action: "bash".into(),
+                resources: vec!["ls".into()],
+                message: None,
+                diff: None,
+            },
+        });
+        let waiting = harness
+            .observe_turn(&s1, &request)
+            .expect("pending-ask observation");
+        assert!(
+            matches!(
+                waiting,
+                TurnObservation::Waiting { ref permissions, .. }
+                    if permissions.len() == 1 && permissions[0].id == "p-obs"
+            ),
+            "in-memory pending asks must be read after follow, got {waiting:?}"
+        );
+
+        let completed = harness
+            .observe_turn(&SessionId::new("s2"), &request)
+            .expect("completed observation");
+        assert_eq!(
+            completed,
+            TurnObservation::Completed {
+                result: "done".into(),
+                cursor: Some("a2".into())
+            }
+        );
     }
 }

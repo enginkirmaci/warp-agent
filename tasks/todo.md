@@ -583,6 +583,8 @@ runs}.rs`, recovery-facing record types, core tests.
 
 ## T10 — Recovery reconciliation and adapter turn observation
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Implement the recovery state machine over durable runs and
 adapter observation: completed results settle without a prompt; active turns
 reattach; waiting questions restore; idle sessions with a recorded prompt get
@@ -591,22 +593,60 @@ once; indeterminate/missing sessions become explicit `interrupted`/`failed`.
 Add the needed turn-observation capability to harness adapters.
 
 **Acceptance criteria:**
-- [ ] Fake-harness state-machine tests cover completed, still-active, waiting
+- [x] Fake-harness state-machine tests cover completed, still-active, waiting
       permission/question, idle-with-prompt continuation, never-accepted
       resubmission, missing session/harness, indeterminate outcome, attempt
       limit and cancel-wins; completed/active turns never receive a prompt.
-- [ ] External/unmanaged sessions without a runtime-owned turn are never
+- [x] External/unmanaged sessions without a runtime-owned turn are never
       auto-prompted, auto-answered or auto-deleted; questions never
       auto-answer; auto-allow follows current settings during recovery.
-- [ ] Observation is adapter-neutral (dsh and opencode-v2 provide active/
+- [x] Observation is adapter-neutral (dsh and opencode-v2 provide active/
       terminal information where available; opencode v1 uses conservative
       evidence); no adapter branches leak into the runtime state machine.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (recovery state-machine and
-      adapter observation tests using fake/local stubs)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 168 unit +
+      4 core + 25 recovery + 27 journal + 25 permissions + 27 prompt + 18
+      service + 20 settings passed; `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      app regression passed; version `0.1.121 is consistent`.
+
+**Evidence and notes (2026-12-21):**
+- New harness observation seam `Harness::observe_turn` with typed
+  `TurnObservation` (Completed/Active/Waiting/IdleWithPrompt/NeverAccepted/
+  MissingSession/Indeterminate/Unsupported), shared classifier in
+  `harness/observation.rs`; adapter evidence implemented for dsh (follow/turn
+  end/history completeness/asks), opencode-v2 (live SSE status with attach
+  seeding/invalidation + server asks + transcript), opencode-v1 conservative
+  live status/asks with Indeterminate fallback. Local HTTP/stub tests added.
+- New pure `recovery/{mod,reconcile}.rs` policy + explicit async
+  `RuntimeService::recover()` (T14 must call it; no constructor auto-run).
+  Recovers only runtime-owned runs in runtime-owned sessions: Completed
+  settles result without prompt; Active reattaches/follows; Waiting restores
+  asks/auto-allow permissions and never auto-answers questions (empty ask ->
+  Waiting with persisted reason); IdleWithPrompt sends one distinct
+  continuation to the same session (never original); NeverAccepted resubmits
+  original once/create only when no session recorded and durable !sent/!accepted
+  + adapter proof; MissingSession -> Interrupted, MissingHarness/concrete error
+  -> Failed, indeterminate -> Interrupted with persisted reason; never creates
+  replacement sessions.
+- Bounds: one recovery prompt per run per host restart (transient set) and
+  three persisted attempts, reset only on new assistant/tool progress (user
+  prompt echoes and step markers excluded); prompt-send/no-progress errors
+  interrupt; cancel wins before observation, before send and during recovery
+  (latched); recovery-created sessions retired on cancel. Recovery prompts use
+  the same background capability mask as normal sends. All state transitions
+  use T09 transact/journal before events/wakeups.
+- Independent review `t10-review` failed on eight safety defects (eager
+  Completed classification, NeverAccepted without durable sent facts, v1
+  nonconservative, dsh asks read before follow, attempt reset on prompt echoes,
+  background capability mask, cancel-created-session leak, v2 status stale);
+  all fixed with classifier/adapter/probe tests and re-reviewed PASS.
+  Deferred non-blocking seams: dsh brand-new/no-turn-end stays conservative
+  Indeterminate; pre-existing run-created session cancelled before resend may
+  not retire (T11/T12 cleanup); T11 child adoption/reaper handoff remains.
 
 **Dependencies:** T07, T09.  
 **Files likely touched:** `crates/warp-agent-core/src/recovery/{mod,reconcile,

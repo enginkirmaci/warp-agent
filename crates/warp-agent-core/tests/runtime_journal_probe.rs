@@ -297,9 +297,11 @@ fn service_with(
     registry: HarnessRegistry,
     faults: JournalFaults,
 ) -> RuntimeService {
-    let mut config = RuntimeServiceConfig::default();
-    config.paths = paths;
-    config.journal_faults = faults;
+    let config = RuntimeServiceConfig {
+        paths,
+        journal_faults: faults,
+        ..Default::default()
+    };
     RuntimeService::with_config(registry, config)
 }
 
@@ -2905,8 +2907,10 @@ async fn settings_and_auto_allow_are_not_rewritten_by_the_run_journal() {
     let paths = RuntimePaths::under(&root);
     let (registry, _, _) = registry_with(false);
     let service = RuntimeService::with_paths(registry, paths.clone());
-    let mut candidate = AppSettings::default();
-    candidate.show_tooltips = false;
+    let candidate = AppSettings {
+        show_tooltips: false,
+        ..AppSettings::default()
+    };
     service
         .set_settings(candidate.clone())
         .await

@@ -290,9 +290,7 @@ pub(super) fn normalize_workspace_path(path: &Path) -> String {
     if let Some(stripped) = full.strip_prefix(r"\\?\") {
         full = stripped.to_string();
     }
-    let mut full = full
-        .trim_end_matches(|character| character == '/' || character == '\\')
-        .to_string();
+    let mut full = full.trim_end_matches(['/', '\\']).to_string();
     if full.is_empty() {
         full = if cfg!(windows) {
             "\\".into()

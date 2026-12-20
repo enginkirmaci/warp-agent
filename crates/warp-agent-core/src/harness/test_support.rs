@@ -3,9 +3,10 @@
 //! Unit tests and integration probes use the fake to drive the store and the
 //! views without a network or a child process.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_channel::{Receiver, Sender, unbounded};
 
@@ -38,6 +39,13 @@ pub struct FakeReplyGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `observe_turn` waits on: it signals `entered` and returns
+/// only after the test sends on `release`.
+pub struct FakeObserveGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
 ///
@@ -62,6 +70,8 @@ pub struct FakeHarness {
     form_reply_error: Option<HarnessError>,
     create_gate: Option<FakeCreateGate>,
     reply_gate: Option<FakeReplyGate>,
+    observe_gate: Option<FakeObserveGate>,
+    turn_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
     call_threads: Option<FakeCallThreadLog>,
     script: Vec<HarnessEvent>,
     sessions: Vec<SessionSummary>,
@@ -87,6 +97,8 @@ pub struct FakeHarness {
     pub permission_replies: Arc<std::sync::Mutex<Vec<(SessionId, String, PermissionDecision)>>>,
     /// Every reply_form call as `(session, form, answer)`.
     pub form_replies: Arc<std::sync::Mutex<Vec<(SessionId, String, FormAnswer)>>>,
+    /// Every observe_turn call with its prompt candidate texts.
+    pub observe_requests: Arc<Mutex<Vec<(SessionId, TurnObservationRequest)>>>,
 }
 
 impl FakeHarness {
@@ -189,6 +201,44 @@ impl FakeHarness {
     /// Hold permission/form replies until the gate is released.
     pub fn with_reply_gate(mut self, gate: FakeReplyGate) -> Self {
         self.reply_gate = Some(gate);
+        self
+    }
+
+    /// Hold `observe_turn` until the gate is released.
+    pub fn with_observation_gate(mut self, gate: FakeObserveGate) -> Self {
+        self.observe_gate = Some(gate);
+        self
+    }
+
+    /// Script the next `observe_turn` result.
+    pub fn with_turn_observation(self, observation: TurnObservation) -> Self {
+        self.turn_observations
+            .lock()
+            .expect("turn observations")
+            .push_back(Ok(observation));
+        self
+    }
+
+    /// Script several `observe_turn` results in order.
+    pub fn with_turn_observations(
+        self,
+        observations: impl IntoIterator<Item = TurnObservation>,
+    ) -> Self {
+        {
+            let mut queue = self.turn_observations.lock().expect("turn observations");
+            for observation in observations {
+                queue.push_back(Ok(observation));
+            }
+        }
+        self
+    }
+
+    /// Script the next `observe_turn` error.
+    pub fn with_turn_observation_error(self, error: HarnessError) -> Self {
+        self.turn_observations
+            .lock()
+            .expect("turn observations")
+            .push_back(Err(error));
         self
     }
 
@@ -354,6 +404,28 @@ macro_rules! impl_fake_harness {
                 _session: &SessionId,
             ) -> Result<Vec<HistoryMessage>, HarnessError> {
                 Ok(self.transcript.clone())
+            }
+
+            fn observe_turn(
+                &mut self,
+                session: &SessionId,
+                request: &TurnObservationRequest,
+            ) -> Result<TurnObservation, HarnessError> {
+                self.record_thread("observe_turn");
+                self.observe_requests
+                    .lock()
+                    .expect("observe requests")
+                    .push((session.clone(), request.clone()));
+                if let Some(gate) = &self.observe_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
+                let next = self
+                    .turn_observations
+                    .lock()
+                    .expect("turn observations")
+                    .pop_front();
+                next.unwrap_or_else(|| Ok(TurnObservation::indeterminate("no scripted turn observation")))
             }
 
             fn create_session(

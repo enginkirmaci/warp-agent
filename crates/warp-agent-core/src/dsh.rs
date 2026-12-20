@@ -151,6 +151,13 @@ pub struct DshSessionState {
     /// projection's `modelSelection.lastUsed`), so a learned capacity can be
     /// filed under the catalog row that needs it.
     pub routed_model: Option<String>,
+    /// Whether the latest folded turn has a durable `turn/end`. A turn that
+    /// started but has not ended cannot be proven terminal or ask-free.
+    pub turn_done: bool,
+    /// Whether the folded transcript covers the whole durable log (no
+    /// unpaged history remains). Prompt absence is only proof when this is
+    /// true.
+    pub history_complete: bool,
     /// Whether more history exists before the window the follow delivered.
     /// dsh reports this per snapshot and expects the client to page; ignoring
     /// it opened long chats with their beginning silently missing.
@@ -767,6 +774,7 @@ impl DshHandle {
     async fn page_history(&self, session_id: &str, through_seq: i64) {
         let mut through = through_seq;
         let mut records = Vec::new();
+        let mut complete = false;
         // a page is bounded; keep walking back until it has `hasMore: false`
         for _ in 0..16 {
             let page = match self
@@ -792,6 +800,7 @@ impl DshHandle {
                 .cloned()
                 .unwrap_or_default();
             if batch.is_empty() {
+                complete = true;
                 break;
             }
             let oldest = batch
@@ -804,10 +813,17 @@ impl DshHandle {
                 .get("hasMore")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if !more {
+                complete = true;
+                break;
+            }
             match oldest {
                 // no window can reach further back: stop rather than spin
                 Some(oldest) if more && oldest > 0 && oldest < through => through = oldest,
-                _ => break,
+                oldest => {
+                    complete = oldest == Some(0);
+                    break;
+                }
             }
         }
         if records.is_empty() {
@@ -841,6 +857,7 @@ impl DshHandle {
                 let _ = fold_event(state, session_id, &event);
             }
         }
+        state.history_complete = complete;
     }
 
     /// Opens the follow stream for a session if it is not open yet. Frames
@@ -889,6 +906,51 @@ impl DshHandle {
             .keys()
             .next()
             .cloned()
+    }
+
+    /// Test seam: install a followed session state without opening a live
+    /// WebSocket follow stream.
+    #[cfg(test)]
+    pub(crate) fn seed_session_for_test(
+        &self,
+        session_id: &str,
+        messages: Vec<MessageAcc>,
+        turn_done: bool,
+        history_complete: bool,
+    ) {
+        let state = DshSessionState {
+            snapshot_seen: true,
+            messages,
+            has_more: false,
+            turn_done,
+            history_complete,
+            ..DshSessionState::default()
+        };
+        self.inner
+            .sessions
+            .lock()
+            .expect("dsh sessions")
+            .insert(session_id.to_string(), state);
+    }
+
+    /// Whether the latest followed snapshot/log for this session carries a
+    /// durable `turn/end`. `None` means the session's state is not followed yet.
+    pub fn session_turn_done(&self, session_id: &str) -> Option<bool> {
+        let sessions = self.inner.sessions.lock().expect("dsh sessions");
+        sessions
+            .get(session_id)
+            .filter(|state| state.snapshot_seen)
+            .map(|state| state.turn_done)
+    }
+
+    /// Whether the followed transcript for this session covers the whole log.
+    /// `None` means the session's state is not followed yet.
+    pub fn session_history_complete(&self, session_id: &str) -> Option<bool> {
+        let sessions = self.inner.sessions.lock().expect("dsh sessions");
+        sessions
+            .get(session_id)
+            .filter(|state| state.snapshot_seen)
+            .map(|state| state.history_complete)
     }
 
     /// Answer an approval waterfall: response is the opencode vocabulary
@@ -1603,6 +1665,7 @@ fn absorb_snapshot(state: &mut DshSessionState, value: &Value) -> SnapshotLive {
         .get("hasMore")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    state.history_complete = !state.has_more;
     state.newest_seq = value
         .get("records")
         .and_then(Value::as_array)
@@ -1839,9 +1902,11 @@ pub fn fold_event(state: &mut DshSessionState, session_id: &str, event: &Value) 
         "tool/call" => fold_tool_call(state, session_id, seq, time, &data, &mut outcome),
         "tool/result" => fold_tool_result(state, session_id, seq, time, &data, &mut outcome),
         "turn/start" => {
+            state.turn_done = false;
             outcome.extra.push(status_event(session_id, "busy"));
         }
         "turn/end" => {
+            state.turn_done = true;
             outcome.extra.push(json!({
                 "type": "session.idle",
                 "properties": { "sessionID": session_id },
@@ -3710,6 +3775,7 @@ mod tests {
             &wire_event("turn/start", 13, json!({ "turn": 1 })),
         );
         assert_eq!(start.extra[0].get("type"), Some(&json!("session.status")));
+        assert!(!state.turn_done, "a started turn is not complete yet");
         let end = fold_event(
             &mut state,
             sid,
@@ -3720,6 +3786,7 @@ mod tests {
             ),
         );
         assert_eq!(end.extra[0].get("type"), Some(&json!("session.idle")));
+        assert!(state.turn_done, "turn/end is the backend completion marker");
         assert!(end.extra.len() == 1); // no error event on success
 
         // stored transcript: one user + one assistant message, three parts

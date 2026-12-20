@@ -1521,7 +1521,7 @@ async fn delayed_busy_cancel_keeps_observing_until_idle() {
         "cancel does not settle before the turn stops: {:?}",
         latch.state
     );
-    wait_until(|| records.interrupts().len() >= 1).await;
+    wait_until(|| !records.interrupts().is_empty()).await;
     assert!(
         !service
             .get_run(&submitted.id)
@@ -1647,7 +1647,7 @@ async fn a_failed_interrupt_is_recorded_and_waits_for_idle() {
         .await
         .expect("cancel latches");
     assert!(!latch.state.is_terminal());
-    wait_until(|| records.interrupts().len() >= 1).await;
+    wait_until(|| !records.interrupts().is_empty()).await;
     let active = service.get_run(&submitted.id).await.expect("run");
     assert!(
         !active.state.is_terminal(),
@@ -2080,7 +2080,7 @@ async fn cancel_before_busy_error_settles_cancelled() {
         .await
         .expect("cancel latches before busy");
     assert!(!latch.state.is_terminal());
-    wait_until(|| records.interrupts().len() >= 1).await;
+    wait_until(|| !records.interrupts().is_empty()).await;
     sender
         .try_send(HarnessEvent::Error {
             session: Some(SessionId::new("s-cancel-error")),
@@ -2134,7 +2134,7 @@ async fn cancel_before_busy_idle_settles_cancelled() {
         .await
         .expect("cancel latches before busy");
     assert!(!latch.state.is_terminal());
-    wait_until(|| records.interrupts().len() >= 1).await;
+    wait_until(|| !records.interrupts().is_empty()).await;
     sender
         .try_send(HarnessEvent::SessionStatus {
             session: SessionId::new("s-cancel-idle"),

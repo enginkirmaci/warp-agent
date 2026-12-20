@@ -244,26 +244,28 @@ async fn settings_round_trip_and_live_defaults() {
         AppSettings::default().default_harness_id()
     );
 
-    let mut candidate = AppSettings::default();
-    candidate.default_harness = HarnessId::new("dsh");
-    candidate.default_model = Some("opencode/big".into());
-    candidate.default_variant = Some("high".into());
-    candidate.default_variant_highest = true;
-    candidate.default_agent = Some("build".into());
-    candidate.auto_allow_always = Some(false);
-    candidate.auto_allow_instant = true;
-    candidate.auto_allow_default_min_seconds = 3;
-    candidate.auto_allow_default_max_seconds = 7;
-    candidate.auto_allow_away_min_seconds = 11;
-    candidate.auto_allow_away_max_seconds = 13;
-    candidate.workday_start_hour = 7;
-    candidate.lunch_start_hour = 12;
-    candidate.lunch_end_hour = 13;
-    candidate.off_hours_start_hour = 19;
+    let mut candidate = AppSettings {
+        default_harness: HarnessId::new("dsh"),
+        default_model: Some("opencode/big".into()),
+        default_variant: Some("high".into()),
+        default_variant_highest: true,
+        default_agent: Some("build".into()),
+        auto_allow_always: Some(false),
+        auto_allow_instant: true,
+        auto_allow_default_min_seconds: 3,
+        auto_allow_default_max_seconds: 7,
+        auto_allow_away_min_seconds: 11,
+        auto_allow_away_max_seconds: 13,
+        workday_start_hour: 7,
+        lunch_start_hour: 12,
+        lunch_end_hour: 13,
+        off_hours_start_hour: 19,
+        show_tooltips: false,
+        sidebar_chats_per_workspace: 7,
+        server_idle_stop_minutes: 9,
+        ..AppSettings::default()
+    };
     candidate.notifications.sound_volume = 42;
-    candidate.show_tooltips = false;
-    candidate.sidebar_chats_per_workspace = 7;
-    candidate.server_idle_stop_minutes = 9;
 
     let saved = service
         .set_settings(candidate.clone())
@@ -516,8 +518,10 @@ async fn explicit_settings_save_replaces_unsupported_but_never_a_newer_document(
             service.settings().await.expect("settings load"),
             AppSettings::default()
         );
-        let mut candidate = AppSettings::default();
-        candidate.show_tooltips = false;
+        let candidate = AppSettings {
+            show_tooltips: false,
+            ..AppSettings::default()
+        };
         service
             .set_settings(candidate.clone())
             .await
@@ -535,8 +539,10 @@ async fn explicit_settings_save_replaces_unsupported_but_never_a_newer_document(
     std::fs::write(&paths.settings_file, newer).expect("write newer settings");
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
-    let mut candidate = AppSettings::default();
-    candidate.show_tooltips = false;
+    let candidate = AppSettings {
+        show_tooltips: false,
+        ..AppSettings::default()
+    };
     let error = service
         .set_settings(candidate)
         .await
@@ -561,9 +567,11 @@ async fn invalid_candidate_and_save_failure_change_nothing() {
     let paths = RuntimePaths::under(&root);
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
-    let mut baseline = AppSettings::default();
-    baseline.default_harness = HarnessId::new("dsh");
-    baseline.show_tooltips = false;
+    let baseline = AppSettings {
+        default_harness: HarnessId::new("dsh"),
+        show_tooltips: false,
+        ..AppSettings::default()
+    };
     service
         .set_settings(baseline.clone())
         .await
@@ -609,8 +617,10 @@ async fn invalid_candidate_and_save_failure_change_nothing() {
         blocked.settings().await.expect("settings load"),
         AppSettings::default()
     );
-    let mut candidate = AppSettings::default();
-    candidate.show_tooltips = false;
+    let candidate = AppSettings {
+        show_tooltips: false,
+        ..AppSettings::default()
+    };
     let error = blocked
         .set_settings(candidate)
         .await
@@ -805,7 +815,7 @@ async fn model_cache_round_trips_normalizes_and_regenerates() {
         .register_instance(Box::new(fake))
         .expect("fake registers");
     let seeded = service
-        .save_model_cache(&[other.clone()])
+        .save_model_cache(std::slice::from_ref(&other))
         .await
         .expect("other harness cache saved");
     assert_eq!(seeded, vec![other.clone()]);
@@ -1147,8 +1157,10 @@ async fn explicit_config_disabled_set_unions_with_settings() {
     let directory = root.join("project");
     std::fs::create_dir_all(&directory).expect("project dir");
     let (registry, id) = custom_registry();
-    let mut config = RuntimeServiceConfig::default();
-    config.paths = paths;
+    let mut config = RuntimeServiceConfig {
+        paths,
+        ..Default::default()
+    };
     config.disabled_harnesses.insert(id.clone());
     let service = RuntimeService::with_config(registry, config);
     let mut candidate = AppSettings::default();
@@ -1459,8 +1471,10 @@ async fn shutdown_refuses_settings_and_cache_mutations() {
     let paths = RuntimePaths::under(&root);
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
-    let mut baseline = AppSettings::default();
-    baseline.show_tooltips = false;
+    let baseline = AppSettings {
+        show_tooltips: false,
+        ..AppSettings::default()
+    };
     service
         .set_settings(baseline.clone())
         .await
@@ -1527,6 +1541,7 @@ fn runtime_tests_never_use_default_paths() {
         "tests/runtime_permissions_probe.rs",
         "tests/runtime_settings_probe.rs",
         "tests/runtime_journal_probe.rs",
+        "tests/recovery_probe.rs",
     ] {
         let text = std::fs::read_to_string(manifest.join(relative)).expect("runtime source reads");
         assert!(
@@ -1545,10 +1560,25 @@ fn runtime_tests_never_use_default_paths() {
             !text.contains(&banned_default),
             "{relative} must not construct default RuntimePaths in a test"
         );
-        if text.contains("RuntimeServiceConfig::default()") {
+        let config_default = ["RuntimeServiceConfig::", "default()"].concat();
+        let config_literal = ["RuntimeServiceConfig", " {"].concat();
+        let paths_assignment = [".paths", " ="].concat();
+        if text.contains(&config_default) {
             assert!(
-                text.contains(".paths ="),
+                text.contains(&paths_assignment),
                 "{relative} must replace config.paths before constructing a service"
+            );
+        }
+        for (index, _) in text.match_indices(&config_literal) {
+            let rest = &text[index..];
+            let end = rest
+                .find('}')
+                .map(|offset| index + offset)
+                .unwrap_or(text.len());
+            let literal = &text[index..=end];
+            assert!(
+                literal.contains("paths,") || literal.contains(&paths_assignment),
+                "{relative} must set paths inside every RuntimeServiceConfig literal"
             );
         }
         assert!(

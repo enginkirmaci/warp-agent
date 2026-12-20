@@ -137,6 +137,10 @@ pub struct OpenCodeV1Harness {
     health_task: Option<tokio::task::JoinHandle<()>>,
     pending: Arc<PendingApprovals>,
     last_model: Arc<Mutex<HashMap<SessionId, String>>>,
+    /// Live status observed from the event stream. Fresh and reconnecting
+    /// adapters start unknown; v1 has no server pull that proves a session
+    /// idle, so recovery treats unknown conservatively.
+    session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
 }
 
 impl OpenCodeV1Harness {
@@ -163,6 +167,7 @@ impl OpenCodeV1Harness {
             health_task: None,
             pending: PendingApprovals::new(),
             last_model: Arc::new(Mutex::new(HashMap::new())),
+            session_status: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -203,6 +208,7 @@ impl OpenCodeV1Harness {
         let health = Arc::clone(&self.health);
         let pending = Arc::clone(&self.pending);
         let stream_down = Arc::clone(&self.stream_down);
+        let session_status = Arc::clone(&self.session_status);
         let stream_state = Arc::new(Mutex::new(V1StreamState::default()));
         let task = self.runtime.spawn(async move {
             let mut attempts = 0u32;
@@ -213,6 +219,7 @@ impl OpenCodeV1Harness {
                 let on_event = {
                     let tx = tx.clone();
                     let pending = Arc::clone(&pending);
+                    let session_status = Arc::clone(&session_status);
                     let stream_state = Arc::clone(&stream_state);
                     move |event: Value| {
                         let typed = {
@@ -220,6 +227,12 @@ impl OpenCodeV1Harness {
                             translate_stream_event(&event, &mut state)
                         };
                         if let Some(typed) = typed {
+                            if let HarnessEvent::SessionStatus { session, state } = &typed {
+                                session_status
+                                    .lock()
+                                    .expect("v1 session status")
+                                    .insert(session.clone(), *state);
+                            }
                             pending.observe(&typed);
                             let _ = tx.try_send(typed);
                         }
@@ -229,7 +242,9 @@ impl OpenCodeV1Harness {
                     let tx = tx.clone();
                     let health = Arc::clone(&health);
                     let stream_down = Arc::clone(&stream_down);
+                    let session_status = Arc::clone(&session_status);
                     move || {
+                        session_status.lock().expect("v1 session status").clear();
                         *stream_down.lock().expect("stream state") = None;
                         *health.lock().expect("health") = HarnessHealth::ready();
                         let _ = tx.try_send(HarnessEvent::Connected);
@@ -253,6 +268,7 @@ impl OpenCodeV1Harness {
                 let step = LadderStep::after_failure(attempts, delay, started.elapsed());
                 attempts = step.reported;
                 delay = step.delay;
+                session_status.lock().expect("v1 session status").clear();
                 *stream_down.lock().expect("stream state") = Some(step.reason());
                 *health.lock().expect("health") = HarnessHealth::unavailable(step.reason());
                 // a capped attempt repeats unchanged on every later failure,
@@ -478,6 +494,46 @@ impl Harness for OpenCodeV1Harness {
         let client = self.client()?;
         let messages = self.block_on(client.get_messages(session.as_str()))?;
         Ok(history_from_stored(session, messages))
+    }
+
+    fn observe_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        let _summary = match self.session(session) {
+            Ok(summary) => summary,
+            Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
+                return Ok(TurnObservation::MissingSession);
+            }
+            Err(error) => return Err(error),
+        };
+        // Ensure the transcript is read on this attach before deciding. v1
+        // exposes permissions only through its live event stream and has no
+        // pull that proves permission-absence after a restart, so empty ask
+        // lists are not sufficient to classify idle/completed/never-accepted.
+        let history = self.transcript(session)?;
+        let permissions = self.permissions(session)?;
+        let questions = self.forms(session)?;
+        let status = self
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .get(session)
+            .copied();
+        let active = status.map(|state| matches!(state, SessionState::Busy | SessionState::Retry));
+        Ok(super::observation::classify_turn_observation(
+            super::observation::TurnEvidence {
+                history: &history,
+                request,
+                active,
+                turn_completed: false,
+                permissions,
+                questions,
+                allow_never_accepted: false,
+                ask_state_known: false,
+            },
+        ))
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -1426,12 +1482,17 @@ mod tests {
     };
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState, MessageRole, PartPayload,
-        PermissionDecision, SessionId, SessionState, TaskStatus, Todo, ToolState,
+        PermissionDecision, PermissionRequest, SessionId, SessionState, TaskStatus, Todo,
+        ToolState, TurnObservation, TurnObservationRequest,
     };
     use crate::oc::{
-        RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
+        ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
     };
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     /// The ladder's contract: cap the backoff, cap the reported count, and
@@ -1851,5 +1912,169 @@ mod tests {
         ));
         assert_eq!(harness.health().state, HealthState::Unavailable);
         harness.stop().expect("a failed start still stops");
+    }
+
+    struct FakeV1Http {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeV1Http {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("fake v1 listener");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut buffer = [0u8; 4096];
+                            let read = stream.read(&mut buffer).unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buffer[..read]);
+                            let path = request
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let (status, body) = if path.starts_with("/session/s1/message") {
+                                (
+                                    "200 OK",
+                                    json!([
+                                        {
+                                            "info": {
+                                                "id": "u1",
+                                                "sessionID": "s1",
+                                                "role": "user",
+                                                "time": { "created": 1 }
+                                            },
+                                            "parts": [{
+                                                "id": "p1",
+                                                "sessionID": "s1",
+                                                "messageID": "u1",
+                                                "type": "text",
+                                                "text": "original prompt"
+                                            }]
+                                        }
+                                    ])
+                                    .to_string(),
+                                )
+                            } else if path.starts_with("/session") {
+                                (
+                                    "200 OK",
+                                    json!([{
+                                        "id": "s1",
+                                        "title": "Chat",
+                                        "time": { "created": 1, "updated": 2 }
+                                    }])
+                                    .to_string(),
+                                )
+                            } else if path.starts_with("/question") {
+                                ("200 OK", "[]".into())
+                            } else {
+                                ("404 Not Found", "{}".into())
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                url,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for FakeV1Http {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn v1_observation_stays_conservative_without_live_status_or_ask_proof() {
+        let server = FakeV1Http::start();
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        let unknown = harness
+            .observe_turn(&s1, &request)
+            .expect("unknown status observation");
+        assert!(
+            matches!(unknown, TurnObservation::Indeterminate { .. }),
+            "v1 with no live status must not treat an idle-looking session as idle: {unknown:?}"
+        );
+
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Busy);
+        let active = harness
+            .observe_turn(&s1, &request)
+            .expect("busy status observation");
+        assert_eq!(
+            active,
+            TurnObservation::Active {
+                cursor: Some("u1".into())
+            },
+            "a live busy status must beat the transcript/idle shortcut"
+        );
+
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Idle);
+        let idle = harness
+            .observe_turn(&s1, &request)
+            .expect("idle status observation");
+        assert!(
+            matches!(idle, TurnObservation::Indeterminate { ref reason } if reason.contains("ask")),
+            "v1 cannot prove permission absence after attach, so idle is not IdleWithPrompt: {idle:?}"
+        );
+
+        harness.pending.observe(&HarnessEvent::PermissionAsked {
+            request: PermissionRequest {
+                id: "p1".into(),
+                session: s1.clone(),
+                action: "bash".into(),
+                resources: vec!["ls".into()],
+                message: None,
+                diff: None,
+            },
+        });
+        let waiting = harness
+            .observe_turn(&s1, &request)
+            .expect("waiting observation");
+        assert!(matches!(
+            waiting,
+            TurnObservation::Waiting {
+                ref permissions,
+                ..
+            } if permissions.len() == 1 && permissions[0].id == "p1"
+        ));
+
+        let missing = harness
+            .observe_turn(&SessionId::new("missing"), &request)
+            .expect("missing session observation");
+        assert_eq!(missing, TurnObservation::MissingSession);
     }
 }

@@ -12,7 +12,7 @@ use super::types::{
     Agent, Command, CommandRun, FileDiff, FormAnswer, FormRequest, HarnessError, HarnessEvent,
     HarnessHealth, HarnessId, HistoryMessage, InboxDelivery, InboxItem, McpConfig, McpServer,
     Model, NewSession, PermissionDecision, PermissionRequest, Prompt, Provider, SessionId,
-    SessionSummary, Skill,
+    SessionSummary, Skill, TurnObservation, TurnObservationRequest,
 };
 
 /// One harness instance: its lifecycle, its catalogs, its sessions and turns,
@@ -64,6 +64,18 @@ pub trait Harness: Send + Sync {
 
     /// One session's stored transcript.
     fn transcript(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError>;
+
+    /// Evidence about a session's current turn for recovery reconciliation.
+    /// Optional: adapters that cannot establish safe evidence return
+    /// `Unsupported` (or `Indeterminate`), and recovery falls back to the
+    /// conservative interrupted outcome.
+    fn observe_turn(
+        &mut self,
+        _session: &SessionId,
+        _request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        Err(HarnessError::Unsupported("observe_turn"))
+    }
 
     /// Create a session, optionally as a child of another.
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError>;

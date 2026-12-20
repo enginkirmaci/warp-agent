@@ -13,6 +13,7 @@ pub mod call;
 mod dsh;
 mod host;
 mod interface;
+mod observation;
 #[doc(hidden)]
 pub mod opencode;
 mod opencode_v2;

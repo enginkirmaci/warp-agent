@@ -22,6 +22,9 @@ use super::interface::Harness;
 use super::types::*;
 
 const INFO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an observation waits for the freshly attached event stream to
+/// establish a session's live status before falling back to unknown.
+const STATUS_WAIT: Duration = Duration::from_millis(500);
 const START_POLLS: usize = 50;
 const START_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// The app's draft title. A session created with it must stay untitled on
@@ -42,6 +45,8 @@ pub struct OpenCodeV2Harness {
     rx: Receiver<HarnessEvent>,
     pump: Option<tokio::task::JoinHandle<()>>,
     pump_stop: Option<Arc<AtomicBool>>,
+    /// Latest live session status observed from the v2 event stream.
+    session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
 }
 
 impl OpenCodeV2Harness {
@@ -68,6 +73,7 @@ impl OpenCodeV2Harness {
             rx,
             pump: None,
             pump_stop: None,
+            session_status: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -80,6 +86,22 @@ impl OpenCodeV2Harness {
     fn set_credentials(&self, base_url: String, password: String) {
         *self.base_url.lock().expect("v2 base") = Some(base_url);
         *self.password.lock().expect("v2 password") = Some(password);
+    }
+
+    fn current_session_status(&self, session: &SessionId) -> Option<SessionState> {
+        let deadline = std::time::Instant::now() + STATUS_WAIT;
+        loop {
+            let status = self
+                .session_status
+                .lock()
+                .expect("v2 session status")
+                .get(session)
+                .copied();
+            if status.is_some() || std::time::Instant::now() >= deadline {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn detach(&self) {
@@ -113,8 +135,9 @@ impl OpenCodeV2Harness {
             .build()
             .unwrap_or_default();
         let tx = self.tx.clone();
+        let session_status = Arc::clone(&self.session_status);
         let handle = self.runtime.spawn(async move {
-            event_pump(http, base, password, tx, thread_stop).await;
+            event_pump(http, base, password, tx, thread_stop, session_status).await;
         });
         self.pump = Some(handle);
         self.pump_stop = Some(stop);
@@ -441,6 +464,55 @@ impl Harness for OpenCodeV2Harness {
             }
         }
         Ok(history)
+    }
+
+    fn observe_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        let _summary = match self.session(session) {
+            Ok(summary) => summary,
+            Err(HarnessError::Failed(message) | HarnessError::Unavailable(message))
+                if message.contains("404") || message.contains("not found") =>
+            {
+                return Ok(TurnObservation::MissingSession);
+            }
+            Err(error) => return Err(error),
+        };
+        let history = self.transcript(session)?;
+        let permissions = self.permissions(session)?;
+        let questions = self.forms(session)?;
+        if !permissions.is_empty() || !questions.is_empty() {
+            // Pending asks win and do not need live status.
+            return Ok(super::observation::classify_turn_observation(
+                super::observation::TurnEvidence {
+                    history: &history,
+                    request,
+                    active: None,
+                    turn_completed: false,
+                    permissions,
+                    questions,
+                    allow_never_accepted: false,
+                    ask_state_known: true,
+                },
+            ));
+        }
+        let status = self.current_session_status(session);
+        let active = status.map(|state| matches!(state, SessionState::Busy | SessionState::Retry));
+        let allow_never_accepted = status == Some(SessionState::Idle);
+        Ok(super::observation::classify_turn_observation(
+            super::observation::TurnEvidence {
+                history: &history,
+                request,
+                active,
+                turn_completed: status == Some(SessionState::Idle),
+                permissions,
+                questions,
+                allow_never_accepted,
+                ask_state_known: true,
+            },
+        ))
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -1257,9 +1329,14 @@ async fn event_pump(
     mut password: String,
     tx: Sender<HarnessEvent>,
     stop: Arc<AtomicBool>,
+    session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
 ) {
     let mut state = V2StreamState::default();
     while !stop.load(Ordering::SeqCst) {
+        // A status is only evidence while the stream that observed it is
+        // attached; reconnect must go through unknown until the new stream
+        // re-seeds it.
+        invalidate_v2_session_status(&session_status);
         let request = http
             .get(format!("{}/api/event", base.trim_end_matches('/')))
             .basic_auth("opencode", Some(password.clone()))
@@ -1290,10 +1367,11 @@ async fn event_pump(
                         let Some(value) = sse_data(&frame) else {
                             continue;
                         };
-                        if let Some(event) = translate_v2_event(&value, &mut state)
-                            && tx.try_send(event).is_err()
-                        {
-                            return;
+                        if let Some(event) = translate_v2_event(&value, &mut state) {
+                            note_v2_session_status(&session_status, &event);
+                            if tx.try_send(event).is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -1309,11 +1387,28 @@ async fn event_pump(
             }
             Ok(_) | Err(_) => {}
         }
+        invalidate_v2_session_status(&session_status);
         if stop.load(Ordering::SeqCst) {
             break;
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+}
+
+fn note_v2_session_status(
+    statuses: &Mutex<HashMap<SessionId, SessionState>>,
+    event: &HarnessEvent,
+) {
+    if let HarnessEvent::SessionStatus { session, state } = event {
+        statuses
+            .lock()
+            .expect("v2 session status")
+            .insert(session.clone(), *state);
+    }
+}
+
+fn invalidate_v2_session_status(statuses: &Mutex<HashMap<SessionId, SessionState>>) {
+    statuses.lock().expect("v2 session status").clear();
 }
 
 /// The first complete SSE frame in `buffer`, as `(frame text, bytes consumed)`.
@@ -1997,6 +2092,10 @@ mod tests {
 
     impl FakeV2 {
         fn start(password: &str) -> Self {
+            Self::start_with_sse(password, default_sse_frames(), Duration::ZERO)
+        }
+
+        fn start_with_sse(password: &str, frames: Vec<Value>, hold: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fake v2 listener");
             listener.set_nonblocking(true).expect("nonblocking");
             let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -2004,15 +2103,24 @@ mod tests {
             let password = Arc::new(Mutex::new(password.to_string()));
             let rotation = Arc::new(Mutex::new(None));
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let sse_frames = Arc::new(Mutex::new(frames));
             let thread_password = password.clone();
             let thread_rotation = rotation.clone();
             let thread_requests = requests.clone();
+            let thread_sse = sse_frames.clone();
             let thread_stop = stop.clone();
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            handle(stream, &thread_password, &thread_rotation, &thread_requests);
+                            handle(
+                                stream,
+                                &thread_password,
+                                &thread_rotation,
+                                &thread_requests,
+                                &thread_sse,
+                                hold,
+                            );
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
@@ -2053,6 +2161,8 @@ mod tests {
         password: &Arc<Mutex<String>>,
         rotation: &Arc<Mutex<Option<Rotation>>>,
         requests: &Arc<Mutex<Vec<String>>>,
+        sse_frames: &Arc<Mutex<Vec<Value>>>,
+        sse_hold: Duration,
     ) {
         let Some((method, path, authorization, body)) = read_request(&mut stream) else {
             return;
@@ -2089,7 +2199,8 @@ mod tests {
         }
         let path = path.split('?').next().unwrap_or("/");
         if path == "/api/event" {
-            respond_sse(&mut stream);
+            let frames = sse_frames.lock().expect("sse frames").clone();
+            std::thread::spawn(move || respond_sse(&mut stream, &frames, sse_hold));
             return;
         }
         let (status, body) = match (method.as_str(), path) {
@@ -2157,6 +2268,36 @@ mod tests {
                 "200 OK",
                 r#"{"data":[{"id":"f1","sessionID":"s1","title":"Deploy where?","fields":[{"id":"target","title":"Target","type":"string","required":true},{"id":"envs","title":"Environments","type":"multiselect","options":["dev","prod"]}]}]}"#,
             ),
+            ("GET", "/api/session/s-obs") => (
+                "200 OK",
+                r#"{"data":{"id":"s-obs","title":"Observed","time":{"updated":2},"location":{"directory":"/tmp/work"}}}"#,
+            ),
+            ("GET", "/api/session/s-obs/message") => (
+                "200 OK",
+                r#"{"data":[
+                    {"id":"m-obs","time":{"created":10},"type":"user","text":"hello"}
+                ],"cursor":{}}"#,
+            ),
+            ("GET", "/api/session/s-obs/permission") => (
+                "200 OK",
+                r#"{"data":[{"id":"p-obs","sessionID":"s-obs","action":"edit","resources":["src/lib.rs"],"message":"Allow edit?"}]}"#,
+            ),
+            ("GET", "/api/session/s-obs/form") => (
+                "200 OK",
+                r#"{"data":[{"id":"f-obs","sessionID":"s-obs","title":"Deploy where?","fields":[{"id":"target","title":"Target","type":"string","required":true}]}]}"#,
+            ),
+            ("GET", "/api/session/s-active") => (
+                "200 OK",
+                r#"{"data":{"id":"s-active","title":"Active","time":{"updated":2},"location":{"directory":"/tmp/work"}}}"#,
+            ),
+            ("GET", "/api/session/s-active/message") => (
+                "200 OK",
+                r#"{"data":[
+                    {"id":"m-active","time":{"created":10},"type":"user","text":"original prompt"}
+                ],"cursor":{}}"#,
+            ),
+            ("GET", "/api/session/s-active/permission") => ("200 OK", r#"{"data":[]}"#),
+            ("GET", "/api/session/s-active/form") => ("200 OK", r#"{"data":[]}"#),
             ("POST", "/api/session/s1/form/f1/reply") => ("200 OK", "{}"),
             ("POST", "/api/session/s1/form/bad/reply") => {
                 ("400 Bad Request", r#"{"error":"invalid answer"}"#)
@@ -2270,11 +2411,8 @@ mod tests {
         let _ = stream.flush();
     }
 
-    fn respond_sse(stream: &mut TcpStream) {
-        let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        );
-        let frames = [
+    fn default_sse_frames() -> Vec<Value> {
+        vec![
             json!({"type":"session.status","data":{"sessionID":"s1","status":{"type":"busy"}}}),
             json!({"type":"session.step.started","data":{"sessionID":"s1","assistantMessageID":"m1"}}),
             json!({"type":"session.text.delta","data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":1,"delta":"Hello"}}),
@@ -2290,11 +2428,20 @@ mod tests {
             json!({"type":"form.cancelled","data":{"sessionID":"s1","id":"f2"}}),
             json!({"type":"session.shell.ended","data":{"sessionID":"s1","shell":{"status":"exited"},"output":{"output":"done"}}}),
             json!({"type":"session.idle","data":{"sessionID":"s1"}}),
-        ];
+        ]
+    }
+
+    fn respond_sse(stream: &mut TcpStream, frames: &[Value], hold: Duration) {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        );
         for frame in frames {
             let _ = write!(stream, "data: {frame}\n\n");
             let _ = stream.flush();
             std::thread::sleep(Duration::from_millis(5));
+        }
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
         }
     }
 
@@ -3090,5 +3237,110 @@ mod tests {
         let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
         harness.start().expect("the rotated password is re-read");
         assert_eq!(harness.health().state, HealthState::Ready);
+    }
+
+    #[test]
+    fn observe_turn_reads_v2_pending_asks_and_reports_a_missing_session() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("observe");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches to the fake service");
+        let request = crate::harness::TurnObservationRequest::new(vec!["hello".into()]);
+        let observation = harness
+            .observe_turn(&SessionId::new("s-obs"), &request)
+            .expect("observe existing session");
+        match observation {
+            crate::harness::TurnObservation::Waiting {
+                permissions,
+                questions,
+                cursor,
+            } => {
+                assert_eq!(
+                    permissions.len(),
+                    1,
+                    "the pending v2 permission is restored"
+                );
+                assert_eq!(permissions[0].id, "p-obs");
+                assert_eq!(questions.len(), 1, "the pending v2 question is restored");
+                assert_eq!(questions[0].id, "f-obs");
+                assert!(cursor.is_some(), "the last transcript message is reported");
+            }
+            other => panic!("expected pending asks, got {other:?}"),
+        }
+        let missing = harness
+            .observe_turn(&SessionId::new("missing-session"), &request)
+            .expect("a missing session is evidence, not an adapter failure");
+        assert_eq!(
+            missing,
+            crate::harness::TurnObservation::MissingSession,
+            "a 404 session is reported as missing rather than indeterminate"
+        );
+    }
+
+    #[test]
+    fn observe_turn_uses_fresh_live_status_and_invalidates_it_on_disconnect() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("observe-status");
+        let frames = vec![
+            json!({"type":"session.status","data":{"sessionID":"s-active","status":{"type":"busy"}}}),
+        ];
+        let server = FakeV2::start_with_sse("secret", frames, Duration::from_millis(250));
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches to the fake service");
+        let request = crate::harness::TurnObservationRequest::new(vec!["original prompt".into()]);
+        let s_active = SessionId::new("s-active");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if harness
+                .session_status
+                .lock()
+                .expect("v2 session status")
+                .get(&s_active)
+                == Some(&SessionState::Busy)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fresh stream must seed the live busy status"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let fresh = harness
+            .observe_turn(&s_active, &request)
+            .expect("fresh observation");
+        assert_eq!(
+            fresh,
+            crate::harness::TurnObservation::Active {
+                cursor: Some("m-active".into())
+            },
+            "a fresh adapter must use the live stream's busy status, not Indeterminate"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if !harness
+                .session_status
+                .lock()
+                .expect("v2 session status")
+                .contains_key(&s_active)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a dropped stream must invalidate stale session status"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stale = harness
+            .observe_turn(&s_active, &request)
+            .expect("post-disconnect observation");
+        assert!(
+            matches!(stale, crate::harness::TurnObservation::Indeterminate { .. }),
+            "a stale Busy/Idle status must not survive reconnect; got {stale:?}"
+        );
     }
 }

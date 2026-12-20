@@ -67,8 +67,13 @@ use super::turns::{RunPromptRequest, TurnTracker};
 use crate::harness::call::Call;
 use crate::harness::{
     ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessError, HarnessEvent,
-    HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope, Model,
-    ModelChoice, NewSession, PermissionDecision, SessionId, SessionState,
+    HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope,
+    MessageRole, Model, ModelChoice, NewSession, PermissionDecision, Prompt, SessionId,
+    SessionState, TurnObservation, TurnObservationRequest,
+};
+use crate::recovery::{
+    RecoveryDecision, RecoveryOutcome, RecoveryReport, decide_missing_session, decide_recovery,
+    recovery_observation_request,
 };
 use crate::settings::{AppSettings, ModelInfo};
 
@@ -233,6 +238,7 @@ pub enum LifecycleEvent {
 }
 
 /// One fact on the service's subscriber stream.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeEvent {
     /// A typed event from one harness instance, tagged with the instance scope.
@@ -372,9 +378,28 @@ struct RunPlan {
     background: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SubmitOutcome {
     Existing(RunRecord),
     New { record: RunRecord, plan: RunPlan },
+}
+
+enum RecoveryBegin {
+    Prompt {
+        prompt: Prompt,
+        session: SessionId,
+        attempt: u32,
+        continuation: bool,
+    },
+    CancelRequested,
+    Interrupt {
+        reason: String,
+    },
+    Completed {
+        result: String,
+    },
+    Deferred(RunRecord),
+    Terminal(RunRecord),
 }
 
 struct RunSettlement {
@@ -489,6 +514,9 @@ struct ServiceState {
     idempotency: BTreeMap<String, RunId>,
     /// Read-only load diagnostics for the doctor/T14 surface.
     diagnostics: Vec<RuntimeDiagnostic>,
+    /// Runs for which this host already sent a recovery prompt. Transient by
+    /// design: the one-attempt-per-restart bound is reset by a new process.
+    recovery_prompts: BTreeSet<RunId>,
     phase: ServicePhase,
 }
 
@@ -505,6 +533,8 @@ struct ServiceShared {
     /// across blocking I/O.
     journal_gate: tokio::sync::Mutex<()>,
     journal: JournalWriter,
+    /// Serializes explicit recovery passes.
+    recovery: tokio::sync::Mutex<()>,
     state: Mutex<ServiceState>,
 }
 
@@ -734,6 +764,7 @@ fn clone_staging_state(live: &ServiceState) -> ServiceState {
         workspaces: live.workspaces.clone(),
         idempotency: live.idempotency.clone(),
         diagnostics: live.diagnostics.clone(),
+        recovery_prompts: live.recovery_prompts.clone(),
         phase: live.phase,
     }
 }
@@ -785,6 +816,18 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
     }
     if baseline.phase != draft.phase {
         live.phase = draft.phase;
+    }
+    for run in baseline
+        .recovery_prompts
+        .difference(&draft.recovery_prompts)
+    {
+        live.recovery_prompts.remove(run);
+    }
+    for run in draft
+        .recovery_prompts
+        .difference(&baseline.recovery_prompts)
+    {
+        live.recovery_prompts.insert(run.clone());
     }
     if !Arc::ptr_eq(&baseline.auto_allow_clock, &draft.auto_allow_clock) {
         live.auto_allow_clock = Arc::clone(&draft.auto_allow_clock);
@@ -919,6 +962,87 @@ fn persistence_batch(baseline: &ServiceState, draft: &ServiceState) -> JournalBa
         run_records,
         runtime_state: runtime_changed.then(|| staged_runtime_state(draft)),
         changed_runs,
+    }
+}
+
+/// Recovery eligibility is decided by durable run ownership plus session
+/// ownership, never by adapter id or workspace. External, unmanaged and
+/// client-owned turns are left completely untouched.
+fn recovery_eligible(state: &ServiceState, record: &RunRecord) -> bool {
+    if record.owner != RunOwnership::Runtime {
+        return false;
+    }
+    match &record.session {
+        None => record.session_ownership == Some(SessionOwnership::Runtime),
+        Some(session) => {
+            let indexed = state.sessions.get(&record.harness, session);
+            if let Some(indexed) = indexed
+                && indexed.ownership != SessionOwnership::Runtime
+            {
+                return false;
+            }
+            match record.session_ownership {
+                Some(SessionOwnership::Runtime) => true,
+                None => {
+                    indexed.is_some_and(|session| session.ownership == SessionOwnership::Runtime)
+                }
+                Some(SessionOwnership::External | SessionOwnership::Unmanaged) => false,
+            }
+        }
+    }
+}
+
+/// Restore a runtime-owned session record when a run's adapter evidence proves
+/// its session exists but the runtime index lost the metadata (for example a
+/// lost/corrupt runtime.json). This is metadata restoration, never the
+/// creation of a replacement backend session.
+fn ensure_recovered_session(state: &mut ServiceState, record: &RunRecord) -> bool {
+    let Some(session) = &record.session else {
+        return false;
+    };
+    if state.sessions.get(&record.harness, session).is_some() {
+        return false;
+    }
+    let title = record
+        .new_session
+        .title
+        .clone()
+        .unwrap_or_else(|| "Recovered chat".into());
+    state.sessions.restore(SessionRecord {
+        id: session.clone(),
+        harness: record.harness.clone(),
+        directory: record.directory.clone(),
+        title,
+        parent: record.new_session.parent.clone(),
+        running: false,
+        ownership: SessionOwnership::Runtime,
+        updated_ms: now_ms(),
+        created_ms: record.created_ms,
+        origin: None,
+    });
+    true
+}
+
+fn terminal_recovery_outcome(record: &RunRecord) -> RecoveryOutcome {
+    let run = record.id.clone();
+    match record.state {
+        RunState::Completed => RecoveryOutcome::Completed {
+            run,
+            result: record.result.clone(),
+        },
+        RunState::Cancelled => RecoveryOutcome::Cancelled { run },
+        RunState::Interrupted => RecoveryOutcome::Interrupted {
+            run,
+            reason: record.error.clone().unwrap_or_default(),
+        },
+        RunState::Failed => RecoveryOutcome::Failed {
+            run,
+            reason: record.error.clone().unwrap_or_default(),
+        },
+        _ => RecoveryOutcome::Skipped {
+            run,
+            reason: "run is not terminal".into(),
+        },
     }
 }
 
@@ -1627,13 +1751,28 @@ impl ServiceShared {
                         {
                             if !entry.awaiting_turn_start {
                                 entry.turn.observe_message(message);
-                                note_run_progress(entry, &format!("message:{}", message.id), true);
+                                let progress = note_run_progress(
+                                    entry,
+                                    &format!("message:{}", message.id),
+                                    true,
+                                );
+                                if progress
+                                    && message.role == MessageRole::Assistant
+                                    && entry.record.recovery_attempts > 0
+                                {
+                                    entry.record.recovery_attempts = 0;
+                                }
                             }
                         }
                         HarnessEvent::PartSnapshot { part } if part.session == run_session => {
                             if !entry.awaiting_turn_start {
                                 entry.turn.observe_part(part);
-                                note_run_progress(entry, &format!("part:{}", part.id), true);
+                                let counts = entry.turn.part_counts_as_recovery_progress(part);
+                                let progress =
+                                    note_run_progress(entry, &format!("part:{}", part.id), true);
+                                if progress && counts && entry.record.recovery_attempts > 0 {
+                                    entry.record.recovery_attempts = 0;
+                                }
                             }
                         }
                         HarnessEvent::PartRemoved { session, part_id }
@@ -1722,8 +1861,10 @@ impl RuntimeService {
     /// Start a service rooted at explicit runtime-owned document paths. This
     /// is the scratch-path seam for probes and embedded hosts.
     pub fn with_paths(registry: HarnessRegistry, paths: RuntimePaths) -> Self {
-        let mut config = RuntimeServiceConfig::default();
-        config.paths = paths;
+        let config = RuntimeServiceConfig {
+            paths,
+            ..RuntimeServiceConfig::default()
+        };
         Self::with_config(registry, config)
     }
 
@@ -1752,8 +1893,10 @@ impl RuntimeService {
         policy: AutoAllowPolicy,
         clock: Arc<dyn AutoAllowClock>,
     ) -> Self {
-        let mut config = RuntimeServiceConfig::default();
-        config.paths = paths;
+        let config = RuntimeServiceConfig {
+            paths,
+            ..RuntimeServiceConfig::default()
+        };
         Self::with_config_inner(registry, config, Some(policy), clock)
     }
 
@@ -1848,6 +1991,7 @@ impl RuntimeService {
                 storage: tokio::sync::Mutex::new(()),
                 journal_gate: tokio::sync::Mutex::new(()),
                 journal,
+                recovery: tokio::sync::Mutex::new(()),
                 state: Mutex::new(ServiceState {
                     sessions,
                     subscribers: Vec::new(),
@@ -1863,6 +2007,7 @@ impl RuntimeService {
                     workspaces,
                     idempotency,
                     diagnostics,
+                    recovery_prompts: BTreeSet::new(),
                     phase: ServicePhase::Open,
                 }),
             }),
@@ -2087,7 +2232,7 @@ impl RuntimeService {
                     .find(|(harness, _)| harness == &id)
                     .cloned()
             };
-            let key = running_key.unwrap_or_else(|| (id, None));
+            let key = running_key.unwrap_or((id, None));
             metadata.push(self.metadata_for_key(&key).await?);
         }
         Ok(metadata)
@@ -2764,6 +2909,7 @@ impl RuntimeService {
     /// reconciles the run so `wait_run` returns. Waiters can always use
     /// [`Self::wait_run`] for the terminal record.
     pub async fn cancel_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
+        #[allow(clippy::large_enum_variant)]
         enum Decision {
             Wait,
             Return(RunRecord),
@@ -2863,6 +3009,820 @@ impl RuntimeService {
         }
     }
 
+    /// Explicit recovery entry point for the host (T14 calls this after a
+    /// fresh runtime load). It reconciles every eligible durable nonterminal
+    /// runtime-owned run through the adapter's turn observation capability:
+    /// completed results settle, active turns reattach, waiting asks are
+    /// restored, idle recorded turns get one bounded continuation, never-
+    /// accepted prompts are resubmitted at most once, and missing/indeterminate
+    /// turns become explicit interrupted/failed outcomes. No prompt is ever
+    /// sent from this call when the turn already completed or is still active.
+    pub async fn recover(&self) -> Result<RecoveryReport, ServiceError> {
+        let _recovery = self.shared.recovery.lock().await;
+        let candidates: Vec<RunRecord> = {
+            let state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            let mut runs: Vec<RunRecord> = state
+                .runs
+                .values()
+                .filter(|entry| !entry.record.is_terminal())
+                .map(|entry| entry.record.clone())
+                .collect();
+            runs.sort_by(|left, right| {
+                left.created_ms
+                    .cmp(&right.created_ms)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            runs
+        };
+        let mut report = RecoveryReport::default();
+        for candidate in candidates {
+            let run_id = candidate.id.clone();
+            let record = match self.get_run(&run_id).await {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+            if record.is_terminal() {
+                continue;
+            }
+            let eligible = {
+                let state = lock_state(&self.shared);
+                recovery_eligible(&state, &record)
+            };
+            if !eligible {
+                report.runs.push(RecoveryOutcome::Skipped {
+                    run: run_id,
+                    reason: "run or session is not runtime-owned".into(),
+                });
+                continue;
+            }
+            match self.recover_run(record).await {
+                Ok(outcome) => report.runs.push(outcome),
+                Err(error) => report.runs.push(RecoveryOutcome::Blocked {
+                    run: run_id,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Ok(report)
+    }
+
+    fn recovery_prompt_attempted(&self, run: &RunId) -> bool {
+        lock_state(&self.shared).recovery_prompts.contains(run)
+    }
+
+    async fn ensure_started_for_recovery(
+        &self,
+        record: &RunRecord,
+    ) -> Result<HarnessHandle, ServiceError> {
+        let key = instance_key_for(
+            &self.shared.registry,
+            &record.harness,
+            record.directory.as_deref(),
+        );
+        self.ensure_started_key(key).await
+    }
+
+    async fn observe_recovered_turn(
+        &self,
+        handle: &HarnessHandle,
+        record: &RunRecord,
+    ) -> Result<TurnObservation, ServiceError> {
+        let Some(session) = record.session.clone() else {
+            return Err(ServiceError::Unavailable(format!(
+                "run {} has no session to observe",
+                record.id
+            )));
+        };
+        let request: TurnObservationRequest = recovery_observation_request(record);
+        let handle = Arc::clone(handle);
+        tokio::task::spawn_blocking(move || lock_harness(&handle).observe_turn(&session, &request))
+            .await
+            .map_err(|error| {
+                ServiceError::Unavailable(format!("observe turn task failed: {error}"))
+            })?
+            .map_err(ServiceError::from)
+    }
+
+    /// Persist the terminal outcome of a recovered run, letting a persisted
+    /// cancel intent win inside the same transaction. Background sessions
+    /// created by the run are retired first, preserving T06 ordering.
+    async fn settle_recovery_run(
+        &self,
+        run_id: &RunId,
+        preferred: RunOutcome,
+        ensure_session: bool,
+    ) -> Result<RunRecord, ServiceError> {
+        let run = run_id.clone();
+        let retire = {
+            let state = lock_state(&self.shared);
+            let Some(entry) = state.runs.get(run_id) else {
+                return Err(ServiceError::UnknownRun(run_id.clone()));
+            };
+            if entry.record.is_terminal() {
+                return Ok(entry.record.clone());
+            }
+            entry.needs_background_retirement().then(|| {
+                (
+                    entry.record.harness.clone(),
+                    entry.record.directory.clone(),
+                    entry
+                        .record
+                        .session
+                        .clone()
+                        .expect("retirement has a session"),
+                )
+            })
+        };
+        let session_retired = retire.is_some();
+        let retirement_error = if let Some((harness, directory, session)) = retire {
+            self.retire_session(&harness, directory.as_deref(), &session)
+                .await
+        } else {
+            None
+        };
+        self.transact(move |state, updates| {
+            let Some(entry) = state.runs.get(&run) else {
+                return Err(ServiceError::UnknownRun(run.clone()));
+            };
+            if entry.record.is_terminal() {
+                return Ok(entry.record.clone());
+            }
+            let current = entry.record.clone();
+            let interrupt_error = entry.interrupt_error.clone();
+            if ensure_session && !session_retired {
+                ensure_recovered_session(state, &current);
+            }
+            let outcome = if current.cancel_requested {
+                RunOutcome::Cancelled {
+                    error: interrupt_error,
+                }
+            } else {
+                preferred
+            };
+            let mut record = settled_record(&current, &outcome);
+            if let Some(error) = retirement_error
+                && record.error.is_none()
+            {
+                record.error = Some(error);
+            }
+            let entry = state.runs.get_mut(&run).expect("run was looked up");
+            entry.record = record.clone();
+            entry.settling = false;
+            entry.prompt_sending = false;
+            updates.settled(record.clone());
+            Ok(record)
+        })
+        .await
+    }
+
+    async fn reattach_recovery_run(&self, run_id: &RunId) -> Result<RecoveryOutcome, ServiceError> {
+        let run = run_id.clone();
+        let record = self
+            .transact(move |state, updates| {
+                let Some(entry) = state.runs.get(&run) else {
+                    return Err(ServiceError::UnknownRun(run.clone()));
+                };
+                if entry.record.is_terminal() {
+                    return Ok(entry.record.clone());
+                }
+                if entry.record.cancel_requested {
+                    let current = entry.record.clone();
+                    let record = settled_record(&current, &RunOutcome::Cancelled { error: None });
+                    let entry = state.runs.get_mut(&run).expect("run was looked up");
+                    entry.record = record.clone();
+                    entry.settling = false;
+                    entry.prompt_sending = false;
+                    updates.settled(record.clone());
+                    return Ok(record);
+                }
+                let current = entry.record.clone();
+                ensure_recovered_session(state, &current);
+                let entry = state.runs.get_mut(&run).expect("run was looked up");
+                entry.record.state = RunState::Running;
+                entry.record.sent = true;
+                entry.record.accepted = true;
+                entry.record.error = None;
+                entry.record.updated_ms = now_ms();
+                entry.prompt_sending = false;
+                entry.awaiting_turn_start = false;
+                entry.idle_seen = false;
+                entry.settling = false;
+                let record = entry.record.clone();
+                updates.updated(record.clone());
+                Ok(record)
+            })
+            .await?;
+        if record.state == RunState::Running {
+            Ok(RecoveryOutcome::Reattached {
+                run: run_id.clone(),
+            })
+        } else {
+            Ok(terminal_recovery_outcome(&record))
+        }
+    }
+
+    async fn restore_recovery_waiting(
+        &self,
+        record: &RunRecord,
+        permissions: Vec<crate::harness::PermissionRequest>,
+        questions: Vec<crate::harness::FormRequest>,
+    ) -> Result<RecoveryOutcome, ServiceError> {
+        let Some(session) = record.session.clone() else {
+            return Ok(RecoveryOutcome::Waiting {
+                run: record.id.clone(),
+                reason: Some("backend reports waiting without a session".into()),
+            });
+        };
+        let permissions: Vec<_> = permissions
+            .into_iter()
+            .filter(|request| request.session == session)
+            .collect();
+        let questions: Vec<_> = questions
+            .into_iter()
+            .filter(|request| request.session == session)
+            .collect();
+        if permissions.is_empty() && questions.is_empty() {
+            return self
+                .keep_recovery_waiting(
+                    record,
+                    format!(
+                        "waiting: backend no longer exposes the pending permission or question for run {}; keeping it waiting",
+                        record.id
+                    ),
+                )
+                .await;
+        }
+        let run = record.id.clone();
+        let snapshot = record.clone();
+        let instance_key = instance_key_for(
+            &self.shared.registry,
+            &snapshot.harness,
+            snapshot.directory.as_deref(),
+        );
+        let result = self
+            .transact(move |state, updates| {
+                let Some(entry) = state.runs.get(&run) else {
+                    return Err(ServiceError::UnknownRun(run.clone()));
+                };
+                if entry.record.is_terminal() {
+                    return Ok(entry.record.clone());
+                }
+                if entry.record.cancel_requested {
+                    let current = entry.record.clone();
+                    let record = settled_record(&current, &RunOutcome::Cancelled { error: None });
+                    let entry = state.runs.get_mut(&run).expect("run was looked up");
+                    entry.record = record.clone();
+                    entry.settling = false;
+                    entry.prompt_sending = false;
+                    updates.settled(record.clone());
+                    return Ok(record);
+                }
+                ensure_recovered_session(state, &snapshot);
+                let mut ask_events = Vec::new();
+                for request in &permissions {
+                    push_asked_ask(
+                        state,
+                        &instance_key,
+                        AskKind::Permission,
+                        &request.id,
+                        &request.session,
+                        AskRequest::Permission(request.clone()),
+                        &mut ask_events,
+                    );
+                }
+                for request in &questions {
+                    push_asked_ask(
+                        state,
+                        &instance_key,
+                        AskKind::Question,
+                        &request.id,
+                        &request.session,
+                        AskRequest::Question(request.clone()),
+                        &mut ask_events,
+                    );
+                }
+                let entry = state.runs.get_mut(&run).expect("run was looked up");
+                entry.record.state = RunState::Waiting;
+                entry.record.sent = true;
+                entry.record.accepted = true;
+                entry.record.error = None;
+                entry.record.updated_ms = now_ms();
+                entry.prompt_sending = false;
+                entry.awaiting_turn_start = false;
+                entry.idle_seen = false;
+                entry.settling = false;
+                let record = entry.record.clone();
+                updates.events.extend(ask_events);
+                updates.updated(record.clone());
+                Ok(record)
+            })
+            .await?;
+        if result.state == RunState::Waiting {
+            Ok(RecoveryOutcome::Waiting {
+                run: record.id.clone(),
+                reason: None,
+            })
+        } else {
+            Ok(terminal_recovery_outcome(&result))
+        }
+    }
+
+    async fn keep_recovery_waiting(
+        &self,
+        record: &RunRecord,
+        reason: String,
+    ) -> Result<RecoveryOutcome, ServiceError> {
+        let run = record.id.clone();
+        let snapshot = record.clone();
+        let reason_for_tx = reason.clone();
+        let result = self
+            .transact(move |state, updates| {
+                let Some(entry) = state.runs.get(&run) else {
+                    return Err(ServiceError::UnknownRun(run.clone()));
+                };
+                if entry.record.is_terminal() {
+                    return Ok(entry.record.clone());
+                }
+                if entry.record.cancel_requested {
+                    let current = entry.record.clone();
+                    let record = settled_record(&current, &RunOutcome::Cancelled { error: None });
+                    let entry = state.runs.get_mut(&run).expect("run was looked up");
+                    entry.record = record.clone();
+                    entry.settling = false;
+                    entry.prompt_sending = false;
+                    updates.settled(record.clone());
+                    return Ok(record);
+                }
+                ensure_recovered_session(state, &snapshot);
+                let entry = state.runs.get_mut(&run).expect("run was looked up");
+                entry.record.state = RunState::Waiting;
+                entry.record.sent = true;
+                entry.record.accepted = true;
+                entry.record.error = Some(reason_for_tx);
+                entry.record.updated_ms = now_ms();
+                entry.prompt_sending = false;
+                entry.awaiting_turn_start = false;
+                entry.idle_seen = false;
+                entry.settling = false;
+                let record = entry.record.clone();
+                updates.updated(record.clone());
+                Ok(record)
+            })
+            .await?;
+        if result.state == RunState::Waiting {
+            Ok(RecoveryOutcome::Waiting {
+                run: record.id.clone(),
+                reason: Some(reason),
+            })
+        } else {
+            Ok(terminal_recovery_outcome(&result))
+        }
+    }
+
+    async fn begin_recovery_attempt(
+        &self,
+        run_id: &RunId,
+        observation: Option<&TurnObservation>,
+        created_session: Option<&SessionId>,
+    ) -> Result<RecoveryBegin, ServiceError> {
+        let run = run_id.clone();
+        let created_session = created_session.cloned();
+        self.transact(move |state, updates| {
+            let Some(entry) = state.runs.get(&run) else {
+                return Err(ServiceError::UnknownRun(run.clone()));
+            };
+            if entry.record.is_terminal() {
+                return Ok(RecoveryBegin::Terminal(entry.record.clone()));
+            }
+            if entry.record.cancel_requested {
+                return Ok(RecoveryBegin::CancelRequested);
+            }
+            let attempted = state.recovery_prompts.contains(&run);
+            let decision = if let Some(observation) = observation {
+                decide_recovery(&entry.record, observation, attempted)
+            } else {
+                decide_missing_session(&entry.record, attempted)
+            };
+            let (continuation, prompt_text) = match decision {
+                RecoveryDecision::Continue { prompt_text } => (true, Some(prompt_text)),
+                RecoveryDecision::ResubmitOriginal => (false, None),
+                RecoveryDecision::Completed { result } => {
+                    return Ok(RecoveryBegin::Completed { result });
+                }
+                RecoveryDecision::Interrupt { reason } => {
+                    return Ok(RecoveryBegin::Interrupt { reason });
+                }
+                _ => {
+                    return Ok(RecoveryBegin::Deferred(entry.record.clone()));
+                }
+            };
+            let current = entry.record.clone();
+            let new_session = current.session.is_none();
+            let session = match &current.session {
+                Some(session) => session.clone(),
+                None => created_session.clone().ok_or_else(|| {
+                    ServiceError::Unavailable(format!(
+                        "run {} has no session for recovery prompt",
+                        current.id
+                    ))
+                })?,
+            };
+            if new_session {
+                ensure_recovered_session(
+                    state,
+                    &RunRecord {
+                        session: Some(session.clone()),
+                        session_ownership: Some(SessionOwnership::Runtime),
+                        ..current.clone()
+                    },
+                );
+            } else {
+                ensure_recovered_session(state, &current);
+            }
+            let mut prompt = if continuation {
+                Prompt {
+                    text: prompt_text.expect("continuation carries its text"),
+                    choice: current.prompt.choice.clone(),
+                    background: current.prompt.background,
+                    attachments: Vec::new(),
+                    command: None,
+                }
+            } else {
+                current.prompt.clone()
+            };
+            // The runtime owns background-run lifecycle; adapters only get the
+            // adapter-facing background flag when they advertise support.
+            let supports_background = self
+                .shared
+                .registry
+                .get(&current.harness)
+                .is_some_and(|descriptor| descriptor.capabilities.background_sessions);
+            prompt.background = current.prompt.background && supports_background;
+            let awaiting_turn_start = if continuation {
+                true
+            } else if new_session {
+                false
+            } else {
+                !current.session_created_by_run
+            };
+            let entry = state.runs.get_mut(&run).expect("run was looked up");
+            if new_session {
+                entry.record.session = Some(session.clone());
+                entry.record.session_ownership = Some(SessionOwnership::Runtime);
+                entry.record.session_created_by_run = true;
+            }
+            entry.record.recovery_attempts += 1;
+            let attempt = entry.record.recovery_attempts;
+            entry.record.state = RunState::Running;
+            entry.record.sent = true;
+            entry.record.accepted = false;
+            entry.record.error = None;
+            entry.record.updated_ms = now_ms();
+            entry.prompt_sending = true;
+            entry.awaiting_turn_start = awaiting_turn_start;
+            entry.idle_seen = false;
+            entry.settling = false;
+            entry.interrupt_error = None;
+            let record = entry.record.clone();
+            state.recovery_prompts.insert(run.clone());
+            updates.updated(record);
+            Ok(RecoveryBegin::Prompt {
+                prompt,
+                session,
+                attempt,
+                continuation,
+            })
+        })
+        .await
+    }
+
+    async fn finish_recovery_prompt(&self, run_id: &RunId) -> Result<RunRecord, ServiceError> {
+        let run = run_id.clone();
+        self.transact(move |state, _updates| {
+            let Some(entry) = state.runs.get_mut(&run) else {
+                return Err(ServiceError::UnknownRun(run.clone()));
+            };
+            if entry.record.is_terminal() {
+                return Ok(entry.record.clone());
+            }
+            entry.prompt_sending = false;
+            entry.record.sent = true;
+            entry.record.updated_ms = now_ms();
+            Ok(entry.record.clone())
+        })
+        .await
+    }
+
+    async fn execute_recovery_prompt(
+        &self,
+        record: &RunRecord,
+        observation: Option<&TurnObservation>,
+        created_session: Option<&SessionId>,
+        handle: &HarnessHandle,
+    ) -> Result<RecoveryOutcome, ServiceError> {
+        let created_session_id = created_session.cloned();
+        let begin = self
+            .begin_recovery_attempt(&record.id, observation, created_session)
+            .await?;
+        let (prompt, session, attempt, continuation) = match begin {
+            RecoveryBegin::Prompt {
+                prompt,
+                session,
+                attempt,
+                continuation,
+            } => (prompt, session, attempt, continuation),
+            RecoveryBegin::CancelRequested => {
+                if record.session.is_none()
+                    && let Some(created) = &created_session_id
+                {
+                    let _ = self
+                        .retire_session(&record.harness, record.directory.as_deref(), created)
+                        .await;
+                }
+                let terminal = self
+                    .settle_recovery_run(&record.id, RunOutcome::Cancelled { error: None }, false)
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+            RecoveryBegin::Interrupt { reason } => {
+                let terminal = self
+                    .settle_recovery_run(
+                        &record.id,
+                        RunOutcome::Interrupted {
+                            error: Some(reason),
+                        },
+                        false,
+                    )
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+            RecoveryBegin::Completed { result } => {
+                let terminal = self
+                    .settle_recovery_run(&record.id, RunOutcome::Completed(result), true)
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+            RecoveryBegin::Deferred(record) => {
+                return Ok(RecoveryOutcome::Skipped {
+                    run: record.id,
+                    reason: "turn state changed before a recovery prompt was sent".into(),
+                });
+            }
+            RecoveryBegin::Terminal(record) => {
+                return Ok(terminal_recovery_outcome(&record));
+            }
+        };
+        if self.run_cancel_requested(&record.id) {
+            // A new-session attempt is bound by begin; if cancellation won
+            // before the prompt, retire that runtime-created session. A
+            // background run is retired by settle_recovery_run itself.
+            if record.session.is_none() && !record.background {
+                let _ = self
+                    .retire_session(&record.harness, record.directory.as_deref(), &session)
+                    .await;
+            }
+            let terminal = self
+                .settle_recovery_run(&record.id, RunOutcome::Cancelled { error: None }, false)
+                .await?;
+            return Ok(terminal_recovery_outcome(&terminal));
+        }
+        let send_handle = Arc::clone(handle);
+        let send_session = session.clone();
+        let send_prompt = prompt.clone();
+        let send_result = tokio::task::spawn_blocking(move || {
+            lock_harness(&send_handle).send_prompt(&send_session, send_prompt)
+        })
+        .await;
+        let send_error = match send_result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(ServiceError::from(error).to_string()),
+            Err(error) => Some(format!("recovery prompt task failed: {error}")),
+        };
+        if let Some(error) = send_error {
+            let terminal = self
+                .settle_recovery_run(
+                    &record.id,
+                    RunOutcome::Interrupted {
+                        error: Some(format!("recovery prompt failed: {error}")),
+                    },
+                    false,
+                )
+                .await?;
+            return Ok(terminal_recovery_outcome(&terminal));
+        }
+        let after_send = self.finish_recovery_prompt(&record.id).await?;
+        if after_send.is_terminal() {
+            return Ok(terminal_recovery_outcome(&after_send));
+        }
+        if after_send.cancel_requested {
+            self.interrupt_session_with_error(&record.id, handle, &session)
+                .await;
+        }
+        let run = record.id.clone();
+        Ok(if continuation {
+            RecoveryOutcome::Continuation { run, attempt }
+        } else {
+            RecoveryOutcome::Resubmitted { run, attempt }
+        })
+    }
+
+    async fn recover_run(&self, record: RunRecord) -> Result<RecoveryOutcome, ServiceError> {
+        let run = record.id.clone();
+        if record.cancel_requested {
+            let terminal = self
+                .settle_recovery_run(&run, RunOutcome::Cancelled { error: None }, false)
+                .await?;
+            return Ok(terminal_recovery_outcome(&terminal));
+        }
+        if record.session.is_none() {
+            let handle = match self.ensure_started_for_recovery(&record).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let terminal = self
+                        .settle_recovery_run(&run, RunOutcome::Failed(error.to_string()), false)
+                        .await?;
+                    return Ok(terminal_recovery_outcome(&terminal));
+                }
+            };
+            if self.run_cancel_requested(&run) {
+                let terminal = self
+                    .settle_recovery_run(&run, RunOutcome::Cancelled { error: None }, false)
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+            let decision = decide_missing_session(&record, self.recovery_prompt_attempted(&run));
+            return match decision {
+                RecoveryDecision::Interrupt { reason } => {
+                    let terminal = self
+                        .settle_recovery_run(
+                            &run,
+                            RunOutcome::Interrupted {
+                                error: Some(reason),
+                            },
+                            false,
+                        )
+                        .await?;
+                    Ok(terminal_recovery_outcome(&terminal))
+                }
+                RecoveryDecision::ResubmitOriginal => {
+                    let mut spec = record.new_session.clone();
+                    if spec.directory.is_none() {
+                        spec.directory = record.directory.clone();
+                    }
+                    if spec.choice == ModelChoice::default() {
+                        spec.choice = record.prompt.choice.clone();
+                    }
+                    let created = match self
+                        .create_session_with_ownership(
+                            &record.harness,
+                            record.directory.as_deref(),
+                            spec,
+                            SessionOwnership::Runtime,
+                        )
+                        .await
+                    {
+                        Ok(created) => created,
+                        Err(error) => {
+                            let terminal = self
+                                .settle_recovery_run(
+                                    &run,
+                                    RunOutcome::Failed(error.to_string()),
+                                    false,
+                                )
+                                .await?;
+                            return Ok(terminal_recovery_outcome(&terminal));
+                        }
+                    };
+                    if created.ownership != SessionOwnership::Runtime {
+                        let terminal = self
+                            .settle_recovery_run(
+                                &run,
+                                RunOutcome::Failed(format!(
+                                    "session {} is external and cannot be recovered by the runtime",
+                                    created.id
+                                )),
+                                false,
+                            )
+                            .await?;
+                        return Ok(terminal_recovery_outcome(&terminal));
+                    }
+                    if self.run_cancel_requested(&run) {
+                        // Cancel won after creation but before any prompt: retire
+                        // the runtime-created session exactly like T06's
+                        // retire_created path (tombstone + adapter delete).
+                        let _retirement_error = self
+                            .retire_session(
+                                &record.harness,
+                                record.directory.as_deref(),
+                                &created.id,
+                            )
+                            .await;
+                        let terminal = self
+                            .settle_recovery_run(&run, RunOutcome::Cancelled { error: None }, false)
+                            .await?;
+                        return Ok(terminal_recovery_outcome(&terminal));
+                    }
+                    self.execute_recovery_prompt(&record, None, Some(&created.id), &handle)
+                        .await
+                }
+                _ => Ok(RecoveryOutcome::Skipped {
+                    run,
+                    reason: "no session and no resubmission decision".into(),
+                }),
+            };
+        }
+
+        let handle = match self.ensure_started_for_recovery(&record).await {
+            Ok(handle) => handle,
+            Err(error) => {
+                let terminal = self
+                    .settle_recovery_run(&run, RunOutcome::Failed(error.to_string()), false)
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+        };
+        if self.run_cancel_requested(&run) {
+            let terminal = self
+                .settle_recovery_run(&run, RunOutcome::Cancelled { error: None }, false)
+                .await?;
+            return Ok(terminal_recovery_outcome(&terminal));
+        }
+        let observation = match self.observe_recovered_turn(&handle, &record).await {
+            Ok(observation) => observation,
+            Err(ServiceError::Harness(HarnessError::Unsupported(_))) => {
+                let terminal = self
+                    .settle_recovery_run(
+                        &run,
+                        RunOutcome::Interrupted {
+                            error: Some(
+                                "adapter cannot observe the recovered turn; interrupting conservatively"
+                                    .into(),
+                            ),
+                        },
+                        false,
+                    )
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+            Err(error) => {
+                let terminal = self
+                    .settle_recovery_run(&run, RunOutcome::Failed(error.to_string()), false)
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
+        };
+        if self.run_cancel_requested(&run) {
+            let terminal = self
+                .settle_recovery_run(&run, RunOutcome::Cancelled { error: None }, false)
+                .await?;
+            return Ok(terminal_recovery_outcome(&terminal));
+        }
+        let current = self.get_run(&run).await?;
+        if current.is_terminal() {
+            return Ok(terminal_recovery_outcome(&current));
+        }
+        let decision =
+            decide_recovery(&current, &observation, self.recovery_prompt_attempted(&run));
+        match decision {
+            RecoveryDecision::Completed { result } => {
+                let terminal = self
+                    .settle_recovery_run(&run, RunOutcome::Completed(result), true)
+                    .await?;
+                Ok(terminal_recovery_outcome(&terminal))
+            }
+            RecoveryDecision::Reattach => self.reattach_recovery_run(&run).await,
+            RecoveryDecision::RestoreWaiting {
+                permissions,
+                questions,
+            } => {
+                self.restore_recovery_waiting(&current, permissions, questions)
+                    .await
+            }
+            RecoveryDecision::KeepWaiting { reason } => {
+                self.keep_recovery_waiting(&current, reason).await
+            }
+            RecoveryDecision::Interrupt { reason } => {
+                let terminal = self
+                    .settle_recovery_run(
+                        &run,
+                        RunOutcome::Interrupted {
+                            error: Some(reason),
+                        },
+                        false,
+                    )
+                    .await?;
+                Ok(terminal_recovery_outcome(&terminal))
+            }
+            RecoveryDecision::Continue { .. } | RecoveryDecision::ResubmitOriginal => {
+                self.execute_recovery_prompt(&current, Some(&observation), None, &handle)
+                    .await
+            }
+        }
+    }
+
     /// Pending permission/question asks, in deterministic harness/session/id
     /// order. Pending state lives in the service, not in a subscriber.
     pub async fn pending_asks(&self) -> Result<Vec<AskRecord>, ServiceError> {
@@ -2918,12 +3878,8 @@ impl RuntimeService {
         };
         if let Some(error) = error {
             let error_text = error.to_string();
-            if let Err(persistence) = self
-                .record_ask_failure(&key, &saved, false, error_text)
-                .await
-            {
-                return Err(persistence);
-            }
+            self.record_ask_failure(&key, &saved, false, error_text)
+                .await?;
             return Err(error);
         }
         let resolution = make_ask_resolution(
@@ -2960,12 +3916,8 @@ impl RuntimeService {
         };
         if let Some(error) = error {
             let error_text = error.to_string();
-            if let Err(persistence) = self
-                .record_ask_failure(&key, &saved, false, error_text)
-                .await
-            {
-                return Err(persistence);
-            }
+            self.record_ask_failure(&key, &saved, false, error_text)
+                .await?;
             return Err(error);
         }
         let resolution = make_ask_resolution(
@@ -3864,7 +4816,7 @@ impl RuntimeService {
                     .asks
                     .iter()
                     .filter(|(_, entry)| {
-                        &entry.record.harness == &harness && &entry.record.session == &session
+                        entry.record.harness == harness && entry.record.session == session
                     })
                     .map(|(ask_key, _)| ask_key.clone())
                     .collect();

@@ -243,17 +243,23 @@ mod tests {
 
     #[test]
     fn normalization_rejects_negative_ranges_and_out_of_range_hours() {
-        let mut settings = AppSettings::default();
-        settings.auto_allow_default_min_seconds = -1;
+        let settings = AppSettings {
+            auto_allow_default_min_seconds: -1,
+            ..AppSettings::default()
+        };
         assert!(normalize_settings(settings).is_err());
 
-        let mut settings = AppSettings::default();
-        settings.auto_allow_away_min_seconds = 30;
-        settings.auto_allow_away_max_seconds = 10;
+        let settings = AppSettings {
+            auto_allow_away_min_seconds: 30,
+            auto_allow_away_max_seconds: 10,
+            ..AppSettings::default()
+        };
         assert!(normalize_settings(settings).is_err());
 
-        let mut settings = AppSettings::default();
-        settings.lunch_start_hour = 25;
+        let settings = AppSettings {
+            lunch_start_hour: 25,
+            ..AppSettings::default()
+        };
         assert!(normalize_settings(settings).is_err());
 
         let mut settings = AppSettings::default();

@@ -144,6 +144,16 @@ impl TurnTracker {
         }
     }
 
+    /// Whether a part snapshot is new assistant/tool work for recovery-budget
+    /// purposes: user prompt echoes and step markers are not progress.
+    pub(super) fn part_counts_as_recovery_progress(&self, part: &PartSnapshot) -> bool {
+        !self.user_messages.contains(&part.message_id)
+            && !matches!(
+                part.payload,
+                PartPayload::StepStart | PartPayload::StepFinish
+            )
+    }
+
     pub(super) fn observe_part_removed(&mut self, part_id: &str) {
         self.parts.retain(|tracked| tracked.part_id != part_id);
     }

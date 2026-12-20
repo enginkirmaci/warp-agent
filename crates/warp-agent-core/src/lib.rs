@@ -22,6 +22,7 @@ pub mod ipc;
 pub mod logging;
 pub mod oc;
 pub mod paths;
+pub mod recovery;
 pub mod runtime;
 pub mod settings;
 

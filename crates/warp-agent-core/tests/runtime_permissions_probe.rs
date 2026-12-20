@@ -1664,7 +1664,7 @@ async fn cancel_while_waiting_before_idle_settles_after_idle() {
         !latch.state.is_terminal(),
         "no Idle has arrived yet, so the cancelled run still waits for the turn to stop"
     );
-    wait_until(|| records.interrupts().len() >= 1).await;
+    wait_until(|| !records.interrupts().is_empty()).await;
     assert!(
         !service
             .get_run(&submitted.id)

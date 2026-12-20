@@ -605,6 +605,99 @@ pub struct HistoryMessage {
     pub parts: Vec<HistoryPart>,
 }
 
+/// The prompt texts a turn observation should look for in a session's stored
+/// transcript: the run's original prompt plus any recovery continuation text
+/// the runtime may have sent for that run. The adapter matches a user message
+/// against these candidates; it does not know which one is a recovery prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnObservationRequest {
+    pub prompt_texts: Vec<String>,
+}
+
+impl TurnObservationRequest {
+    pub fn new(prompt_texts: Vec<String>) -> Self {
+        Self { prompt_texts }
+    }
+}
+
+/// Adapter-neutral evidence about one session's current turn, returned by
+/// [`crate::harness::Harness::observe_turn`]. The runtime owns the recovery
+/// decision; adapters only report what their backend can prove. `cursor` is
+/// the last transcript message id the adapter saw when it supplied one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnObservation {
+    /// A terminal assistant response for the run's prompt exists.
+    Completed {
+        result: String,
+        cursor: Option<String>,
+    },
+    /// The session's turn is still running/attached and must be followed.
+    Active { cursor: Option<String> },
+    /// The session is blocked on pending harness asks.
+    Waiting {
+        permissions: Vec<PermissionRequest>,
+        questions: Vec<FormRequest>,
+        cursor: Option<String>,
+    },
+    /// The session is idle and the run's recorded prompt is in its transcript.
+    IdleWithPrompt { cursor: Option<String> },
+    /// The adapter can prove the prompt never reached the session.
+    NeverAccepted,
+    /// The session does not exist on the harness anymore.
+    MissingSession,
+    /// The adapter cannot establish a safe outcome or activity state.
+    Indeterminate { reason: String },
+}
+
+impl TurnObservation {
+    pub fn completed(result: impl Into<String>) -> Self {
+        Self::Completed {
+            result: result.into(),
+            cursor: None,
+        }
+    }
+
+    pub fn active() -> Self {
+        Self::Active { cursor: None }
+    }
+
+    pub fn waiting(permissions: Vec<PermissionRequest>, questions: Vec<FormRequest>) -> Self {
+        Self::Waiting {
+            permissions,
+            questions,
+            cursor: None,
+        }
+    }
+
+    pub fn idle_with_prompt() -> Self {
+        Self::IdleWithPrompt { cursor: None }
+    }
+
+    pub fn never_accepted() -> Self {
+        Self::NeverAccepted
+    }
+
+    pub fn missing_session() -> Self {
+        Self::MissingSession
+    }
+
+    pub fn indeterminate(reason: impl Into<String>) -> Self {
+        Self::Indeterminate {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn cursor(&self) -> Option<&str> {
+        match self {
+            Self::Completed { cursor, .. }
+            | Self::Active { cursor }
+            | Self::Waiting { cursor, .. }
+            | Self::IdleWithPrompt { cursor } => cursor.as_deref(),
+            Self::NeverAccepted | Self::MissingSession | Self::Indeterminate { .. } => None,
+        }
+    }
+}
+
 /// What a harness instance reports on its event stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HarnessEvent {

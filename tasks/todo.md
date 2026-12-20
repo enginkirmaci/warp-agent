@@ -1,0 +1,913 @@
+# Warp Agent Headless Runtime and CLI — task list
+
+Plan: [`plan.md`](plan.md) · Spec: [`../SPEC.md`](../SPEC.md) ·
+Capability map: [`../spec/capability-map.md`](../spec/capability-map.md)
+
+This is the task-list target: plain markdown cards, no external tracker. Check
+a box only when the named evidence exists (test output, command log, or a
+recorded manual check). Task numbers are in dependency order.
+
+## Working agreements
+
+- Read the umbrella spec and the owning module spec before starting a card.
+  This file and [`plan.md`](plan.md) are the plan of record; update the spec
+  first when a decision or scope changes.
+- Keep each landing buildable and its focused probes green. The legacy
+  in-process GUI runtime/door may remain as a temporary seam until T22, but new
+  code must not depend on it and no user profile may run two owners. The new
+  runtime/CLI is developed in scratch homes with fake harnesses/doors.
+- Use scratch `HOME`/`USERPROFILE` and fake harnesses or local stub servers in
+  tests. Never launch a real harness, GUI window, or touch a developer's
+  `~/.warp/agent` in the default suite. Record owner-assisted real smoke checks
+  explicitly at the final checkpoint.
+- Keep the cross-app contract in step: protocol/endpoint/command/error changes
+  update `warp-suite` docs, shared kit constants/tests and both clients in the
+  same landing window. Do not publish an app pin for an unpublished kit tag.
+- The runtime is the only writer of `settings.json`, `cache/models.json`,
+  `runtime.json` and runs; the GUI owns only `ui.json`. Never write those files
+  from the GUI or a client.
+- Do not answer questions, auto-continue external harness sessions, or resend an
+  accepted prompt. Recovery is bounded and visible.
+- If a card grows beyond its deliverable, split it here and update the plan's
+  task index/dependency graph before continuing. T04 and T22 are the known
+  large mechanical/cutover slices; their internal sub-slices may be separate
+  commits within the card, but no partial slice may leave two runtime owners.
+- Commands below are run from the named repository root unless a path is given.
+
+---
+
+## T01 — Shared protocol 4 door contract
+
+**Description:** Bump the shared suite door contract to protocol 4 and add the
+command constants needed by external clients (`run`, `runs`) while keeping
+existing framing/auth/endpoint helpers and command names unchanged.
+
+**Acceptance criteria:**
+- [ ] `warpui-kit-platform::door::PROTOCOL` is `4`; existing `cmd`
+      constants stay and `RUN`/`RUNS` are added.
+- [ ] Request/answer frame, auth, endpoint and token helpers are unchanged
+      in behaviour and tests.
+- [ ] The kit documents the v4 contract without adding agent-only GUI/settings
+      command types to the shared crate.
+
+**Verification:**
+- [ ] `cd ../warp-suite && cargo test --locked -p warpui-kit-platform`
+- [ ] `cd ../warp-suite && cargo clippy --locked --all-targets -p warpui-kit-platform -- -D warnings`
+- [ ] `cd ../warp-suite && cargo fmt --all --check`
+
+**Dependencies:** None.  
+**Files likely touched:** `warp-suite/kits/warpui-kit-platform/src/door.rs` and
+its inline tests.  
+**Estimated scope:** Small.
+
+---
+
+## T02 — Companion CLI resolver and ensure-started helper
+
+**Description:** Add a std-only `warpui-kit-platform` helper that resolves
+`warp-agent-cli` beside the registered `warp-agent` GUI executable, spawns it
+detached with null stdio and no Windows console, and waits boundedly for an
+authenticated protocol-4 ping. Keep passive connect separate and never launch
+the GUI.
+
+**Acceptance criteria:**
+- [ ] Resolver returns only an executable `warp-agent-cli[.exe]` in the same
+      directory as the verified registered `warp-agent` path; a missing
+      companion/old-only install returns a named `MissingCompanion` error and
+      never checks PATH, `current_exe()` or arbitrary neighbours.
+- [ ] Ensure helper spawns at most once per process under concurrent callers
+      (single-flight), uses `serve` with null stdio and `CREATE_NO_WINDOW` on
+      Windows, re-reads endpoint/token files on each attempt, accepts only an
+      authenticated `ping` with version 4, and reports distinct named errors
+      for missing companion, spawn failure, v3/unknown owner, auth race and
+      timeout.
+- [ ] A passive connect/probe path exists or is left untouched and never
+      spawns; doc comments say callers must run the blocking ensure off a UI
+      thread. No GUI executable is launched.
+
+**Verification:**
+- [ ] `cd ../warp-suite && cargo test --locked -p warpui-kit-platform`
+      (resolver no-fallback, fake companion spawn/ping, v3 rejection,
+      single-flight/timeout tests)
+- [ ] `cd ../warp-suite && cargo clippy --locked --all-targets -p warpui-kit-platform -- -D warnings`
+- [ ] `cd ../warp-suite && cargo fmt --all --check`
+
+**Dependencies:** T01.  
+**Files likely touched:** `warp-suite/kits/warpui-kit-platform/src/agent.rs`
+(new) or `sibling.rs`, `src/lib.rs`, inline tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T03 — Decouple the Flow sheet client from the agent net thread
+
+**Description:** Move the warp-flow door client's driver out of
+`oc::spawn_net_thread_with` into a GUI-owned background runtime/thread so the
+future headless agent core has no warp-flow dependency. Keep the Flow sheet's
+protocol, UI and behavior unchanged.
+
+**Acceptance criteria:**
+- [ ] Spawning the agent net thread no longer starts Flow or needs a Flow
+      command sender; the GUI starts/stops the Flow client on its own
+      off-UI-thread runtime, with events reaching the existing store pump.
+- [ ] Flow sheet and Flow client probes still pass unchanged; the Flow door
+      protocol and `src/flow.rs` client semantics are not modified.
+- [ ] The app builds and its existing non-Flow tests still pass with the
+      legacy agent runtime intact.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent --test flow_client_probe --test flow_sheet_probe`
+- [ ] `cargo test --locked -p warp-agent`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** None.  
+**Files likely touched:** `src/oc.rs`, `src/lib.rs`, `src/flow.rs` (or new
+`src/flow_runtime.rs`), `src/store/mod.rs`/store pump wiring.  
+**Estimated scope:** Medium.
+
+---
+
+## T04 — Extract UI-free runtime cluster into `warp-agent-core`
+
+**Description:** Create `crates/warp-agent-core` (no GPUI) and mechanically
+move the portable cluster: paths, settings/`AppSettings` (split `UiState` stays
+GUI), harness types/interface/registry/adapters, `dsh.rs`, the harness
+transport/supervisor parts of `oc.rs`, logging/version helpers and needed test
+support. Keep the legacy app net loop/door glue in the app as a thin
+compatibility adapter until T22. Do not fork copies.
+
+**Acceptance criteria:**
+- [ ] New crate builds/tests without `gpui`, `gpui-kit` or `gpui-platform`;
+      `cargo tree --locked -p warp-agent-core --edges normal` shows none.
+- [ ] `AppSettings` and version helper live in core; `UiState`/GUI state stay
+      in the app; GUI writes no core state files by this task's end.
+- [ ] The existing desktop app builds and its current probes pass through
+      re-exports/thin legacy adapters; no duplicate harness/transport
+      implementation remains. Flow glue is already out of the agent net loop
+      (T03).
+- [ ] No UI thread work is moved into GPUI; core exposes no window/store types.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo test --locked -p warp-agent`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T03.  
+**Files likely touched:** `Cargo.toml`, new
+`crates/warp-agent-core/{Cargo.toml,build.rs,src/lib.rs,...}`, moved
+`src/harness/**`, `src/dsh.rs`, `src/oc.rs` split, `src/settings.rs`,
+`src/paths.rs`, `src/logging.rs`, `src/lib.rs`.  
+**Estimated scope:** Large (mechanical; atomic build-green extraction; split
+internal commits by module if needed).
+
+---
+
+## T05 — Headless harness host, catalogs and session service
+
+**Description:** Build the new runtime service on core transport: start/stop/
+health a harness for a workspace or shared service, list harness metadata,
+models and sessions, keep the session index and event stream, and shut managed
+children down cleanly — all without GPUI or a door.
+
+**Acceptance criteria:**
+- [ ] With a fake harness, a headless service test starts a workspace harness
+      and shared harness, reports metadata/models/health, creates/lists/gets a
+      session and streams events; it works with no GUI and no endpoint.
+- [ ] Child stop/shutdown leaves no managed child; exact argv shapes are in the
+      existing reaper rules; `opencode-v2` attached-service state is owned by
+      the runtime rather than a UI store.
+- [ ] Session records include harness, directory, title, parent/running facts
+      and an ownership placeholder ready for T06; error prefixes stay
+      `unknown:`/`disabled:`/`unavailable:`/`unsupported:`.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (new harness-service probe with
+      fake harness; existing moved adapter/harness tests)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T04.  
+**Files likely touched:** `crates/warp-agent-core/src/runtime/{service,
+sessions}.rs` (new), core harness host/transport helpers, new core tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T06 — Runtime-owned prompt turns and cancellation
+
+**Description:** Implement the runtime-owned prompt path: create or target a
+session, submit a prompt through an adapter, stream its events, collect the
+final assistant text, track busy/idle, cancel before/after session creation,
+retire hidden background sessions, and record session/run ownership.
+
+**Acceptance criteria:**
+- [ ] A fake-harness test runs a prompt to completion headlessly, streams
+      events, returns final text, and creates a `created_by: runtime` session;
+      external `harness create` sessions stay external and are not deleted or
+      auto-prompted.
+- [ ] Cancellation before session creation is latched and fires when legal;
+      after creation it interrupts the session and settles the run; a
+      background run retires its hidden session while preserving its result.
+- [ ] Ownership records and event payloads are sufficient for the door/recovery
+      layers; no GPUI type or GUI tick is required.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (new fake-harness prompt/cancel/
+      ownership probes)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T05.  
+**Files likely touched:** `crates/warp-agent-core/src/runtime/{turns,runs,
+sessions}.rs` (new) and tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T07 — Permissions, questions and auto-allow scheduler
+
+**Description:** Move ask handling out of the GPUI store into the runtime:
+hold pending permissions/questions, emit asks/resolutions, accept replies, and
+run the existing auto-allow policy headlessly (countdown range by working/away
+hours, instant mode, `always` answer, off parks). Questions always wait; Flow's
+own workflow gates are not auto-answered.
+
+**Acceptance criteria:**
+- [ ] A fake-harness test receives a permission ask, auto-answers `always` only
+      when enabled and due (injectable clock/countdown), and parks it when
+      auto-allow is off or the ask is a question.
+- [ ] Manual reply paths resolve asks and remove countdowns; pending asks
+      survive with no GUI subscribed; questions are never auto-answered.
+- [ ] Policy behavior matches the current GUI rules (including instant,
+      working-hours/away range and subagent owner behavior); Flow workflow
+      gates/approval files remain outside the runtime's auto-allow policy.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (new permission/question/clock
+      policy tests)
+- [ ] `cargo test --locked -p warp-agent` (moved/ported settings-permission
+      probes that still use the legacy path)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T06.  
+**Files likely touched:** `crates/warp-agent-core/src/runtime/permissions.rs`,
+ask/event projections, core tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T08 — Runtime-owned settings and model cache
+
+**Description:** Make the runtime the single writer of `settings.json` and
+`cache/models.json`: load/validate current-schema settings, expose a typed
+mutation API that applies changes live (including auto-allow and model
+defaults), keep atomic private writes, and keep `UiState`/`ui.json` GUI-owned.
+
+**Acceptance criteria:**
+- [ ] Runtime loads current settings or defaults, validates, applies and
+      atomically saves mutations; invalid/save-failed mutations change nothing
+      and return a named error.
+- [ ] Missing/unsupported settings remain untouched with defaults until an
+      explicit save; model cache is versioned, regenerable and runtime-owned;
+      GUI/UI state is not in the runtime's settings path.
+- [ ] Tests cover round-trip, unsupported schema, atomic failure and live
+      auto-allow/model-default application with no GUI.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (settings/model-cache tests)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T04, T05.  
+**Files likely touched:** `crates/warp-agent-core/src/{settings,model_cache}.rs`,
+`runtime/settings.rs`, core tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T09 — Durable runtime state, run journal and idempotency
+
+**Description:** Add versioned `runtime.json` and `runs/<run-id>.json` with
+atomic private persistence, stable opaque run ids, client idempotency keys,
+durable workspace/session/run ownership and persist-before-send/terminal-event
+ordering. Add settings/run query data needed by the door.
+
+**Acceptance criteria:**
+- [ ] A runtime-owned run is persisted before prompt send and terminal state is
+      persisted before any completion event; duplicate idempotency key returns
+      the existing run and never starts a second turn.
+- [ ] Run/session ownership survives a fresh runtime load; unsupported/corrupt
+      documents are left untouched, named in diagnostics and not imported.
+- [ ] Files are atomic/private and tests cover crash seams around write/send/
+      terminal persistence, cancel intent, and a fresh runtime reading the same
+      run/session records.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (durable-state/journal/idempotency
+      probes)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T06.  
+**Files likely touched:** `crates/warp-agent-core/src/runtime/{state,journal,
+runs}.rs`, recovery-facing record types, core tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T10 — Recovery reconciliation and adapter turn observation
+
+**Description:** Implement the recovery state machine over durable runs and
+adapter observation: completed results settle without a prompt; active turns
+reattach; waiting questions restore; idle sessions with a recorded prompt get
+bounded same-session continuation; never-accepted prompts may be submitted
+once; indeterminate/missing sessions become explicit `interrupted`/`failed`.
+Add the needed turn-observation capability to harness adapters.
+
+**Acceptance criteria:**
+- [ ] Fake-harness state-machine tests cover completed, still-active, waiting
+      permission/question, idle-with-prompt continuation, never-accepted
+      resubmission, missing session/harness, indeterminate outcome, attempt
+      limit and cancel-wins; completed/active turns never receive a prompt.
+- [ ] External/unmanaged sessions without a runtime-owned turn are never
+      auto-prompted, auto-answered or auto-deleted; questions never
+      auto-answer; auto-allow follows current settings during recovery.
+- [ ] Observation is adapter-neutral (dsh and opencode-v2 provide active/
+      terminal information where available; opencode v1 uses conservative
+      evidence); no adapter branches leak into the runtime state machine.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (recovery state-machine and
+      adapter observation tests using fake/local stubs)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T07, T09.  
+**Files likely touched:** `crates/warp-agent-core/src/recovery/{mod,reconcile,
+observation}.rs`, harness interface/adapters (`dsh`, `opencode`, `opencode_v2`),
+core recovery tests.  
+**Estimated scope:** Large (keep adapter evidence behind the observation
+interface; split adapter additions into a follow-up if needed).
+
+---
+
+## T11 — Managed-child adoption, reaper handoff and reattach
+
+**Description:** Let a surviving managed harness child be adopted after an
+abnormal CLI exit: persist verified child identity/endpoint/auth privately,
+skip the reaper for an identity-verified child, reattach its event streams and
+turn state, and reap only the remainder. Clean stop stops managed children and
+preserves runs for next-start recovery.
+
+**Acceptance criteria:**
+- [ ] A fake child with matching pid/start-time/argv/health/endpoint is adopted
+      and not reaped; wrong identity/health is not adopted and is reaped by the
+      normal exact-shape sweep; no new orphan type is left unmanaged.
+- [ ] Reattach resumes event/state observation without sending a prompt;
+      clean stop stops children, keeps runs recoverable and unpublishes; an
+      abnormal exit path is covered by a process/adoption probe.
+- [ ] Child secrets/states are private and never logged; external sessions are
+      still never auto-continued.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (adoption/reaper/reattach probes
+      with fake child and scratch home)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T05, T10.  
+**Files likely touched:** core transport/supervisor (`oc.rs`/runtime service),
+`recovery/adopt.rs`, reaper in `oc.rs`, core tests.  
+**Estimated scope:** Medium/Large.
+
+---
+
+## T12 — Door server with protocol-4 headless command surface
+
+**Description:** Move/implement the door server in the headless runtime:
+loopback listener, auth/framing, endpoint publication, protocol-4 commands
+(`ping`, `status`, `models`, `harness`, `run-prompt`, `run`, `runs`, `cancel`,
+`subscribe`/`unsubscribe`, `settings`, `settings-set`, `shutdown`,
+`open-workspace`/`new-chat` naming `gui-required:`), durable run frames and
+error prefixes. GUI attachment itself is T13; no GUI is required here.
+
+**Acceptance criteria:**
+- [ ] Raw-socket tests authenticate correctly, reject malformed/oversized/
+      unknown requests, and exercise every headless command.
+- [ ] `run-prompt` returns an immediate durable id/state, idempotency keys
+      dedupe, `run`/`runs`/`cancel`/run-subscriptions work across reconnect,
+      and completion/progress use stable run ids; settings commands validate/
+      persist via runtime; shutdown gracefully returns then stops.
+- [ ] `open-workspace`/`new-chat` return `gui-required:` when no GUI is
+      attached; endpoint files are private/owned by this host and unpublished
+      safely; no GPUI dependency.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (door wire tests, raw sockets,
+      scratch home)
+- [ ] `cargo test --locked -p warp-agent`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T01, T05–T11.  
+**Files likely touched:** `crates/warp-agent-core/src/{door.rs,protocol.rs}`,
+runtime service wiring, core wire tests.  
+**Estimated scope:** Large.
+
+---
+
+## T13 — GUI attachment and UI-only command forwarding
+
+**Description:** Add the exclusive GUI control connection: `gui-attach`,
+`focus`/`gui-already-attached`, `gui-call`/`gui-reply`, timeout/disconnect
+handling, and forwarding of `open-workspace`/`new-chat` to the attached GUI.
+
+**Acceptance criteria:**
+- [ ] A fake GUI attaches exclusively; a second attach gets
+      `gui-already-attached` and the first gets a `focus` push; disconnect/close
+      clears attachment and UI commands return `gui-required:` again.
+- [ ] Attached GUI receives `gui-call` for each UI-only command and its
+      `gui-reply` resolves the original caller; mid-call disconnect yields
+      `gui-disconnected:` and never a false success; timeouts are bounded.
+- [ ] Concurrent requests/pushes do not corrupt in-flight reads; GUI
+      connection close does not stop the runtime.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent-core` (fake-GUI attach/proxy/timeout
+      probes)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T12.  
+**Files likely touched:** core door/GUI-attach state, protocol helpers, core
+GUI-attach tests.  
+**Estimated scope:** Medium.
+
+---
+
+## T14 — CLI binary, service lifecycle, packaging and CI
+
+**Description:** Add the `warp-agent-cli` console binary and its core version
+helper; implement `serve`, `start`, `stop`, `doctor`, help/version,
+single-owner auto-start, signals/logging, endpoint ownership and failure
+reporting. Ship it as a second bin with explicit `gui_bin`, CI inputs for the
+core crate/all bins/Windows, and no installer schema change.
+
+**Acceptance criteria:**
+- [ ] `warp-agent-cli --help`/`--version` answer before state/logging and create
+      no files; bare/unknown/usage errors exit 2; stdout/stderr and JSON rules
+      hold for lifecycle commands.
+- [ ] `serve` runs one headless host, rejects an old v3 owner without stealing,
+      handles signals/`shutdown` cleanly, stops children and unpublishes;
+      `start` is idempotent/single-flight; `stop` never auto-starts; `doctor`
+      is read-only and reports named failures; all commands are headless and
+      never launch the GUI.
+- [ ] Cargo builds both bins; `app.toml` has explicit `gui_bin = "warp-agent"`;
+      CI passes `core_crate: warp-agent-core`, `build_bins: true`,
+      `windows: true`; the CLI stub/real binary has no GPUI dependency.
+
+**Verification:**
+- [ ] `cargo build --locked --bins`
+- [ ] `cargo test --locked -p warp-agent --test cli_probe` (new lifecycle/help/
+      version/serve/start/stop/doctor probes with scratch homes; `status` is
+      covered in T15)
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+- [ ] CI YAML inputs reviewed in `.github/workflows/ci.yml`
+
+**Dependencies:** T12 (and T04/T10 host/runtime).  
+**Files likely touched:** `src/bin/warp-agent-cli.rs` (+ small CLI modules),
+`crates/warp-agent-core/{build.rs,src/lib.rs}`, `Cargo.toml`, `app.toml`,
+`.github/workflows/ci.yml`, `tests/cli_probe.rs`.  
+**Estimated scope:** Large.
+
+---
+
+## T15 — CLI query/read commands, JSON and exit-code contract
+
+**Description:** Implement the host-backed read/query CLI surface: `status`,
+`models`, `runs`, `runs show`, `workspace list`, `chat list`, `chat show`,
+`harness list`, `harness health`, with no auto-start, human output and one
+`--json` document per command.
+
+**Acceptance criteria:**
+- [ ] Commands connect passively, never start a host, and report the named
+      not-running error/exit 1 when absent; `--json` is valid/one document and
+      human output matches the documented fields for each command.
+- [ ] Unknown ids/refusals exit 1; usage errors exit 2; stdout carries normal
+      data and stderr errors only; no progress lines leak into JSON.
+- [ ] Read-only `harness`/`runs` output does not include prompts/transcripts
+      except explicit `chat show` output (bounded/documented).
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent --test cli_probe`
+- [ ] `cargo test --locked -p warp-agent-core` (runtime fixtures for query
+      shapes)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T14.  
+**Files likely touched:** CLI command modules/`src/bin/warp-agent-cli.rs`,
+`tests/cli_probe.rs`.  
+**Estimated scope:** Medium.
+
+---
+
+## T16 — CLI action commands and auto-start policy
+
+**Description:** Implement action commands: `run` (new/follow-up `--session`,
+`--background`, `--no-wait`, reconnect/idempotent wait), `cancel`,
+`workspace open`, `chat new`, `harness start`/`stop`/`call`. Auto-start only
+these actions; surface `gui-required:`/`gui-disconnected:`; never launch a GUI.
+
+**Acceptance criteria:**
+- [ ] `run` ensures the host, creates a runtime-owned run, waits/reconnects
+      idempotently, exits 0 on completion and 1 on failed/cancelled/
+      interrupted, handles `--no-wait`/`--background`; an external `--session`
+      is refused as invalid.
+- [ ] `workspace open`/`chat new` ensure the host then report named
+      `gui-required:` without a GUI; `cancel` uses the durable id and reports
+      terminal states; `harness start` auto-starts while stop/call do not.
+- [ ] Read-only commands still never auto-start; no action launches the GUI;
+      usage/unknown-arg errors create no state and exit 2.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent --test cli_probe`
+- [ ] `cargo test --locked -p warp-agent-core` (door/runtime fixtures)
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T15, T13.  
+**Files likely touched:** CLI command modules/`src/bin/warp-agent-cli.rs`,
+`tests/cli_probe.rs`.  
+**Estimated scope:** Medium/Large.
+
+---
+
+## T17 — warp-flow client autostart, protocol 4 and error taxonomy
+
+**Description:** Update `warp-flow-core`'s agent door client and run dispatch:
+require protocol 4, use the shared ensure helper only for actual run dispatch
+(host driver and `warp-flow-cli`), keep catalog/passive reads passive, classify
+pre-session startup/auth failures as `DoorUnavailable`, and preserve Flow's
+session creation/send_prompt ownership path.
+
+**Acceptance criteria:**
+- [ ] Flow run dispatch starts a fake headless CLI on demand and never launches
+      a GUI; render/catalog paths do not spawn; missing CLI/spawn failure/v3
+      owner/timeout become named `DoorUnavailable` and no session is created.
+- [ ] Endpoint/token rotation is retried while starting; post-session transport
+      loss remains Flow's existing failed-attempt path; protocol 4 is required
+      and v3 rejected.
+- [ ] `harness create`/`send_prompt` behavior is unchanged; Flow never calls
+      run-prompt/open-workspace/new-chat; tests prove its session remains
+      external/client-owned.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-flow-core --test door_probe`
+- [ ] `cargo test --locked -p warp-flow-core`
+- [ ] `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+- [ ] `cargo run --locked --bin warp-flow-cli -- run <issue-dir> --dry-run`
+
+**Dependencies:** T12, T14, T02.  
+**Files likely touched:** `crates/warp-flow-core/src/door.rs`,
+`crates/warp-flow-core/tests/door_probe.rs`, `src/host.rs`,
+`src/bin/warp-flow-cli.rs`.  
+**Estimated scope:** Medium/Large.
+
+---
+
+## T18 — warp-flow UI copy, docs and ownership/gate probes
+
+**Description:** Update warp-flow's user/CLI copy and docs to the headless
+runtime/auto-start world; verify Flow's workflow gates, waiting states and
+retry budgets are unchanged; keep the titlebar Open Warp Agent action and its
+independent server door untouched.
+
+**Acceptance criteria:**
+- [ ] Waiting/error/catalog copy no longer requires a running Warp Agent GUI
+      and names the headless CLI/update path; README/AGENTS/ADR-0011/app.toml
+      reflect protocol 4, companion autostart and the Flow-owned session rule.
+- [ ] Flow's gate/question/approval/pause/retry tests remain unchanged and
+      green; no new auto-approval or auto-allow is applied to Flow workflow
+      gates; catalog reads remain passive.
+- [ ] Titlebar GUI link and warp-flow's own protocol-1 server are unchanged.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-flow`
+- [ ] `cargo test --locked -p warp-flow-core`
+- [ ] `cargo clippy --locked --all-targets -p warp-flow -p warp-flow-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T17.  
+**Files likely touched:** `src/ui/actions.rs`, `src/ui/run.rs`,
+`src/ui/screens/workflow.rs`, `src/ui/chrome.rs`, `tests/run_probe.rs` /
+actions probes, `README.md`, `AGENTS.md`, `app.toml`, ADR-0011.  
+**Estimated scope:** Medium.
+
+---
+
+## T19 — Warp Station headless AI client path
+
+**Description:** Switch Warp Station's agent client to protocol 4 and the
+headless CLI: resolve/ensure the companion for explicit background actions,
+keep watchers/catalog passive, handle async run-prompt/run/cancel/subscribe via
+durable ids and reconnect/idempotency, and never launch the GUI for background
+work.
+
+**Acceptance criteria:**
+- [ ] Background summary/wand/tag actions spawn/reuse a fake headless CLI and
+      never the GUI; monitor/watcher and passive catalog paths never start a
+      host; missing companion/driver errors are named/once.
+- [ ] Protocol-4 submit returns/uses a durable run id; completion is observed
+      via push/query; cancel targets that id; reconnect after host loss
+      re-queries/resubmits with the same idempotency key and does not duplicate
+      the turn; empty-answer retry no longer creates a second run.
+- [ ] Old v3 doors are rejected; auth races/endpoint rotation retry while
+      starting; Station settings, queued-run order, summaries/auto-commit and
+      tagging behavior remain unchanged.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-station-core`
+- [ ] `cargo test --locked -p warp-station`
+- [ ] `cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T12, T14, T02.  
+**Files likely touched:** `crates/warp-station-core/src/warp.rs`, `src/net.rs`,
+`src/store/mod.rs` (AI readiness/model loads), tests/fake wrappers.  
+**Estimated scope:** Large.
+
+---
+
+## T20 — Warp Station UI actions, fixtures, copy and docs
+
+**Description:** Update Station's window actions and readiness split: ensure
+CLI + GUI for `open-workspace`/`new-chat`/worktree chats, handle
+`gui-required:`/`gui-disconnected:`, keep titlebar GUI launch, update copy and
+all test/probe fixtures for the companion binary and protocol 4.
+
+**Acceptance criteria:**
+- [ ] Open/window/worktree UI actions ensure/launch the GUI (never treat
+      headless start as opening a window), send the right command after attach/
+      retry, and surface named errors instead of false success.
+- [ ] Titlebar/Open Warp Agent launches/focuses the GUI; background AI still
+      requires only CLI; readiness/repair text names update/reinstall when the
+      companion is missing.
+- [ ] Test fixtures include the companion beside fake `warp-agent`; existing
+      probes pass; README/AGENTS/app.toml/copy are updated; no new Station
+      setting or AI solve behavior changes.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-station-core`
+- [ ] `cargo test --locked -p warp-station`
+- [ ] `cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T19.  
+**Files likely touched:** `src/store/mod.rs`, `src/main.rs`,
+`src/ui/{window,launchers,worktrees,settings,summary}.rs`, tests fixtures,
+README/AGENTS/app.toml.  
+**Estimated scope:** Large.
+
+---
+
+## T21 — GUI protocol-4 client adapter layer
+
+**Description:** Build the GUI-side client layer for the existing store seam:
+protocol-4 connection/auth, `gui-attach`, event/subscription bridge, runtime
+session/run/settings/ask commands, reconnect/reply IDs, and fake-door probes.
+It must not own harnesses or block the GPUI thread.
+
+**Acceptance criteria:**
+- [ ] A fake protocol-4 door drives attach, status/settings/session snapshots,
+      event subscriptions, runtime-owned prompt submission, run state/cancel,
+      permission/question replies and GUI command forwarding through the
+      adapter; no GPUI type is used in the core protocol code.
+- [ ] The adapter preserves event ordering/id correlations and handles door
+      disconnect/timeout/auth rotation with named states; it never creates a
+      session for an event or auto-answers an ask.
+- [ ] Legacy GUI runtime remains default during this task; tests prove the new
+      adapter independently with scratch data and fake door/CLI.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent` (new client-adapter probes, headless
+      fake door)
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T12, T13.  
+**Files likely touched:** `src/client.rs` (new), store/client event bridge
+types, new test probe/support, core protocol types.  
+**Estimated scope:** Medium/Large.
+
+---
+
+## T22 — GUI cutover: attach, remove embedded runtime/door, runtime-backed chats/settings/asks
+
+**Description:** Cut the desktop app over to the runtime: ensure/attach the
+CLI at startup, remove the in-process harness/net-thread/door/reaper owner,
+use the client adapter for chat prompts (runtime-owned path), streaming,
+models, settings read/write, permissions/questions, single-instance focus and
+launch-folder forwarding; close only detaches. Move the Flow sheet to its
+GUI-owned runtime. This is the central atomic cutover.
+
+**Acceptance criteria:**
+- [ ] Cold start ensures/attaches a fake CLI and opens a working window; the
+      GUI process spawns no harness/child, opens no door listener/endpoint and
+      has no embedded runtime fallback; old v3 owner is refused with a clear
+      error; no dual owner exists.
+- [ ] Chat send/stream/cancel, models, settings save (all existing save sites),
+      permission/question cards and auto-allow display work through the runtime;
+      UI never arms/auto-answers; runtime owns settings and UI writes only
+      `ui.json`.
+- [ ] Closing the window leaves CLI/runtime work alive; reopening attaches and
+      shows runtime-owned chats; single-instance focus/launch folders work;
+      the Flow sheet still works via its own door runtime.
+- [ ] Existing business/UI tests updated only at transport seams pass; no
+      direct writes to settings/cache/endpoint/runtime files remain in GUI.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent`
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo build --locked --bins`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T21, T08 (and T06/T07/T12/T14).  
+**Files likely touched:** `src/lib.rs`, `src/client.rs`, `src/store/mod.rs` and
+store handlers, `src/settings.rs`, legacy `src/ipc.rs`/`src/oc.rs` removal,
+`src/flow*` runtime move, UI startup/settings/permission wiring.  
+**Estimated scope:** Large (atomic cutover; split internal commits along
+chat/session transport, settings/asks, Flow-sheet relocation if needed; do not
+land dual runtime owners).
+
+---
+
+## T23 — GUI reconnect/recovery, recovered sessions and UI-only commands
+
+**Description:** Add runtime loss/reconnect handling and the attached-GUI
+command server: reconcile after CLI crash/restart without duplicate prompts,
+surface recovered runtime-owned chats and pending asks (hidden background runs
+stay hidden), respect intentional host shutdown, and serve
+`open-workspace`/`new-chat` via `gui-call`/`gui-reply`
+plus focus/second-instance behavior.
+
+**Acceptance criteria:**
+- [ ] Unexpected CLI loss triggers bounded reconnect/ensure and a full
+      snapshot/re-subscribe reconciliation; no prompt is resent; recovered
+      results/chats and pending asks appear once; graceful host shutdown is
+      observed and not immediately undone.
+- [ ] UI-only forwarded commands are performed by the attached GUI with the
+      same workspace/chat/prefill/model/focus semantics; mid-call GUI disconnect
+      yields named error; no GUI means `gui-required:`; second launch focuses/
+      forwards folders.
+- [ ] External Flow sessions are never shown as chats or auto-prompted; close
+      window still detaches only; tests use fake CLI/door and existing UI
+      assertions.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent` (new reconnect/recovery/GUI-command
+      probes)
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T22, T13, T10/T11.  
+**Files likely touched:** `src/lib.rs`, `src/client.rs`, store reconciliation/
+UI command handlers, `src/ui/window.rs` (focus), new tests.  
+**Estimated scope:** Large.
+
+---
+
+## T24 — GUI probe migration and legacy cleanup
+
+**Description:** Rewrite/retire probes and test support that drove the old
+in-process door/store/net runtime so the full existing UI assertion set runs
+against the protocol-4 client/runtime seam; remove dead legacy code/features
+and ensure no dual-owner path or old v3 handshake remains.
+
+**Acceptance criteria:**
+- [ ] All existing UI probes run headless with a fake CLI/protocol-4 door and
+      scratch home; obsolete embedded-door/Store-network test-only paths are
+      removed, with equivalent coverage retained.
+- [ ] No production or test fallback can start an in-process agent runtime or
+      old GUI door; Flow sheet tests prove its independent runtime.
+- [ ] The full Warp Agent app/core test, clippy and fmt gate passes and reports
+      no ignored tests.
+
+**Verification:**
+- [ ] `cargo test --locked -p warp-agent`
+- [ ] `cargo test --locked -p warp-agent-core`
+- [ ] `cargo test --locked -p warp-agent --test door_probe --test flow_sheet_probe --test settings_permissions_probe`
+- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+- [ ] `cargo fmt --all --check`
+
+**Dependencies:** T23.  
+**Files likely touched:** `tests/**` probe seams/support, removed legacy
+`src/ipc.rs`/test support if not already gone, app test helpers.  
+**Estimated scope:** Large.
+
+---
+
+## T25 — Architecture ADR, user docs and cross-app contract
+
+**Description:** Record the accepted architecture in a warp-agent ADR and
+update the user/agent docs and suite contract: CLI reference, README/AGENTS,
+runtime/door ownership, protocol 4, durable recovery/ownership rules, companion
+auto-start, and the cross-app contract text in warp-suite plus client docs.
+
+**Acceptance criteria:**
+- [ ] ADR records the single CLI runtime, protocol 4, ownership/recovery,
+      settings/state ownership, GUI-only commands and companion resolution.
+- [ ] `docs/cli.md` documents the actual commands/options/JSON/exit codes and
+      auto-start rules; warp-agent README/AGENTS describe CLI-owned runtime,
+      data paths, old GUI door removal and management commands; no stale
+      "starting Warp Agent window enables AI" copy remains in the contract docs.
+- [ ] warp-suite README cross-app contract names CLI-owned protocol 4, session/
+      run ownership and GUI-required commands; Station/warp-flow docs updated by
+      their tasks; packaging/CI docs match the second bin and companion helper.
+
+**Verification:**
+- [ ] `cargo fmt --all --check` in warp-agent, warp-station, warp-flow and warp-suite
+- [ ] Documentation search shows no stale ownership/start instructions
+      (targeted grep recorded)
+- [ ] CLI `--help`/`--version` and docs command list match (recorded output)
+
+**Dependencies:** T01–T24.  
+**Files likely touched:** `docs/adr/` (new ADR), `README.md`, `AGENTS.md`,
+`docs/cli.md`, `warp-suite/README.md`, related doc notes.  
+**Estimated scope:** Medium.
+
+---
+
+## Checkpoints
+
+### Checkpoint A — After T01–T02 (contract and bootstrap)
+- [ ] `cargo test --locked -p warpui-kit-platform`, clippy and fmt pass
+- [ ] Protocol 4 constants/framing and companion resolve/ensure tests pass
+      with fake executable and local fake door
+- [ ] No fallback to PATH/neighbours or GUI launch; human reviewed the
+      protocol/helper contract
+
+### Checkpoint B — After T03–T04 (extraction)
+- [ ] Core crate builds/tests with zero GPUI dependency
+- [ ] Flow sheet decoupled and probes pass; desktop app still builds/tests
+      through the temporary legacy seam
+- [ ] No duplicated harness/transport implementations; human reviewed the
+      crate boundary
+
+### Checkpoint C — After T05–T08 (headless runtime paths)
+- [ ] Fake-harness tests prove harness lifecycle/catalog, prompt/cancel,
+      permissions/questions/auto-allow and settings/cache ownership
+- [ ] Core/no-GPUI, app smoke/probes, clippy and fmt pass
+- [ ] Human reviewed ownership/settings/auto-allow semantics
+
+### Checkpoint D — After T09–T11 (durability and recovery)
+- [ ] Journal/idempotency/adoption/recovery state-machine tests pass
+- [ ] Completed/active turns are never re-prompted; external sessions are never
+      auto-continued; bounded continuation and interrupt reasons are proven
+- [ ] Human reviewed recovery safety before exposing the door
+
+### Checkpoint E — After T12–T16 (door and CLI)
+- [ ] Protocol-4 raw-socket and GUI attach/proxy tests pass
+- [ ] CLI lifecycle/read/action probes, single-owner auto-start, old v3
+      rejection and GUI-required errors pass; Linux/Windows bin builds configured
+- [ ] `cargo test --locked -p warp-agent`, core tests, clippy and fmt pass
+- [ ] Human reviewed CLI UX/exit codes/auto-start policy before client migration
+
+### Checkpoint F — After T17–T20 (sibling clients)
+- [ ] Warp Station and warp-flow core/app tests, clippy and fmt pass
+- [ ] Fake-CLI probes show background Station work and Flow steps with no GUI
+      launch, no host start on passive paths, and no external Flow session
+      auto-continuation/auto-answer
+- [ ] Flow gates/retry and Station settings/queue behavior unchanged; human
+      reviewed copy/UX
+
+### Checkpoint G — After T21–T24 (GUI cutover)
+- [ ] GUI attach/close/reopen, runtime-backed chat/settings/asks, single
+      instance and Flow sheet probes pass; no embedded runtime/door remains
+- [ ] Reconnect/recovery reconciles without duplicate prompts; UI-only commands
+      work through an attached GUI and fail named without one
+- [ ] Legacy probe/test paths removed; full Warp Agent gate passes; human
+      reviewed the desktop experience
+
+### Checkpoint H — Final (after T25)
+- [ ] All tasks checked with evidence; no unchecked box remains in this file
+      or [`plan.md`](plan.md)
+- [ ] Warp Agent app/core tests, `cargo build --locked --bins`, clippy and fmt
+      pass; Warp Station, warp-flow and warp-suite kit gates pass
+- [ ] CI YAML builds both Warp Agent bins on Linux and Windows
+- [ ] Owner-assisted manual smoke recorded: real harness CLI run + restart
+      recovery, GUI closed during Station wand/Flow step, reopen shows
+      recovered runtime-owned chats (hidden background runs stay hidden),
+      auto-allow countdown/instant/off and
+      question-wait, old-v3 rejection, no orphan children/stale endpoint
+- [ ] Cross-app contract docs/ADRs match the shipped behavior; human approved
+      the result

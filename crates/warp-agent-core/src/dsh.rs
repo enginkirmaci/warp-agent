@@ -1270,7 +1270,7 @@ pub(crate) async fn model_catalog(handle: &DshHandle) -> Result<Vec<ModelInfo>> 
                         .collect()
                 })
                 .unwrap_or_default();
-            variants.sort_by_key(|v| (crate::store::variant_rank(v), v.to_lowercase()));
+            variants.sort_by_key(|v| (crate::variant_rank(v), v.to_lowercase()));
             models.push(ModelInfo {
                 key: format!("{provider}/{name}"),
                 harness: harness_id(),

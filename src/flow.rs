@@ -22,10 +22,11 @@
 //!
 //! The driver is spawned on the GUI's own Flow runtime
 //! (`crate::flow_runtime`), never on the agent net thread and never on the UI
-//! thread. It reports through the app's one event pump as [`FlowEvent`]s;
-//! commands arrive over an `async_channel` the store owns ([`FlowSender`]). No
-//! file read, no connect and no socket wait happens in a render path: the
-//! render reads what the driver already put in the store.
+//! thread. It reports [`FlowEvent`]s on its own event lane (a second pump
+//! beside the agent `UiEvent` pump); commands arrive over an `async_channel`
+//! the store owns ([`FlowSender`]). No file read, no connect and no socket wait
+//! happens in a render path: the render reads what the driver already put in
+//! the store.
 //!
 //! ## Absent is a first-class answer
 //!

@@ -180,6 +180,63 @@ def manifests() -> list[Path]:
     )
 
 
+def nested_locks() -> list[Path]:
+    """Path-crate lockfiles that live under the app root, not the app's own."""
+    return sorted(
+        path
+        for path in ROOT.rglob("Cargo.lock")
+        if path != LOCK_FILE and SKIP_DIRS.isdisjoint(path.relative_to(ROOT).parts)
+    )
+
+
+def nested_lock_pairs() -> list[tuple[Path, Path]]:
+    """(standalone manifest, its own lockfile) for path crates under the app."""
+    pairs: list[tuple[Path, Path]] = []
+    for manifest in manifests():
+        if manifest == ROOT / "Cargo.toml":
+            continue
+        lock = manifest.parent / "Cargo.lock"
+        if lock.is_file():
+            pairs.append((manifest, lock))
+    return pairs
+
+
+def package_names() -> set[str]:
+    names: set[str] = set()
+    for path in manifests():
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        name = data.get("package", {}).get("name")
+        if name:
+            names.add(str(name))
+    return names
+
+
+def sync_nested_locks(version: str) -> None:
+    """Keep the path crate's standalone lockfile package version in step.
+
+    The root lockfile belongs to the app and is refreshed by `cargo update
+    --workspace`; a path crate built standalone keeps its own lockfile, which
+    Cargo does not update from the app root. This pre-commit helper only
+    rewrites that package's version entry: a dependency change must regenerate
+    the standalone lock with cargo (`cargo update --manifest-path <crate>/Cargo.toml`
+    or `cargo generate-lockfile --manifest-path <crate>/Cargo.toml`), never a
+    manual edit.
+    """
+    names = package_names()
+    for path in nested_locks():
+        text = path.read_text(encoding="utf-8")
+        for name in names:
+            pattern = re.compile(
+                r'(\[\[package\]\]\nname = "'
+                + re.escape(name)
+                + r'"\nversion = ")[^"]*(")'
+            )
+            text = pattern.sub(
+                lambda match: match.group(1) + version + match.group(2), text
+            )
+        path.write_text(text, encoding="utf-8")
+
+
 def replace_package_version(text: str, version: str) -> str:
     lines = text.splitlines(keepends=True)
     in_package = False
@@ -224,6 +281,7 @@ def sync_cargo(version: str) -> None:
     else:
         fail(f"cargo update --workspace failed:\n{run.stderr.strip()}")
     check_locked()
+    sync_nested_locks(version)
 
 
 def check_locked() -> dict:
@@ -237,6 +295,28 @@ def check_locked() -> dict:
     if run.returncode != 0:
         fail(f"Cargo.lock is stale; run `cargo update --workspace`:\n{run.stderr.strip()}")
     return json.loads(run.stdout)
+
+
+def check_nested_locked(manifest: Path) -> str | None:
+    """Validate one path crate's own lockfile without compiling or editing it."""
+    cargo = find_cargo()
+    args = [
+        cargo,
+        "metadata",
+        "--locked",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(manifest),
+    ]
+    last = None
+    for extra in (["--offline"], []):
+        run = subprocess.run([*args, *extra], cwd=ROOT, text=True, capture_output=True)
+        if run.returncode == 0:
+            return None
+        last = run
+    assert last is not None
+    return (last.stderr or last.stdout).strip()
 
 
 def stage(paths: list[Path]) -> None:
@@ -280,7 +360,7 @@ def cmd_bump(argv: list[str]) -> int:
     new = mutate_version(lambda version: bump_semver(version, kind))
     sync_cargo(new)
     if not no_stage:
-        stage([VERSION_FILE, LOCK_FILE, *manifests()])
+        stage([VERSION_FILE, LOCK_FILE, *manifests(), *nested_locks()])
     print(f"version: {old} -> {new}")
     return 0
 
@@ -302,11 +382,11 @@ def cmd_pre_commit(argv: list[str]) -> int:
     current = read_facts()
     new = bump_semver(current["version"], "patch")
     if dry_run:
-        print(f"version: {current['version']} -> {new}; would stage version.toml, Cargo.toml files, Cargo.lock")
+        print(f"version: {current['version']} -> {new}; would stage version.toml, Cargo.toml files, Cargo.lock files")
         return 0
     mutate_version(lambda version: new)
     sync_cargo(new)
-    stage([VERSION_FILE, LOCK_FILE, *manifests()])
+    stage([VERSION_FILE, LOCK_FILE, *manifests(), *nested_locks()])
     print(f"version: {current['version']} -> {new}")
     return 0
 
@@ -330,6 +410,43 @@ def check_errors() -> list[str]:
         text = manifest.read_text(encoding="utf-8")
         if re.search(r"(?m)^\s*version\.workspace\s*=\s*true", text):
             errors.append(f"{manifest.relative_to(ROOT)}: version.workspace inherited; use a literal version")
+
+    checked = {Path(package["manifest_path"]).resolve() for package in packages}
+    for manifest in manifests():
+        if manifest.resolve() in checked:
+            continue
+        data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        package = data.get("package", {})
+        if package and package.get("version") != version:
+            errors.append(
+                f"{manifest.relative_to(ROOT)}: {package.get('name')} "
+                f"is {package.get('version')}, version.toml is {version}"
+            )
+
+    names = package_names()
+    for lock in nested_locks():
+        text = lock.read_text(encoding="utf-8")
+        for name in names:
+            pattern = re.compile(
+                r'\[\[package\]\]\nname = "'
+                + re.escape(name)
+                + r'"\nversion = "([^"]*)"'
+            )
+            for found in pattern.finditer(text):
+                if found.group(1) != version:
+                    errors.append(
+                        f"{lock.relative_to(ROOT)}: {name} is {found.group(1)}, "
+                        f"version.toml is {version}"
+                    )
+
+    for manifest, lock in nested_lock_pairs():
+        error = check_nested_locked(manifest)
+        if error:
+            errors.append(
+                f"{lock.relative_to(ROOT)} is stale for "
+                f"{manifest.relative_to(ROOT)}; run `cargo update --manifest-path "
+                f"{manifest.relative_to(ROOT)}`:\n{error}"
+            )
 
     app_file = ROOT / "app.toml"
     if app_file.is_file():

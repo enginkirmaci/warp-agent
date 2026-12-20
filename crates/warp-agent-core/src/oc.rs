@@ -1,7 +1,7 @@
 //! opencode server + REST/SSE protocol client + the network thread.
 //!
 //! All network work happens on a dedicated thread running its own tokio
-//! runtime; the GPUI UI talks to it through two async channels (NetCommand in,
+//! runtime; the UI/host talks to it through two async channels (NetCommand in,
 //! UiEvent out). The chat is driven purely by the /event stream: the message
 //! POST is fire-and-forget, assistant output arrives as message.part.updated
 //! events whose "part" carries the full text-so-far each time.
@@ -34,7 +34,7 @@ pub const RECONNECT_RESET_AFTER: Duration = Duration::from_secs(60);
 
 /// Give up reconnecting after this many consecutive failed tries; a
 /// connection that stayed up for [`RECONNECT_RESET_AFTER`] restarts the count.
-pub(crate) const RECONNECT_MAX_ATTEMPTS: u32 = 10;
+pub const RECONNECT_MAX_ATTEMPTS: u32 = 10;
 
 // ---- data types ----------------------------------------------------------
 
@@ -466,7 +466,7 @@ fn parent_pid_from_stat(stat: &str) -> Option<u32> {
 /// server of a live instance (its parent is still alive) are never candidates.
 /// A failure is logged and startup continues.
 #[cfg(unix)]
-pub(crate) fn reap_stale_children() {
+pub fn reap_stale_children() {
     // SAFETY: getuid reads the calling process's own real user id; it has no
     // preconditions and cannot fail.
     let current_uid = unsafe { libc::getuid() };
@@ -500,7 +500,7 @@ pub(crate) fn reap_stale_children() {
 
 /// Windows has no `/proc/<pid>/cmdline`, so the sweep is a no-op there.
 #[cfg(not(unix))]
-pub(crate) fn reap_stale_children() {}
+pub fn reap_stale_children() {}
 
 /// Read one process's parent, owner and command line and reduce them to the
 /// stale managed child they describe.
@@ -1104,7 +1104,7 @@ impl ApiClient {
                         .map(|v| v.keys().cloned().collect())
                         .unwrap_or_default();
                     // picker order = effort tiers low→max, not alphabetical
-                    variants.sort_by_key(|v| (crate::store::variant_rank(v), v.to_lowercase()));
+                    variants.sort_by_key(|v| (crate::variant_rank(v), v.to_lowercase()));
                     let context_limit = m
                         .pointer("/limit/context")
                         .and_then(Value::as_i64)
@@ -1677,21 +1677,18 @@ pub enum UiEvent {
         call_id: u64,
         result: Result<Value, String>,
     },
-    /// One event from warp-flow's door client (`crate::flow`), relayed by the
-    /// GUI-owned Flow runtime (`crate::flow_runtime`): the board, a pushed host
-    /// run, the door's standing, or the answer to this person's answer / run
-    /// action.
-    Flow {
-        event: crate::flow::FlowEvent,
-    },
 }
 
-// ---- the net thread -------------------------------------------------------
+// ---- the legacy in-process net thread (compatibility section) -------------
 //
 // Every managed harness runs through its adapter. The net thread asks the
 // registry factory for an instance (through the host), starts it and forwards
-// the adapter's typed event stream to the store; requests are dispatched to
+// the adapter's typed event stream to the host; requests are dispatched to
 // the same instance. The thread itself owns no protocol.
+//
+// This thread and its door are the desktop app's current in-process owner,
+// moved with the UI-free cluster so there is one implementation. T22 replaces
+// them with the CLI-hosted runtime and removes this compatibility section.
 
 /// One running managed harness: the adapter behind it and the task forwarding
 /// its typed events to the store.
@@ -1714,6 +1711,9 @@ impl NetSender {
     }
 }
 
+/// Start the legacy in-process agent net thread and its door (compatibility
+/// section until T22). The app keeps its one owner process; this spawns no
+/// second runtime owner.
 pub fn spawn_net_thread() -> (
     std::thread::JoinHandle<()>,
     NetSender,
@@ -1726,10 +1726,9 @@ pub fn spawn_net_thread() -> (
 /// The same thread over an explicit registry: the seam a test drives with the
 /// fake adapter instead of a real harness.
 ///
-/// Returns the UI's command sender, the sender other GUI-owned producers
-/// (warp-flow's Flow runtime) use to reach the same `UiEvent` pump, and that
-/// pump's receiver. The agent net thread does not start warp-flow's client and
-/// needs no Flow command sender or receiver.
+/// Returns the host's command sender, the sender for the `UiEvent` pump, and
+/// that pump's receiver. Other host-owned background producers get their own
+/// lane; this thread owns only the agent transport.
 #[doc(hidden)]
 pub fn spawn_net_thread_with(
     registry: crate::harness::HarnessRegistry,
@@ -2676,23 +2675,7 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::decode_base64;
-
-    /// The agent net thread returns no warp-flow command lane: the GUI's Flow
-    /// runtime owns the Flow client and its sender.
-    #[test]
-    fn spawning_the_net_thread_has_no_flow_lane() {
-        type Spawn = fn(
-            crate::harness::HarnessRegistry,
-        ) -> (
-            std::thread::JoinHandle<()>,
-            NetSender,
-            async_channel::Sender<UiEvent>,
-            async_channel::Receiver<UiEvent>,
-        );
-        let spawn: Spawn = spawn_net_thread_with;
-        let _ = spawn;
-    }
+    use crate::decode_base64;
 
     #[test]
     fn base64_roundtrips_rfc4648_vectors() {

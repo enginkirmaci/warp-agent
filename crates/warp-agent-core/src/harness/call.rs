@@ -750,7 +750,7 @@ fn attachments(params: &Value) -> Result<Vec<crate::harness::Attachment>, String
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| "attachment data is required".to_string())?;
-        let bytes = crate::store::decode_base64(data)
+        let bytes = crate::decode_base64(data)
             .ok_or_else(|| format!("attachment {filename} is not valid base64"))?;
         attachments.push(crate::harness::Attachment {
             filename: filename.to_string(),

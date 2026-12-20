@@ -6,13 +6,18 @@
 //! workspace for opencode v1 and one app-wide dsh singleton, and the store
 //! consumes their typed event streams.
 
-pub(crate) mod bridge;
-pub(crate) mod call;
+#[doc(hidden)]
+pub mod bridge;
+#[doc(hidden)]
+pub mod call;
 mod dsh;
 mod host;
 mod interface;
-mod opencode;
+#[doc(hidden)]
+pub mod opencode;
 mod opencode_v2;
+#[doc(hidden)]
+pub mod patch;
 mod registry;
 mod shared;
 mod types;

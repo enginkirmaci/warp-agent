@@ -45,6 +45,8 @@ use std::time::{Duration, Instant};
 pub use tile::*;
 use warpui_kit_platform::config::KeyMap;
 
+pub(crate) use warp_agent_core::variant_rank;
+
 pub const DEFAULT_MODEL_ENTRY: &str = "(server default)";
 pub const DEFAULT_VARIANT_ENTRY: &str = "(default)";
 pub const DEFAULT_AGENT_ENTRY: &str = "(default build)";
@@ -142,21 +144,6 @@ fn session_chat_settings(messages: &[StoredMessage]) -> Option<(String, Option<S
         .and_then(serde_json::Value::as_str)
         .map(String::from);
     Some((format!("{provider}/{model}"), variant))
-}
-
-/// Effort rank for the variant names opencode serves (models.dev tiers):
-/// minimal/none < low < medium < high < xhigh < max; unknown names rank below
-/// everything. Ties break toward the later list entry (the list is sorted).
-pub(crate) fn variant_rank(v: &str) -> i32 {
-    match v.to_lowercase().as_str() {
-        "off" | "minimal" | "none" => 0,
-        "low" => 1,
-        "medium" | "mid" => 2,
-        "high" => 3,
-        "xhigh" => 4,
-        "max" => 5,
-        _ => -1,
-    }
 }
 
 /// The model's top-tier variant, for the "always highest variant" default.
@@ -380,8 +367,8 @@ pub struct Store {
     pub fonts: FontTokens,
     pub tool_tips_visible: bool,
     /// warp-flow's door as the Flow sheet sees it: the board, the moving runs
-    /// and this person's answers and run actions. Fed through the app's
-    /// `UiEvent` pump by the GUI's own Flow runtime; the sheet only reads it.
+    /// and this person's answers and run actions. Fed through the app's own
+    /// Flow event pump by the GUI's own Flow runtime; the sheet only reads it.
     pub flow: FlowData,
 
     pub workspaces: Vec<WorkspaceItem>,
@@ -454,8 +441,8 @@ pub struct Store {
     // event handling maps (MainViewModel fields)
     net: crate::oc::NetSender,
     /// The UI's end of the Flow client on the GUI's own background runtime.
-    /// Commands are non-blocking sends; every answer comes back through
-    /// `UiEvent::Flow`.
+    /// Commands are non-blocking sends; every answer comes back on the Flow
+    /// event lane, never through the agent `UiEvent` pump.
     flow_tx: crate::flow::FlowSender,
     /// The GUI-owned Flow runtime while the app runs; probes that drive their
     /// own client leave it absent.

@@ -1,0 +1,38 @@
+[package]
+name = "warp-agent-core"
+version = "0.1.116"
+edition = "2024"
+description = "Headless Warp Agent runtime core — harness transports, settings and the legacy in-process owner; no UI dependencies"
+license = "GPL-3.0"
+repository = "https://github.com/enginkirmaci/warp-agent"
+publish = false
+
+[dependencies]
+# kit line: pinned by tag, patched to kits/ by warp-suite's local build
+# `default-features = false`: the assets feature is the app's UI half; the
+# core takes only the io/logging/config/door/platform halves
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-platform", default-features = false }
+warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-worktree" }
+
+# third-party
+anyhow = "1"
+async-channel = "2"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# the pure hunk re-diff behind harness/shared.rs's filediffs (warpui-kit-diff
+# itself links the UI stack and so cannot sit in the headless core graph)
+similar = { version = "2", default-features = false, features = ["text"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
+# dsh web client: plain ws:// on loopback, no TLS features needed
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+tracing = "0.1"
+tracing-appender = "0.2"
+
+[build-dependencies]
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-build" }
+
+[target.'cfg(unix)'.dependencies]
+# PR_SET_PDEATHSIG for the spawned serve/dsh children
+libc = "0.2"

@@ -4,8 +4,9 @@
 //!
 //! Everything here arrives already parsed from the client (`crate::flow`) on
 //! the GUI's own background Flow runtime (`crate::flow_runtime`), through the
-//! app's one `UiEvent` pump. A render only reads this struct, so the sheet
-//! never touches a socket, a file or a lock.
+//! app's own Flow event pump (a second `pump::spawn` beside the agent
+//! `UiEvent` pump). A render only reads this struct, so the sheet never
+//! touches a socket, a file or a lock.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -359,7 +360,8 @@ impl Store {
     /// One event from the Flow client. Notifies only when something the
     /// surface draws moved: the board is polled every few seconds and an
     /// unchanged answer must not repaint the window.
-    pub(crate) fn on_flow_event(&mut self, event: FlowEvent, cx: &mut Context<Self>) {
+    #[doc(hidden)]
+    pub fn on_flow_event(&mut self, event: FlowEvent, cx: &mut Context<Self>) {
         let changed = match event {
             FlowEvent::Status(status) => {
                 let changed = self.flow.status != status;

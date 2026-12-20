@@ -211,8 +211,11 @@ app's UI tests remain in `tests/`.
 - **Migration regression:** existing harness/adapter tests move with their
   modules, with store-dependent test cases rewritten against runtime fakes or
   kept in the app.
-- **No-GPUI check:** `cargo tree -p warp-agent-core --edges normal` must not
-  contain `gpui`, `gpui-kit` or `gpui-platform` (or an equivalent CI guard).
+- **No-GPUI check:** standalone
+  `cargo tree --manifest-path crates/warp-agent-core/Cargo.toml --edges normal`
+  must not contain `gpui`, `gpui-kit` or `gpui-platform` (or an equivalent CI
+  guard). Do not use `-p` from the app root: app feature unification adds GPUI
+  to that shared graph.
 
 ## Boundaries
 

@@ -3,6 +3,10 @@
 //! workspaces, starts chats and runs one-shot prompts through it. The app
 //! itself never depends on a client — commands relay to the store through
 //! the UiEvent pump and answers ride a oneshot back to the wire.
+//!
+//! This is the legacy in-process door owner: it lives in the core's
+//! compatibility section only while the desktop app still runs the agent net
+//! thread in its own process; T22 replaces it with the CLI-hosted door.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;

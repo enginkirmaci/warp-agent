@@ -20,7 +20,7 @@ use crate::oc::{
 };
 
 /// The `info` object of one message snapshot.
-pub(crate) fn message_info_json(message: &MessageSnapshot) -> Value {
+pub fn message_info_json(message: &MessageSnapshot) -> Value {
     let mut info = json!({
         "id": message.id,
         "sessionID": message.session.as_str(),
@@ -58,7 +58,7 @@ fn tokens_json(tokens: TokenUsage) -> Value {
 }
 
 /// One full part snapshot as the transcript parser reads it.
-pub(crate) fn part_json(part: &PartSnapshot) -> Value {
+pub fn part_json(part: &PartSnapshot) -> Value {
     let mut payload = json!({
         "id": part.id,
         "sessionID": part.session.as_str(),
@@ -111,7 +111,7 @@ fn tool_state_json(tool: &ToolSnapshot) -> Value {
 }
 
 /// A restored transcript, rebuilt from typed history.
-pub(crate) fn stored_messages(history: Vec<HistoryMessage>) -> Vec<StoredMessage> {
+pub fn stored_messages(history: Vec<HistoryMessage>) -> Vec<StoredMessage> {
     history
         .into_iter()
         .map(|history| {
@@ -144,7 +144,7 @@ pub(crate) fn stored_messages(history: Vec<HistoryMessage>) -> Vec<StoredMessage
 
 /// Typed history from the app's stored message shape. Reuses the live event
 /// translation so a restored part and a streamed one carry the same fields.
-pub(crate) fn history_from_stored(
+pub fn history_from_stored(
     session: &SessionId,
     messages: Vec<StoredMessage>,
 ) -> Vec<HistoryMessage> {
@@ -189,7 +189,7 @@ pub(crate) fn history_from_stored(
 }
 
 /// One session summary as the store's chat lists read it.
-pub(crate) fn session_info(summary: SessionSummary) -> SessionInfo {
+pub fn session_info(summary: SessionSummary) -> SessionInfo {
     SessionInfo {
         id: summary.id.as_str().to_string(),
         title: summary.title,
@@ -202,7 +202,7 @@ pub(crate) fn session_info(summary: SessionSummary) -> SessionInfo {
 }
 
 /// The model catalog, tagged with the harness that serves it.
-pub(crate) fn model_infos(harness: &HarnessId, models: Vec<Model>) -> Vec<ModelInfo> {
+pub fn model_infos(harness: &HarnessId, models: Vec<Model>) -> Vec<ModelInfo> {
     models
         .into_iter()
         .map(|model| ModelInfo {
@@ -215,7 +215,7 @@ pub(crate) fn model_infos(harness: &HarnessId, models: Vec<Model>) -> Vec<ModelI
 }
 
 /// The agent catalog.
-pub(crate) fn agent_infos(agents: Vec<Agent>) -> Vec<AgentInfo> {
+pub fn agent_infos(agents: Vec<Agent>) -> Vec<AgentInfo> {
     agents
         .into_iter()
         .map(|agent| AgentInfo {
@@ -227,7 +227,7 @@ pub(crate) fn agent_infos(agents: Vec<Agent>) -> Vec<AgentInfo> {
 }
 
 /// One command/skill catalog as the composer menu reads it.
-pub(crate) fn command_infos(commands: Vec<Command>, skills: Vec<Skill>) -> Vec<CommandInfo> {
+pub fn command_infos(commands: Vec<Command>, skills: Vec<Skill>) -> Vec<CommandInfo> {
     let mut infos: Vec<CommandInfo> = commands
         .into_iter()
         .map(|command| CommandInfo {
@@ -247,7 +247,7 @@ pub(crate) fn command_infos(commands: Vec<Command>, skills: Vec<Skill>) -> Vec<C
 }
 
 /// The pending forms as the question card reads them.
-pub(crate) fn question_requests(forms: Vec<FormRequest>) -> Vec<QuestionRequestInfo> {
+pub fn question_requests(forms: Vec<FormRequest>) -> Vec<QuestionRequestInfo> {
     forms
         .into_iter()
         .map(|form| QuestionRequestInfo {
@@ -278,7 +278,7 @@ pub(crate) fn question_requests(forms: Vec<FormRequest>) -> Vec<QuestionRequestI
 /// The typed forms for the pending questions the server reports; the inverse
 /// of [`question_requests`], so a pulled question answers through the same
 /// form-reply path as a streamed one.
-pub(crate) fn form_requests(requests: Vec<QuestionRequestInfo>) -> Vec<FormRequest> {
+pub fn form_requests(requests: Vec<QuestionRequestInfo>) -> Vec<FormRequest> {
     requests
         .into_iter()
         .map(|request| FormRequest {
@@ -325,7 +325,7 @@ pub(crate) fn form_requests(requests: Vec<QuestionRequestInfo>) -> Vec<FormReque
 
 /// The typed answer for a question card's per-question selections.
 /// A form answer keyed by the field ids the question card carried.
-pub(crate) fn form_answer_for_ids(
+pub fn form_answer_for_ids(
     field_ids: &[String],
     answers: Vec<Vec<String>>,
 ) -> super::types::FormAnswer {
@@ -347,7 +347,7 @@ pub(crate) fn form_answer_for_ids(
 }
 
 #[cfg(test)]
-pub(crate) fn form_answer_for(
+pub fn form_answer_for(
     form: Option<&FormRequest>,
     answers: Vec<Vec<String>>,
 ) -> super::types::FormAnswer {

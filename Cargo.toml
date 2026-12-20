@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent"
-version = "0.1.115"
+version = "0.1.116"
 edition = "2024"
 description = "WarpAgent — a tile-grid chat client for opencode serve, rebuilt on GPUI"
 license = "GPL-3.0"
@@ -11,6 +11,10 @@ publish = false
 # real window; src/main.rs only carries the console attribute and calls run().
 
 [dependencies]
+# the UI-free runtime core: harnesses, transports, settings and the legacy
+# in-process net thread/door, re-exported by src/lib.rs until T22 removes
+# that owner
+warp-agent-core = { path = "crates/warp-agent-core" }
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
 warpui-kit-core = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-core" }
 # all-languages also feeds the chat code-block grammars; a removed diff dep

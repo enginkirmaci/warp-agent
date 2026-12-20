@@ -3,17 +3,16 @@
 //! `crate::flow` speaks warp-flow's door and nothing else; the agent net thread
 //! in `crate::oc` must not own or depend on warp-flow. This module is the seam:
 //! a dedicated OS thread with its own tokio runtime runs the Flow client, owns
-//! its command lane, and forwards every [`FlowEvent`] into the app's one
-//! [`UiEvent`] pump as [`UiEvent::Flow`]. The app starts it in `run()` and stops
-//! it through `Store::shutdown`; the Flow sheet and the door protocol are
-//! unchanged.
+//! its command lane, and reports every [`FlowEvent`] on the app's own Flow
+//! event lane (a second `warpui_kit_core::pump` beside the agent `UiEvent`
+//! pump). The app starts it in `run()` and stops it through `Store::shutdown`;
+//! the Flow sheet and the door protocol are unchanged.
 
 use std::path::PathBuf;
 
 use crate::flow::{self, FlowCommand, FlowEvent, FlowSender, Timing};
-use crate::oc::UiEvent;
 
-/// The GUI's Flow client: commands in, events out into the app's event pump.
+/// The GUI's Flow client: commands in, events out into the Flow event lane.
 ///
 /// Dropping the runtime (or calling [`Self::stop`]) stops the client on its
 /// background thread; the store's [`FlowSender`] clone cannot keep the driver
@@ -26,7 +25,7 @@ pub struct FlowRuntime {
 
 impl FlowRuntime {
     /// Start the app's Flow client on its own thread, reporting into `events`.
-    pub fn spawn(events: async_channel::Sender<UiEvent>) -> Self {
+    pub fn spawn(events: async_channel::Sender<FlowEvent>) -> Self {
         Self::spawn_with(flow::endpoint_dir(), events, Timing::default())
     }
 
@@ -35,7 +34,7 @@ impl FlowRuntime {
     #[doc(hidden)]
     pub fn spawn_with(
         endpoint: PathBuf,
-        events: async_channel::Sender<UiEvent>,
+        events: async_channel::Sender<FlowEvent>,
         timing: Timing,
     ) -> Self {
         let (command_tx, command_rx) = async_channel::unbounded::<FlowCommand>();
@@ -77,11 +76,11 @@ impl Drop for FlowRuntime {
     }
 }
 
-/// The Flow client's task on the GUI-owned runtime: bridge its events into the
-/// app's `UiEvent` lane until the client exits or the GUI stops the runtime.
+/// The Flow client's task on the GUI-owned runtime: forward its events onto the
+/// Flow event lane until the client exits or the GUI stops the runtime.
 async fn flow_main(
     endpoint: PathBuf,
-    events: async_channel::Sender<UiEvent>,
+    events: async_channel::Sender<FlowEvent>,
     commands: async_channel::Receiver<FlowCommand>,
     stop: async_channel::Receiver<()>,
     timing: Timing,
@@ -90,7 +89,7 @@ async fn flow_main(
     let drive = tokio::spawn(flow::drive_with(endpoint, flow_events_tx, commands, timing));
     let forward = async move {
         while let Ok(event) = flow_events_rx.recv().await {
-            if events.send(UiEvent::Flow { event }).await.is_err() {
+            if events.send(event).await.is_err() {
                 break;
             }
         }
@@ -116,7 +115,7 @@ mod tests {
         let _lock = crate::store::test_support::lock_home();
         let _home = crate::store::test_support::HomeGuard::new();
         let store = cx.update(crate::store::Store::for_probe);
-        let (events_tx, events_rx) = async_channel::unbounded::<UiEvent>();
+        let (events_tx, events_rx) = async_channel::unbounded::<FlowEvent>();
         let missing = std::env::temp_dir().join(format!(
             "warp-agent-flow-runtime-shutdown-{}",
             std::process::id()

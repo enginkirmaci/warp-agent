@@ -19,7 +19,7 @@ use super::types::{
 /// its approvals and its one event stream.
 ///
 /// Every method is called on the app's net thread: it may block on the
-/// harness's I/O, and it must never run on the GPUI thread. The store and the
+/// harness's I/O, and it must never run on the UI thread. The store and the
 /// UI reach the host, not an adapter directly.
 pub trait Harness: Send + Sync {
     /// The stable id this instance was created for.

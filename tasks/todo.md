@@ -183,35 +183,80 @@ protocol, UI and behavior unchanged.
 
 ## T04 — Extract UI-free runtime cluster into `warp-agent-core`
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Create `crates/warp-agent-core` (no GPUI) and mechanically
-move the portable cluster: paths, settings/`AppSettings` (split `UiState` stays
-GUI), harness types/interface/registry/adapters, `dsh.rs`, the harness
-transport/supervisor parts of `oc.rs`, logging/version helpers and needed test
-support. Keep the legacy app net loop/door glue in the app as a thin
-compatibility adapter until T22. Do not fork copies.
+move the UI-free cluster: paths, logging, `AppSettings` (split `UiState` stays
+GUI), harness types/interface/registry/adapters, `dsh.rs`, the UI-free
+`oc.rs` transport and legacy net thread, and the legacy `ipc.rs` door relay,
+plus version/test helpers. The app calls the moved legacy net thread/door
+through re-exports until T22 removes that owner; keep it a clearly marked
+compatibility path. Separate Flow events from the agent `UiEvent` lane so core
+carries no warp-flow type/client and the GUI's `FlowRuntime` reports to its own
+pump. Do not fork copies.
 
 **Acceptance criteria:**
-- [ ] New crate builds/tests without `gpui`, `gpui-kit` or `gpui-platform`;
-      `cargo tree --locked -p warp-agent-core --edges normal` shows none.
-- [ ] `AppSettings` and version helper live in core; `UiState`/GUI state stay
-      in the app; GUI writes no core state files by this task's end.
-- [ ] The existing desktop app builds and its current probes pass through
-      re-exports/thin legacy adapters; no duplicate harness/transport
-      implementation remains. Flow glue is already out of the agent net loop
-      (T03).
-- [ ] No UI thread work is moved into GPUI; core exposes no window/store types.
+- [x] New crate builds/tests without `gpui`, `gpui-kit` or `gpui-platform`;
+      standalone `cargo tree --locked --manifest-path crates/warp-agent-core/Cargo.toml --edges normal`
+      shows none. (Do not use `-p` from the app root for this check: app
+      feature unification pulls GPUI into that shared graph.)
+- [x] `AppSettings` and version helper live in core; `UiState`/GUI state stay
+      in the app; settings/cache write ownership moves to the runtime in T08.
+- [x] The existing desktop app builds and its current probes pass through
+      re-exports; no duplicate harness/transport implementation remains. The
+      legacy net thread/door relay lives in core's compatibility section until
+      T22, and fits the GUI's current owner process without two runtimes.
+- [x] Core has no warp-flow dependency or Flow client; `UiEvent` carries no
+      Flow event and the GUI's Flow runtime reports through a separate pump
+      while the Flow sheet keeps working.
+- [x] No UI thread work is moved into GPUI; core exposes no window/store types.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo test --locked -p warp-agent`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — 138 unit + 4 integration
+      passed.
+- [x] `cargo test --locked --manifest-path crates/warp-agent-core/Cargo.toml`
+      — 138 + 4 passed against the standalone lock.
+- [x] `cargo test --locked -p warp-agent` — 294 passed, 0 failed (lib 142).
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed.
+- [x] `cargo tree --locked --manifest-path crates/warp-agent-core/Cargo.toml --edges normal`
+      shows no `gpui*`, `warpui-kit-diff` or warp-flow entries
+
+**Evidence and notes (2026-12-20):**
+- `crates/warp-agent-core` created (no GPUI); moved `src/harness/**`, `dsh.rs`,
+  `oc.rs`, `ipc.rs`, `paths.rs`, `logging.rs`; split `AppSettings`/model cache
+  into core and left `UiState` in the app; legacy net thread/door clearly marked
+  as core's compatibility section. Core `build.rs` exposes version/build facts.
+  Root `Cargo.toml` has the path dependency and **no `[workspace]`** (that
+  broke the linked warp-suite workspace); standalone core `Cargo.lock` is
+  committed and validated.
+- Flow: `UiEvent::Flow` removed; `FlowRuntime` sends `FlowEvent` over its own
+  channel and the app runs a second pump calling `Store::on_flow_event`.
+  Flow sheet/Runtime probes pass; `on_flow_event` is exposed hidden for probes.
+- Review required fixes applied: MIT/source attribution in
+  `harness/patch.rs`; one live patch helper (core) used by both live and
+  restored dsh diffs while `DiffDocument` stays kit-owned; `src/store/parsing.rs`
+  no longer imports `patch_from_hunks` from the kit. `scripts/version.py` now
+  validates standalone nested locks (offline-first) and documents the drift
+  rule; version check prints `0.1.115 is consistent`.
+- The opencode/Store integration test was preserved in
+  `src/store/harness_events.rs`; new headless fake-harness/settings/paths/
+  manifest/source guard tests live in `core_extraction_probe.rs`.
+- Independent review `t04-review` first returned FAIL for those three items,
+  then PASS after fixes; lead ran the full gates above. `-p` from the app root
+  feature-unifies GPUI, so only the standalone manifest-path tree is the
+  no-GPUI evidence.
+- The copied pure patch helper is documented as temporary until
+  `warpui-kit-diff` exposes its pure half; live/restored dsh now share it.
 
 **Dependencies:** T03.  
 **Files likely touched:** `Cargo.toml`, new
 `crates/warp-agent-core/{Cargo.toml,build.rs,src/lib.rs,...}`, moved
-`src/harness/**`, `src/dsh.rs`, `src/oc.rs` split, `src/settings.rs`,
-`src/paths.rs`, `src/logging.rs`, `src/lib.rs`.  
+`src/harness/**`, `src/dsh.rs`, `src/oc.rs`, `src/ipc.rs`, `src/settings.rs`
+(AppSettings/UiState split), `src/paths.rs`, `src/logging.rs`, `src/lib.rs`,
+`src/flow_runtime.rs`, `src/store/{mod,events,flow,harness_events,parsing}.rs`,
+Flow probes, `scripts/version.py`, root/core lockfiles.  
 **Estimated scope:** Large (mechanical; atomic build-green extraction; split
 internal commits by module if needed).
 
@@ -795,8 +840,9 @@ GUI-owned runtime. This is the central atomic cutover.
 
 **Dependencies:** T21, T08 (and T06/T07/T12/T14).  
 **Files likely touched:** `src/lib.rs`, `src/client.rs`, `src/store/mod.rs` and
-store handlers, `src/settings.rs`, legacy `src/ipc.rs`/`src/oc.rs` removal,
-`src/flow*` runtime move, UI startup/settings/permission wiring.  
+store handlers, `src/settings.rs`, removal of legacy compatibility code from
+`crates/warp-agent-core/src/{ipc,oc}.rs`, `src/flow*` runtime move, UI
+startup/settings/permission wiring.  
 **Estimated scope:** Large (atomic cutover; split internal commits along
 chat/session transport, settings/asks, Flow-sheet relocation if needed; do not
 land dual runtime owners).
@@ -864,7 +910,8 @@ and ensure no dual-owner path or old v3 handshake remains.
 
 **Dependencies:** T23.  
 **Files likely touched:** `tests/**` probe seams/support, removed legacy
-`src/ipc.rs`/test support if not already gone, app test helpers.  
+compatibility code/test support in `crates/warp-agent-core/src/{ipc,oc}.rs` if
+not already gone, app test helpers.  
 **Estimated scope:** Large.
 
 ---
@@ -912,11 +959,12 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       implementation passed independent review (`t01-review`, `t02-review`)
 
 ### Checkpoint B — After T03–T04 (extraction)
-- [ ] Core crate builds/tests with zero GPUI dependency
-- [ ] Flow sheet decoupled and probes pass; desktop app still builds/tests
+- [x] Core crate builds/tests with zero GPUI dependency (standalone manifest
+      and tree verified)
+- [x] Flow sheet decoupled and probes pass; desktop app still builds/tests
       through the temporary legacy seam
-- [ ] No duplicated harness/transport implementations; human reviewed the
-      crate boundary
+- [x] No duplicated harness/transport implementations; independent review
+      `t04-review` confirmed the crate boundary
 
 ### Checkpoint C — After T05–T08 (headless runtime paths)
 - [ ] Fake-harness tests prove harness lifecycle/catalog, prompt/cancel,

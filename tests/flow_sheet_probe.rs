@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use warp_agent::flow::{self, FlowEvent, Timing};
-use warp_agent::store::{Store, UiEvent};
+use warp_agent::store::Store;
 use warp_agent::ui::window::WarpWindow;
 
 use flow_support::{FakeDoor, board_run, host_run, question, repos_with_run};
@@ -155,7 +155,7 @@ fn draw(cx: &mut VisualTestContext) {
 }
 
 /// Apply every client event the store has not seen yet, on the UI thread, the
-/// way the app's one pump does.
+/// way the app's Flow pump does.
 fn pump(
     cx: &mut VisualTestContext,
     store: &gpui::Entity<Store>,
@@ -164,7 +164,7 @@ fn pump(
     while let Ok(event) = events.try_recv() {
         cx.update(|_, cx| {
             store.update(cx, |store, cx| {
-                store.on_net_event(UiEvent::Flow { event }, cx);
+                store.on_flow_event(event, cx);
             });
         });
     }
@@ -275,7 +275,7 @@ fn the_flow_sheet_shows_what_waits_and_what_moves(cx: &mut TestAppContext) {
         while let Ok(event) = probe.events.try_recv() {
             cx.update(|cx| {
                 store.update(cx, |store, cx| {
-                    store.on_net_event(UiEvent::Flow { event }, cx);
+                    store.on_flow_event(event, cx);
                 });
             });
         }
@@ -436,7 +436,7 @@ fn an_absent_door_is_one_line_and_its_retry_reconnects(cx: &mut TestAppContext) 
         while let Ok(event) = events.try_recv() {
             cx.update(|cx| {
                 store.update(cx, |store, cx| {
-                    store.on_net_event(UiEvent::Flow { event }, cx);
+                    store.on_flow_event(event, cx);
                 });
             });
         }
@@ -472,7 +472,7 @@ fn an_absent_door_is_one_line_and_its_retry_reconnects(cx: &mut TestAppContext) 
         while let Ok(event) = events.try_recv() {
             cx.update(|_, cx| {
                 store.update(cx, |store, cx| {
-                    store.on_net_event(UiEvent::Flow { event }, cx);
+                    store.on_flow_event(event, cx);
                 });
             });
         }

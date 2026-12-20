@@ -69,10 +69,12 @@ questions are never auto-answered and Flow's own gates stay unchanged.
   them. Warp Station keeps its settings/UX and only switches transport,
   companion resolution and UI-action launch behavior.
 - **AD-9 — Legacy seams during migration.** The old in-process GUI runtime/door
-  remains until T22 so intermediate tasks leave the desktop app usable; the new
-  CLI/runtime is tested with scratch homes/fake harnesses. T22 removes the
-  embedded owner and the old door together. New code must not depend on the
-  legacy path.
+  remains until T22 so intermediate tasks leave the desktop app usable; the
+  UI-free legacy net thread and door relay move with the cluster into
+  `warp-agent-core`'s compatibility section and are re-exported by the app.
+  The new CLI/runtime is tested with scratch homes/fake harnesses. T22 removes
+  the embedded owner and the old door together. New code must not depend on
+  the legacy path.
 - **AD-10 — Versioned files, no import.** New runtime/settings/model/run docs
   use current-schema versioned JSON with atomic private writes. Unsupported or
   older files are logged, left untouched, not imported; `doctor` reports them.
@@ -126,7 +128,7 @@ implementation tasks.
 
 ### Phase 1 — Headless runtime extraction
 - [x] T03 — Decouple the Flow sheet client from the agent net thread
-- [ ] T04 — Extract UI-free runtime cluster into `warp-agent-core`
+- [x] T04 — Extract UI-free runtime cluster into `warp-agent-core`
 - [ ] T05 — Headless harness host, catalogs and session service
 - [ ] T06 — Runtime-owned prompt turns and cancellation
 - [ ] T07 — Permissions, questions and auto-allow scheduler

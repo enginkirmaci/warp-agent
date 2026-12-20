@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use super::patch::{HunkText, patch_from_hunks};
 use super::types::{
     Command, FileDiff, FormAnswer, FormRequest, HarnessEvent, PermissionRequest, SessionId, Skill,
 };
 use crate::oc::CommandInfo;
-use warpui_kit_diff::{HunkText, patch_from_hunks};
 
 /// The approvals and questions a session is waiting on, fed by the adapter's
 /// typed event stream.

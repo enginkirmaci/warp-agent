@@ -1891,7 +1891,7 @@ fn history_tool(value: &Value) -> Option<(String, ToolSnapshot)> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::store::test_support::lock_home;
+    use crate::test_support::lock_home;
 
     use std::ffi::OsString;
     use std::io::{Read, Write};

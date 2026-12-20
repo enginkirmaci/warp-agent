@@ -8179,7 +8179,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.115"
+version = "0.1.116"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8202,11 +8202,33 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "unicode-segmentation",
+ "warp-agent-core",
  "warpui-kit-build",
  "warpui-kit-core",
  "warpui-kit-diff",
  "warpui-kit-markdown",
  "warpui-kit-picker",
+ "warpui-kit-platform",
+ "warpui-kit-worktree",
+]
+
+[[package]]
+name = "warp-agent-core"
+version = "0.1.116"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "futures-util",
+ "libc",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "similar",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-appender",
+ "warpui-kit-build",
  "warpui-kit-platform",
  "warpui-kit-worktree",
 ]

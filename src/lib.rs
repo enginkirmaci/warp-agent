@@ -4,16 +4,17 @@
 //! integration probes can open the real window (see `tests/`).
 
 mod assets;
-mod dsh;
 pub mod flow;
 pub mod flow_runtime;
-pub mod harness;
-pub mod ipc;
-mod logging;
+// The UI-free cluster lives in `crates/warp-agent-core`; these re-exports keep
+// the app's existing `crate::oc` / `crate::harness` / `crate::ipc` / ... paths
+// working through the extraction. The legacy in-process net thread and door
+// are the core's compatibility section until T22 replaces them.
+#[cfg(test)]
+use warp_agent_core::dsh;
+pub use warp_agent_core::{harness, ipc, oc};
+use warp_agent_core::{logging, paths};
 pub mod notices;
-#[doc(hidden)]
-pub mod oc;
-mod paths;
 mod services;
 mod settings;
 pub mod shortcuts;
@@ -95,11 +96,14 @@ pub fn run() {
     application()
         .with_assets(assets::EmbedAssets::new())
         .run(|cx: &mut App| {
-            let (net_handle, net_sender, ui_events, event_rx) = oc::spawn_net_thread();
+            let (net_handle, net_sender, _, event_rx) = oc::spawn_net_thread();
             // warp-flow's door client is the GUI's own background worker (its
             // own OS thread and tokio runtime), not part of the agent net
-            // thread. It still reports through the same UiEvent pump below.
-            let flow_runtime = flow_runtime::FlowRuntime::spawn(ui_events);
+            // thread. Its events have their own lane and pump below, so the
+            // agent `UiEvent` type carries no Flow event at all.
+            let (flow_events_tx, flow_events_rx) =
+                async_channel::unbounded::<crate::flow::FlowEvent>();
+            let flow_runtime = flow_runtime::FlowRuntime::spawn(flow_events_tx);
             let flow_sender = flow_runtime.sender();
             let store = Store::new(cx, net_sender, flow_sender);
             store.update(cx, |s, _| s.attach_flow_runtime(flow_runtime));
@@ -189,6 +193,19 @@ pub fn run() {
                         return false;
                     };
                     store.update(cx, |s, cx| s.on_net_event(event, cx));
+                    true
+                }
+            });
+
+            // Flow events → the Flow sheet's state; a second pump on its own
+            // lane, never mixed into the agent `UiEvent` lane.
+            warpui_kit_core::pump::spawn(cx, flow_events_rx, {
+                let store = store.downgrade();
+                move |cx, event| {
+                    let Some(store) = store.upgrade() else {
+                        return false;
+                    };
+                    store.update(cx, |s, cx| s.on_flow_event(event, cx));
                     true
                 }
             });

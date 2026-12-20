@@ -1,5 +1,6 @@
 use super::*;
-use warpui_kit_diff::{DiffDocument, HunkText, patch_from_hunks};
+use crate::harness::patch::{HunkText, patch_from_hunks};
+use warpui_kit_diff::DiffDocument;
 
 // ---- JSON shape parsing (ChatParsing port) -------------------------------
 
@@ -339,37 +340,7 @@ pub(super) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     decode_base64(base64_part)
 }
 
-pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    const INVALID: u8 = 255;
-    fn table() -> [u8; 256] {
-        let mut t = [INVALID; 256];
-        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (i, &c) in alphabet.iter().enumerate() {
-            t[c as usize] = i as u8;
-        }
-        t
-    }
-    let table = table();
-    let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for &c in input.as_bytes() {
-        if c == b'=' || c == b'\n' || c == b'\r' {
-            continue;
-        }
-        let v = table[c as usize];
-        if v == INVALID {
-            return None;
-        }
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
+pub use warp_agent_core::decode_base64;
 
 pub fn derive_title(text: &str) -> String {
     let mut first_line = text.split('\n').next().unwrap_or("").trim().to_string();

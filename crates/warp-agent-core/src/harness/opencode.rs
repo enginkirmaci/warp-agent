@@ -855,7 +855,7 @@ impl Drop for OpenCodeV1Harness {
 /// exactly what the v2 adapter does with its own deltas. Without this the text
 /// lands in one jump when the part completes.
 #[derive(Default)]
-struct V1StreamState {
+pub struct V1StreamState {
     parts: HashMap<String, V1StreamPart>,
 }
 
@@ -869,7 +869,7 @@ struct V1StreamPart {
 /// Translate one frame with the live-text state in hand. `message.part.updated`
 /// starts or settles a part and is forwarded whole; `message.part.delta` grows
 /// the tracked text into the same full snapshot.
-fn translate_stream_event(event: &Value, state: &mut V1StreamState) -> Option<HarnessEvent> {
+pub fn translate_stream_event(event: &Value, state: &mut V1StreamState) -> Option<HarnessEvent> {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     let properties = event.get("properties").unwrap_or(event);
     match kind {
@@ -1425,15 +1425,12 @@ mod tests {
         LadderStep, OpenCodeV1Harness, V1StreamState, translate_event, translate_stream_event,
     };
     use crate::harness::{
-        Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessId, HealthState, MessageRole,
-        PartPayload, PermissionDecision, SessionId, SessionState, TaskStatus, Todo, ToolState,
+        Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState, MessageRole, PartPayload,
+        PermissionDecision, SessionId, SessionState, TaskStatus, Todo, ToolState,
     };
     use crate::oc::{
         RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
     };
-    use crate::store::ChatItem;
-    use crate::store::Store;
-    use crate::store::test_support::{HomeGuard, lock_home};
     use serde_json::json;
     use std::time::Duration;
 
@@ -1854,136 +1851,5 @@ mod tests {
         ));
         assert_eq!(harness.health().state, HealthState::Unavailable);
         harness.stop().expect("a failed start still stops");
-    }
-
-    #[gpui_kit::gpui::test]
-    fn v1_frames_reach_the_store_through_the_typed_stream(cx: &mut gpui::TestAppContext) {
-        let _lock = lock_home();
-        let home = HomeGuard::new();
-        let folder = home.home.join("workspace");
-        std::fs::create_dir_all(&folder).expect("workspace");
-        let folder = folder.to_string_lossy().to_string();
-        let store = cx.update(Store::for_probe);
-        let key = cx.update(|cx| {
-            store.update(cx, |store, cx| {
-                store.add_workspace(&folder, cx);
-                store.set_harness_ingest(true);
-                store.seed_probe_tile(&folder, "ses_1", "Probe", Vec::new(), true, cx)
-            })
-        });
-
-        let frames = [
-            json!({
-                "type": "session.created",
-                "properties": { "info": { "id": "ses_1", "title": "V1 chat" } },
-            }),
-            json!({
-                "type": "session.updated",
-                "properties": { "info": { "id": "ses_1", "title": "V1 chat" } },
-            }),
-            json!({
-                "type": "message.updated",
-                "properties": {
-                    "sessionID": "ses_1",
-                    "info": {
-                        "id": "msg_1",
-                        "sessionID": "ses_1",
-                        "role": "assistant",
-                        "time": { "created": 1 },
-                    },
-                },
-            }),
-            json!({
-                "type": "message.part.updated",
-                "properties": {
-                    "sessionID": "ses_1",
-                    "part": {
-                        "id": "prt_1",
-                        "sessionID": "ses_1",
-                        "messageID": "msg_1",
-                        "type": "text",
-                        "text": "",
-                    },
-                },
-            }),
-            json!({
-                "type": "message.part.delta",
-                "properties": {
-                    "sessionID": "ses_1",
-                    "messageID": "msg_1",
-                    "partID": "prt_1",
-                    "field": "text",
-                    "delta": "hello ",
-                },
-            }),
-            json!({
-                "type": "message.part.delta",
-                "properties": {
-                    "sessionID": "ses_1",
-                    "messageID": "msg_1",
-                    "partID": "prt_1",
-                    "field": "text",
-                    "delta": "from opencode v1",
-                },
-            }),
-            json!({
-                "type": "message.part.updated",
-                "properties": {
-                    "sessionID": "ses_1",
-                    "part": {
-                        "id": "prt_1",
-                        "sessionID": "ses_1",
-                        "messageID": "msg_1",
-                        "type": "text",
-                        "text": "hello from opencode v1",
-                    },
-                },
-            }),
-            json!({
-                "type": "session.idle",
-                "properties": { "sessionID": "ses_1" },
-            }),
-        ];
-        // the row after each frame that touches the transcript: a streamed
-        // answer must grow in place, not land only once the part completes
-        let expected = [
-            None,                           // session.created
-            None,                           // session.updated
-            None,                           // message.updated
-            Some(""),                       // the part's start snapshot
-            Some("hello "),                 // first delta
-            Some("hello from opencode v1"), // second delta
-            Some("hello from opencode v1"), // the authoritative end snapshot
-            None,                           // session.idle
-        ];
-        let text = |cx: &mut gpui::TestAppContext| {
-            store.read_with(cx, |store, _| {
-                store.tile_by_key(&key).and_then(|tile| {
-                    tile.items.iter().find_map(|item| match item.as_ref() {
-                        ChatItem::AssistantText { text, .. } => Some(text.clone()),
-                        _ => None,
-                    })
-                })
-            })
-        };
-        let mut state = V1StreamState::default();
-        for (index, frame) in frames.iter().enumerate() {
-            let event = translate_stream_event(frame, &mut state);
-            if let Some(event) = event {
-                store.update(cx, |store, cx| {
-                    store
-                        .ingest_harness_event(&HarnessId::new("opencode"), event, cx)
-                        .expect("the typed event ingests");
-                });
-            }
-            if let Some(expected) = expected[index] {
-                assert_eq!(text(cx), Some(expected.to_string()), "after frame {index}");
-            }
-        }
-        store.read_with(cx, |store, _| {
-            let tile = store.tile_by_key(&key).expect("the tile is open");
-            assert_eq!(tile.title, "V1 chat");
-            assert!(!store.is_busy("ses_1"));
-        });
     }
 }

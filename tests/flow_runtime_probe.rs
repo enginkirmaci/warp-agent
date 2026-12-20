@@ -1,6 +1,7 @@
 //! The GUI's own Flow runtime: warp-flow's door client runs on a background
-//! thread/runtime of its own (not the agent net thread) and still hands its
-//! events to the app's one `UiEvent` pump.
+//! thread/runtime of its own (not the agent net thread) and reports its events
+//! on its own lane, which the app pumps into the store separately from the
+//! agent `UiEvent` lane.
 //!
 //! The door is `tests/flow_support`: std threads speaking the published
 //! contract, so the probe proves the seam without warp-flow running.
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use warp_agent::flow::{FlowCommand, FlowEvent, Timing};
 use warp_agent::flow_runtime::FlowRuntime;
-use warp_agent::oc::{self, NetCommand, UiEvent};
+use warp_agent::oc::{self, NetCommand};
 
 use flow_support::{FakeDoor, board_run, question, repos_with_run};
 
@@ -84,20 +85,19 @@ fn seed(door: &FakeDoor, home: &Path, title: &str) -> Seed {
     }
 }
 
-/// Wait for one Flow event carried inside the GUI's `UiEvent` lane.
+/// Wait for one Flow event on the app's own Flow event lane.
 fn wait_for_flow(
-    events: &async_channel::Receiver<UiEvent>,
+    events: &async_channel::Receiver<FlowEvent>,
     mut wanted: impl FnMut(&FlowEvent) -> bool,
 ) -> FlowEvent {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match events.try_recv() {
-            Ok(UiEvent::Flow { event }) => {
+            Ok(event) => {
                 if wanted(&event) {
                     return event;
                 }
             }
-            Ok(_) => {}
             Err(async_channel::TryRecvError::Empty) => {
                 assert!(
                     Instant::now() < deadline,
@@ -123,20 +123,24 @@ fn board_with_title(title: &str) -> impl FnMut(&FlowEvent) -> bool + '_ {
 }
 
 #[test]
-fn flow_events_reach_the_gui_pump_without_the_agent_net_thread() {
+fn flow_events_reach_their_own_lane_without_the_agent_net_thread() {
+    // The Flow runtime's event lane is its own: `spawn` takes a FlowEvent
+    // sender, never the agent `UiEvent` channel.
+    let _: fn(async_channel::Sender<FlowEvent>) -> FlowRuntime = FlowRuntime::spawn;
+
     let dir = scratch_dir("runtime");
     let home = scratch_dir("runtime-home");
     let door = FakeDoor::start(&dir);
     let seed = seed(&door, &home, "Independent of the net thread");
-    let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+    let (flow_tx, flow_rx) = async_channel::unbounded::<FlowEvent>();
 
     // No agent net thread exists in this probe: the Flow runtime is the only
-    // producer on the GUI's event lane.
+    // producer on the Flow event lane.
     // Attach asks `runs` once immediately; after that the 30 s poll cannot
     // produce the refreshed board below, so only a working command lane can.
-    let mut runtime = FlowRuntime::spawn_with(dir.clone(), ui_tx, command_only_timing());
+    let mut runtime = FlowRuntime::spawn_with(dir.clone(), flow_tx, command_only_timing());
     let sender = runtime.sender();
-    wait_for_flow(&ui_rx, board_with_title("Independent of the net thread"));
+    wait_for_flow(&flow_rx, board_with_title("Independent of the net thread"));
 
     // The store's sender clone reaches the driver on the runtime's own thread.
     let calls_before_refresh = door.runs_calls();
@@ -159,7 +163,7 @@ fn flow_events_reach_the_gui_pump_without_the_agent_net_thread() {
         ),
     ));
     sender.send(FlowCommand::Refresh);
-    wait_for_flow(&ui_rx, board_with_title("Refreshed through the runtime"));
+    wait_for_flow(&flow_rx, board_with_title("Refreshed through the runtime"));
     assert!(
         door.runs_calls() > calls_before_refresh,
         "Refresh on the FlowSender lane is what asked the door again"
@@ -169,7 +173,7 @@ fn flow_events_reach_the_gui_pump_without_the_agent_net_thread() {
     // clone still exists, and closes the event lane the runtime owned.
     runtime.stop();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !ui_rx.is_closed() {
+    while !flow_rx.is_closed() {
         assert!(
             Instant::now() < deadline,
             "stopping the Flow runtime closes its event lane"
@@ -236,7 +240,7 @@ fn spawning_the_agent_net_thread_does_not_start_a_flow_client() {
     // Publish a fake warp-flow door exactly where the Flow client would look
     // under this scratch home.
     let door = FakeDoor::start(&home.home.join(".warp").join("flow"));
-    let (net_handle, net, _ui_tx, ui_events) = oc::spawn_net_thread();
+    let (net_handle, net, _ui_tx, _ui_events) = oc::spawn_net_thread();
 
     // Once the net thread has published its own door, a Flow client started by
     // the same thread would already have connected and asked `runs` once.
@@ -255,12 +259,6 @@ fn spawning_the_agent_net_thread_does_not_start_a_flow_client() {
         0,
         "the agent net thread must not connect warp-flow's door"
     );
-    while let Ok(event) = ui_events.try_recv() {
-        assert!(
-            !matches!(event, UiEvent::Flow { .. }),
-            "the agent net thread must not relay Flow events"
-        );
-    }
 
     let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
     net.send(NetCommand::Shutdown { ack: ack_tx });
@@ -277,14 +275,14 @@ fn dropping_the_flow_runtime_stops_its_client() {
     let home = scratch_dir("drop-home");
     let door = FakeDoor::start(&dir);
     let _seed = seed(&door, &home, "Before the drop");
-    let (ui_tx, ui_rx) = async_channel::unbounded::<UiEvent>();
+    let (flow_tx, flow_rx) = async_channel::unbounded::<FlowEvent>();
 
-    let runtime = FlowRuntime::spawn_with(dir.clone(), ui_tx, timing());
-    wait_for_flow(&ui_rx, board_with_title("Before the drop"));
+    let runtime = FlowRuntime::spawn_with(dir.clone(), flow_tx, timing());
+    wait_for_flow(&flow_rx, board_with_title("Before the drop"));
     drop(runtime);
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !ui_rx.is_closed() {
+    while !flow_rx.is_closed() {
         assert!(
             Instant::now() < deadline,
             "dropping the Flow runtime closes its event lane"

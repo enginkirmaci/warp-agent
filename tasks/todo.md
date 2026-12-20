@@ -264,27 +264,56 @@ internal commits by module if needed).
 
 ## T05 — Headless harness host, catalogs and session service
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Build the new runtime service on core transport: start/stop/
 health a harness for a workspace or shared service, list harness metadata,
 models and sessions, keep the session index and event stream, and shut managed
 children down cleanly — all without GPUI or a door.
 
 **Acceptance criteria:**
-- [ ] With a fake harness, a headless service test starts a workspace harness
+- [x] With a fake harness, a headless service test starts a workspace harness
       and shared harness, reports metadata/models/health, creates/lists/gets a
       session and streams events; it works with no GUI and no endpoint.
-- [ ] Child stop/shutdown leaves no managed child; exact argv shapes are in the
+- [x] Child stop/shutdown leaves no managed child; exact argv shapes are in the
       existing reaper rules; `opencode-v2` attached-service state is owned by
       the runtime rather than a UI store.
-- [ ] Session records include harness, directory, title, parent/running facts
+- [x] Session records include harness, directory, title, parent/running facts
       and an ownership placeholder ready for T06; error prefixes stay
       `unknown:`/`disabled:`/`unavailable:`/`unsupported:`.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (new harness-service probe with
-      fake harness; existing moved adapter/harness tests)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 143 unit +
+      4 core_extraction + 18 runtime_service_probe passed; `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow.
+
+**Evidence and notes (2026-12-20):**
+- New `crates/warp-agent-core/src/runtime/{mod,service,sessions}.rs`:
+  `RuntimeService` (clonable async handle over `HarnessRegistry`/`HarnessHost`)
+  with start/stop/health, metadata/running harnesses, models, raw harness call,
+  typed create/list/get/refresh sessions, subscribe, and clean shutdown.
+  `SessionIndex`/`SessionRecord`/`SessionOwnership { Runtime, External,
+  Unmanaged }` live in `sessions.rs`; `RuntimeService::create_session_with_ownership`
+  and `set_session_ownership` expose the T06 ownership seam.
+- Blocking adapter work runs through `spawn_blocking`; lifecycle is serialized;
+  pumps are aborted+awaited; stop/shutdown failures preserve state and retry;
+  events fan out as typed `RuntimeEvent::{Harness, Session, Lifecycle}`. No
+  legacy `UiEvent`/`NetCommand`/`ipc`/GPUI/Flow references in the runtime.
+  `FakeHarness` gained scoped/seed/failure/gate/call-thread helpers.
+- Probe covers workspace/shared/attached fakes, metadata/models/health,
+  factory path and start ordering/failure cleanup, session events/ownership,
+  additive parent/title refresh, multi-workspace isolation, concurrent
+  start/stop/shutdown, gated late-event race, pre-registered/never-started
+  stop, stop/shutdown failure retry, receiver close/subscriber pruning.
+- Independent review `t05-review` first returned FAIL on additive session
+  freshness, pump shutdown race, adapter calls on async workers and swallowed
+  stop errors; implementer fixed them and added the service ownership seam and
+  missing tests. Re-review returned PASS. Non-blocking follow-ups for T06/T12:
+  session ids are harness-global across workspace folders; raw `call` has no
+  fork/delete/rename wrappers yet (T06/T12 must route those through typed
+  service methods if index ownership must update).
 
 **Dependencies:** T04.  
 **Files likely touched:** `crates/warp-agent-core/src/runtime/{service,

@@ -2,8 +2,8 @@
 //!
 //! This crate is the migration home for the UI-free cluster: paths, logging,
 //! `AppSettings` and the model cache, the compiled-in harness adapters and
-//! their host, the opencode/dsh transports, and the legacy in-process net
-//! thread and door.
+//! their host, the opencode/dsh transports, the headless runtime service and
+//! the legacy in-process net thread and door.
 //!
 //! # Compatibility section
 //!
@@ -22,6 +22,7 @@ pub mod ipc;
 pub mod logging;
 pub mod oc;
 pub mod paths;
+pub mod runtime;
 pub mod settings;
 
 /// The crate version, kept in step with `version.toml` by the pre-commit hook.

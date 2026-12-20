@@ -3,6 +3,7 @@
 //! Unit tests and integration probes use the fake to drive the store and the
 //! views without a network or a child process.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +11,17 @@ use async_channel::{Receiver, Sender, unbounded};
 
 use super::interface::Harness;
 use super::types::*;
+
+/// A log of the threads on which a fake's adapter calls ran: `(call, thread)`.
+pub type FakeCallThreadLog = Arc<std::sync::Mutex<Vec<(&'static str, std::thread::ThreadId)>>>;
+
+/// A gate a fake's `stop` waits on: it signals `entered` and returns only
+/// after the test sends on `release`. It lets a probe hold a stop in flight
+/// while it emits an event, proving the pump cannot publish after that point.
+pub struct FakeStopGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
 
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
@@ -23,6 +35,11 @@ pub struct FakeHarness {
     rx: Option<Receiver<HarnessEvent>>,
     started: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    scope: Option<PathBuf>,
+    start_error: Option<HarnessError>,
+    stop_errors: Vec<HarnessError>,
+    stop_gate: Option<FakeStopGate>,
+    call_threads: Option<FakeCallThreadLog>,
     script: Vec<HarnessEvent>,
     sessions: Vec<SessionSummary>,
     models: Vec<Model>,
@@ -52,6 +69,64 @@ impl FakeHarness {
         harness.started = started;
         harness.stopped = stopped;
         harness
+    }
+
+    /// Give the fake the workspace directory a per-workspace harness reports.
+    pub fn scoped(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.scope = Some(directory.into());
+        self
+    }
+
+    /// Seed one session summary, chainable after any constructor.
+    pub fn seed_session(mut self, session: SessionSummary) -> Self {
+        self.sessions.push(session);
+        self
+    }
+
+    /// Seed the model catalog, chainable after any constructor.
+    pub fn seed_models(mut self, models: Vec<Model>) -> Self {
+        self.models = models;
+        self
+    }
+
+    /// Make every `start` return this error without marking the fake started.
+    pub fn failing_start(mut self, error: HarnessError) -> Self {
+        self.start_error = Some(error);
+        self
+    }
+
+    /// Make the next `stop` calls fail with these errors, in order; once they
+    /// are spent `stop` succeeds. A failed stop does not mark the fake stopped.
+    pub fn failing_stop(mut self, errors: impl IntoIterator<Item = HarnessError>) -> Self {
+        self.stop_errors = errors.into_iter().collect();
+        self
+    }
+
+    /// Hold `stop` until the gate is released; a failed stop's error lands
+    /// after the gate so a probe can control when the attempt finishes.
+    pub fn with_stop_gate(mut self, gate: FakeStopGate) -> Self {
+        self.stop_gate = Some(gate);
+        self
+    }
+
+    /// Record the thread every health/events/start/stop call ran on.
+    pub fn record_call_threads(mut self, log: FakeCallThreadLog) -> Self {
+        self.call_threads = Some(log);
+        self
+    }
+
+    /// A clone of the fake's event channel sender, for a probe that emits
+    /// events directly instead of through a scripted prompt.
+    pub fn event_sender(&self) -> Sender<HarnessEvent> {
+        self.tx.clone().expect("a fake always has an event channel")
+    }
+
+    fn record_thread(&self, call: &'static str) {
+        if let Some(log) = &self.call_threads
+            && let Ok(mut log) = log.lock()
+        {
+            log.push((call, std::thread::current().id()));
+        }
     }
 
     /// A fake whose `send_prompt` emits these events in order.
@@ -124,21 +199,39 @@ macro_rules! impl_fake_harness {
                 self.id.clone()
             }
 
+            fn scope(&self) -> Option<PathBuf> {
+                self.scope.clone()
+            }
+
             fn health(&self) -> HarnessHealth {
+                self.record_thread("health");
                 HarnessHealth::ready()
             }
 
             fn start(&mut self) -> Result<(), HarnessError> {
+                self.record_thread("start");
+                if let Some(error) = &self.start_error {
+                    return Err(error.clone());
+                }
                 self.started.store(true, Ordering::SeqCst);
                 Ok(())
             }
 
             fn stop(&mut self) -> Result<(), HarnessError> {
+                self.record_thread("stop");
+                if let Some(gate) = &self.stop_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
+                if !self.stop_errors.is_empty() {
+                    return Err(self.stop_errors.remove(0));
+                }
                 self.stopped.store(true, Ordering::SeqCst);
                 Ok(())
             }
 
             fn events(&self) -> Receiver<HarnessEvent> {
+                self.record_thread("events");
                 self.rx
                     .clone()
                     .expect("a fake always has an event channel")

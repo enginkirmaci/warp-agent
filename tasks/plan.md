@@ -129,7 +129,7 @@ implementation tasks.
 ### Phase 1 — Headless runtime extraction
 - [x] T03 — Decouple the Flow sheet client from the agent net thread
 - [x] T04 — Extract UI-free runtime cluster into `warp-agent-core`
-- [ ] T05 — Headless harness host, catalogs and session service
+- [x] T05 — Headless harness host, catalogs and session service
 - [ ] T06 — Runtime-owned prompt turns and cancellation
 - [ ] T07 — Permissions, questions and auto-allow scheduler
 - [ ] T08 — Runtime-owned settings and model cache

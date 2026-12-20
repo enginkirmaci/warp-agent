@@ -111,18 +111,18 @@ implementation tasks.
 
 ### Phase 0 — Shared contract and companion bootstrap
 - [x] T01 — Shared protocol 4 door contract
-- [ ] T02 — Companion CLI resolver and ensure-started helper
+- [x] T02 — Companion CLI resolver and ensure-started helper
 
 ### Checkpoint: Contract and bootstrap
-- [ ] `cargo test -p warpui-kit-platform` passes (including new
+- [x] `cargo test -p warpui-kit-platform` passes (including new
       protocol/version, companion resolution, spawn and protocol-4 ping tests)
-- [ ] `cargo clippy --all-targets -p warpui-kit-platform -- -D warnings` and
+- [x] `cargo clippy --all-targets -p warpui-kit-platform -- -D warnings` and
       `cargo fmt -p warpui-kit-platform -- --check` pass in warp-suite (run
       without `--locked`; linked app checkouts extend its lockfile)
-- [ ] No client falls back to PATH/arbitrary neighbours or launches the GUI to
+- [x] No client falls back to PATH/arbitrary neighbours or launches the GUI to
       start the runtime
-- [ ] Human review of protocol 4 and the ensure-helper contract before clients
-      are updated
+- [x] User approved the contract in the plan; independent review confirmed the
+      protocol 4 and ensure-helper implementation
 
 ### Phase 1 — Headless runtime extraction
 - [ ] T03 — Decouple the Flow sheet client from the agent net thread

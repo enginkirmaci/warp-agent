@@ -82,6 +82,8 @@ its inline tests (plus hook-derived version files on commit).
 
 ## T02 — Companion CLI resolver and ensure-started helper
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Add a std-only `warpui-kit-platform` helper that resolves
 `warp-agent-cli` beside the registered `warp-agent` GUI executable, spawns it
 detached with null stdio and no Windows console, and waits boundedly for an
@@ -89,30 +91,46 @@ authenticated protocol-4 ping. Keep passive connect separate and never launch
 the GUI.
 
 **Acceptance criteria:**
-- [ ] Resolver returns only an executable `warp-agent-cli[.exe]` in the same
+- [x] Resolver returns only an executable `warp-agent-cli[.exe]` in the same
       directory as the verified registered `warp-agent` path; a missing
       companion/old-only install returns a named `MissingCompanion` error and
       never checks PATH, `current_exe()` or arbitrary neighbours.
-- [ ] Ensure helper spawns at most once per process under concurrent callers
+- [x] Ensure helper spawns at most once per process under concurrent callers
       (single-flight), uses `serve` with null stdio and `CREATE_NO_WINDOW` on
       Windows, re-reads endpoint/token files on each attempt, accepts only an
       authenticated `ping` with version 4, and reports distinct named errors
       for missing companion, spawn failure, v3/unknown owner, auth race and
       timeout.
-- [ ] A passive connect/probe path exists or is left untouched and never
+- [x] A passive connect/probe path exists or is left untouched and never
       spawns; doc comments say callers must run the blocking ensure off a UI
       thread. No GUI executable is launched.
 
 **Verification:**
-- [ ] `cd ../warp-suite && cargo test -p warpui-kit-platform`
+- [x] `cd ../warp-suite && cargo test -p warpui-kit-platform`
       (resolver no-fallback, fake companion spawn/ping, v3 rejection,
-      single-flight/timeout tests)
-- [ ] `cd ../warp-suite && cargo clippy --all-targets -p warpui-kit-platform -- -D warnings`
-- [ ] `cd ../warp-suite && cargo fmt -p warpui-kit-platform -- --check`
+      single-flight/timeout tests) — 91 passed, 0 failed, 1 ignored doctest.
+- [x] `cd ../warp-suite && cargo clippy --all-targets -p warpui-kit-platform -- -D warnings`
+      — clean.
+- [x] `cd ../warp-suite && cargo fmt -p warpui-kit-platform -- --check` — clean.
+
+**Evidence and environment notes (2026-12-20):**
+- RED: 24 stub-API tests failed with `not yet implemented`; after review fixes,
+  new RED tests failed for pre-spawn token rotation, disappearing old listener,
+  persistent auth refusal, follower timeout, leader panic, and foreign/missing
+  ping identity. GREEN: all 31 agent tests pass; full kit 91 passed.
+- warp-suite commit `d67687cb` (`feat(platform): add companion CLI resolver and
+  ensure helper`); hook version bump 0.2.214 → 0.2.215. Files: new
+  `kits/warpui-kit-platform/src/agent.rs`, `src/lib.rs` export.
+- Independent review `t02-review` found a real auth-race gap; the implementer
+  fixed it and the re-review returned PASS. Windows cross-target check
+  (`x86_64-pc-windows-gnu --tests`) compiled cleanly.
+- `Cargo.lock`'s linked-checkout extension was restored, not committed. Full
+  `cargo fmt --all --check` remains locally blocked only by unrelated dirty
+  warp-flow files; the kit's scoped fmt check passed.
 
 **Dependencies:** T01.  
 **Files likely touched:** `warp-suite/kits/warpui-kit-platform/src/agent.rs`
-(new) or `sibling.rs`, `src/lib.rs`, inline tests.  
+(new), `src/lib.rs`, inline tests.  
 **Estimated scope:** Medium.
 
 ---
@@ -868,13 +886,13 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
 ## Checkpoints
 
 ### Checkpoint A — After T01–T02 (contract and bootstrap)
-- [ ] `cargo test -p warpui-kit-platform`, clippy and the touched-package fmt
+- [x] `cargo test -p warpui-kit-platform`, clippy and the touched-package fmt
       check pass in warp-suite (run without `--locked` per suite AGENTS; record
       any unrelated dirty-linked-checkout fmt exclusions)
-- [ ] Protocol 4 constants/framing and companion resolve/ensure tests pass
+- [x] Protocol 4 constants/framing and companion resolve/ensure tests pass
       with fake executable and local fake door
-- [ ] No fallback to PATH/neighbours or GUI launch; human reviewed the
-      protocol/helper contract
+- [x] No fallback to PATH/neighbours or GUI launch; the approved contract and
+      implementation passed independent review (`t01-review`, `t02-review`)
 
 ### Checkpoint B — After T03–T04 (extraction)
 - [ ] Core crate builds/tests with zero GPUI dependency

@@ -4,12 +4,30 @@
 //! shared `warpui_kit_platform::door` endpoint files, authenticates one line
 //! per connection and then speaks NDJSON requests/answers plus unsolicited
 //! pushes. It has no UI or legacy door/net-thread dependency; every command
-//! routes through [`RuntimeService`]. GUI attachment/proxying is T13: while no
-//! GUI is attached the two UI-only commands answer `gui-required:`.
+//! routes through [`RuntimeService`]. T13 adds the exclusive GUI control
+//! connection (`gui-attach`, `gui-reply`) and proxies `open-workspace`/
+//! `new-chat` to it (`gui-call`), with `focus` on a second attach.
+//!
+//! Wire shapes:
+//! - `gui-attach`: normal request; success `{"attached":true,"gui_attached":true}`.
+//! - second attach: `gui-already-attached: another Warp Agent window is attached`;
+//!   the existing GUI receives `{"event":"focus","reason":"gui-already-attached"}`.
+//! - `gui-call` push: `{"event":"gui-call","correlation":"<opaque>",
+//!   "cmd":<original cmd>,"params":{<all original fields except id/cmd>},
+//!   ...all original fields except the framing `id` preserved}`. The caller's
+//!   answer id is never on a push; it only appears on the proxied answer.
+//! - `gui-reply` request: its own normal request id; `correlation` is required;
+//!   success carries `result`, failure carries `error` (a named error). The ack
+//!   is `{"correlation":"<opaque>","acknowledged":true}`; the original caller's
+//!   answer keeps its own id and receives the result payload/error.
+//! - GUI disconnect mid-call: exact `gui-disconnected: the Warp Agent window
+//!   closed before answering`; timeout: `unavailable: gui call timed out`.
+//! - `gui-reply` unknown/duplicate correlation: safe `not-found: gui call ...`
+//!   ack error; the caller is never resolved a second time.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use warpui_kit_platform::door::{self, MAX_LINE, cmd, token_matches};
@@ -33,11 +51,15 @@ use crate::runtime::{
 };
 use crate::settings::AppSettings;
 
+pub use crate::protocol::{CMD_GUI_ATTACH, CMD_GUI_REPLY, EVENT_FOCUS, EVENT_GUI_CALL};
 pub use warpui_kit_platform::door::PROTOCOL;
 
 pub const GUI_REQUIRED: &str = "gui-required: no Warp Agent window is attached";
 pub const GUI_DISCONNECTED: &str =
     "gui-disconnected: the Warp Agent window closed before answering";
+pub const GUI_ALREADY_ATTACHED: &str =
+    "gui-already-attached: another Warp Agent window is attached";
+pub const GUI_TIMEOUT: &str = "unavailable: gui call timed out";
 
 const CMD_SETTINGS: &str = "settings";
 const CMD_SETTINGS_SET: &str = "settings-set";
@@ -51,6 +73,64 @@ struct Subscription {
     harness: Option<String>,
     session: Option<String>,
     run: Option<String>,
+}
+
+/// Launch options for the headless door. `ui_timeout` bounds proxied UI
+/// command waits; production uses the shared `ANSWER_TIMEOUT` and tests may
+/// inject a shorter bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DoorOptions {
+    pub ui_timeout: Duration,
+}
+
+impl Default for DoorOptions {
+    fn default() -> Self {
+        Self {
+            ui_timeout: door::ANSWER_TIMEOUT,
+        }
+    }
+}
+
+struct GuiAttachment {
+    connection_id: u64,
+    lines: mpsc::Sender<String>,
+    alive: Arc<AtomicBool>,
+}
+
+struct PendingUiCall {
+    reply: oneshot::Sender<Result<Value, String>>,
+}
+
+#[derive(Default)]
+struct GuiState {
+    attached: Option<GuiAttachment>,
+    pending: std::collections::HashMap<String, PendingUiCall>,
+    next_call: u64,
+}
+
+impl GuiState {
+    fn fail_pending(&mut self, error: &str) {
+        let pending = std::mem::take(&mut self.pending);
+        for (_, call) in pending {
+            let _ = call.reply.send(Err(error.to_string()));
+        }
+    }
+}
+
+/// Clears the attachment when the owning connection task exits. Dropping the
+/// guard never signals the host manager: a GUI close detaches without stopping
+/// the runtime.
+struct ConnectionGuard {
+    shared: Arc<DoorShared>,
+    connection_id: u64,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        detach_gui(&self.shared, self.connection_id);
+    }
 }
 
 struct DoorShared {
@@ -77,9 +157,10 @@ struct DoorShared {
     /// snapshot off the runtime-event loop so slow harness health reads never
     /// delay run-state/progress frames.
     status_tx: watch::Sender<u64>,
-    /// T13 replaces this with the exclusive GUI attachment state. T12 always
-    /// reports false and answers the two UI-only commands with `gui-required:`.
-    gui_attached: AtomicBool,
+    /// Exclusive GUI control connection and its pending proxied UI calls.
+    gui: Mutex<GuiState>,
+    ui_timeout: Duration,
+    next_connection: AtomicU64,
 }
 
 /// A running headless door. `start` binds/publishes and returns this handle;
@@ -104,6 +185,15 @@ pub async fn start(
     DoorServer::start(runtime, endpoint_dir).await
 }
 
+/// Module-level convenience with an injectable UI-call timeout.
+pub async fn start_with_ui_timeout(
+    runtime: RuntimeService,
+    endpoint_dir: impl Into<PathBuf>,
+    ui_timeout: Duration,
+) -> anyhow::Result<DoorServer> {
+    DoorServer::start_with_ui_timeout(runtime, endpoint_dir, ui_timeout).await
+}
+
 impl DoorServer {
     /// Bind a loopback listener, generate a fresh token, publish the endpoint
     /// (token then port, both private) and start serving immediately. Endpoint
@@ -111,6 +201,23 @@ impl DoorServer {
     pub async fn start(
         runtime: RuntimeService,
         endpoint_dir: impl Into<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(runtime, endpoint_dir, DoorOptions::default()).await
+    }
+
+    /// Start with an injectable UI-call timeout (tests use a short bound).
+    pub async fn start_with_ui_timeout(
+        runtime: RuntimeService,
+        endpoint_dir: impl Into<PathBuf>,
+        ui_timeout: Duration,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_options(runtime, endpoint_dir, DoorOptions { ui_timeout }).await
+    }
+
+    pub async fn start_with_options(
+        runtime: RuntimeService,
+        endpoint_dir: impl Into<PathBuf>,
+        options: DoorOptions,
     ) -> anyhow::Result<Self> {
         let endpoint_dir = endpoint_dir.into();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
@@ -136,7 +243,9 @@ impl DoorServer {
             connections: Mutex::new(Vec::new()),
             handlers: Mutex::new(Vec::new()),
             status_tx,
-            gui_attached: AtomicBool::new(false),
+            gui: Mutex::new(GuiState::default()),
+            ui_timeout: options.ui_timeout,
+            next_connection: AtomicU64::new(1),
         });
         let events = runtime.subscribe();
         let status_handle = tokio::spawn(status_loop(Arc::clone(&shared)));
@@ -513,6 +622,13 @@ async fn connection_loop(
     let (lines_tx, lines_rx) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(write_pump(write, lines_rx));
     let (mut lines_in, reader) = spawn_line_reader(BufReader::new(read));
+    let connection_id = shared.next_connection.fetch_add(1, Ordering::Relaxed);
+    let alive = Arc::new(AtomicBool::new(true));
+    let _guard = ConnectionGuard {
+        shared: Arc::clone(&shared),
+        connection_id,
+        alive: Arc::clone(&alive),
+    };
 
     // Auth handshake: exactly one auth line, then NDJSON forever. An auth
     // failure answers `{"ok":false,"error":"auth"}` and closes.
@@ -635,6 +751,8 @@ async fn connection_loop(
                 let task_shared = Arc::clone(&shared);
                 let task_lines = lines_tx.clone();
                 let task_subscriptions = Arc::clone(&subscriptions);
+                let task_connection_id = connection_id;
+                let task_alive = Arc::clone(&alive);
                 {
                     let mut handlers = shared
                         .handlers
@@ -649,6 +767,8 @@ async fn connection_loop(
                             task_shared,
                             task_lines,
                             task_subscriptions,
+                            task_connection_id,
+                            task_alive,
                         )
                         .await;
                     }));
@@ -656,6 +776,12 @@ async fn connection_loop(
             }
         }
     }
+    alive.store(false, Ordering::SeqCst);
+    // Release the GUI attachment's writer sender and fail pending UI calls
+    // before a host-shutdown writer flush: the attachment state itself holds
+    // a lines sender, so waiting for the writer first would deadlock until the
+    // shutdown deadline.
+    detach_gui(&shared, connection_id);
     let host_closing = *closing_rx.borrow();
     close_connection(lines_tx, reader, writer, &shared, host_closing).await;
 }
@@ -729,9 +855,21 @@ async fn handle_request(
     shared: Arc<DoorShared>,
     lines: mpsc::Sender<String>,
     subscriptions: Arc<Mutex<Vec<Subscription>>>,
+    connection_id: u64,
+    connection_alive: Arc<AtomicBool>,
 ) {
     let is_shutdown = command == CMD_SHUTDOWN;
-    let result = dispatch_command(&command, id, &request, &shared, &subscriptions).await;
+    let result = dispatch_command(
+        &command,
+        id,
+        &request,
+        &shared,
+        &subscriptions,
+        connection_id,
+        connection_alive,
+        &lines,
+    )
+    .await;
     let answer = door::answer_frame(id, result);
     let _ = lines.send(answer.to_string()).await;
     if is_shutdown {
@@ -747,6 +885,9 @@ async fn dispatch_command(
     request: &Value,
     shared: &Arc<DoorShared>,
     subscriptions: &Arc<Mutex<Vec<Subscription>>>,
+    connection_id: u64,
+    connection_alive: Arc<AtomicBool>,
+    lines: &mpsc::Sender<String>,
 ) -> Result<Value, String> {
     match command {
         cmd::PING => Ok(json!({"version": PROTOCOL, "app": protocol::APP})),
@@ -769,8 +910,271 @@ async fn dispatch_command(
         }
         CMD_SETTINGS_SET => settings_set(shared, request).await,
         CMD_SHUTDOWN => Ok(json!({"shutting_down": true})),
-        cmd::OPEN_WORKSPACE | cmd::NEW_CHAT => Err(GUI_REQUIRED.to_string()),
+        CMD_GUI_ATTACH => gui_attach_command(shared, connection_id, connection_alive, lines).await,
+        CMD_GUI_REPLY => gui_reply_command(shared, connection_id, request),
+        cmd::OPEN_WORKSPACE | cmd::NEW_CHAT => proxy_ui_command(shared, id, command, request).await,
         other => Err(format!("invalid: unknown command: {other}")),
+    }
+}
+
+fn prune_stale_gui(gui: &mut GuiState) -> bool {
+    if gui
+        .attached
+        .as_ref()
+        .is_some_and(|attachment| !attachment.alive.load(Ordering::SeqCst))
+    {
+        gui.attached = None;
+        gui.fail_pending(GUI_DISCONNECTED);
+        true
+    } else {
+        false
+    }
+}
+
+fn gui_attached(shared: &DoorShared) -> bool {
+    let (attached, cleared) = {
+        let mut gui = shared
+            .gui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cleared = prune_stale_gui(&mut gui);
+        (gui.attached.is_some(), cleared)
+    };
+    if cleared {
+        notify_status(shared);
+    }
+    attached
+}
+
+/// Clear the GUI attachment owned by `connection_id` and fail every pending
+/// UI call with `GUI_DISCONNECTED`. Closing the GUI never signals shutdown.
+fn detach_gui(shared: &DoorShared, connection_id: u64) {
+    let detached = {
+        let mut gui = shared
+            .gui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if gui
+            .attached
+            .as_ref()
+            .is_some_and(|attachment| attachment.connection_id == connection_id)
+        {
+            gui.attached = None;
+            gui.fail_pending(GUI_DISCONNECTED);
+            true
+        } else {
+            false
+        }
+    };
+    if detached {
+        notify_status(shared);
+    }
+}
+
+async fn gui_attach_command(
+    shared: &Arc<DoorShared>,
+    connection_id: u64,
+    alive: Arc<AtomicBool>,
+    lines: &mpsc::Sender<String>,
+) -> Result<Value, String> {
+    let cleared_stale;
+    let focus_target = {
+        let mut gui = shared
+            .gui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cleared_stale = prune_stale_gui(&mut gui);
+        // Liveness is checked under the gui lock immediately before any
+        // install/return: if the connection task already set alive=false and
+        // detached, this handler cannot resurrect it; if it sets alive=false
+        // after this point, its detach waits on this lock and clears us.
+        if !alive.load(Ordering::SeqCst) {
+            drop(gui);
+            if cleared_stale {
+                notify_status(shared);
+            }
+            return Err(GUI_REQUIRED.to_string());
+        }
+        match gui
+            .attached
+            .as_ref()
+            .map(|attachment| attachment.connection_id)
+        {
+            Some(id) if id == connection_id => {
+                return Ok(json!({"attached": true, "gui_attached": true}));
+            }
+            Some(old_id) => {
+                let old_lines = gui
+                    .attached
+                    .as_ref()
+                    .expect("checked attached")
+                    .lines
+                    .clone();
+                Some((old_id, old_lines))
+            }
+            None => {
+                gui.attached = Some(GuiAttachment {
+                    connection_id,
+                    lines: lines.clone(),
+                    alive,
+                });
+                None
+            }
+        }
+    };
+    if let Some((old_id, old_lines)) = focus_target {
+        let focus = protocol::focus_frame("gui-already-attached").to_string();
+        match timeout(shared.ui_timeout, old_lines.send(focus)).await {
+            Ok(Ok(())) => {
+                // Focus was delivered to the live existing GUI.
+            }
+            Ok(Err(_)) => {
+                // Only a closed receiver proves the old GUI's writer is gone.
+                detach_gui(shared, old_id);
+            }
+            Err(_) => {
+                // Slow/full writer: keep the live attachment. A dropped send
+                // future delivers nothing, and the second attach still gets
+                // the named already-attached error.
+            }
+        }
+        return Err(GUI_ALREADY_ATTACHED.to_string());
+    }
+    notify_status(shared);
+    Ok(json!({"attached": true, "gui_attached": true}))
+}
+
+fn gui_reply_correlation(request: &Value) -> Result<String, String> {
+    match request.get("correlation") {
+        Some(Value::String(correlation)) if !correlation.trim().is_empty() => {
+            Ok(correlation.trim().to_string())
+        }
+        Some(Value::Number(number)) if number.is_u64() => Ok(number.to_string()),
+        _ => Err(invalid("correlation is required")),
+    }
+}
+
+fn gui_reply_command(
+    shared: &DoorShared,
+    connection_id: u64,
+    request: &Value,
+) -> Result<Value, String> {
+    let correlation = gui_reply_correlation(request)?;
+    let mut gui = shared
+        .gui
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if prune_stale_gui(&mut gui) {
+        drop(gui);
+        notify_status(shared);
+        return Err(GUI_REQUIRED.to_string());
+    }
+    match gui.attached.as_ref() {
+        None => return Err(GUI_REQUIRED.to_string()),
+        Some(attachment) if attachment.connection_id != connection_id => {
+            return Err(invalid(
+                "gui-reply must come from the attached Warp Agent window",
+            ));
+        }
+        Some(attachment) if !attachment.alive.load(Ordering::SeqCst) => {
+            gui.attached = None;
+            gui.fail_pending(GUI_DISCONNECTED);
+            drop(gui);
+            notify_status(shared);
+            return Err(GUI_REQUIRED.to_string());
+        }
+        Some(_) => {}
+    }
+    let outcome: Result<Value, String> = match request.get("error") {
+        Some(Value::String(error)) if !error.trim().is_empty() => Err(error.clone()),
+        Some(Value::String(_)) | Some(Value::Null) | None => match request.get("result") {
+            Some(result) => Ok(result.clone()),
+            None => return Err(invalid("gui-reply requires result or error")),
+        },
+        Some(_) => return Err(invalid("error must be a string")),
+    };
+    let resolved = outcome.map(|value| {
+        if value.is_object() || value.is_null() {
+            value
+        } else {
+            json!({"result": value})
+        }
+    });
+    let Some(pending) = gui.pending.remove(&correlation) else {
+        return Err(format!("not-found: gui call {correlation}"));
+    };
+    drop(gui);
+    let _ = pending.reply.send(resolved);
+    Ok(json!({"correlation": correlation, "acknowledged": true}))
+}
+
+fn remove_pending_ui_call(shared: &DoorShared, correlation: &str) {
+    let mut gui = shared
+        .gui
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    gui.pending.remove(correlation);
+}
+
+async fn proxy_ui_command(
+    shared: &Arc<DoorShared>,
+    _caller_id: u64,
+    command: &str,
+    request: &Value,
+) -> Result<Value, String> {
+    let (correlation, connection_id, gui_lines, reply_rx) = {
+        let mut gui = shared
+            .gui
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cleared_stale = prune_stale_gui(&mut gui);
+        let Some(attachment) = gui.attached.as_ref() else {
+            drop(gui);
+            if cleared_stale {
+                notify_status(shared);
+            }
+            return Err(GUI_REQUIRED.to_string());
+        };
+        if !attachment.alive.load(Ordering::SeqCst) {
+            gui.attached = None;
+            gui.fail_pending(GUI_DISCONNECTED);
+            drop(gui);
+            notify_status(shared);
+            return Err(GUI_REQUIRED.to_string());
+        }
+        let connection_id = attachment.connection_id;
+        let lines = attachment.lines.clone();
+        gui.next_call = gui.next_call.wrapping_add(1);
+        let correlation = format!("gui-call-{}", gui.next_call);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        gui.pending
+            .insert(correlation.clone(), PendingUiCall { reply: reply_tx });
+        (correlation, connection_id, lines, reply_rx)
+    };
+    let frame = protocol::gui_call_frame(&correlation, command, request);
+    let outcome = timeout(shared.ui_timeout, async {
+        if gui_lines.send(frame.to_string()).await.is_err() {
+            remove_pending_ui_call(shared, &correlation);
+            // Writer-side failure means the attached connection is unusable:
+            // clear attachment so later UI commands are gui-required.
+            detach_gui(shared, connection_id);
+            return Err(GUI_DISCONNECTED.to_string());
+        }
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                remove_pending_ui_call(shared, &correlation);
+                Err(GUI_DISCONNECTED.to_string())
+            }
+        }
+    })
+    .await;
+    match outcome {
+        Ok(result) => result,
+        Err(_) => {
+            remove_pending_ui_call(shared, &correlation);
+            Err(GUI_TIMEOUT.to_string())
+        }
     }
 }
 
@@ -1552,10 +1956,186 @@ async fn build_status(shared: &DoorShared) -> Result<Value, String> {
     Ok(json!({
         "workspaces": workspaces,
         "harnesses": harnesses,
-        "gui_attached": shared.gui_attached.load(Ordering::SeqCst),
+        "gui_attached": gui_attached(shared),
         "runs": runs_summary.clone(),
         // Additive alias for clients that prefer the explicit summary name;
         // `runs` stays the compact counts object (never a prompt/transcript).
         "run_summary": runs_summary,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::HarnessRegistry;
+    use crate::runtime::{RuntimePaths, RuntimeService};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    fn test_shared(tag: &str, ui_timeout: Duration, gui: GuiState) -> Arc<DoorShared> {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-door-unit-{}-{tag}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("unit scratch root");
+        let runtime = RuntimeService::with_paths(
+            HarnessRegistry::new(),
+            RuntimePaths::under(root.join("state")),
+        );
+        let (shutdown_tx, _) = watch::channel(false);
+        let (closing_tx, _) = watch::channel(false);
+        let (closed_tx, _) = watch::channel(false);
+        let (push_tx, _) = broadcast::channel::<String>(16);
+        let (status_tx, _) = watch::channel(0u64);
+        Arc::new(DoorShared {
+            runtime,
+            endpoint_dir: root,
+            port: 0,
+            token: "unit-token".into(),
+            shutdown_tx,
+            closing_tx,
+            closed_tx,
+            shutdown_error: Mutex::new(None),
+            push_tx,
+            connections: Mutex::new(Vec::new()),
+            handlers: Mutex::new(Vec::new()),
+            status_tx,
+            gui: Mutex::new(gui),
+            ui_timeout,
+            next_connection: AtomicU64::new(1),
+        })
+    }
+
+    #[test]
+    fn status_clears_a_stale_attachment_without_a_ui_command() {
+        let alive = Arc::new(AtomicBool::new(false));
+        let (lines, _rx) = mpsc::channel(4);
+        let shared = test_shared(
+            "stale",
+            Duration::from_millis(50),
+            GuiState {
+                attached: Some(GuiAttachment {
+                    connection_id: 1,
+                    lines,
+                    alive,
+                }),
+                pending: HashMap::new(),
+                next_call: 0,
+            },
+        );
+        assert!(!gui_attached(&shared), "a dead attachment is not attached");
+        assert!(
+            shared.gui.lock().unwrap().attached.is_none(),
+            "the stale attachment is cleared under the gui lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_timeout_keeps_a_live_attachment() {
+        let old_alive = Arc::new(AtomicBool::new(true));
+        let (old_lines, _old_rx) = mpsc::channel::<String>(1);
+        old_lines
+            .try_send("fill-writer-channel".into())
+            .expect("channel has one slot");
+        let shared = test_shared(
+            "focus-timeout",
+            Duration::from_millis(40),
+            GuiState {
+                attached: Some(GuiAttachment {
+                    connection_id: 1,
+                    lines: old_lines,
+                    alive: old_alive,
+                }),
+                pending: HashMap::new(),
+                next_call: 0,
+            },
+        );
+        let new_alive = Arc::new(AtomicBool::new(true));
+        let (new_lines, _new_rx) = mpsc::channel(1);
+        let result = gui_attach_command(&shared, 2, new_alive, &new_lines).await;
+        assert_eq!(result.unwrap_err(), GUI_ALREADY_ATTACHED);
+        let gui = shared.gui.lock().unwrap();
+        assert_eq!(
+            gui.attached
+                .as_ref()
+                .map(|attachment| attachment.connection_id),
+            Some(1),
+            "a slow/full live writer is not detached"
+        );
+        drop(gui);
+        assert!(gui_attached(&shared));
+    }
+
+    #[tokio::test]
+    async fn focus_send_error_clears_only_the_closed_old_attachment() {
+        let old_alive = Arc::new(AtomicBool::new(true));
+        let (old_lines, old_rx) = mpsc::channel::<String>(1);
+        drop(old_rx);
+        let shared = test_shared(
+            "focus-closed",
+            Duration::from_millis(40),
+            GuiState {
+                attached: Some(GuiAttachment {
+                    connection_id: 1,
+                    lines: old_lines,
+                    alive: old_alive,
+                }),
+                pending: HashMap::new(),
+                next_call: 0,
+            },
+        );
+        let new_alive = Arc::new(AtomicBool::new(true));
+        let (new_lines, _new_rx) = mpsc::channel(1);
+        let result = gui_attach_command(&shared, 2, new_alive, &new_lines).await;
+        assert_eq!(result.unwrap_err(), GUI_ALREADY_ATTACHED);
+        assert!(shared.gui.lock().unwrap().attached.is_none());
+    }
+
+    #[tokio::test]
+    async fn proxied_ui_send_failure_detaches_the_gui() {
+        let alive = Arc::new(AtomicBool::new(true));
+        let (lines, rx) = mpsc::channel::<String>(1);
+        drop(rx);
+        let shared = test_shared(
+            "send-failure",
+            Duration::from_millis(40),
+            GuiState {
+                attached: Some(GuiAttachment {
+                    connection_id: 1,
+                    lines,
+                    alive,
+                }),
+                pending: HashMap::new(),
+                next_call: 0,
+            },
+        );
+        let request = json!({"id": 7, "cmd": "open-workspace", "path": "/tmp/work"});
+        let result = proxy_ui_command(&shared, 7, "open-workspace", &request).await;
+        assert_eq!(result.unwrap_err(), GUI_DISCONNECTED);
+        assert!(
+            shared.gui.lock().unwrap().attached.is_none(),
+            "a writer-side send failure detaches the GUI"
+        );
+        assert!(!gui_attached(&shared));
+        let again = proxy_ui_command(&shared, 8, "new-chat", &request).await;
+        assert_eq!(again.unwrap_err(), GUI_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn attach_never_installs_a_dead_connection() {
+        let shared = test_shared(
+            "dead-attach",
+            Duration::from_millis(40),
+            GuiState::default(),
+        );
+        let alive = Arc::new(AtomicBool::new(false));
+        let (lines, _rx) = mpsc::channel(1);
+        assert!(gui_attach_command(&shared, 1, alive, &lines).await.is_err());
+        assert!(shared.gui.lock().unwrap().attached.is_none());
+    }
 }

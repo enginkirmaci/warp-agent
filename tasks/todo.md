@@ -801,25 +801,60 @@ runtime service wiring, core wire tests.
 
 ## T13 — GUI attachment and UI-only command forwarding
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Add the exclusive GUI control connection: `gui-attach`,
 `focus`/`gui-already-attached`, `gui-call`/`gui-reply`, timeout/disconnect
 handling, and forwarding of `open-workspace`/`new-chat` to the attached GUI.
 
 **Acceptance criteria:**
-- [ ] A fake GUI attaches exclusively; a second attach gets
+- [x] A fake GUI attaches exclusively; a second attach gets
       `gui-already-attached` and the first gets a `focus` push; disconnect/close
       clears attachment and UI commands return `gui-required:` again.
-- [ ] Attached GUI receives `gui-call` for each UI-only command and its
+- [x] Attached GUI receives `gui-call` for each UI-only command and its
       `gui-reply` resolves the original caller; mid-call disconnect yields
       `gui-disconnected:` and never a false success; timeouts are bounded.
-- [ ] Concurrent requests/pushes do not corrupt in-flight reads; GUI
+- [x] Concurrent requests/pushes do not corrupt in-flight reads; GUI
       connection close does not stop the runtime.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (fake-GUI attach/proxy/timeout
-      probes)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 184 unit +
+      7 adoption + 4 core + 8 door_gui + 21 door_wire + 27 recovery + 30
+      journal + 26 permissions + 30 prompt + 19 service + 20 settings passed;
+      `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      app regression passed; version `0.1.124 is consistent`; Windows check
+      reported clean.
+
+**Evidence and notes (2026-12-21):**
+- Door GUI state: exclusive `gui-attach` (success `{"attached":true,
+  "gui_attached":true}`), idempotent same-connection attach, second live
+  attach error prefix `gui-already-attached` + `focus` push to live GUI,
+  liveness checked/pruned under the GUI lock, detach on close or writer
+  failure, status `gui_attached` and status pushes. GUI can subscribe on its
+  connection; close never stops runtime.
+- UI-only proxying: `open-workspace`/`new-chat` with no GUI - `gui-required:`;
+  attached GUI gets `gui-call` push with opaque correlation + normalized cmd
+  + all original fields (no caller answer id); `gui-reply` with its own id,
+  correlation and result/error is acked and resolves the original caller;
+  non-object results wrap as `{"result": ...}`; malformed/non-attached/unknown/
+  duplicate/late replies are rejected safely; mid-call disconnect yields exact
+  `gui-disconnected: the Warp Agent window closed before answering`; timeout
+  is injectable (default kit answer timeout), returns `unavailable: gui call
+  timed out`, cleans pending, and does not detach a live slow GUI.
+- Concurrent/out-of-order calls and pushes are isolated; shutdown with attached
+  GUI + pending call sends subscribe-closed, resolves callers without false
+  success and completes boundedly.
+- Tests: new `tests/door_gui.rs` (8 raw-socket tests) + 5 door unit race tests;
+  T12 wire 21 tests remain green. Independent review `t13-review` failed on
+  liveness-outside-lock, focus-timeout detaching live GUI and writer-failure
+  not detaching; fixes and added non-attached/malformed reply, detach status
+  push, attached shutdown, race/backpressure tests re-reviewed PASS.
+  Non-blocking notes: GUI command names exported in protocol; default focus
+  timeout keeps old attachment; close/attach race test could add final status
+  assertion.
 
 **Dependencies:** T12.  
 **Files likely touched:** core door/GUI-attach state, protocol helpers, core

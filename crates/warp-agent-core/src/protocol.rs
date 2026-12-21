@@ -1,5 +1,21 @@
 //! Protocol-4 door payloads shared by the headless door server and its wire
 //! tests. Run snapshots/summaries never contain prompts or transcripts.
+//!
+//! GUI control wire shapes (T13):
+//! - `gui-call` push: `{"event":"gui-call","correlation":"<opaque>",
+//!   "cmd":"open-workspace"|"new-chat","params":{<all original request fields
+//!   except id/cmd>}, ...all original request fields except the framing `id`
+//!   preserved at the top level}`. `cmd` is the trimmed/normalized command.
+//!   The caller's answer id is never put on a push, so a GUI connection's own
+//!   in-flight request ids cannot collide.
+//! - `focus` push: `{"event":"focus","reason":"gui-already-attached"}`.
+//! - `gui-reply` request: `{"id":<reply request id>,"cmd":"gui-reply",
+//!   "correlation":"<opaque>","result":<payload>}` or `{"...","error":"<named
+//!   error>"}`; its own answer id is acknowledged independently while the
+//!   pending original caller receives exactly the result payload or error.
+//!   Object results are passed through as the answer payload; a non-object
+//!   `result` is wrapped as `{"result": <payload>}` so the answer frame can
+//!   carry it.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -15,6 +31,40 @@ use crate::runtime::{
 };
 
 pub const APP: &str = "warp-agent";
+pub const CMD_GUI_ATTACH: &str = "gui-attach";
+pub const CMD_GUI_REPLY: &str = "gui-reply";
+pub const EVENT_GUI_CALL: &str = "gui-call";
+pub const EVENT_FOCUS: &str = "focus";
+pub const EVENT_STATUS: &str = "status";
+
+/// Build the GUI-only push for one proxied UI command. `correlation` is the
+/// unique opaque correlation id; the original caller request fields are kept
+/// both at the top level and in `params` (except the framing `id`, and `cmd`
+/// in `params`). The caller's answer id is deliberately not forwarded on the
+/// push; the original caller's answer still carries its own id.
+pub fn gui_call_frame(correlation: &str, command: &str, request: &Value) -> Value {
+    let mut frame = request.clone();
+    if !frame.is_object() {
+        frame = json!({});
+    }
+    if let Some(object) = frame.as_object_mut() {
+        object.remove("id");
+    }
+    frame["cmd"] = json!(command.trim());
+    let mut params = request.as_object().cloned().unwrap_or_default();
+    params.remove("id");
+    params.remove("cmd");
+    frame["event"] = json!(EVENT_GUI_CALL);
+    frame["correlation"] = json!(correlation);
+    frame["params"] = Value::Object(params);
+    frame
+}
+
+/// Build the `focus` control push sent to the existing GUI when a second
+/// window tries to attach.
+pub fn focus_frame(reason: &str) -> Value {
+    json!({"event": EVENT_FOCUS, "reason": reason})
+}
 
 /// One full durable run snapshot (`run` command). Prompt text, prompt
 /// fingerprints and transcript bodies are deliberately absent.

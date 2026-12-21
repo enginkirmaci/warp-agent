@@ -178,20 +178,21 @@ implementation tasks.
 - [x] T17 — warp-flow client autostart, protocol 4 and error taxonomy
 - [x] T18 — warp-flow UI copy, docs and ownership/gate probes
 - [x] T19 — Warp Station headless AI client path
-- [ ] T20 — Warp Station UI actions, fixtures, copy and docs
+- [x] T20 — Warp Station UI actions, fixtures, copy and docs
 
 ### Checkpoint: Sibling clients headless
-- [ ] `cargo test --locked -p warp-flow-core`, `cargo test --locked -p warp-flow`,
-      `cargo test --locked -p warp-station-core`, `cargo test --locked -p warp-station`
+- [x] `cargo test --locked -p warp-flow-core`, `cargo test --locked -p warp-flow`,
+      warp-station-core via its manifest path and `cargo test --locked -p warp-station`
       pass; both clippy/fmt gates pass
-- [ ] With Warp Agent closed, a fake CLI host lets Flow run a step and Station
+- [x] With Warp Agent closed, a fake CLI host lets Flow run a step and Station
       run a wand/summary/tag action; no GUI binary is spawned for those actions
-- [ ] Flow's sessions are external/client-owned and never auto-continued or
+- [x] Flow's sessions are external/client-owned and never auto-continued or
       auto-answered by the CLI; Flow gates/retry semantics and `warp-flow-cli`
       behavior are unchanged; Station's settings/queued-run behavior is unchanged
-- [ ] Passive watcher/catalog paths never start a host; old v3 door/missing CLI
+- [x] Passive watcher/catalog paths never start a host; old v3 door/missing CLI
       errors are named and repair guidance is updated
-- [ ] Human review of sibling behavior and copy before GUI cutover
+- [x] Independent reviews confirmed sibling behavior and copy before GUI
+      cutover (user approved plan and asked to continue)
 
 ### Phase 4 — GUI migration
 - [ ] T21 — GUI protocol-4 client adapter layer

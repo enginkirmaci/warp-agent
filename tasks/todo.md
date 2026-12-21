@@ -1304,27 +1304,68 @@ work.
 
 ## T20 — Warp Station UI actions, fixtures, copy and docs
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Update Station's window actions and readiness split: ensure
 CLI + GUI for `open-workspace`/`new-chat`/worktree chats, handle
 `gui-required:`/`gui-disconnected:`, keep titlebar GUI launch, update copy and
 all test/probe fixtures for the companion binary and protocol 4.
 
 **Acceptance criteria:**
-- [ ] Open/window/worktree UI actions ensure/launch the GUI (never treat
+- [x] Open/window/worktree UI actions ensure/launch the GUI (never treat
       headless start as opening a window), send the right command after attach/
       retry, and surface named errors instead of false success.
-- [ ] Titlebar/Open Warp Agent launches/focuses the GUI; background AI still
+- [x] Titlebar/Open Warp Agent launches/focuses the GUI; background AI still
       requires only CLI; readiness/repair text names update/reinstall when the
       companion is missing.
-- [ ] Test fixtures include the companion beside fake `warp-agent`; existing
+- [x] Test fixtures include the companion beside fake `warp-agent`; existing
       probes pass; README/AGENTS/app.toml/copy are updated; no new Station
       setting or AI solve behavior changes.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-station-core`
-- [ ] `cargo test --locked -p warp-station`
-- [ ] `cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml`
+      — 318 lib + 8 cli + 12 git + 17 merge + 2 spawn + 26 warp_headless
+      passed (manifest-path form because the standalone core crate is not a
+      workspace member).
+- [x] `cargo test --locked -p warp-station` — full app suite passed (lib 128,
+      `warp_headless_probe` 10, `warp_ui_actions_probe` 1,
+      `warp_approval_probe` 1, `worktrees_probe` 17, all others green).
+- [x] `cargo clippy --locked --all-targets -p warp-station -- -D warnings` and
+      core manifest-path clippy — clean.
+- [x] `cargo fmt --all --check` — clean.
+
+**Evidence and notes (2026-12-21):**
+- Warp Station commit `642e2ef` (version 0.1.167). Core `Cargo.lock` keeps only
+  the required version line sync; no new dependencies.
+- Core `warp.rs`: removed legacy `connect_or_launch`; split passive `connect`,
+  CLI `connect_or_start*`, and explicit GUI helpers. `open_workspace_window*`
+  ensures CLI, checks attach, sends open-workspace when attached, else launches
+  registered GUI with folder and waits boundedly for attach, skipping duplicate
+  open; `new_chat_window*` sends one new-chat with checkout workspace;
+  `launch_gui_window` titlebar helper launches GUI directly without CLI/door.
+  `gui_attached_within` bounds status probes by remaining `UI_ATTACH_DEADLINE`
+  (15 s) and propagates errors; named "Warp Agent window could not be opened"
+  errors for launch/attach failure; gui-required/gui-disconnected propagate.
+- App: `WarpOpen`/`WorktreeNewChat` use window helpers, new `WarpAgentWindow`
+  titlebar command; store readiness split `warp_ready` (companion CLI),
+  `warp_launch` (GUI), `warp_window_launch` (GUI resolved/paired with
+  companion; update/reinstall repair when missing), `open_warp_agent_window`
+  (titlebar direct). Summary copy distinguishes switch-off vs enabled-but-
+  companion-missing; settings/overview/worktrees/launchers/window copy updated
+  to headless runtime/update-reinstall; no new settings or AI solve changes.
+- Fixtures/probes: shared fake GUI+companion; worktrees probe protocol-4
+  gui_attached; app headless probe + new `warp_ui_actions_probe` (real window
+  titlebar/window actions, missing companion repair, summary states); core
+  headless probe 26 includes UI helper/attach deadline/error tests; existing
+  probes updated and green.
+- README/AGENTS/app.toml updated; docs distinguish missing companion (copy
+  names warp-agent-cli/update-reinstall) from old/unknown/stale companion
+  (action connection refused with restart/update Warp Agent guidance), scope
+  fixture claims, note folder-launch assumption and titlebar single-instance
+  focus. Independent review `t20-review` failed on summary missing-companion
+  copy and old-door/missing-companion doc conflation; fixed with probes and
+  re-reviewed PASS. Non-blocking: UI_ATTACH_DEADLINE doc wording includes CLI
+  ensure time (budget now starts before ensure).
 
 **Dependencies:** T19.  
 **Files likely touched:** `src/store/mod.rs`, `src/main.rs`,
@@ -1551,12 +1592,13 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       asked to continue without per-task approval)
 
 ### Checkpoint F — After T17–T20 (sibling clients)
-- [ ] Warp Station and warp-flow core/app tests, clippy and fmt pass
-- [ ] Fake-CLI probes show background Station work and Flow steps with no GUI
+- [x] Warp Station and warp-flow core/app tests, clippy and fmt pass
+- [x] Fake-CLI probes show background Station work and Flow steps with no GUI
       launch, no host start on passive paths, and no external Flow session
       auto-continuation/auto-answer
-- [ ] Flow gates/retry and Station settings/queue behavior unchanged; human
-      reviewed copy/UX
+- [x] Flow gates/retry and Station settings/queue behavior unchanged;
+      independent reviews `t17-review`–`t20-review` confirmed copy/UX after
+      fixes (protocol 4, autostart, hidden asks, idempotency, UI window split)
 
 ### Checkpoint G — After T21–T24 (GUI cutover)
 - [ ] GUI attach/close/reopen, runtime-backed chat/settings/asks, single

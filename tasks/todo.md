@@ -949,26 +949,65 @@ core crate/all bins/Windows, and no installer schema change.
 
 ## T15 — CLI query/read commands, JSON and exit-code contract
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Implement the host-backed read/query CLI surface: `status`,
 `models`, `runs`, `runs show`, `workspace list`, `chat list`, `chat show`,
 `harness list`, `harness health`, with no auto-start, human output and one
 `--json` document per command.
 
 **Acceptance criteria:**
-- [ ] Commands connect passively, never start a host, and report the named
+- [x] Commands connect passively, never start a host, and report the named
       not-running error/exit 1 when absent; `--json` is valid/one document and
       human output matches the documented fields for each command.
-- [ ] Unknown ids/refusals exit 1; usage errors exit 2; stdout carries normal
+- [x] Unknown ids/refusals exit 1; usage errors exit 2; stdout carries normal
       data and stderr errors only; no progress lines leak into JSON.
-- [ ] Read-only `harness`/`runs` output does not include prompts/transcripts
+- [x] Read-only `harness`/`runs` output does not include prompts/transcripts
       except explicit `chat show` output (bounded/documented).
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent --test cli_probe`
-- [ ] `cargo test --locked -p warp-agent-core` (runtime fixtures for query
-      shapes)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent --test cli_probe` — 25 passed.
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 390 tests
+      (185 unit, 7 adoption, 8 cli_core, 4 cli_query, 4 extraction, 8
+      door_gui, 21 door_wire, 27 recovery, 30 journal, 26 permissions, 30
+      prompt, 20 service, 20 settings); `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; `cargo build --locked --bins` passed;
+      app full suite passed; standalone tree has no GPUI/Flow; version
+      `0.1.126 is consistent`.
+
+**Evidence and notes (2026-12-21):**
+- Core `query.rs`: typed report/row structs and payload mappers for status,
+  models, runs/run, workspaces, chats/chat-show (typed `TranscriptView`,
+  newest 200 bound), harness list/health; CLI `src/bin/warp-agent-cli/read.rs`
+  renders JSON and human from the same data. All read commands use passive
+  `DoorClient::connect_in` only: no start/ensure/serve/start.lock/logging.
+  Absent host exact named error exit 1; old-v3/auth/timeout named errors exit
+  1; strict parsing/usage/empty IDs exit 2; JSON one document stdout, errors
+  stderr.
+- Commands: `status`, `models [--harness] [--refresh]`, `runs [--limit]`,
+  `runs show <RUN>`, `workspace list`, `chat list [--harness]`,
+  `chat show <SESSION>`, `harness list`, `harness health <ID>`. Chat list
+  filters runtime-owned only and hidden/external/unmanaged excluded; runs
+  summaries exclude prompts/transcripts/results, snapshots omit prompts;
+  chat show is the explicit transcript command with documented 200-message
+  bound (applied after door fetch) and explicit-only access.
+- Contract nuance: read commands never start the host/create host logs/data
+  themselves, but the connected host may start a harness/rewrite
+  `cache/models.json` for `models` (cache miss/empty/`--refresh`) and for
+  explicit `chat show`; documented and covered by real-host fake-opencode
+  tests. Other reads are whole-home snapshot read-only.
+- During tests, found and fixed an async-worker drop of stopped harness
+  handles (private tokio runtime panic) in both `shutdown` and normal
+  `stop_harness`; regression test uses a harness owning a private runtime.
+- Tests: `tests/cli_probe.rs` 25 (T14 lifecycle 15 + T15 10) and core
+  `cli_query_probe.rs` 4. Independent review `t15-review` failed on false
+  "never starts harness/creates files" claims and missing real side-effect
+  tests, then on the incomplete `stop_harness` drop fix; all fixed and
+  re-reviewed PASS. Minor documented nuances: `models --refresh` without
+  harness is door `invalid:` exit 1; chat-show bound after fetch; harness
+  health uses door default workspace.
 
 **Dependencies:** T14.  
 **Files likely touched:** CLI command modules/`src/bin/warp-agent-cli.rs`,

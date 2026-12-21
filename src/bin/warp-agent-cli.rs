@@ -19,6 +19,9 @@ use warp_agent_core::doctor;
 use warp_agent_core::host::{self, StartFlight, read_lock_info_in};
 use warp_agent_core::paths::AppPaths;
 
+#[path = "warp-agent-cli/read.rs"]
+mod read;
+
 const PROGRAM: &str = "warp-agent-cli";
 const START_DEADLINE: Duration = Duration::from_secs(15);
 const STOP_DEADLINE: Duration = Duration::from_secs(15);
@@ -32,14 +35,31 @@ Commands:
   serve                    run the headless host in the foreground (owns the door)
   start [--json]           ensure one background host; never launches a window
   stop [--json]            stop the running host gracefully; never starts one
+  status [--json]          read-only host snapshot (requires a host; never starts one)
+  models [--harness ID] [--refresh] [--json]
+                           model catalogs through the running host
+  runs [--limit N] [--json]
+                           list durable runs newest-first (default 20; 0 = all)
+  runs show <RUN> [--json] show one durable run snapshot (result included)
+  workspace list [--json]  runtime workspaces from the host status
+  chat list [--harness ID] [--json]
+                           runtime-owned chats (external/hidden excluded)
+  chat show <SESSION> [--json]
+                           session metadata + bounded transcript (explicit)
+  harness list [--json]    enabled harnesses with availability/capabilities
+  harness health <ID> [--json]
+                           metadata + health for one enabled harness
   doctor [--json]          read-only diagnostics; creates and modifies nothing
   help                     show this help
   --version, -V            print the family support line
 
-`start --json` prints one object with endpoint, protocol, pid and status.
-`stop --json` prints one object with status and the stopped endpoint.
-`doctor --json` prints one JSON array of checks (id, level/status, message, hint).
-Exit codes: 0 success, 1 command failure, 2 usage error.
+Read commands connect passively and never auto-start a host: when absent they
+print `Warp Agent is not running (run `warp-agent-cli start`)` on stderr and
+exit 1. `start --json` prints one object with endpoint, protocol, pid and
+status. `stop --json` prints one object with status and the stopped endpoint.
+`doctor --json` prints one JSON array of checks (id, level/status, message,
+hint). Every finite read `--json` prints exactly one JSON document on stdout;
+errors go to stderr. Exit codes: 0 success, 1 command/state error, 2 usage.
 ";
 
 const SERVE_USAGE: &str = "Usage: warp-agent-cli serve\n\nRun the headless host in the foreground until the door shuts down or an OS termination signal arrives. A live protocol-4 host makes this an idempotent exit 0; an old/unknown owner is refused and never replaced.\n";
@@ -75,6 +95,12 @@ fn main() -> ExitCode {
         "serve" => serve_command(&rest),
         "start" => start_command(&rest),
         "stop" => stop_command(&rest),
+        "status" => read::status_command(&rest),
+        "models" => read::models_command(&rest),
+        "runs" => read::runs_command(&rest),
+        "workspace" => read::workspace_command(&rest),
+        "chat" => read::chat_command(&rest),
+        "harness" => read::harness_command(&rest),
         "doctor" => doctor_command(&rest),
         other => usage_error(Some(&format!("unknown command `{other}`"))),
     }

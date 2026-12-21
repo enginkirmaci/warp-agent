@@ -2499,6 +2499,13 @@ impl RuntimeService {
                     harness: key.0.clone(),
                     directory: key.1.clone(),
                 });
+                // The adapter can own a private tokio runtime. Dropping the
+                // last handle on an async worker panics/aborts that worker, so
+                // release the stopped instance on a blocking worker (the Err
+                // branch keeps `entry` for reinsertion).
+                if let Err(error) = tokio::task::spawn_blocking(move || drop(entry)).await {
+                    tracing::warn!("dropping stopped harness handle failed: {error}");
+                }
                 Ok(())
             }
             Err(error) => {
@@ -4769,6 +4776,16 @@ impl RuntimeService {
                         harness: key.0.clone(),
                         directory: key.1.clone(),
                     });
+                    // The adapter can own a private tokio runtime. Dropping the
+                    // last handle on an async worker panics/aborts that worker
+                    // (and leaves the door's shutdown manager unfinished), so
+                    // release the stopped harness on a blocking worker.
+                    let stopped_entry = entry;
+                    if let Err(error) =
+                        tokio::task::spawn_blocking(move || drop(stopped_entry)).await
+                    {
+                        tracing::warn!("dropping stopped harness handle failed: {error}");
+                    }
                 }
                 Err(error) => {
                     entry.pump = None;

@@ -12,6 +12,12 @@ UI library, and it never launches the GUI. Both binaries are built from the
 warp-agent-cli serve                    run the headless host in the foreground
 warp-agent-cli start [--json]           ensure one background host
 warp-agent-cli stop [--json]            stop the running host gracefully
+warp-agent-cli status [--json]          read-only host snapshot
+warp-agent-cli models [--harness ID] [--refresh] [--json]
+warp-agent-cli runs [--limit N] [--json] | runs show <RUN> [--json]
+warp-agent-cli workspace list [--json]
+warp-agent-cli chat list [--harness ID] [--json] | chat show <SESSION> [--json]
+warp-agent-cli harness list [--json] | harness health <ID> [--json]
 warp-agent-cli doctor [--json]          read-only diagnostics
 warp-agent-cli help | --help | -h
 warp-agent-cli --version | -V
@@ -69,6 +75,57 @@ reported with its real pid and `"started": false`. `stop --json` prints:
 ```json
 {"status": "stopped", "endpoint": "127.0.0.1:12345", "port": 12345}
 ```
+
+## Read/query commands
+
+All read commands open a passive protocol-4 connection to an already-running
+host: they never start the host, create `start.lock`/`serve`/a host log or data
+file, or launch a UI themselves. The connected host owns all state. Two
+explicit queries can make that host do more work: `models` may start the
+harness and rewrite the host model cache (`cache/models.json`) on a cache miss,
+an empty catalog or `--refresh`; `chat show` may start that session's harness
+through the harness namespace (the host may persist its child record).
+`status`, `runs`, `workspace list`, `chat list`, `harness list` and
+`harness health` do not start a harness; tests snapshot the whole home to prove
+those reads write nothing. When no host is running read commands print exactly
+`Warp Agent is not running (run \`warp-agent-cli start\`)` on stderr and exit 1;
+an old v3/unknown owner, auth refusal or timeout is a named error and exit 1.
+Unknown ids/refusals from the door keep their prefixes (`not-found:`,
+`unknown:`, `disabled:`, `invalid:`) and exit 1. Strict argument errors exit 2
+before any connection. `--json` prints one JSON document on stdout; human
+output is built from the same typed values (`warp_agent_core::query`).
+
+| Command | JSON shape (fields preserved from the door) |
+| --- | --- |
+| `status [--json]` | object: `protocol`, `endpoint`, `pid`, `gui_attached`, `workspaces`, `harnesses`, `runs` and `run_summary` (door status counts) |
+| `models [--harness ID] [--refresh] [--json]` | object: `models` (flat keys), `catalog` (key/harness/variants/context_limit), `harnesses` (id/label). Omitted `--harness` lists enabled catalogs; the door requires `--harness` with `--refresh` |
+| `runs [--limit N] [--json]` | object `{"runs": [...]}` newest-first summaries; default limit 20, `0` = all; no prompts/results/transcripts |
+| `runs show <RUN> [--json]` | one run snapshot object including `result`/`error` when present; never the prompt/transcript |
+| `workspace list [--json]` | object `{"workspaces": [...]}` from the host status (path/name/general/connected/running/sessions) |
+| `chat list [--harness ID] [--json]` | object `{"chats": [...], "sessions": [...]}` with the same runtime-owned rows (id/session/session_id/title/harness/workspace/directory/running/ownership/parent/timestamps); external/unmanaged and hidden background sessions are excluded |
+| `chat show <SESSION> [--json]` | session metadata (flattened + nested `session`), `messages` (bounded newest messages), `transcript` (`{"messages": [...], "message_count": N, "truncated": bool}`), `message_count`, `shown_messages`, `truncated`. The only read command that prints transcript bodies |
+| `harness list [--json]` | object `{"harnesses": [...]}` with enabled harnesses: id/label/connection/enabled/available/state/executable/capabilities |
+| `harness health <ID> [--json]` | object with `id`, metadata fields, `state`, `detail`, `health` (`{state, detail}`) and nested `metadata` |
+
+`runs` summaries never include prompt text, transcripts or the completed result
+body; `runs show` may include `result`/`error` only for the explicitly named
+run. `chat list`/`harness list`/`harness health` never include transcript
+bodies. `chat show` is explicit and bounded: it fetches the transcript through
+the door's harness namespace, then keeps the newest
+`MAX_CHAT_SHOW_MESSAGES = 200` messages and reports `message_count`,
+`shown_messages` and `truncated` when older messages are omitted; the bound
+applies to CLI output after the door fetch, not to how much the host/harness
+reads. Human output lists metadata and each retained message (`[role] id: text`,
+including tool and file markers) plus a truncation line when applicable.
+`chat list --harness` validates the id with the read-only harness-health method
+(so unknown/disabled ids keep the door's prefixes) before filtering; regular
+reads never print endpoint tokens. `harness health <ID>` uses the door's
+default workspace resolution for a per-workspace harness (first workspace or
+General); app-wide harnesses ignore the folder.
+
+`models --refresh` without `--harness` is forwarded to the door, which refuses
+it as `invalid: refresh requires a harness` (exit 1). Empty harness/run/session/
+health ids are local usage errors (exit 2).
 
 ## Doctor
 

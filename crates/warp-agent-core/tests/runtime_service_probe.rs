@@ -13,9 +13,12 @@ use serde_json::json;
 
 use warp_agent_core::harness::test_support::{FakeCallThreadLog, FakeHarness, FakeStopGate};
 use warp_agent_core::harness::{
-    ConnectionKind, Harness, HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessError,
-    HarnessEvent, HarnessHealth, HarnessId, HarnessRegistry, HealthState, InstanceScope, Model,
-    NewSession, SessionId, SessionState, SessionSummary,
+    Agent, Command, CommandRun, ConnectionKind, FileDiff, FormAnswer, FormRequest, Harness,
+    HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessError, HarnessEvent,
+    HarnessHealth, HarnessId, HarnessReattach, HarnessRegistry, HealthState, HistoryMessage,
+    InboxDelivery, InboxItem, InstanceScope, McpConfig, McpServer, Model, NewSession,
+    PermissionDecision, PermissionRequest, Prompt, Provider, SessionId, SessionState,
+    SessionSummary, Skill, TurnObservation, TurnObservationRequest,
 };
 use warp_agent_core::runtime::{
     HarnessAvailability, LifecycleEvent, RuntimeEvent, RuntimePaths, RuntimeService,
@@ -2069,4 +2072,232 @@ fn runtime_sources_reference_no_gui_door_net_thread_or_cli_types() {
             );
         }
     }
+}
+
+/// A stub harness that owns a private tokio runtime, like the built-in
+/// adapters. Dropping it from an async worker is forbidden by tokio, so the
+/// service must release the stopped instance on a blocking worker.
+struct PrivateRuntimeHarness {
+    inner: FakeHarness,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl PrivateRuntimeHarness {
+    fn new(id: &str) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("private runtime");
+        Self {
+            inner: FakeHarness::new(id),
+            _runtime: runtime,
+        }
+    }
+}
+
+impl Harness for PrivateRuntimeHarness {
+    fn id(&self) -> HarnessId {
+        self.inner.id()
+    }
+    fn scope(&self) -> Option<PathBuf> {
+        self.inner.scope()
+    }
+    fn health(&self) -> HarnessHealth {
+        self.inner.health()
+    }
+    fn start(&mut self) -> Result<(), HarnessError> {
+        self.inner.start()
+    }
+    fn stop(&mut self) -> Result<(), HarnessError> {
+        self.inner.stop()
+    }
+    fn providers(&mut self) -> Result<Vec<Provider>, HarnessError> {
+        self.inner.providers()
+    }
+    fn models(&mut self) -> Result<Vec<Model>, HarnessError> {
+        self.inner.models()
+    }
+    fn agents(&mut self) -> Result<Vec<Agent>, HarnessError> {
+        self.inner.agents()
+    }
+    fn commands(&mut self, session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
+        self.inner.commands(session)
+    }
+    fn skills(&mut self, session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
+        self.inner.skills(session)
+    }
+    fn sessions(&mut self) -> Result<Vec<SessionSummary>, HarnessError> {
+        self.inner.sessions()
+    }
+    fn session(&mut self, session: &SessionId) -> Result<SessionSummary, HarnessError> {
+        self.inner.session(session)
+    }
+    fn transcript(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
+        self.inner.transcript(session)
+    }
+    fn observe_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        self.inner.observe_turn(session, request)
+    }
+    fn managed_child(&self) -> Option<HarnessReattach> {
+        self.inner.managed_child()
+    }
+    fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
+        self.inner.create_session(spec)
+    }
+    fn fork_session(
+        &mut self,
+        session: &SessionId,
+        before: Option<&str>,
+    ) -> Result<SessionSummary, HarnessError> {
+        self.inner.fork_session(session, before)
+    }
+    fn rename_session(&mut self, session: &SessionId, title: &str) -> Result<(), HarnessError> {
+        self.inner.rename_session(session, title)
+    }
+    fn delete_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.delete_session(session)
+    }
+    fn send_prompt(&mut self, session: &SessionId, prompt: Prompt) -> Result<(), HarnessError> {
+        self.inner.send_prompt(session, prompt)
+    }
+    fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.interrupt(session)
+    }
+    fn compact(&mut self, session: &SessionId, model: Option<&str>) -> Result<(), HarnessError> {
+        self.inner.compact(session, model)
+    }
+    fn run_command(
+        &mut self,
+        session: &SessionId,
+        command: CommandRun,
+    ) -> Result<(), HarnessError> {
+        self.inner.run_command(session, command)
+    }
+    fn activate_skill(&mut self, session: &SessionId, skill: &str) -> Result<(), HarnessError> {
+        self.inner.activate_skill(session, skill)
+    }
+    fn permissions(&mut self, session: &SessionId) -> Result<Vec<PermissionRequest>, HarnessError> {
+        self.inner.permissions(session)
+    }
+    fn reply_permission(
+        &mut self,
+        session: &SessionId,
+        request: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), HarnessError> {
+        self.inner.reply_permission(session, request, decision)
+    }
+    fn forms(&mut self, session: &SessionId) -> Result<Vec<FormRequest>, HarnessError> {
+        self.inner.forms(session)
+    }
+    fn reply_form(
+        &mut self,
+        session: &SessionId,
+        form: &str,
+        answer: FormAnswer,
+    ) -> Result<(), HarnessError> {
+        self.inner.reply_form(session, form, answer)
+    }
+    fn diff(&mut self, session: &SessionId) -> Result<Vec<FileDiff>, HarnessError> {
+        self.inner.diff(session)
+    }
+    fn find_files(&mut self, query: &str) -> Result<Vec<String>, HarnessError> {
+        self.inner.find_files(query)
+    }
+    fn forget_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.forget_session(session)
+    }
+    fn inbox(&mut self, session: &SessionId) -> Result<Vec<InboxItem>, HarnessError> {
+        self.inner.inbox(session)
+    }
+    fn update_inbox(
+        &mut self,
+        session: &SessionId,
+        item: &str,
+        delivery: InboxDelivery,
+    ) -> Result<(), HarnessError> {
+        self.inner.update_inbox(session, item, delivery)
+    }
+    fn cancel_inbox(&mut self, session: &SessionId, item: &str) -> Result<(), HarnessError> {
+        self.inner.cancel_inbox(session, item)
+    }
+    fn stage_revert(&mut self, session: &SessionId, before: &str) -> Result<(), HarnessError> {
+        self.inner.stage_revert(session, before)
+    }
+    fn commit_revert(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.commit_revert(session)
+    }
+    fn clear_revert(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.clear_revert(session)
+    }
+    fn run_shell(&mut self, session: &SessionId, command: &str) -> Result<(), HarnessError> {
+        self.inner.run_shell(session, command)
+    }
+    fn background_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        self.inner.background_session(session)
+    }
+    fn mcp_servers(&mut self) -> Result<Vec<McpServer>, HarnessError> {
+        self.inner.mcp_servers()
+    }
+    fn add_mcp(&mut self, config: McpConfig) -> Result<(), HarnessError> {
+        self.inner.add_mcp(config)
+    }
+    fn connect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
+        self.inner.connect_mcp(name)
+    }
+    fn disconnect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
+        self.inner.disconnect_mcp(name)
+    }
+    fn remove_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
+        self.inner.remove_mcp(name)
+    }
+    fn events(&self) -> Receiver<HarnessEvent> {
+        self.inner.events()
+    }
+}
+
+fn private_runtime_factory(_config: HarnessConfig) -> Box<dyn Harness> {
+    Box::new(PrivateRuntimeHarness::new("private-runtime"))
+}
+
+#[test]
+fn stop_harness_releases_a_private_runtime_adapter_off_an_async_worker() {
+    let mut registry = HarnessRegistry::new();
+    registry
+        .register(descriptor(
+            "private-runtime",
+            "Private runtime",
+            ConnectionKind::Managed,
+            InstanceScope::App,
+            HarnessCapabilities::DSH,
+            private_runtime_factory,
+        ))
+        .expect("private runtime descriptor");
+    let service = RuntimeService::with_paths(registry, scratch_paths());
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+    let harness = HarnessId::new("private-runtime");
+    runtime
+        .block_on(service.start_harness(&harness, None))
+        .expect("private runtime harness starts");
+    let stopped = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), service.stop_harness(&harness, None)).await
+    });
+    match stopped {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("stop_harness failed: {error}"),
+        Err(_) => panic!("stop_harness hung or aborted while dropping the private runtime"),
+    }
+    let health = runtime
+        .block_on(service.health(&harness, None))
+        .expect("health after stop");
+    assert_eq!(health.state, HealthState::Unavailable);
+    runtime.block_on(service.shutdown()).expect("shutdown");
 }

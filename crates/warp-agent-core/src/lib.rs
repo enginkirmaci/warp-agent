@@ -27,6 +27,7 @@ pub mod logging;
 pub mod oc;
 pub mod paths;
 pub mod protocol;
+pub mod query;
 pub mod recovery;
 pub mod runtime;
 pub mod settings;

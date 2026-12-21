@@ -593,6 +593,15 @@ fn cli_source_packaging_and_ci_guard_has_no_ui_dependency() {
         "CLI must not import the desktop app library"
     );
     assert!(source.contains("warp_agent_core"));
+    let read_source = fs::read_to_string(manifest_dir.join("src/bin/warp-agent-cli/read.rs"))
+        .expect("read module");
+    let read_lower = read_source.to_ascii_lowercase();
+    assert!(
+        !read_lower.contains("gpui"),
+        "read module must not mention the UI framework"
+    );
+    assert!(!read_source.contains("warp_agent::"));
+    assert!(read_source.contains("warp_agent_core::query"));
 
     let cargo = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("Cargo.toml");
     assert!(
@@ -1195,4 +1204,1367 @@ fn foreground_serve_handles_sigterm_arriving_during_recovery_cleanly() {
         client::probe_in(&env.agent_dir(), Duration::from_millis(200)),
         EndpointProbe::NotRunning
     );
+}
+
+#[test]
+fn t15_read_commands_absent_host_report_named_error_and_never_autostart() {
+    let env = CliEnv::new("read-absent");
+    let commands: &[&[&str]] = &[
+        &["status", "--json"],
+        &["models", "--json"],
+        &["runs", "--json"],
+        &["runs", "show", "run-missing", "--json"],
+        &["workspace", "list", "--json"],
+        &["chat", "list", "--json"],
+        &["chat", "show", "session-missing", "--json"],
+        &["harness", "list", "--json"],
+        &["harness", "health", "opencode", "--json"],
+    ];
+    for args in commands {
+        let output = env.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?} must exit 1 without a host: stdout={} stderr={}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?} must not print data");
+        assert_eq!(
+            stderr(&output).trim(),
+            "Warp Agent is not running (run `warp-agent-cli start`)",
+            "{args:?}"
+        );
+        assert!(
+            env.home.read_dir().expect("home").next().is_none(),
+            "{args:?} must not create state or spawn a host"
+        );
+    }
+    // Passive reads never create the start flight, instance lock or logs.
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.logs_dir().exists());
+}
+
+fn builtin_harness_ids() -> Vec<String> {
+    HarnessRegistry::builtin()
+        .iter()
+        .map(|descriptor| descriptor.id.as_str().to_string())
+        .collect()
+}
+
+struct ReadFixture {
+    enabled: String,
+    disabled: Option<String>,
+    workspace_a: String,
+    workspace_b: String,
+    model_enabled: String,
+    result_new: String,
+    result_old: String,
+    prompt_secret: String,
+}
+
+fn write_read_fixture(env: &CliEnv) -> ReadFixture {
+    let ids = builtin_harness_ids();
+    let enabled = ids[0].clone();
+    let disabled = ids.get(1).cloned();
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(env, &fake);
+
+    let agent = env.agent_dir();
+    let ws_a_dir = env.root.join("project-a");
+    let ws_b_dir = env.root.join("project-b");
+    fs::create_dir_all(&ws_a_dir).expect("project a");
+    fs::create_dir_all(&ws_b_dir).expect("project b");
+    let workspace_a = fs::canonicalize(&ws_a_dir)
+        .expect("canonical a")
+        .to_string_lossy()
+        .into_owned();
+    let workspace_b = fs::canonicalize(&ws_b_dir)
+        .expect("canonical b")
+        .to_string_lossy()
+        .into_owned();
+    let model_enabled = "model-enabled".to_string();
+    let result_new = "FINAL_RESULT_NEW".to_string();
+    let result_old = "FINAL_RESULT_OLD".to_string();
+    let prompt_secret = "SECRET_PROMPT_TEXT".to_string();
+
+    // Runtime index: two workspaces, runtime/external/unmanaged sessions and
+    // three durable runs. The run files carry prompt text/results; door read
+    // summaries expose neither prompts nor results.
+    let runtime = json!({
+        "schema_version": 1,
+        "workspaces": [
+            {"path": workspace_a, "created_ms": 10, "updated_ms": 10},
+            {"path": workspace_b, "created_ms": 20, "updated_ms": 20}
+        ],
+        "sessions": [
+            {"id": "chat-runtime", "harness": enabled, "workspace": workspace_a,
+             "title": "Runtime chat", "running": true, "ownership": "runtime",
+             "created_ms": 10, "updated_ms": 200},
+            {"id": "chat-second", "harness": enabled, "workspace": workspace_b,
+             "title": "Second chat", "running": false, "ownership": "runtime",
+             "created_ms": 20, "updated_ms": 100},
+            {"id": "chat-external", "harness": enabled, "workspace": workspace_a,
+             "title": "External chat", "running": false, "ownership": "external",
+             "created_ms": 30, "updated_ms": 300},
+            {"id": "chat-unmanaged", "harness": enabled, "workspace": workspace_b,
+             "title": "Unmanaged chat", "running": false, "ownership": "unmanaged",
+             "created_ms": 40, "updated_ms": 400}
+        ],
+        "runs": [
+            {"run": "run-new", "owner": "runtime", "harness": enabled,
+             "workspace": workspace_a, "session": "chat-runtime", "state": "completed",
+             "background": false, "cancel_requested": false,
+             "created_ms": 300, "updated_ms": 310},
+            {"run": "run-mid", "owner": "runtime", "harness": enabled,
+             "workspace": workspace_b, "session": "chat-second", "state": "failed",
+             "background": false, "cancel_requested": false,
+             "created_ms": 200, "updated_ms": 250},
+            {"run": "run-old", "owner": "runtime", "harness": enabled,
+             "workspace": workspace_a, "session": "chat-runtime", "state": "completed",
+             "background": false, "cancel_requested": false,
+             "created_ms": 100, "updated_ms": 150}
+        ]
+    });
+    fs::write(
+        agent.join("runtime.json"),
+        serde_json::to_string_pretty(&runtime).expect("runtime JSON"),
+    )
+    .expect("runtime fixture");
+
+    let runs = agent.join("runs");
+    fs::create_dir_all(&runs).expect("runs dir");
+    let write_run = |name: &str,
+                     workspace: &str,
+                     session: &str,
+                     state: &str,
+                     created: i64,
+                     updated: i64,
+                     result: Option<&str>,
+                     error: Option<&str>,
+                     prompt: &str| {
+        let file = json!({
+            "schema_version": 1,
+            "run": name,
+            "owner": "runtime",
+            "workspace": workspace,
+            "harness": enabled,
+            "model": model_enabled,
+            "variant": "high",
+            "session": session,
+            "state": state,
+            "background": false,
+            "accepted": true,
+            "sent": true,
+            "created_ms": created,
+            "updated_ms": updated,
+            "result": result,
+            "error": error,
+            "prompt": {"text": prompt, "choice": {}, "background": false, "attachments": [], "command": null},
+            "new_session": {"title": null, "parent": null, "directory": null, "choice": {}}
+        });
+        fs::write(
+            runs.join(format!("{name}.json")),
+            serde_json::to_string_pretty(&file).expect("run JSON"),
+        )
+        .expect("run file");
+    };
+    write_run(
+        "run-new",
+        &workspace_a,
+        "chat-runtime",
+        "completed",
+        300,
+        310,
+        Some(&result_new),
+        None,
+        &format!("{prompt_secret}_NEW"),
+    );
+    write_run(
+        "run-mid",
+        &workspace_b,
+        "chat-second",
+        "failed",
+        200,
+        250,
+        None,
+        Some("NETWORK_DOWN"),
+        &format!("{prompt_secret}_MID"),
+    );
+    write_run(
+        "run-old",
+        &workspace_a,
+        "chat-runtime",
+        "completed",
+        100,
+        150,
+        Some(&result_old),
+        None,
+        &format!("{prompt_secret}_OLD"),
+    );
+
+    let cache = agent.join("cache");
+    fs::create_dir_all(&cache).expect("cache dir");
+    let models = json!({
+        "schema_version": 1,
+        "models": [
+            {"key": model_enabled, "harness": enabled, "variants": ["low", "high"], "context_limit": 128000},
+            {"key": "model-disabled", "harness": disabled.clone().unwrap_or_else(|| "other".into()), "variants": [], "context_limit": 1}
+        ]
+    });
+    fs::write(
+        cache.join("models.json"),
+        serde_json::to_string_pretty(&models).expect("models JSON"),
+    )
+    .expect("models cache");
+
+    ReadFixture {
+        enabled,
+        disabled,
+        workspace_a,
+        workspace_b,
+        model_enabled,
+        result_new,
+        result_old,
+        prompt_secret,
+    }
+}
+
+fn state_snapshot(env: &CliEnv) -> BTreeMap<PathBuf, Vec<u8>> {
+    snapshot(&env.home)
+}
+
+#[test]
+fn t15_status_workspace_models_runs_and_show_human_and_json() {
+    let env = CliEnv::new("t15-read-runs");
+    // write_read_fixture prewarms cache/models.json, so the models reads here
+    // are pure reads. Cache-miss/--refresh side effects are proven separately
+    // by t15_models_cache_miss_and_refresh_start_harness_and_update_cache.
+    let fixture = write_read_fixture(&env);
+    let started: Value = json_doc(&env.run(&["start", "--json"]));
+    let port = started["port"].as_u64().expect("port") as u16;
+    let pid = started["pid"].as_u64().expect("pid");
+    let before = state_snapshot(&env);
+
+    // status --json: door fields + protocol/endpoint.
+    let status_output = env.run(&["status", "--json"]);
+    assert!(status_output.status.success(), "{}", stderr(&status_output));
+    assert!(stderr(&status_output).is_empty());
+    let status: Value = serde_json::from_str(stdout(&status_output).trim()).expect("status json");
+    assert_eq!(status["protocol"], 4);
+    assert_eq!(status["endpoint"], format!("127.0.0.1:{port}"));
+    assert_eq!(status["pid"], pid);
+    assert_eq!(status["gui_attached"], false);
+    assert_eq!(
+        status["workspaces"].as_array().expect("workspaces").len(),
+        2
+    );
+    let workspace_paths: Vec<&str> = status["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .filter_map(|workspace| workspace["path"].as_str())
+        .collect();
+    assert!(
+        workspace_paths.contains(&fixture.workspace_a.as_str()),
+        "{status}"
+    );
+    assert!(workspace_paths.contains(&fixture.workspace_b.as_str()));
+    assert_eq!(status["harnesses"][0]["id"], fixture.enabled);
+    assert_eq!(status["runs"]["total"], 3);
+    assert_eq!(status["runs"]["completed"], 2);
+    assert_eq!(status["runs"]["failed"], 1);
+    assert_eq!(status["run_summary"]["total"], 3);
+    let status_human = env.run(&["status"]);
+    assert!(status_human.status.success(), "{}", stderr(&status_human));
+    let human = stdout(&status_human);
+    assert!(human.contains("protocol: 4"), "{human}");
+    assert!(human.contains("gui_attached: false"), "{human}");
+    assert!(human.contains("workspaces: 2"), "{human}");
+    assert!(human.contains(&fixture.workspace_a), "{human}");
+    assert!(human.contains(&fixture.enabled), "{human}");
+    assert!(human.contains("runs: total=3"), "{human}");
+    assert!(!human.contains(&fixture.prompt_secret), "{human}");
+
+    // workspace list
+    let workspace_output = env.run(&["workspace", "list", "--json"]);
+    let workspaces: Value = json_doc(&workspace_output);
+    let paths: Vec<&str> = workspaces["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .filter_map(|workspace| workspace["path"].as_str())
+        .collect();
+    assert_eq!(paths.len(), 2);
+    assert!(paths.contains(&fixture.workspace_a.as_str()));
+    assert!(paths.contains(&fixture.workspace_b.as_str()));
+    let workspace_human = stdout(&env.run(&["workspace", "list"]));
+    assert!(
+        workspace_human.contains(&fixture.workspace_a),
+        "{workspace_human}"
+    );
+    assert!(
+        workspace_human.contains(&fixture.workspace_b),
+        "{workspace_human}"
+    );
+
+    // models: enabled catalog only, same door shapes, refresh/harness errors.
+    let models_output = env.run(&["models", "--json"]);
+    assert!(models_output.status.success(), "{}", stderr(&models_output));
+    let models: Value = serde_json::from_str(stdout(&models_output).trim()).expect("models json");
+    assert!(
+        models["models"]
+            .as_array()
+            .expect("models")
+            .iter()
+            .any(|model| model == &json!(fixture.model_enabled)),
+        "{models}"
+    );
+    assert!(
+        !models["models"]
+            .as_array()
+            .expect("models")
+            .contains(&json!("model-disabled"))
+    );
+    assert_eq!(models["catalog"][0]["key"], fixture.model_enabled);
+    assert_eq!(models["catalog"][0]["variants"], json!(["low", "high"]));
+    assert_eq!(models["catalog"][0]["context_limit"], 128000);
+    assert!(
+        models["harnesses"]
+            .as_array()
+            .expect("harnesses")
+            .iter()
+            .any(|row| row["id"] == fixture.enabled)
+    );
+    let models_human = stdout(&env.run(&["models"]));
+    assert!(
+        models_human.contains(&fixture.model_enabled),
+        "{models_human}"
+    );
+    assert!(models_human.contains(&fixture.enabled), "{models_human}");
+    let one_model = env.run(&["models", "--harness", &fixture.enabled, "--json"]);
+    let one_model: Value = json_doc(&one_model);
+    assert_eq!(one_model["models"], json!([fixture.model_enabled]));
+
+    let refresh_without_harness = env.run(&["models", "--refresh", "--json"]);
+    assert_eq!(refresh_without_harness.status.code(), Some(1));
+    assert!(stdout(&refresh_without_harness).is_empty());
+    assert!(
+        stderr(&refresh_without_harness).contains("invalid: refresh requires a harness"),
+        "{}",
+        stderr(&refresh_without_harness)
+    );
+    let unknown_harness = env.run(&["models", "--harness", "missing-harness", "--json"]);
+    assert_eq!(unknown_harness.status.code(), Some(1));
+    assert!(stdout(&unknown_harness).is_empty());
+    assert!(
+        stderr(&unknown_harness).contains("unknown: harness missing-harness"),
+        "{}",
+        stderr(&unknown_harness)
+    );
+    if let Some(disabled) = &fixture.disabled {
+        let disabled_models = env.run(&["models", "--harness", disabled, "--json"]);
+        assert_eq!(disabled_models.status.code(), Some(1));
+        assert!(stdout(&disabled_models).is_empty());
+        assert!(
+            stderr(&disabled_models).contains(&format!("disabled: harness {disabled} is disabled")),
+            "{}",
+            stderr(&disabled_models)
+        );
+    }
+
+    // runs: newest first, default limit, --limit N, 0=all, no prompts/results.
+    let runs_output = env.run(&["runs", "--json"]);
+    assert!(runs_output.status.success(), "{}", stderr(&runs_output));
+    let runs_text = stdout(&runs_output);
+    let runs: Value = serde_json::from_str(runs_text.trim()).expect("runs json");
+    let ids: Vec<&str> = runs["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|run| run["run"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["run-new", "run-mid", "run-old"]);
+    assert!(!runs_text.contains(&fixture.prompt_secret), "{runs_text}");
+    assert!(!runs_text.contains(&fixture.result_new), "{runs_text}");
+    assert!(!runs_text.contains(&fixture.result_old), "{runs_text}");
+    assert_eq!(runs["runs"][1]["error"], "NETWORK_DOWN");
+    let runs_human = stdout(&env.run(&["runs"]));
+    let pos_new = runs_human.find("run-new").expect("run-new");
+    let pos_mid = runs_human.find("run-mid").expect("run-mid");
+    let pos_old = runs_human.find("run-old").expect("run-old");
+    assert!(pos_new < pos_mid && pos_mid < pos_old, "{runs_human}");
+    assert!(runs_human.contains("NETWORK_DOWN"), "{runs_human}");
+    assert!(!runs_human.contains(&fixture.prompt_secret), "{runs_human}");
+    assert!(!runs_human.contains(&fixture.result_new), "{runs_human}");
+
+    let limited: Value = json_doc(&env.run(&["runs", "--limit", "2", "--json"]));
+    let limited_ids: Vec<&str> = limited["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .filter_map(|run| run["run"].as_str())
+        .collect();
+    assert_eq!(limited_ids, vec!["run-new", "run-mid"]);
+    let all: Value = json_doc(&env.run(&["runs", "--limit", "0", "--json"]));
+    assert_eq!(all["runs"].as_array().expect("runs").len(), 3);
+
+    // runs show: snapshot includes result but never prompts.
+    let show_output = env.run(&["runs", "show", "run-new", "--json"]);
+    assert!(show_output.status.success(), "{}", stderr(&show_output));
+    let show_text = stdout(&show_output);
+    let snapshot: Value = serde_json::from_str(show_text.trim()).expect("snapshot json");
+    assert_eq!(snapshot["run"], "run-new");
+    assert_eq!(snapshot["state"], "completed");
+    assert_eq!(snapshot["result"], fixture.result_new);
+    assert_eq!(snapshot["model"], fixture.model_enabled);
+    assert_eq!(snapshot["variant"], "high");
+    assert!(!show_text.contains(&fixture.prompt_secret), "{show_text}");
+    let show_human = stdout(&env.run(&["runs", "show", "run-new"]));
+    assert!(show_human.contains("run: run-new"), "{show_human}");
+    assert!(show_human.contains(&fixture.result_new), "{show_human}");
+    assert!(!show_human.contains(&fixture.prompt_secret), "{show_human}");
+    let unknown_run = env.run(&["runs", "show", "missing-run", "--json"]);
+    assert_eq!(unknown_run.status.code(), Some(1));
+    assert!(stdout(&unknown_run).is_empty());
+    assert!(
+        stderr(&unknown_run).contains("not-found: run missing-run"),
+        "{}",
+        stderr(&unknown_run)
+    );
+
+    // None of the read commands wrote state files.
+    assert_eq!(
+        state_snapshot(&env),
+        before,
+        "read commands changed/created agent state"
+    );
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[test]
+fn t15_chat_list_and_harness_list_health_human_and_json() {
+    let env = CliEnv::new("t15-read-chats");
+    let fixture = write_read_fixture(&env);
+    let _started: Value = json_doc(&env.run(&["start", "--json"]));
+    let before = state_snapshot(&env);
+
+    // chat list: runtime-owned only; external/unmanaged are excluded.
+    let chat_output = env.run(&["chat", "list", "--json"]);
+    assert!(chat_output.status.success(), "{}", stderr(&chat_output));
+    let chats_text = stdout(&chat_output);
+    let chats: Value = serde_json::from_str(chats_text.trim()).expect("chats json");
+    let ids: Vec<&str> = chats["chats"]
+        .as_array()
+        .expect("chats")
+        .iter()
+        .filter_map(|chat| chat["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["chat-runtime", "chat-second"], "{chats}");
+    assert_eq!(chats["sessions"], chats["chats"]);
+    assert!(!chats_text.contains("chat-external"), "{chats_text}");
+    assert!(!chats_text.contains("chat-unmanaged"), "{chats_text}");
+    let first = &chats["chats"][0];
+    assert_eq!(first["session_id"], "chat-runtime");
+    assert_eq!(first["title"], "Runtime chat");
+    assert_eq!(first["harness"], fixture.enabled);
+    assert_eq!(first["workspace"], fixture.workspace_a);
+    assert_eq!(first["running"], true);
+    let chat_human = stdout(&env.run(&["chat", "list"]));
+    assert!(chat_human.contains("chat-runtime"), "{chat_human}");
+    assert!(chat_human.contains("Runtime chat"), "{chat_human}");
+    assert!(!chat_human.contains("chat-external"), "{chat_human}");
+    assert!(!chat_human.contains("chat-unmanaged"), "{chat_human}");
+
+    let filtered = env.run(&["chat", "list", "--harness", &fixture.enabled, "--json"]);
+    let filtered: Value = json_doc(&filtered);
+    assert_eq!(filtered["chats"].as_array().expect("chats").len(), 2);
+    let unknown_filter = env.run(&["chat", "list", "--harness", "missing-harness", "--json"]);
+    assert_eq!(unknown_filter.status.code(), Some(1));
+    assert!(stdout(&unknown_filter).is_empty());
+    assert!(
+        stderr(&unknown_filter).contains("unknown: harness missing-harness"),
+        "{}",
+        stderr(&unknown_filter)
+    );
+    if let Some(disabled) = &fixture.disabled {
+        let disabled_filter = env.run(&["chat", "list", "--harness", disabled, "--json"]);
+        assert_eq!(disabled_filter.status.code(), Some(1));
+        assert!(
+            stderr(&disabled_filter).contains(&format!("disabled: harness {disabled} is disabled")),
+            "{}",
+            stderr(&disabled_filter)
+        );
+    }
+
+    // chat show unknown is a named exit 1; no transcript for read surfaces.
+    let unknown_chat = env.run(&["chat", "show", "missing-session", "--json"]);
+    assert_eq!(unknown_chat.status.code(), Some(1));
+    assert!(stdout(&unknown_chat).is_empty());
+    assert!(
+        stderr(&unknown_chat).contains("not-found: session missing-session"),
+        "{}",
+        stderr(&unknown_chat)
+    );
+    assert!(!chats_text.contains("SECRET_PROMPT"), "{chats_text}");
+
+    // harness list: enabled only, availability/state/connection/capabilities.
+    let harness_output = env.run(&["harness", "list", "--json"]);
+    assert!(
+        harness_output.status.success(),
+        "{}",
+        stderr(&harness_output)
+    );
+    let harnesses_text = stdout(&harness_output);
+    let harnesses: Value = serde_json::from_str(harnesses_text.trim()).expect("harnesses json");
+    let rows = harnesses["harnesses"].as_array().expect("harnesses");
+    assert!(
+        rows.iter().any(|row| row["id"] == fixture.enabled),
+        "{harnesses}"
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row["id"] != json!(fixture.disabled.clone().unwrap_or_default()))
+    );
+    let row = &rows[0];
+    assert_eq!(row["enabled"], true);
+    assert!(row["available"].is_boolean());
+    assert!(row["state"].is_string());
+    assert!(row["connection"].is_string());
+    assert!(row["capabilities"].is_object());
+    let harness_human = stdout(&env.run(&["harness", "list"]));
+    assert!(harness_human.contains(&fixture.enabled), "{harness_human}");
+    assert!(harness_human.contains("capabilities="), "{harness_human}");
+
+    // harness health: metadata + health for one enabled harness.
+    let health_output = env.run(&["harness", "health", &fixture.enabled, "--json"]);
+    assert!(health_output.status.success(), "{}", stderr(&health_output));
+    let health: Value = serde_json::from_str(stdout(&health_output).trim()).expect("health json");
+    assert_eq!(health["id"], fixture.enabled);
+    assert_eq!(health["metadata"]["id"], fixture.enabled);
+    assert!(health["state"].is_string());
+    assert_eq!(health["health"]["state"], health["state"]);
+    assert!(health["capabilities"].is_object());
+    assert!(health["connection"].is_string());
+    let health_human = stdout(&env.run(&["harness", "health", &fixture.enabled]));
+    assert!(
+        health_human.contains(&format!("harness: {}", fixture.enabled)),
+        "{health_human}"
+    );
+    assert!(health_human.contains("state:"), "{health_human}");
+
+    let unknown_health = env.run(&["harness", "health", "missing-harness", "--json"]);
+    assert_eq!(unknown_health.status.code(), Some(1));
+    assert!(stdout(&unknown_health).is_empty());
+    assert!(
+        stderr(&unknown_health).contains("unknown: harness missing-harness"),
+        "{}",
+        stderr(&unknown_health)
+    );
+    if let Some(disabled) = &fixture.disabled {
+        let disabled_health = env.run(&["harness", "health", disabled, "--json"]);
+        assert_eq!(disabled_health.status.code(), Some(1));
+        assert!(stdout(&disabled_health).is_empty());
+        assert!(
+            stderr(&disabled_health).contains(&format!("disabled: harness {disabled} is disabled")),
+            "{}",
+            stderr(&disabled_health)
+        );
+    }
+
+    assert_eq!(
+        state_snapshot(&env),
+        before,
+        "read commands changed/created agent state"
+    );
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+type FakeReadHandler = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
+/// A fake protocol-4 door for read-command output tests that need a transcript
+/// without starting a real harness backend.
+struct FakeReadDoor {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeReadDoor {
+    fn start(env: &CliEnv, handler: FakeReadHandler) -> Self {
+        let endpoint = env.agent_dir();
+        fs::create_dir_all(&endpoint).expect("endpoint dir");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake read listener");
+        let port = listener.local_addr().expect("fake read addr").port();
+        fs::write(endpoint.join("ipc.port"), format!("{port}\n")).expect("port file");
+        fs::write(endpoint.join("ipc.token"), "fake-read-token\n").expect("token file");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = handle_fake_read_connection(stream, Arc::clone(&handler));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeReadDoor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn handle_fake_read_connection(
+    stream: std::net::TcpStream,
+    handler: FakeReadHandler,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    writeln!(writer, "{}", json!({"ok": true}))?;
+    writer.flush()?;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(frame) => frame,
+            Err(_) => return Ok(()),
+        };
+        let id = frame.get("id").cloned().unwrap_or(json!(1));
+        let answer = match frame.get("cmd").and_then(Value::as_str) {
+            Some("ping") => {
+                json!({"id": id, "ok": true, "version": 4, "app": "warp-agent"})
+            }
+            Some("shutdown") => json!({"id": id, "ok": true, "shutting_down": true}),
+            _ => match handler(&frame) {
+                Ok(payload) => {
+                    let mut answer = json!({"id": id, "ok": true});
+                    if let Some(object) = payload.as_object() {
+                        for (key, value) in object {
+                            if key != "id" && key != "ok" {
+                                answer[key] = value.clone();
+                            }
+                        }
+                    }
+                    answer
+                }
+                Err(error) => json!({"id": id, "ok": false, "error": error}),
+            },
+        };
+        writeln!(writer, "{}", answer)?;
+        writer.flush()?;
+    }
+}
+
+#[test]
+fn t15_chat_show_is_explicit_bounded_and_read_only() {
+    // Fake protocol-4 door: proves CLI output/bounding and that a read-only
+    // door interaction creates no files. Real-host harness-start side effects
+    // for explicit chat show are proven separately by
+    // t15_chat_show_real_host_starts_harness_and_returns_transcript.
+    let env = CliEnv::new("t15-chat-show");
+    let handler: FakeReadHandler = Arc::new(|frame: &Value| -> Result<Value, String> {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "session" => {
+                let session = frame["params"]["session"].as_str().unwrap_or("");
+                if session != "chat-long" {
+                    return Err(format!("not-found: session {session}"));
+                }
+                Ok(json!({
+                    "session": session,
+                    "session_id": session,
+                    "title": "Long transcript chat",
+                    "harness": "opencode",
+                    "running": false,
+                    "ownership": "runtime",
+                    "parent": null,
+                    "directory": "/tmp/chat-workspace",
+                    "updated_ms": 20,
+                    "created_ms": 10,
+                    "origin": null
+                }))
+            }
+            "transcript" => {
+                let messages: Vec<Value> = (0..300)
+                    .map(|index| {
+                        json!({
+                            "message": {
+                                "id": format!("m{index}"),
+                                "role": if index % 2 == 0 { "user" } else { "assistant" },
+                                "created_ms": index,
+                                "completed_ms": null,
+                                "error": null
+                            },
+                            "parts": [{
+                                "id": format!("p{index}"),
+                                "payload": {"kind": "text", "text": format!("message-text-{index}")}
+                            }]
+                        })
+                    })
+                    .collect();
+                Ok(json!({"messages": messages}))
+            }
+            other => Err(format!("unsupported: {other}")),
+        }
+    });
+    let _door = FakeReadDoor::start(&env, handler);
+    let before = snapshot(&env.home);
+
+    let json_output = env.run(&["chat", "show", "chat-long", "--json"]);
+    assert!(json_output.status.success(), "{}", stderr(&json_output));
+    assert!(stderr(&json_output).is_empty());
+    let text = stdout(&json_output);
+    let report: Value = serde_json::from_str(text.trim()).expect("chat show json");
+    assert_eq!(report["id"], "chat-long");
+    assert_eq!(report["session"]["id"], "chat-long");
+    assert_eq!(report["title"], "Long transcript chat");
+    assert_eq!(report["harness"], "opencode");
+    assert_eq!(report["workspace"], "/tmp/chat-workspace");
+    assert_eq!(report["message_count"], 300);
+    assert_eq!(report["shown_messages"], 200);
+    assert_eq!(report["truncated"], true);
+    let messages = report["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 200);
+    assert_eq!(
+        messages[0]["message"]["id"], "m100",
+        "newest 200 messages retained"
+    );
+    assert_eq!(messages[199]["message"]["id"], "m299");
+    assert_eq!(
+        report["transcript"]["messages"].as_array().unwrap().len(),
+        200
+    );
+    assert_eq!(report["transcript"]["message_count"], 300);
+    assert_eq!(report["transcript"]["truncated"], true);
+    assert!(
+        !text.contains("message-text-0"),
+        "older transcript is omitted"
+    );
+    assert!(
+        !text.contains("message-text-99"),
+        "older transcript is omitted"
+    );
+    assert!(text.contains("message-text-299"));
+
+    let human_output = env.run(&["chat", "show", "chat-long"]);
+    assert!(human_output.status.success(), "{}", stderr(&human_output));
+    let human = stdout(&human_output);
+    assert!(human.contains("session: chat-long"), "{human}");
+    assert!(human.contains("title: Long transcript chat"), "{human}");
+    assert!(human.contains("message-text-299"), "{human}");
+    assert!(human.contains("truncated"), "{human}");
+    assert_eq!(
+        human.matches("message-text-").count(),
+        200,
+        "human transcript is bounded to the newest 200 messages"
+    );
+    assert!(!human.contains("message-text-0"), "{human}");
+
+    let missing = env.run(&["chat", "show", "missing-session", "--json"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stdout(&missing).is_empty());
+    assert!(
+        stderr(&missing).contains("not-found: session missing-session"),
+        "{}",
+        stderr(&missing)
+    );
+
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert!(!env.logs_dir().exists());
+    assert_eq!(
+        snapshot(&env.home),
+        before,
+        "chat show read commands wrote nothing"
+    );
+}
+
+#[test]
+fn t15_read_commands_reject_old_owner_passively_and_usage_errors_exit_two() {
+    let env = CliEnv::new("t15-read-old");
+    let owner = FakeOldOwner::start(&env, 3, "old-read-token");
+    let before = snapshot(&env.home);
+    for args in [
+        vec!["status", "--json"],
+        vec!["models", "--json"],
+        vec!["runs", "show", "run-1", "--json"],
+        vec!["chat", "list", "--json"],
+        vec!["chat", "show", "chat-1", "--json"],
+        vec!["harness", "list", "--json"],
+        vec!["harness", "health", "opencode", "--json"],
+    ] {
+        let output = env.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        let error = stderr(&output);
+        assert!(
+            error.contains("old Warp Agent window owns the door") && error.contains("protocol 3"),
+            "{args:?}: {error}"
+        );
+    }
+    assert_eq!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::OldProtocol { version: Some(3) },
+        "read commands never kill or steal an old owner"
+    );
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert_eq!(
+        snapshot(&env.home),
+        before,
+        "passive reads altered no files"
+    );
+    drop(owner);
+
+    let usage_env = CliEnv::new("t15-read-usage");
+    for args in [
+        vec!["status", "extra"],
+        vec!["status", "--bogus"],
+        vec!["status", "--json", "--json"],
+        vec!["models", "extra"],
+        vec!["models", "--harness"],
+        vec!["models", "--harness", "--json"],
+        vec!["models", "--refresh", "--refresh"],
+        vec!["models", "--harness", "a", "--harness", "b"],
+        vec!["models", "--harness", ""],
+        vec!["models", "--harness", "   "],
+        vec!["runs", "--limit"],
+        vec!["runs", "--limit", "abc"],
+        vec!["runs", "--limit", "-1"],
+        vec!["runs", "--limit", "1", "--limit", "2"],
+        vec!["runs", "show"],
+        vec!["runs", "show", ""],
+        vec!["runs", "show", "   "],
+        vec!["runs", "show", "a", "b"],
+        vec!["runs", "--limit", "2", "show", "run"],
+        vec!["runs", "show", "--limit", "2", "run"],
+        vec!["runs", "bogus"],
+        vec!["workspace"],
+        vec!["workspace", "bogus"],
+        vec!["workspace", "list", "extra"],
+        vec!["chat"],
+        vec!["chat", "bogus"],
+        vec!["chat", "list", "extra"],
+        vec!["chat", "list", "--harness"],
+        vec!["chat", "list", "--harness", ""],
+        vec!["chat", "show"],
+        vec!["chat", "show", ""],
+        vec!["chat", "show", "   "],
+        vec!["chat", "show", "a", "b"],
+        vec!["chat", "show", "--bogus"],
+        vec!["harness"],
+        vec!["harness", "bogus"],
+        vec!["harness", "list", "extra"],
+        vec!["harness", "health"],
+        vec!["harness", "health", ""],
+        vec!["harness", "health", "   "],
+        vec!["harness", "health", "a", "b"],
+    ] {
+        let output = usage_env.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: stderr={}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?} leaked stdout");
+        assert!(!stderr(&output).is_empty(), "{args:?} missing usage/error");
+        assert!(
+            usage_env.home.read_dir().expect("home").next().is_none(),
+            "usage error {args:?} touched state"
+        );
+    }
+    for args in [
+        vec!["status", "--help"],
+        vec!["status", "-h"],
+        vec!["models", "--help"],
+        vec!["runs", "--help"],
+        vec!["runs", "show", "--help"],
+        vec!["workspace", "--help"],
+        vec!["chat", "--help"],
+        vec!["chat", "list", "--help"],
+        vec!["harness", "--help"],
+        vec!["harness", "health", "--help"],
+    ] {
+        let output = usage_env.run(&args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(stdout(&output).contains("Usage:"), "{args:?}");
+        assert!(stderr(&output).is_empty(), "{args:?}");
+        assert!(
+            usage_env.home.read_dir().expect("home").next().is_none(),
+            "help {args:?} touched state"
+        );
+    }
+}
+
+#[test]
+fn t15_models_forwards_optional_harness_and_refresh_flags() {
+    let env = CliEnv::new("t15-models-flags");
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let handler: FakeReadHandler = Arc::new(move |frame: &Value| -> Result<Value, String> {
+        if frame.get("cmd").and_then(Value::as_str) != Some("models") {
+            return Err(format!("unsupported: {frame}"));
+        }
+        seen_handler.lock().expect("seen").push(frame.clone());
+        Ok(json!({
+            "models": ["m1"],
+            "catalog": [{"key": "m1", "harness": "opencode", "variants": ["low"], "context_limit": 1000}],
+            "harnesses": [{"id": "opencode", "label": "OpenCode"}]
+        }))
+    });
+    let _door = FakeReadDoor::start(&env, handler);
+
+    let output = env.run(&["models", "--harness", "opencode", "--refresh", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document: Value = serde_json::from_str(stdout(&output).trim()).expect("models json");
+    assert_eq!(document["models"], json!(["m1"]));
+    assert_eq!(document["catalog"][0]["key"], "m1");
+    assert_eq!(document["harnesses"][0]["id"], "opencode");
+
+    let plain = env.run(&["models", "--json"]);
+    assert!(plain.status.success(), "{}", stderr(&plain));
+    let human = env.run(&["models"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(stdout(&human).contains("m1"), "{}", stdout(&human));
+
+    let frames = seen.lock().expect("seen").clone();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["harness"], "opencode");
+    assert_eq!(frames[0]["refresh"], true);
+    assert!(frames[1].get("harness").is_none());
+    assert!(frames[1].get("refresh").is_none());
+    assert!(frames[2].get("harness").is_none());
+    assert!(frames[2].get("refresh").is_none());
+}
+
+#[test]
+fn t15_chat_list_excludes_hidden_background_sessions() {
+    let env = CliEnv::new("t15-hidden-chat");
+    let ids = builtin_harness_ids();
+    let enabled = ids[0].clone();
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&env, &fake);
+    let agent = env.agent_dir();
+    let ws_dir = env.root.join("project-hidden");
+    fs::create_dir_all(&ws_dir).expect("workspace");
+    let workspace = fs::canonicalize(&ws_dir)
+        .expect("canonical")
+        .to_string_lossy()
+        .into_owned();
+    let runtime = json!({
+        "schema_version": 1,
+        "workspaces": [{"path": workspace, "created_ms": 1, "updated_ms": 1}],
+        "sessions": [
+            {"id": "chat-visible", "harness": enabled, "workspace": workspace,
+             "title": "Visible runtime chat", "running": false, "ownership": "runtime",
+             "created_ms": 10, "updated_ms": 20},
+            {"id": "chat-hidden", "harness": "ghost-harness", "workspace": workspace,
+             "title": "Hidden background chat", "running": true, "ownership": "runtime",
+             "created_ms": 10, "updated_ms": 20}
+        ],
+        "runs": [
+            {"run": "run-hidden", "owner": "runtime", "harness": "ghost-harness",
+             "workspace": workspace, "session": "chat-hidden", "state": "queued",
+             "background": true, "cancel_requested": false,
+             "created_ms": 10, "updated_ms": 20}
+        ]
+    });
+    fs::write(
+        agent.join("runtime.json"),
+        serde_json::to_string_pretty(&runtime).expect("runtime JSON"),
+    )
+    .expect("runtime");
+    let runs = agent.join("runs");
+    fs::create_dir_all(&runs).expect("runs");
+    let run = json!({
+        "schema_version": 1,
+        "run": "run-hidden",
+        "owner": "runtime",
+        "workspace": workspace,
+        "harness": "ghost-harness",
+        "session": "chat-hidden",
+        "session_ownership": "runtime",
+        "state": "queued",
+        "background": true,
+        "session_created_by_run": true,
+        "created_ms": 10,
+        "updated_ms": 20,
+        "prompt": {"text": "hidden prompt", "choice": {}, "background": true, "attachments": [], "command": null},
+        "new_session": {"title": null, "parent": null, "directory": null, "choice": {}}
+    });
+    fs::write(
+        runs.join("run-hidden.json"),
+        serde_json::to_string_pretty(&run).expect("run JSON"),
+    )
+    .expect("run file");
+
+    let started = env.run(&["start", "--json"]);
+    assert!(started.status.success(), "start: {}", stderr(&started));
+    let output = env.run(&["chat", "list", "--json"]);
+    assert!(output.status.success(), "chat list: {}", stderr(&output));
+    let text = stdout(&output);
+    let report: Value = serde_json::from_str(text.trim()).expect("chats json");
+    let ids: Vec<&str> = report["chats"]
+        .as_array()
+        .expect("chats")
+        .iter()
+        .filter_map(|chat| chat["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["chat-visible"], "{report}");
+    assert!(!text.contains("chat-hidden"), "{text}");
+    let human = stdout(&env.run(&["chat", "list"]));
+    assert!(human.contains("chat-visible"), "{human}");
+    assert!(!human.contains("chat-hidden"), "{human}");
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[cfg(unix)]
+fn write_fake_opencode(env: &CliEnv, model_file: &Path, marker: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = env.root.join("bin").join("fake-opencode");
+    fs::create_dir_all(script.parent().expect("bin parent")).expect("bin dir");
+    let marker = marker
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let model_file = model_file
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import http.server, json, pathlib, sys, time
+marker = pathlib.Path('{marker}')
+model_file = pathlib.Path('{model_file}')
+marker.parent.mkdir(parents=True, exist_ok=True)
+marker.write_text('started\n')
+args = sys.argv[1:]
+port = int(args[args.index('--port') + 1])
+def current_model():
+    try:
+        text = model_file.read_text().strip()
+    except Exception:
+        text = ''
+    return text or 'fake/model-initial'
+def providers():
+    key = current_model()
+    if '/' in key:
+        provider, name = key.split('/', 1)
+    else:
+        provider, name = 'fake', key
+    return {{'providers': [{{'id': provider, 'name': provider, 'models': {{name: {{'variants': {{'low': {{}}, 'high': {{}}}}, 'limit': {{'context': 64000}}}}}}}}]}}
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *args):
+        pass
+    def send_json(self, value, code=200):
+        data = json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+    def do_GET(self):
+        path = self.path.split('?', 1)[0]
+        if path == '/global/health':
+            self.send_json({{}})
+        elif path == '/config/providers':
+            self.send_json(providers())
+        elif path.startswith('/session/') and path.endswith('/message'):
+            session = path.split('/')[2]
+            messages = [
+                {{'info': {{'id': 'u1', 'sessionID': session, 'role': 'user', 'time': {{'created': 1}}}},
+                  'parts': [{{'id': 'p1', 'sessionID': session, 'messageID': 'u1', 'type': 'text', 'text': 'REAL_PROMPT_FROM_FAKE_OPENCODE'}}]}},
+                {{'info': {{'id': 'a1', 'sessionID': session, 'role': 'assistant', 'time': {{'created': 2, 'completed': 3}}}},
+                  'parts': [{{'id': 'p2', 'sessionID': session, 'messageID': 'a1', 'type': 'text', 'text': 'REAL_TRANSCRIPT_ANSWER'}}]}},
+            ]
+            self.send_json(messages)
+        elif path == '/session':
+            self.send_json([])
+        elif path == '/event':
+            self.send_json({{}}, 404)
+        else:
+            self.send_json({{}}, 404)
+    def do_POST(self):
+        self.send_json({{}}, 404)
+server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+server.serve_forever()
+"#
+    );
+    fs::write(&script, body).expect("fake opencode script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("fake opencode mode");
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn t15_models_cache_miss_and_refresh_start_harness_and_update_cache() {
+    let env = CliEnv::new("t15-models-sidefx");
+    let marker = env.root.join("fake-opencode-started");
+    let model_file = env.root.join("fake-model");
+    fs::write(&model_file, "fake/model-initial").expect("model control");
+    let fake = write_fake_opencode(&env, &model_file, &marker);
+    write_clean_settings(&env, &fake);
+    // The door's default workspace for a fresh host is General; make it real
+    // so the fake harness can spawn there.
+    fs::create_dir_all(env.agent_dir().join("general")).expect("general workspace");
+    let enabled = builtin_harness_ids()[0].clone();
+    let _started: Value = json_doc(&env.run(&["start", "--json"]));
+    assert!(
+        !marker.exists(),
+        "host start alone must not start an enabled harness"
+    );
+    let cache = env.agent_dir().join("cache").join("models.json");
+    assert!(!cache.exists(), "no model cache before models query");
+
+    // Cache miss (empty catalog, no --harness): door refreshes default harness.
+    let output = env.run(&["models", "--json"]);
+    assert!(
+        output.status.success(),
+        "models cache miss: stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let document: Value = serde_json::from_str(stdout(&output).trim()).expect("models json");
+    assert!(
+        document["models"]
+            .as_array()
+            .expect("models")
+            .contains(&json!("fake/model-initial")),
+        "{document}"
+    );
+    assert!(
+        marker.exists(),
+        "models cache miss started the fake harness"
+    );
+    let cache_text = fs::read_to_string(&cache).expect("model cache written");
+    assert!(cache_text.contains("fake/model-initial"), "{cache_text}");
+
+    // --refresh re-reads the backend and rewrites the host model cache.
+    fs::write(&model_file, "fake/model-refreshed").expect("model control updated");
+    let refresh = env.run(&["models", "--harness", &enabled, "--refresh", "--json"]);
+    assert!(
+        refresh.status.success(),
+        "models refresh: stdout={} stderr={}",
+        stdout(&refresh),
+        stderr(&refresh)
+    );
+    let refreshed: Value = serde_json::from_str(stdout(&refresh).trim()).expect("refresh json");
+    assert!(
+        refreshed["models"]
+            .as_array()
+            .expect("models")
+            .contains(&json!("fake/model-refreshed")),
+        "{refreshed}"
+    );
+    let cache_after = fs::read_to_string(&cache).expect("model cache refreshed");
+    assert!(
+        cache_after.contains("fake/model-refreshed"),
+        "{cache_after}"
+    );
+    assert!(
+        !cache_after.contains("fake/model-initial"),
+        "refresh replaced the old harness catalog: {cache_after}"
+    );
+
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[cfg(unix)]
+#[test]
+fn t15_chat_show_real_host_starts_harness_and_returns_transcript() {
+    let env = CliEnv::new("t15-chat-show-real");
+    let marker = env.root.join("fake-opencode-started");
+    let model_file = env.root.join("fake-model");
+    fs::write(&model_file, "fake/model-initial").expect("model control");
+    let fake = write_fake_opencode(&env, &model_file, &marker);
+    write_clean_settings(&env, &fake);
+    let enabled = builtin_harness_ids()[0].clone();
+    let agent = env.agent_dir();
+    let workspace_dir = env.root.join("real-chat-workspace");
+    fs::create_dir_all(&workspace_dir).expect("workspace");
+    let workspace = fs::canonicalize(&workspace_dir)
+        .expect("canonical workspace")
+        .to_string_lossy()
+        .into_owned();
+    let runtime = json!({
+        "schema_version": 1,
+        "workspaces": [{"path": workspace, "created_ms": 10, "updated_ms": 10}],
+        "sessions": [
+            {"id": "chat-real", "harness": enabled, "workspace": workspace,
+             "title": "Real transcript chat", "running": false, "ownership": "runtime",
+             "created_ms": 10, "updated_ms": 20}
+        ],
+        "runs": []
+    });
+    fs::write(
+        agent.join("runtime.json"),
+        serde_json::to_string_pretty(&runtime).expect("runtime JSON"),
+    )
+    .expect("runtime state");
+    let before_runtime = fs::read_to_string(agent.join("runtime.json")).expect("runtime before");
+
+    let _started: Value = json_doc(&env.run(&["start", "--json"]));
+    assert!(
+        !marker.exists(),
+        "host start/session listing must not start the session's harness"
+    );
+    let output = env.run(&["chat", "show", "chat-real", "--json"]);
+    assert!(
+        output.status.success(),
+        "chat show real host: stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let text = stdout(&output);
+    let report: Value = serde_json::from_str(text.trim()).expect("chat show json");
+    assert_eq!(report["id"], "chat-real");
+    assert_eq!(report["title"], "Real transcript chat");
+    let messages = report["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2, "{report}");
+    let serialized = messages
+        .iter()
+        .map(|m| m.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        serialized.contains("REAL_PROMPT_FROM_FAKE_OPENCODE"),
+        "{serialized}"
+    );
+    assert!(
+        serialized.contains("REAL_TRANSCRIPT_ANSWER"),
+        "{serialized}"
+    );
+    assert!(
+        marker.exists(),
+        "explicit chat show started the fake harness"
+    );
+
+    let human = env.run(&["chat", "show", "chat-real"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("REAL_TRANSCRIPT_ANSWER"),
+        "{}",
+        stdout(&human)
+    );
+
+    let _ = before_runtime;
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[test]
+fn t15_read_commands_report_auth_refusal_and_timeout_without_autostart() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    // Auth refusal: the door rejects the published token.
+    let env = CliEnv::new("t15-auth-refused");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("auth listener");
+    let port = listener.local_addr().expect("auth addr").port();
+    fs::create_dir_all(env.agent_dir()).expect("agent dir");
+    fs::write(env.agent_dir().join("ipc.port"), format!("{port}\n")).expect("port");
+    fs::write(env.agent_dir().join("ipc.token"), "refused-token\n").expect("token");
+    let before = snapshot(&env.home);
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("auth accept");
+        let mut writer = stream.try_clone().expect("auth clone");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("auth line");
+        writeln!(writer, "{}", json!({"ok": false, "error": "auth"})).expect("auth refusal");
+        writer.flush().expect("flush");
+    });
+    let output = env.run(&["status", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert!(
+        stderr(&output).contains("rejected the endpoint token"),
+        "named auth refusal: {}",
+        stderr(&output)
+    );
+    server.join().expect("auth server");
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert!(!env.logs_dir().exists());
+    assert_eq!(snapshot(&env.home), before, "auth refusal wrote nothing");
+
+    // Timeout: welcome arrives, but the protocol-4 ping never answers.
+    let env = CliEnv::new("t15-connect-timeout");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("timeout listener");
+    let port = listener.local_addr().expect("timeout addr").port();
+    fs::create_dir_all(env.agent_dir()).expect("agent dir");
+    fs::write(env.agent_dir().join("ipc.port"), format!("{port}\n")).expect("port");
+    fs::write(env.agent_dir().join("ipc.token"), "silent-token\n").expect("token");
+    let before = snapshot(&env.home);
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("timeout accept");
+        let mut writer = stream.try_clone().expect("timeout clone");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("auth line");
+        writeln!(writer, "{}", json!({"ok": true})).expect("welcome");
+        writer.flush().expect("flush");
+        // Hold the connection without answering the ping: the client's
+        // authenticated ping wait must time out boundedly.
+        std::thread::sleep(Duration::from_millis(2300));
+        drop(writer);
+    });
+    let started = Instant::now();
+    let output = env.run(&["status", "--json"]);
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert!(
+        stderr(&output).contains("did not answer within"),
+        "named timeout: {}",
+        stderr(&output)
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "timeout wait is bounded: {elapsed:?}"
+    );
+    server.join().expect("timeout server");
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert!(!env.logs_dir().exists());
+    assert_eq!(snapshot(&env.home), before, "timeout wrote nothing");
 }

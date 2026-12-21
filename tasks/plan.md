@@ -195,7 +195,7 @@ implementation tasks.
       cutover (user approved plan and asked to continue)
 
 ### Phase 4 — GUI migration
-- [ ] T21 — GUI protocol-4 client adapter layer
+- [x] T21 — GUI protocol-4 client adapter layer
 - [ ] T22 — GUI cutover: attach, remove embedded runtime/door, chat/streaming/
       settings/asks through the runtime
 - [ ] T23 — GUI reconnect/recovery, recovered sessions and UI-only commands

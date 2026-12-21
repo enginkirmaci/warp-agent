@@ -1377,28 +1377,66 @@ README/AGENTS/app.toml.
 
 ## T21 — GUI protocol-4 client adapter layer
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Build the GUI-side client layer for the existing store seam:
 protocol-4 connection/auth, `gui-attach`, event/subscription bridge, runtime
 session/run/settings/ask commands, reconnect/reply IDs, and fake-door probes.
 It must not own harnesses or block the GPUI thread.
 
 **Acceptance criteria:**
-- [ ] A fake protocol-4 door drives attach, status/settings/session snapshots,
+- [x] A fake protocol-4 door drives attach, status/settings/session snapshots,
       event subscriptions, runtime-owned prompt submission, run state/cancel,
       permission/question replies and GUI command forwarding through the
       adapter; no GPUI type is used in the core protocol code.
-- [ ] The adapter preserves event ordering/id correlations and handles door
+- [x] The adapter preserves event ordering/id correlations and handles door
       disconnect/timeout/auth rotation with named states; it never creates a
       session for an event or auto-answers an ask.
-- [ ] Legacy GUI runtime remains default during this task; tests prove the new
+- [x] Legacy GUI runtime remains default during this task; tests prove the new
       adapter independently with scratch data and fake door/CLI.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent` (new client-adapter probes, headless
-      fake door)
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent` — 50 green result groups incl.
+      `client_adapter_probe` 15/15; legacy app suite green.
+- [x] `cargo test --locked -p warp-agent-core` — 391 tests; standalone
+      manifest path same 391.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — clean; `cargo fmt --all --check` clean; `cargo build --locked --bins`
+      passed; standalone tree has no GPUI/Flow; version `0.1.133` consistent.
+
+**Evidence and notes (2026-12-21):**
+- New `src/client.rs` exported as `pub mod client` (not wired into `run()`;
+  legacy `oc::spawn_net_thread` + Store default untouched until T22). One
+  dedicated OS thread/current-thread Tokio runtime owns the connection;
+  endpoint files only read; no GPUI/Store imports, listener, harness/child
+  spawn, filesystem writes, or `shutdown` send.
+- Seam: `ClientRuntime::{spawn,spawn_with}` -> `ClientSender` commands
+  (`request`, `reconnect`, `status`, `settings`, `settings_set`, `models`,
+  `sessions`, `session`, `runs`, `run`, `run_prompt`, `cancel`, `subscribe`,
+  `unsubscribe`, `harness_call`, `permissions`, `forms`, `reply_permission`,
+  `reply_form`, `gui_reply`) returning `ClientReply`; ordered `ClientEvent`
+  lane (`State`, `Push`, `GuiCall`, `Focus`, `AttachFailed`, `Shutdown`);
+  `ClientState`/`ClientError` named states. Request IDs per connection with
+  out-of-order answer matching; pushes preserve wire order.
+- Protocol: auth welcome, exact protocol-4 + app `warp-agent` ping (v3/
+  unknown -> OldOwner), exclusive gui-attach/refusal/focus, token rotation
+  reread, total absolute connect/auth/ping/attach deadline, bounded frame reads
+  (`MAX_LINE+1`), old connection closed/released before backoff/reconnect,
+  request timeout drops connection, unexpected disconnect retries bounded,
+  explicit shutdown stops retry, pending prompts never replayed, subscriptions
+  per-connection (T23 reconciliation owns re-subscribe), no auto-answer/arming/
+  session-from-event.
+- Tests: new `tests/client_adapter_probe.rs` (15: attach/snapshots/run/cancel,
+  second attach/focus, push order/id correlation, run-prompt disconnect no
+  resend, explicit asks/no session-from-event, gui-call/reply, v3/unknown,
+  auth rotation/timeouts, oversized frame, timeout+delayed-detach reconnect,
+  pre-ping push deadline, unexpected disconnect/graceful shutdown, scratch
+  HOME default endpoint, legacy-default/source guards) + fake protocol-4 door
+  `tests/client_support/mod.rs`. Independent review `t21-review` failed on
+  unbounded reads, stale connection during backoff/reconnect, per-op handshake
+  deadlines, vacuous assertion, HOME test race, weak source guard; all fixed
+  with regression probes and re-reviewed PASS. Non-blocking doc duplication/
+  `reconnect` wording notes.
 
 **Dependencies:** T12, T13.  
 **Files likely touched:** `src/client.rs` (new), store/client event bridge

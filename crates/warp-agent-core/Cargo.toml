@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent-core"
-version = "0.1.134"
+version = "0.1.135"
 edition = "2024"
 description = "Headless Warp Agent runtime core — harness transports, settings and the legacy in-process owner; no UI dependencies"
 license = "GPL-3.0"

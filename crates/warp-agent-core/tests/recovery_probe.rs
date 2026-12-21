@@ -526,6 +526,115 @@ async fn active_observation_reattaches_and_follows_without_a_prompt() {
 }
 
 #[tokio::test]
+async fn concurrent_shutdown_blocks_completed_recovery_settlement() {
+    let setup = durable_active_run("shutdown-completed").await;
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    let fake = fresh_fake(&setup.directory)
+        .with_turn_observation(TurnObservation::completed("would settle"))
+        .with_observation_gate(FakeObserveGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+    let (service, records, _sender) = fresh_service(&setup.paths, fake);
+    let events = service.subscribe();
+    let recover = {
+        let service = service.clone();
+        tokio::spawn(async move { service.recover().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("observation reaches the gate")
+        .expect("gate sends");
+    let shutdown = {
+        let service = service.clone();
+        tokio::spawn(async move { service.shutdown().await })
+    };
+    wait_until(|| service.is_shutdown()).await;
+    let _ = release_tx.try_send(());
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("shutdown completes after observation returns")
+        .expect("shutdown task joins")
+        .expect("shutdown succeeds");
+    let _report = tokio::time::timeout(Duration::from_secs(2), recover)
+        .await
+        .expect("recovery joins")
+        .expect("recovery task joins")
+        .expect("recovery reports blocked instead of settling");
+    let preserved = service.get_run(&setup.run.id).await.expect("run");
+    assert_eq!(preserved.state, RunState::Running);
+    assert!(!preserved.is_terminal());
+    assert_eq!(
+        read_json(&run_file(&setup.paths, &setup.run.id))["state"],
+        "running"
+    );
+    assert!(records.prompt_calls().is_empty());
+    assert!(
+        !drain_events(&events).iter().any(|event| matches!(
+            event,
+            warp_agent_core::runtime::RuntimeEvent::Run(
+                warp_agent_core::runtime::RunEvent::Updated(record)
+            ) if record.id == setup.run.id && record.is_terminal()
+        )),
+        "concurrent shutdown publishes no terminal recovery outcome"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_shutdown_blocks_recovery_continuation_prompt() {
+    let setup = durable_active_run("shutdown-continue").await;
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    let fake = fresh_fake(&setup.directory)
+        .with_turn_observation(TurnObservation::idle_with_prompt())
+        .with_observation_gate(FakeObserveGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+    let (service, records, _sender) = fresh_service(&setup.paths, fake);
+    let recover = {
+        let service = service.clone();
+        tokio::spawn(async move { service.recover().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("observation reaches the gate")
+        .expect("gate sends");
+    let shutdown = {
+        let service = service.clone();
+        tokio::spawn(async move { service.shutdown().await })
+    };
+    wait_until(|| service.is_shutdown()).await;
+    let _ = release_tx.try_send(());
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("shutdown completes after observation returns")
+        .expect("shutdown task joins")
+        .expect("shutdown succeeds");
+    let _report = tokio::time::timeout(Duration::from_secs(2), recover)
+        .await
+        .expect("recovery joins")
+        .expect("recovery task joins")
+        .expect("recovery reports blocked instead of sending");
+    let preserved = service.get_run(&setup.run.id).await.expect("run");
+    assert_eq!(preserved.state, RunState::Running);
+    assert_eq!(preserved.recovery_attempts, 0);
+    assert!(
+        records.prompt_calls().is_empty(),
+        "concurrent shutdown prevents a recovery continuation prompt"
+    );
+    assert_eq!(
+        read_json(&run_file(&setup.paths, &setup.run.id))["state"],
+        "running"
+    );
+    assert_eq!(
+        read_json(&run_file(&setup.paths, &setup.run.id))["recovery_attempts"],
+        0
+    );
+}
+
+#[tokio::test]
 async fn idle_with_recorded_prompt_sends_one_distinct_continuation_in_the_same_session() {
     let setup = durable_active_run("idle-continue").await;
     let fake =
@@ -583,6 +692,22 @@ async fn idle_with_recorded_prompt_sends_one_distinct_continuation_in_the_same_s
             part: text_part("part-cont", "s-run", "msg-cont", "continued"),
         },
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service
+                .get_run(&setup.run.id)
+                .await
+                .expect("run")
+                .recovery_attempts
+                == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("progress resets the recovery attempt budget");
     wait_until(|| {
         read_json(&run_file(&setup.paths, &setup.run.id))["recovery_attempts"].as_u64() == Some(0)
     })
@@ -1411,6 +1536,7 @@ fn recovery_state_machine_has_no_adapter_specific_branches_or_names() {
     for relative in [
         "src/recovery/mod.rs",
         "src/recovery/reconcile.rs",
+        "src/recovery/adopt.rs",
         "src/harness/observation.rs",
     ] {
         let text = std::fs::read_to_string(root.join(relative)).expect("recovery source reads");

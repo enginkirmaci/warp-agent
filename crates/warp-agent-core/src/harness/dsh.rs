@@ -24,7 +24,7 @@ use crate::dsh::{
     find_files as dsh_find_files, list_sessions as dsh_list_sessions, model_catalog,
     send_message as dsh_send_message,
 };
-use crate::oc::{ServerProcess, StreamStatus, UiEvent, child_exited, find_free_port};
+use crate::oc::{ExitProbe, ServerProcess, StreamStatus, UiEvent, child_exited, find_free_port};
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
 
@@ -193,12 +193,7 @@ impl DshHarness {
         self.forward = Some(task);
     }
 
-    fn spawn_health(
-        &mut self,
-        handle: DshHandle,
-        stop_rx: Receiver<()>,
-        exit_probe: Arc<Mutex<Option<tokio::process::Child>>>,
-    ) {
+    fn spawn_health(&mut self, handle: DshHandle, stop_rx: Receiver<()>, exit_probe: ExitProbe) {
         let tx = self.tx.clone();
         let health = Arc::clone(&self.health);
         let task = self.runtime.spawn(async move {
@@ -290,26 +285,46 @@ impl Harness for DshHarness {
         if self.handle.is_some() {
             return Ok(());
         }
-        let folder = self
-            .config
-            .directory
-            .as_ref()
-            .map(|directory| directory.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".into());
-        let port = find_free_port().map_err(|err| HarnessError::Failed(format!("{err:#}")))?;
-        let result = self.runtime.block_on(ServerProcess::start(
-            launch_spec(),
-            &self.config.executable,
-            &folder,
-            port,
-            |line| tracing::debug!("dsh: {line}"),
-        ));
-        let process = match result {
-            Ok(process) => process,
-            Err(err) => {
-                let detail = format!("{err:#}");
+        let process = if let Some(reattach) = self.config.reattach.clone() {
+            let Some(token) = reattach.token.clone() else {
+                let detail = "dsh adoption requires its stored launch credential".to_string();
                 self.set_health(HarnessHealth::unavailable(detail.clone()));
-                return Err(HarnessError::Failed(detail));
+                return Err(HarnessError::Unavailable(detail));
+            };
+            // Adoption seam: verify the stored endpoint/auth without spawning,
+            // then wrap the verified child. The credential is never logged.
+            if self
+                .runtime
+                .block_on(crate::dsh::connect_with_token(&reattach.base_url, &token))
+                .is_err()
+            {
+                let detail = "adopted dsh endpoint/auth verification failed".to_string();
+                self.set_health(HarnessHealth::unavailable(detail.clone()));
+                return Err(HarnessError::Unavailable(detail));
+            }
+            ServerProcess::adopt(&reattach.base_url, Some(token), reattach.identity)
+        } else {
+            let folder = self
+                .config
+                .directory
+                .as_ref()
+                .map(|directory| directory.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".into());
+            let port = find_free_port().map_err(|err| HarnessError::Failed(format!("{err:#}")))?;
+            let result = self.runtime.block_on(ServerProcess::start(
+                launch_spec(),
+                &self.config.executable,
+                &folder,
+                port,
+                |line| tracing::debug!("dsh: {line}"),
+            ));
+            match result {
+                Ok(process) => process,
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    self.set_health(HarnessHealth::unavailable(detail.clone()));
+                    return Err(HarnessError::Failed(detail));
+                }
             }
         };
         let token = process
@@ -489,6 +504,10 @@ impl Harness for DshHarness {
             permissions,
             questions,
         ))
+    }
+
+    fn managed_child(&self) -> Option<HarnessReattach> {
+        self.process.as_ref().and_then(ServerProcess::reattach)
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -818,8 +837,9 @@ mod tests {
     use crate::dsh::{DshHandle, MessageAcc};
     use crate::harness::{
         FormField, FormFieldKind, FormRequest, Harness, HarnessConfig, HarnessError, HarnessEvent,
-        HealthState, HistoryMessage, HistoryPart, MessageRole, MessageSnapshot, PartPayload,
-        PermissionDecision, PermissionRequest, SessionId, TurnObservation, TurnObservationRequest,
+        HarnessReattach, HealthState, HistoryMessage, HistoryPart, ManagedChildIdentity,
+        MessageRole, MessageSnapshot, PartPayload, PermissionDecision, PermissionRequest,
+        SessionId, TurnObservation, TurnObservationRequest,
     };
     use crate::oc::StoredMessage;
     use serde_json::json;
@@ -1222,6 +1242,10 @@ mod tests {
 
     impl FakeDshList {
         fn start() -> Self {
+            Self::start_with_connect(true)
+        }
+
+        fn start_with_connect(accept_connect: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fake dsh listener");
             listener.set_nonblocking(true).expect("nonblocking");
             let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -1232,7 +1256,26 @@ mod tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let mut buffer = [0u8; 4096];
-                            let _ = stream.read(&mut buffer);
+                            let read = stream.read(&mut buffer).unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buffer[..read]);
+                            let path = request
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            if path.starts_with("/connect") {
+                                if accept_connect {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 200 OK\r\nSet-Cookie: dsh-auth-test=1; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                    );
+                                } else {
+                                    let _ = stream.write_all(
+                                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    );
+                                }
+                                let _ = stream.flush();
+                                continue;
+                            }
                             let body = json!({
                                 "result": {
                                     "ok": true,
@@ -1344,5 +1387,68 @@ mod tests {
                 cursor: Some("a2".into())
             }
         );
+    }
+
+    #[test]
+    fn dsh_reattach_uses_the_stored_endpoint_and_token_without_spawning() {
+        let server = FakeDshList::start();
+        let attachment = HarnessReattach {
+            base_url: server.url.clone(),
+            token: Some("dsh-launch-secret".into()),
+            identity: ManagedChildIdentity {
+                pid: 0,
+                start_time: 0,
+                argv: Vec::new(),
+                executable: None,
+                cwd: None,
+            },
+        };
+        let mut harness = DshHarness::new(HarnessConfig {
+            executable: "warp-agent-missing-dsh".into(),
+            directory: None,
+            reattach: Some(attachment.clone()),
+        });
+        harness
+            .start()
+            .expect("adopted dsh attaches with the stored launch token, never a new process");
+        assert_eq!(
+            harness.managed_child().map(|child| child.identity),
+            Some(attachment.identity)
+        );
+        harness.stop().expect("adopted dsh stops");
+    }
+
+    #[test]
+    fn dsh_reattach_rejects_a_wrong_launch_token_without_spawning() {
+        let server = FakeDshList::start_with_connect(false);
+        let attachment = HarnessReattach {
+            base_url: server.url.clone(),
+            token: Some("dsh-wrong-launch-secret".into()),
+            identity: ManagedChildIdentity {
+                pid: 0,
+                start_time: 0,
+                argv: Vec::new(),
+                executable: None,
+                cwd: None,
+            },
+        };
+        let mut harness = DshHarness::new(HarnessConfig {
+            executable: "warp-agent-missing-dsh".into(),
+            directory: None,
+            reattach: Some(attachment),
+        });
+        let error = harness
+            .start()
+            .expect_err("a rejected token must not attach or spawn");
+        let text = format!("{error:?} {error}");
+        assert!(
+            text.to_ascii_lowercase().contains("endpoint/auth"),
+            "the failure names endpoint/auth verification: {text}"
+        );
+        assert!(
+            !text.contains("dsh-wrong-launch-secret"),
+            "the launch credential never appears in the error"
+        );
+        assert!(harness.managed_child().is_none());
     }
 }

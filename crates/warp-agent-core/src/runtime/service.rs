@@ -26,11 +26,14 @@
 //! this service.
 //!
 //! Prompt runs settle with the lifecycle of their instance: an explicit
-//! `stop_harness` or `shutdown` interrupts active runs, while a harness
-//! `Exited`/`Disconnected` or a server-level error fails them. A run's send
-//! gate re-checks the service phase and instance ownership, so a run between
-//! start and send cannot send after the service began closing or its instance
-//! was removed.
+//! `stop_harness` interrupts active runs, while a harness `Exited`/
+//! `Disconnected` or a server-level error fails them. A clean `shutdown`
+//! instead stops the adapters while preserving active runtime-owned runs
+//! nonterminal for the next start's recovery; in-process waiters wake with
+//! that nonterminal record (or a typed shutdown result from `run_prompt`). A
+//! run's send gate and every recovery path re-check the service phase, so a
+//! run between start and send, or recovery concurrent with Closing, cannot
+//! send or settle terminal after the service began closing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -66,14 +69,14 @@ use super::state::{
 use super::turns::{RunPromptRequest, TurnTracker};
 use crate::harness::call::Call;
 use crate::harness::{
-    ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessError, HarnessEvent,
-    HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry, InstanceScope,
-    MessageRole, Model, ModelChoice, NewSession, PermissionDecision, Prompt, SessionId,
-    SessionState, TurnObservation, TurnObservationRequest,
+    ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessConfig, HarnessError,
+    HarnessEvent, HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry,
+    InstanceScope, ManagedChildRecord, MessageRole, Model, ModelChoice, NewSession,
+    PermissionDecision, Prompt, SessionId, SessionState, TurnObservation, TurnObservationRequest,
 };
 use crate::recovery::{
-    RecoveryDecision, RecoveryOutcome, RecoveryReport, decide_missing_session, decide_recovery,
-    recovery_observation_request,
+    AdoptFailure, AdoptedChild, AdoptionReport, RecoveryDecision, RecoveryOutcome, RecoveryReport,
+    decide_missing_session, decide_recovery, recovery_observation_request, verify_record,
 };
 use crate::settings::{AppSettings, ModelInfo};
 
@@ -340,6 +343,17 @@ fn apply_after_send(
     if entry.record.is_terminal() || entry.settling {
         return SendFollowUp::Skip;
     }
+    if state.phase != ServicePhase::Open {
+        // Clean stop preserves the active run for next-start recovery. A
+        // send that actually completed still records the sent fact as
+        // progress; a skipped/errored in-flight send leaves the run
+        // nonterminal. Never settle or start follow-up work while Closing.
+        if let SendOutcome::Sent(Ok(())) = send_outcome {
+            entry.record.sent = true;
+            entry.record.updated_ms = now_ms();
+        }
+        return SendFollowUp::Skip;
+    }
     match send_outcome {
         SendOutcome::Skipped => {
             if entry.record.cancel_requested {
@@ -390,6 +404,7 @@ enum RecoveryBegin {
         session: SessionId,
         attempt: u32,
         continuation: bool,
+        send_abort: Arc<AtomicBool>,
     },
     CancelRequested,
     Interrupt {
@@ -443,7 +458,32 @@ enum SendCommit {
     Skip,
     Cancel,
     Stop,
+    /// The service entered Closing after the run was scheduled but before
+    /// this send could be committed: preserve the run, never settle it.
+    Shutdown,
     Send(Arc<AtomicBool>),
+}
+
+fn commit_send(state: &mut ServiceState, run_id: &RunId, key: &InstanceKey) -> SendCommit {
+    let phase = state.phase;
+    let has_instance = state.instances.contains_key(key);
+    let Some(entry) = state.runs.get_mut(run_id) else {
+        return SendCommit::Skip;
+    };
+    if entry.record.is_terminal() || entry.settling {
+        return SendCommit::Skip;
+    }
+    if phase != ServicePhase::Open {
+        return SendCommit::Shutdown;
+    }
+    if !has_instance {
+        return SendCommit::Stop;
+    }
+    if entry.record.cancel_requested {
+        return SendCommit::Cancel;
+    }
+    entry.prompt_sending = true;
+    SendCommit::Send(Arc::clone(&entry.send_abort))
 }
 
 #[derive(Clone)]
@@ -512,6 +552,9 @@ struct ServiceState {
     workspaces: BTreeMap<String, WorkspaceRecord>,
     /// Client idempotency key -> durable run id.
     idempotency: BTreeMap<String, RunId>,
+    /// Verified managed-child records for active runtime instances, keyed by
+    /// the same harness/scope key as `instances`.
+    children: BTreeMap<InstanceKey, ManagedChildRecord>,
     /// Read-only load diagnostics for the doctor/T14 surface.
     diagnostics: Vec<RuntimeDiagnostic>,
     /// Runs for which this host already sent a recovery prompt. Transient by
@@ -535,6 +578,9 @@ struct ServiceShared {
     journal: JournalWriter,
     /// Serializes explicit recovery passes.
     recovery: tokio::sync::Mutex<()>,
+    /// Flips to true once the service enters Closing so run waiters wake with
+    /// the preserved nonterminal record (no synthetic terminal settlement).
+    closing: watch::Sender<bool>,
     state: Mutex<ServiceState>,
 }
 
@@ -763,6 +809,7 @@ fn clone_staging_state(live: &ServiceState) -> ServiceState {
         model_cache: live.model_cache.clone(),
         workspaces: live.workspaces.clone(),
         idempotency: live.idempotency.clone(),
+        children: live.children.clone(),
         diagnostics: live.diagnostics.clone(),
         recovery_prompts: live.recovery_prompts.clone(),
         phase: live.phase,
@@ -804,6 +851,9 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
     }
     if baseline.idempotency != draft.idempotency {
         live.idempotency = draft.idempotency.clone();
+    }
+    if baseline.children != draft.children {
+        live.children = draft.children.clone();
     }
     if baseline.auto_allow_policy != draft.auto_allow_policy {
         live.auto_allow_policy = draft.auto_allow_policy.clone();
@@ -923,6 +973,7 @@ fn staged_runtime_state(state: &ServiceState) -> RuntimeStateFile {
             .map(|entry| RunIndexEntry::from_record(&entry.record))
             .collect(),
         idempotency: state.idempotency.clone(),
+        children: state.children.values().cloned().collect(),
     }
 }
 
@@ -957,6 +1008,7 @@ fn persistence_batch(baseline: &ServiceState, draft: &ServiceState) -> JournalBa
     let runtime_changed = baseline.sessions != draft.sessions
         || baseline.workspaces != draft.workspaces
         || baseline.idempotency != draft.idempotency
+        || baseline.children != draft.children
         || run_index_signature(baseline) != run_index_signature(draft);
     JournalBatch {
         run_records,
@@ -1287,6 +1339,11 @@ fn settle_run_entry_from_reconcile(
 /// Waiting; resolving the last ask either resumes observation or completes a
 /// turn whose Idle already arrived while it was blocked.
 fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> Vec<RunAction> {
+    if state.phase != ServicePhase::Open {
+        // Clean stop preserves active runs and withdraws asks; a late
+        // reconciliation must not settle a run or re-expose a waiting state.
+        return Vec::new();
+    }
     let pending = pending_ask_roots(&state.asks);
     let mut actions = Vec::new();
     for entry in state.runs.values_mut() {
@@ -1621,6 +1678,7 @@ impl ServiceShared {
                 let mut ask_events = Vec::new();
                 observe_ask_event(state, key, &event, &mut ask_events);
                 if instance_outcome.is_some() {
+                    state.children.remove(key);
                     withdraw_asks_for_instance(state, key, updates);
                 }
                 let pending_roots = pending_ask_roots(&state.asks);
@@ -1952,6 +2010,12 @@ impl RuntimeService {
             .map(|workspace| (workspace.path.clone(), workspace))
             .collect();
         let idempotency = loaded_journal.state.idempotency;
+        let children = loaded_journal
+            .state
+            .children
+            .into_iter()
+            .map(|record| ((record.harness.clone(), record.directory.clone()), record))
+            .collect();
         let diagnostics = loaded_journal.diagnostics;
         let runs = loaded_journal
             .runs
@@ -1992,6 +2056,7 @@ impl RuntimeService {
                 journal_gate: tokio::sync::Mutex::new(()),
                 journal,
                 recovery: tokio::sync::Mutex::new(()),
+                closing: watch::channel(false).0,
                 state: Mutex::new(ServiceState {
                     sessions,
                     subscribers: Vec::new(),
@@ -2006,6 +2071,7 @@ impl RuntimeService {
                     model_cache,
                     workspaces,
                     idempotency,
+                    children,
                     diagnostics,
                     recovery_prompts: BTreeSet::new(),
                     phase: ServicePhase::Open,
@@ -2354,8 +2420,10 @@ impl RuntimeService {
                 Err(error) => Err(task_failure("stop", &error)),
             };
             stopped?;
-            let mut state = lock_state(&self.shared);
-            state.pending.remove(&key);
+            {
+                let mut state = lock_state(&self.shared);
+                state.pending.remove(&key);
+            }
             return Ok(());
         };
         abort_pump(entry.pump.take()).await;
@@ -2377,9 +2445,20 @@ impl RuntimeService {
         };
         match stopped {
             Ok(()) => {
-                let mut state = lock_state(&self.shared);
-                state.pending.remove(&key);
-                drop(state);
+                {
+                    let mut state = lock_state(&self.shared);
+                    state.pending.remove(&key);
+                }
+                let key_for_child = key.clone();
+                if let Err(error) = self
+                    .transact(move |state, _updates| {
+                        state.children.remove(&key_for_child);
+                        Ok(())
+                    })
+                    .await
+                {
+                    tracing::warn!("managed child cleanup persistence failed: {error}");
+                }
                 self.shared.emit_lifecycle(LifecycleEvent::HarnessStopped {
                     harness: key.0.clone(),
                     directory: key.1.clone(),
@@ -2873,7 +2952,12 @@ impl RuntimeService {
         Ok(lock_state(&self.shared).diagnostics.clone())
     }
 
-    /// Wait until a run reaches a terminal state and return its record.
+    /// Wait until a run reaches a terminal state and return its record, or
+    /// wake with the current **nonterminal** record when a clean shutdown
+    /// begins. A clean stop preserves active runs for the next start's
+    /// recovery, so it never fabricates a terminal state just to wake a
+    /// waiter; callers must inspect [`RunRecord::is_terminal`] and keep the
+    /// recovered run's durable state intact.
     pub async fn wait_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
         let mut watch = {
             let state = lock_state(&self.shared);
@@ -2883,13 +2967,26 @@ impl RuntimeService {
                 .map(|entry| entry.watch.subscribe())
                 .ok_or_else(|| ServiceError::UnknownRun(run.clone()))?
         };
+        let mut closing = self.shared.closing.subscribe();
         loop {
             let record = watch.borrow_and_update().clone();
             if record.is_terminal() {
                 return Ok(record);
             }
-            if watch.changed().await.is_err() {
-                return Ok(watch.borrow().clone());
+            if *closing.borrow() || self.is_shutdown() {
+                return Ok(record);
+            }
+            tokio::select! {
+                changed = watch.changed() => {
+                    if changed.is_err() {
+                        return Ok(watch.borrow().clone());
+                    }
+                }
+                changed = closing.changed() => {
+                    if changed.is_err() {
+                        return Ok(watch.borrow().clone());
+                    }
+                }
             }
         }
     }
@@ -2901,13 +2998,16 @@ impl RuntimeService {
     /// once any in-flight session creation finishes. A prompt that is already
     /// in flight finishes its send before cancellation acts. Once the prompt
     /// is sent the session is interrupted, but the run keeps observing until
-    /// the turn actually stops (`Idle`, a session error, or stop/shutdown);
-    /// only then does it settle `cancelled` (with an interrupt failure
-    /// recorded if one occurred). When a `Waiting` run already saw `Idle` while
+    /// the turn actually stops (`Idle`, a session error, or an explicit
+    /// `stop_harness`); only then does it settle `cancelled` (with an
+    /// interrupt failure recorded if one occurred). A clean `shutdown`
+    /// preserves the run and its `cancel_requested` intent nonterminal for
+    /// the next start's recovery. When a `Waiting` run already saw `Idle` while
     /// its asks were pending, cancelling settles it `Cancelled` immediately
     /// (still through the background-retirement path when applicable) and
-    /// reconciles the run so `wait_run` returns. Waiters can always use
-    /// [`Self::wait_run`] for the terminal record.
+    /// reconciles the run so `wait_run` returns. Waiters use
+    /// [`Self::wait_run`], which returns a terminal record or the preserved
+    /// nonterminal record when a clean stop wakes it.
     pub async fn cancel_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
         #[allow(clippy::large_enum_variant)]
         enum Decision {
@@ -2999,6 +3099,12 @@ impl RuntimeService {
     pub async fn run_prompt(&self, request: RunPromptRequest) -> Result<String, ServiceError> {
         let submitted = self.submit_prompt(request).await?;
         let terminal = self.wait_run(&submitted.id).await?;
+        if !terminal.is_terminal() {
+            // `wait_run` only returns a nonterminal record when a clean stop
+            // woke it. The run remains preserved/recoverable; the convenience
+            // API reports the typed shutdown result rather than a fake outcome.
+            return Err(ServiceError::Shutdown);
+        }
         match terminal.state {
             RunState::Completed => Ok(terminal.result.clone().unwrap_or_default()),
             state => Err(ServiceError::RunTerminated {
@@ -3069,6 +3175,241 @@ impl RuntimeService {
         Ok(report)
     }
 
+    /// Adopt verified surviving managed children referenced by active
+    /// runtime-owned runs. Identity/association are checked here and the
+    /// adapter's reattach `start` verifies endpoint/auth/health without
+    /// spawning. Verified children are reported so the caller can hand them
+    /// to the reaper; every other child record is left for the normal sweep.
+    pub async fn adopt_managed_children(&self) -> Result<AdoptionReport, ServiceError> {
+        let _adoption = self.shared.recovery.lock().await;
+        self.adopt_managed_children_locked().await
+    }
+
+    /// Adoption followed by the existing exact-shape stale sweep for the
+    /// remainder. The adopted identities are protected from the sweep.
+    pub async fn adopt_and_reap_managed_children(&self) -> Result<AdoptionReport, ServiceError> {
+        let report = self.adopt_managed_children().await?;
+        let protected = report.adopted_identities();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::recovery::reap_stale_children_after_adoption(&protected);
+        })
+        .await;
+        Ok(report)
+    }
+
+    async fn adopt_managed_children_locked(&self) -> Result<AdoptionReport, ServiceError> {
+        let (targets, records) = {
+            let state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            let mut targets: BTreeSet<InstanceKey> = BTreeSet::new();
+            for entry in state.runs.values() {
+                if entry.record.is_terminal() || !recovery_eligible(&state, &entry.record) {
+                    continue;
+                }
+                let Some(descriptor) = self.shared.registry.get(&entry.record.harness) else {
+                    continue;
+                };
+                if descriptor.launch.is_none() {
+                    continue;
+                }
+                targets.insert(instance_key_for(
+                    &self.shared.registry,
+                    &entry.record.harness,
+                    entry.record.directory.as_deref(),
+                ));
+            }
+            let records: BTreeMap<InstanceKey, ManagedChildRecord> = targets
+                .iter()
+                .filter_map(|key| {
+                    state
+                        .children
+                        .get(key)
+                        .cloned()
+                        .map(|record| (key.clone(), record))
+                })
+                .collect();
+            (targets, records)
+        };
+        let mut report = AdoptionReport::default();
+        for key in targets {
+            let Some(record) = records.get(&key).cloned() else {
+                continue;
+            };
+            let existing = {
+                lock_state(&self.shared)
+                    .instances
+                    .get(&key)
+                    .map(|entry| Arc::clone(&entry.handle))
+            };
+            if let Some(handle) = existing {
+                let query = Arc::clone(&handle);
+                let attachment =
+                    tokio::task::spawn_blocking(move || lock_harness(&query).managed_child())
+                        .await
+                        .ok()
+                        .flatten();
+                if attachment.as_ref().is_some_and(|attachment| {
+                    attachment.identity == record.reattach.identity
+                        && attachment.base_url == record.reattach.base_url
+                }) {
+                    report.adopted.push(AdoptedChild {
+                        harness: key.0,
+                        directory: key.1,
+                        identity: record.reattach.identity,
+                    });
+                } else {
+                    report.rejected.push(AdoptFailure {
+                        harness: key.0,
+                        directory: key.1,
+                        pid: record.reattach.identity.pid,
+                        reason: "an instance is already running with a different child".into(),
+                    });
+                }
+                continue;
+            }
+            if let Err(reason) = verify_record(&record, &key.0, key.1.as_deref()) {
+                report.rejected.push(AdoptFailure {
+                    harness: key.0,
+                    directory: key.1,
+                    pid: record.reattach.identity.pid,
+                    reason,
+                });
+                continue;
+            }
+            let (managed, factory, executable) = {
+                let state = lock_state(&self.shared);
+                let Some(descriptor) = self.shared.registry.get(&key.0) else {
+                    report.rejected.push(AdoptFailure {
+                        harness: key.0.clone(),
+                        directory: key.1.clone(),
+                        pid: record.reattach.identity.pid,
+                        reason: "harness descriptor is missing".into(),
+                    });
+                    continue;
+                };
+                (
+                    descriptor.launch.is_some(),
+                    descriptor.factory,
+                    state.settings.harness_executable(key.0.as_str()),
+                )
+            };
+            let Some(factory) = factory.filter(|_| managed) else {
+                report.rejected.push(AdoptFailure {
+                    harness: key.0.clone(),
+                    directory: key.1.clone(),
+                    pid: record.reattach.identity.pid,
+                    reason: "harness is not a managed-launch harness".into(),
+                });
+                continue;
+            };
+            let mut config = HarnessConfig::new(executable);
+            config.directory = key.1.clone();
+            config.reattach = Some(record.reattach.clone());
+            let harness = factory(config);
+            if harness.id() != key.0 {
+                report.rejected.push(AdoptFailure {
+                    harness: key.0.clone(),
+                    directory: key.1.clone(),
+                    pid: record.reattach.identity.pid,
+                    reason: "adapter reported a different harness id".into(),
+                });
+                continue;
+            }
+            if let Err(error) = self.register_instance(harness) {
+                report.rejected.push(AdoptFailure {
+                    harness: key.0.clone(),
+                    directory: key.1.clone(),
+                    pid: record.reattach.identity.pid,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
+            match self.ensure_started_key(key.clone()).await {
+                Ok(handle) => {
+                    let query = Arc::clone(&handle);
+                    let attachment =
+                        tokio::task::spawn_blocking(move || lock_harness(&query).managed_child())
+                            .await
+                            .ok()
+                            .flatten();
+                    if attachment.as_ref().is_some_and(|attachment| {
+                        attachment.identity == record.reattach.identity
+                            && attachment.base_url == record.reattach.base_url
+                    }) {
+                        report.adopted.push(AdoptedChild {
+                            harness: key.0,
+                            directory: key.1,
+                            identity: record.reattach.identity,
+                        });
+                    } else {
+                        self.discard_rejected_adoption(&key).await;
+                        report.rejected.push(AdoptFailure {
+                            harness: key.0,
+                            directory: key.1,
+                            pid: record.reattach.identity.pid,
+                            reason: "adapter did not confirm the stored child identity".into(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    report.rejected.push(AdoptFailure {
+                        harness: key.0,
+                        directory: key.1,
+                        pid: record.reattach.identity.pid,
+                        reason: error.to_string(),
+                    });
+                }
+            }
+        }
+        // Keep only child records attached to a live instance; rejected,
+        // stale or inactive records are left for the normal reaper.
+        if let Err(error) = self
+            .transact(|state, _updates| {
+                let live: BTreeSet<InstanceKey> = state.instances.keys().cloned().collect();
+                state.children.retain(|key, _| live.contains(key));
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("managed child record prune failed: {error}");
+        }
+        Ok(report)
+    }
+
+    async fn discard_rejected_adoption(&self, key: &InstanceKey) {
+        let (entry, pending) = {
+            let mut state = lock_state(&self.shared);
+            (state.instances.remove(key), state.pending.remove(key))
+        };
+        if let Some(mut entry) = entry {
+            abort_pump(entry.pump.take()).await;
+            let handle = entry.handle;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = lock_harness(&handle).stop();
+            })
+            .await;
+        } else if pending {
+            let shared = Arc::clone(&self.shared);
+            let stop_key = key.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Some(handle) = lock_host(&shared).handle_at(&stop_key.0, stop_key.1.as_deref())
+                else {
+                    return;
+                };
+                let _ = lock_harness(&handle).stop();
+            })
+            .await;
+        }
+        let shared = Arc::clone(&self.shared);
+        let stop_key = key.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            lock_host(&shared).remove_instance_at(&stop_key.0, stop_key.1.as_deref());
+        })
+        .await;
+    }
+
     fn recovery_prompt_attempted(&self, run: &RunId) -> bool {
         lock_state(&self.shared).recovery_prompts.contains(run)
     }
@@ -3124,6 +3465,9 @@ impl RuntimeService {
             if entry.record.is_terminal() {
                 return Ok(entry.record.clone());
             }
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
             entry.needs_background_retirement().then(|| {
                 (
                     entry.record.harness.clone(),
@@ -3149,6 +3493,9 @@ impl RuntimeService {
             };
             if entry.record.is_terminal() {
                 return Ok(entry.record.clone());
+            }
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
             }
             let current = entry.record.clone();
             let interrupt_error = entry.interrupt_error.clone();
@@ -3187,6 +3534,9 @@ impl RuntimeService {
                 };
                 if entry.record.is_terminal() {
                     return Ok(entry.record.clone());
+                }
+                if state.phase != ServicePhase::Open {
+                    return Err(ServiceError::Shutdown);
                 }
                 if entry.record.cancel_requested {
                     let current = entry.record.clone();
@@ -3270,6 +3620,9 @@ impl RuntimeService {
                 if entry.record.is_terminal() {
                     return Ok(entry.record.clone());
                 }
+                if state.phase != ServicePhase::Open {
+                    return Err(ServiceError::Shutdown);
+                }
                 if entry.record.cancel_requested {
                     let current = entry.record.clone();
                     let record = settled_record(&current, &RunOutcome::Cancelled { error: None });
@@ -3346,6 +3699,9 @@ impl RuntimeService {
                 if entry.record.is_terminal() {
                     return Ok(entry.record.clone());
                 }
+                if state.phase != ServicePhase::Open {
+                    return Err(ServiceError::Shutdown);
+                }
                 if entry.record.cancel_requested {
                     let current = entry.record.clone();
                     let record = settled_record(&current, &RunOutcome::Cancelled { error: None });
@@ -3396,6 +3752,9 @@ impl RuntimeService {
             };
             if entry.record.is_terminal() {
                 return Ok(RecoveryBegin::Terminal(entry.record.clone()));
+            }
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
             }
             if entry.record.cancel_requested {
                 return Ok(RecoveryBegin::CancelRequested);
@@ -3469,6 +3828,7 @@ impl RuntimeService {
                 !current.session_created_by_run
             };
             let entry = state.runs.get_mut(&run).expect("run was looked up");
+            let send_abort = Arc::clone(&entry.send_abort);
             if new_session {
                 entry.record.session = Some(session.clone());
                 entry.record.session_ownership = Some(SessionOwnership::Runtime);
@@ -3494,6 +3854,7 @@ impl RuntimeService {
                 session,
                 attempt,
                 continuation,
+                send_abort,
             })
         })
         .await
@@ -3507,6 +3868,9 @@ impl RuntimeService {
             };
             if entry.record.is_terminal() {
                 return Ok(entry.record.clone());
+            }
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
             }
             entry.prompt_sending = false;
             entry.record.sent = true;
@@ -3527,13 +3891,14 @@ impl RuntimeService {
         let begin = self
             .begin_recovery_attempt(&record.id, observation, created_session)
             .await?;
-        let (prompt, session, attempt, continuation) = match begin {
+        let (prompt, session, attempt, continuation, send_abort) = match begin {
             RecoveryBegin::Prompt {
                 prompt,
                 session,
                 attempt,
                 continuation,
-            } => (prompt, session, attempt, continuation),
+                send_abort,
+            } => (prompt, session, attempt, continuation, send_abort),
             RecoveryBegin::CancelRequested => {
                 if record.session.is_none()
                     && let Some(created) = &created_session_id
@@ -3592,32 +3957,63 @@ impl RuntimeService {
         let send_handle = Arc::clone(handle);
         let send_session = session.clone();
         let send_prompt = prompt.clone();
+        let send_abort_for_send = Arc::clone(&send_abort);
         let send_result = tokio::task::spawn_blocking(move || {
-            lock_harness(&send_handle).send_prompt(&send_session, send_prompt)
+            if send_abort_for_send.load(Ordering::SeqCst) {
+                return SendOutcome::Skipped;
+            }
+            SendOutcome::Sent(lock_harness(&send_handle).send_prompt(&send_session, send_prompt))
         })
         .await;
-        let send_error = match send_result {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(ServiceError::from(error).to_string()),
-            Err(error) => Some(format!("recovery prompt task failed: {error}")),
+        let send_outcome = match send_result {
+            Ok(outcome) => outcome,
+            Err(error) => SendOutcome::Sent(Err(HarnessError::Unavailable(format!(
+                "recovery prompt task failed: {error}"
+            )))),
         };
-        if let Some(error) = send_error {
-            let terminal = self
-                .settle_recovery_run(
-                    &record.id,
-                    RunOutcome::Interrupted {
-                        error: Some(format!("recovery prompt failed: {error}")),
-                    },
-                    false,
-                )
-                .await?;
-            return Ok(terminal_recovery_outcome(&terminal));
+        match send_outcome {
+            SendOutcome::Skipped => {
+                if self.is_shutdown() {
+                    return Ok(RecoveryOutcome::Skipped {
+                        run: record.id.clone(),
+                        reason: "runtime is closing before the recovery prompt was sent".into(),
+                    });
+                }
+                if self.run_cancel_requested(&record.id) {
+                    let terminal = self
+                        .settle_recovery_run(
+                            &record.id,
+                            RunOutcome::Cancelled { error: None },
+                            false,
+                        )
+                        .await?;
+                    return Ok(terminal_recovery_outcome(&terminal));
+                }
+                return Ok(RecoveryOutcome::Skipped {
+                    run: record.id.clone(),
+                    reason: "recovery prompt was not sent".into(),
+                });
+            }
+            SendOutcome::Sent(Ok(())) => {}
+            SendOutcome::Sent(Err(error)) => {
+                let error = ServiceError::from(error).to_string();
+                let terminal = self
+                    .settle_recovery_run(
+                        &record.id,
+                        RunOutcome::Interrupted {
+                            error: Some(format!("recovery prompt failed: {error}")),
+                        },
+                        false,
+                    )
+                    .await?;
+                return Ok(terminal_recovery_outcome(&terminal));
+            }
         }
         let after_send = self.finish_recovery_prompt(&record.id).await?;
         if after_send.is_terminal() {
             return Ok(terminal_recovery_outcome(&after_send));
         }
-        if after_send.cancel_requested {
+        if after_send.cancel_requested && !self.is_shutdown() {
             self.interrupt_session_with_error(&record.id, handle, &session)
                 .await;
         }
@@ -4092,42 +4488,42 @@ impl RuntimeService {
     /// is announced for a failed stop, and subscribers stay attached for the
     /// retry. Once every stop succeeds, `ServiceStopped` is published and the
     /// receivers are closed. The call is idempotent after it has completed.
-    /// If the initial transaction that settles active runs (and closes the
-    /// service phase) cannot be journalled, shutdown returns `unavailable:`,
-    /// leaves the service open and stops no adapter, so a later call retries
-    /// from a consistent state.
+    /// Clean stop preserves active runtime-owned runs (including their
+    /// progress and cancel intent) so the next start can recover/adopt them;
+    /// it never writes them terminal. Child records are cleared once their
+    /// managed children stop. A failed adapter stop leaves the service
+    /// retryable and keeps its child record for the retry.
     pub async fn shutdown(&self) -> Result<(), ServiceError> {
         let _lifecycle = self.shared.lifecycle.lock().await;
-        let outcome = RunOutcome::Interrupted {
-            error: Some("unavailable: runtime service is shut down".into()),
-        };
-        // Journal the terminal state of every active run before touching any
-        // adapter. A failed write leaves the service open and retryable.
-        self.transact(|state, updates| {
-            if state.phase == ServicePhase::Closed {
-                return Ok(());
-            }
-            state.phase = ServicePhase::Closing;
-            settle_active_runs(state, &outcome, |_| true, updates);
-            withdraw_all_asks(state, updates);
-            Ok(())
-        })
-        .await?;
-        let (entries, pending, run_tasks) = {
+        let (run_tasks, entries, pending) = {
             let mut state = lock_state(&self.shared);
             if state.phase == ServicePhase::Closed {
                 return Ok(());
             }
-            let tasks: Vec<JoinHandle<()>> = state
-                .runs
-                .values_mut()
-                .filter(|entry| entry.record.is_terminal())
-                .filter_map(|entry| entry.task.take())
-                .collect();
+            let already_closing = state.phase == ServicePhase::Closing;
+            state.phase = ServicePhase::Closing;
+            let mut tasks = Vec::new();
+            for entry in state.runs.values_mut() {
+                if !entry.record.is_terminal() {
+                    entry.send_abort.store(true, Ordering::SeqCst);
+                }
+                if let Some(task) = entry.task.take() {
+                    tasks.push(task);
+                }
+            }
+            let mut updates = StateUpdates::default();
+            if !already_closing {
+                withdraw_all_asks(&mut state, &mut updates);
+                // Publish ask withdrawals under the same lock that flipped the
+                // phase and took every task; no driver can start a send or
+                // settlement after this point.
+                publish_updates_only(&mut state, updates);
+            }
+            let _ = self.shared.closing.send_replace(true);
             let entries: Vec<(InstanceKey, RunningInstance)> =
                 std::mem::take(&mut state.instances).into_iter().collect();
             let pending: Vec<InstanceKey> = state.pending.iter().cloned().collect();
-            (entries, pending, tasks)
+            (tasks, entries, pending)
         };
         abort_run_tasks(run_tasks).await;
         let mut first_error: Option<ServiceError> = None;
@@ -4211,17 +4607,52 @@ impl RuntimeService {
         if let Some(error) = first_error {
             return Err(error);
         }
-        {
-            let mut state = lock_state(&self.shared);
-            state.sessions = SessionIndex::new();
-            state.pending.clear();
-            publish_events(
-                &mut state,
-                std::slice::from_ref(&RuntimeEvent::Lifecycle(LifecycleEvent::ServiceStopped)),
-            );
-            state.subscribers.clear();
-            state.phase = ServicePhase::Closed;
+        self.finish_clean_shutdown().await
+    }
+
+    /// Flush the shutdown transition and publish `ServiceStopped` coherently:
+    /// child records are removed from durable state (sessions/workspaces/runs
+    /// stay in `runtime.json` for the next start), then the ephemeral session
+    /// index/pending set are cleared in memory, then the event is delivered
+    /// while the state lock is held, and only then are subscriber senders
+    /// dropped. A subscriber reacting to the event can never observe stale
+    /// sessions or pending entries.
+    async fn finish_clean_shutdown(&self) -> Result<(), ServiceError> {
+        let _gate = self.shared.journal_gate.lock().await;
+        let (baseline, draft, batch) = {
+            let live = lock_state(&self.shared);
+            if live.phase == ServicePhase::Closed {
+                return Ok(());
+            }
+            let baseline = clone_staging_state(&live);
+            let mut draft = clone_staging_state(&live);
+            draft.children.clear();
+            draft.phase = ServicePhase::Closed;
+            let batch = persistence_batch(&baseline, &draft);
+            (baseline, draft, batch)
+        };
+        if let Err(error) = self.shared.journal.write(batch).await {
+            let mut live = lock_state(&self.shared);
+            live.diagnostics.push(RuntimeDiagnostic {
+                path: error.path.clone(),
+                kind: error.kind,
+                message: format!("journal write failed: {}", error.message),
+            });
+            return Err(ServiceError::Unavailable(error.service_message()));
         }
+        let mut live = lock_state(&self.shared);
+        apply_staged_state(&mut live, &baseline, &draft);
+        // Ephemeral projection: cleared in memory only, never persisted as an
+        // empty durable session index. Publish while still holding the lock so
+        // a subscriber woken by ServiceStopped always sees the cleared state.
+        live.sessions = SessionIndex::new();
+        live.pending.clear();
+        live.asks.clear();
+        publish_events(
+            &mut live,
+            std::slice::from_ref(&RuntimeEvent::Lifecycle(LifecycleEvent::ServiceStopped)),
+        );
+        live.subscribers.clear();
         Ok(())
     }
 
@@ -4427,7 +4858,37 @@ impl RuntimeService {
                 })),
             );
         }
+        self.record_managed_child(&key, &handle).await;
         self.metadata_for_key(&key).await
+    }
+
+    async fn record_managed_child(&self, key: &InstanceKey, handle: &HarnessHandle) {
+        let query = Arc::clone(handle);
+        let attachment = tokio::task::spawn_blocking(move || lock_harness(&query).managed_child())
+            .await
+            .ok()
+            .flatten();
+        let Some(reattach) = attachment else {
+            return;
+        };
+        let key = key.clone();
+        let record = ManagedChildRecord {
+            harness: key.0.clone(),
+            directory: key.1.clone(),
+            reattach,
+        };
+        if let Err(error) = self
+            .transact(|state, _updates| {
+                if state.children.get(&key) == Some(&record) {
+                    return Ok(());
+                }
+                state.children.insert(key.clone(), record);
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!("managed child identity persistence failed: {error}");
+        }
     }
 
     async fn ensure_started_key(&self, key: InstanceKey) -> Result<HarnessHandle, ServiceError> {
@@ -4664,7 +5125,7 @@ impl RuntimeService {
             let Some(entry) = state.runs.get(&run) else {
                 return;
             };
-            if entry.record.is_terminal() {
+            if entry.record.is_terminal() || state.phase != ServicePhase::Open {
                 return;
             }
             entry.record.session.clone().map(|session| {
@@ -4686,7 +5147,7 @@ impl RuntimeService {
                 let Some(entry) = state.runs.get(&run) else {
                     return Ok(());
                 };
-                if entry.record.is_terminal() {
+                if entry.record.is_terminal() || state.phase != ServicePhase::Open {
                     return Ok(());
                 }
                 let mut candidate = settled_record(&entry.record, &outcome);
@@ -4727,6 +5188,11 @@ impl RuntimeService {
                     return Err(ServiceError::UnknownRun(run.clone()));
                 };
                 if entry.record.is_terminal() {
+                    return Ok(Some(entry.record.clone()));
+                }
+                if state.phase != ServicePhase::Open {
+                    // Clean stop preserves the active run; a late drive-path
+                    // settlement must not rewrite it terminal.
                     return Ok(Some(entry.record.clone()));
                 }
                 if entry.settling {
@@ -4774,6 +5240,9 @@ impl RuntimeService {
                 if entry.record.is_terminal() {
                     return Ok(entry.record.clone());
                 }
+                if state.phase != ServicePhase::Open {
+                    return Ok(entry.record.clone());
+                }
                 let mut record = settled_record(&entry.record, &outcome);
                 if let Some(error) = retirement_error
                     && record.error.is_none()
@@ -4809,6 +5278,9 @@ impl RuntimeService {
         let session = session.clone();
         if let Err(error) = self
             .transact(|state, updates| {
+                if state.phase != ServicePhase::Open {
+                    return Err(ServiceError::Shutdown);
+                }
                 if let Some(event) = tombstone_session(state, &harness, &session) {
                     updates.event(RuntimeEvent::Session(event));
                 }
@@ -4890,6 +5362,9 @@ impl RuntimeService {
         handle: &HarnessHandle,
         session: &SessionId,
     ) {
+        if self.is_shutdown() {
+            return;
+        }
         let _gate = self.shared.journal_gate.lock().await;
         if let Err(error) = self.interrupt_session(handle, session).await {
             let message = ServiceError::from(error).to_string();
@@ -5088,22 +5563,7 @@ impl RuntimeService {
         adapter_prompt.background = plan.background && supports_background;
 
         let commit = self
-            .transact(|state, _updates| {
-                let Some(entry) = state.runs.get_mut(&run_id) else {
-                    return Ok(SendCommit::Skip);
-                };
-                if entry.record.is_terminal() || entry.settling {
-                    return Ok(SendCommit::Skip);
-                }
-                if state.phase != ServicePhase::Open || !state.instances.contains_key(&plan.key) {
-                    return Ok(SendCommit::Stop);
-                }
-                if entry.record.cancel_requested {
-                    return Ok(SendCommit::Cancel);
-                }
-                entry.prompt_sending = true;
-                Ok(SendCommit::Send(Arc::clone(&entry.send_abort)))
-            })
+            .transact(|state, _updates| Ok(commit_send(state, &run_id, &plan.key)))
             .await;
         let send_abort = match commit {
             Ok(SendCommit::Skip) => return,
@@ -5128,6 +5588,7 @@ impl RuntimeService {
                     .await;
                 return;
             }
+            Ok(SendCommit::Shutdown) => return,
             Ok(SendCommit::Send(send_abort)) => send_abort,
             Err(error) => {
                 let _ = self
@@ -5328,5 +5789,108 @@ mod tests {
             cache.await.expect("cache task joins"),
             Err(ServiceError::Shutdown)
         ));
+    }
+
+    fn send_race_state(phase: ServicePhase) -> (RuntimeService, RunId) {
+        let service = scratch_service(HarnessRegistry::new());
+        let id = RunId::new("run-send-race");
+        let record = RunRecord {
+            id: id.clone(),
+            state: RunState::Running,
+            owner: RunOwnership::Runtime,
+            harness: HarnessId::new("fake"),
+            model: None,
+            variant: None,
+            agent: None,
+            directory: None,
+            session: Some(SessionId::new("s-race")),
+            session_ownership: Some(SessionOwnership::Runtime),
+            new_session: NewSession::default(),
+            prompt: Prompt::default(),
+            prompt_fingerprint: "fp".into(),
+            idempotency_key: None,
+            recovery_attempts: 0,
+            last_progress: None,
+            accepted: false,
+            sent: false,
+            session_created_by_run: false,
+            background: false,
+            cancel_requested: false,
+            result: None,
+            error: None,
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        let (watch, _) = watch::channel(record.clone());
+        let entry = RunEntry {
+            record,
+            watch,
+            task: None,
+            turn: TurnTracker::default(),
+            send_abort: Arc::new(AtomicBool::new(false)),
+            prompt_sending: true,
+            awaiting_turn_start: false,
+            interrupt_error: None,
+            idle_seen: false,
+            interrupt_issued: false,
+            suppress_next_busy_interrupt: false,
+            settling: false,
+        };
+        {
+            let mut state = lock_state(&service.shared);
+            state.phase = phase;
+            state.runs.insert(id.clone(), entry);
+        }
+        (service, id)
+    }
+
+    #[tokio::test]
+    async fn closing_preserves_a_run_across_the_send_commit_gate() {
+        let (service, id) = send_race_state(ServicePhase::Closing);
+        let key = (HarnessId::new("fake"), None);
+        let mut state = lock_state(&service.shared);
+        assert!(
+            matches!(commit_send(&mut state, &id, &key), SendCommit::Shutdown),
+            "Closing refuses the send commit without settling the run"
+        );
+        let outcome = SendOutcome::Skipped;
+        let follow = apply_after_send(&mut state, &id, &outcome);
+        assert!(
+            matches!(follow, SendFollowUp::Skip),
+            "a skipped send during Closing is preserved, never Interrupted"
+        );
+        assert_eq!(state.runs[&id].record.state, RunState::Running);
+        assert!(state.runs[&id].record.error.is_none());
+        assert!(!state.runs[&id].prompt_sending);
+    }
+
+    #[tokio::test]
+    async fn closing_preserves_a_run_when_an_in_flight_send_returns_an_error_or_succeeds() {
+        for outcome in [
+            SendOutcome::Sent(Err(HarnessError::Unavailable("stopped".into()))),
+            SendOutcome::Skipped,
+        ] {
+            let (service, id) = send_race_state(ServicePhase::Closing);
+            let mut state = lock_state(&service.shared);
+            let follow = apply_after_send(&mut state, &id, &outcome);
+            assert!(
+                matches!(follow, SendFollowUp::Skip),
+                "Closing preserves the run instead of settling an in-flight send result"
+            );
+            let entry = &state.runs[&id];
+            assert_eq!(entry.record.state, RunState::Running);
+            assert!(entry.record.error.is_none());
+            assert!(!entry.record.is_terminal());
+        }
+        let (service, id) = send_race_state(ServicePhase::Closing);
+        let mut state = lock_state(&service.shared);
+        let follow = apply_after_send(&mut state, &id, &SendOutcome::Sent(Ok(())));
+        assert!(
+            matches!(follow, SendFollowUp::Skip),
+            "a successful in-flight send during Closing records progress but no follow-up"
+        );
+        let entry = &state.runs[&id];
+        assert_eq!(entry.record.state, RunState::Running);
+        assert!(entry.record.sent, "the sent fact is durable progress");
     }
 }

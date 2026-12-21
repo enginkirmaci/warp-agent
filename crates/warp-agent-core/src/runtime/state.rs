@@ -1,6 +1,9 @@
 //! Durable runtime state: the versioned `runtime.json` workspace/session/run
 //! index and one versioned `runs/<run-id>.json` per run, with idempotency and
-//! the T09 recovery fields T10/T11 build on.
+//! the T09 recovery fields T10/T11 build on. `children` is an additive,
+//! serde-default field on the current schema-1 runtime document: verified
+//! managed-child identity/endpoint/auth for active runtime instances, kept in
+//! the same private-atomic 0600 file (Debug redacts the launch credential).
 //!
 //! Loading is read-only: unsupported, corrupt, newer or missing referenced
 //! documents are never rewritten, moved or imported; each problem becomes a
@@ -18,7 +21,8 @@ use super::runs::{RunId, RunOwnership, RunRecord, RunState};
 use super::sessions::{SessionOwnership, SessionRecord};
 use super::settings::RuntimePaths;
 use crate::harness::{
-    Attachment, CommandRun, HarnessId, ModelChoice, NewSession, Prompt, SessionId, SessionOrigin,
+    Attachment, CommandRun, HarnessId, ManagedChildRecord, ModelChoice, NewSession, Prompt,
+    SessionId, SessionOrigin,
 };
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
@@ -736,13 +740,29 @@ impl DurableRunFile {
 }
 
 /// The versioned `runtime.json` document.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(default)]
 pub(super) struct RuntimeStateFile {
     pub workspaces: Vec<WorkspaceRecord>,
     pub sessions: Vec<DurableSessionRecord>,
     pub runs: Vec<RunIndexEntry>,
     pub idempotency: BTreeMap<String, RunId>,
+    /// Verified managed-child identities/endpoints/auth for active runtime
+    /// instances. Private data; the same atomic 0600 runtime.json protects it.
+    pub children: Vec<ManagedChildRecord>,
+}
+
+/// Load-time shape of `runtime.json`: child entries are kept as raw JSON so
+/// one malformed entry cannot fail the whole document and drop valid
+/// workspaces/sessions/runs. Each entry is validated individually below.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawRuntimeStateFile {
+    workspaces: Vec<WorkspaceRecord>,
+    sessions: Vec<DurableSessionRecord>,
+    runs: Vec<RunIndexEntry>,
+    idempotency: BTreeMap<String, RunId>,
+    children: Option<serde_json::Value>,
 }
 
 /// Everything a fresh runtime imports from disk, plus the read-only problems.
@@ -810,8 +830,27 @@ pub(super) fn merge_workspace(
 pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
     let mut state = RuntimeStateFile::default();
     let mut diagnostics = Vec::new();
-    match read_versioned_json::<RuntimeStateFile>(&paths.runtime_state_file) {
-        Ok(loaded) => state = loaded,
+    let mut raw_children = Vec::new();
+    match read_versioned_json::<RawRuntimeStateFile>(&paths.runtime_state_file) {
+        Ok(raw) => {
+            state = RuntimeStateFile {
+                workspaces: raw.workspaces,
+                sessions: raw.sessions,
+                runs: raw.runs,
+                idempotency: raw.idempotency,
+                children: Vec::new(),
+            };
+            match raw.children {
+                None => {}
+                Some(serde_json::Value::Array(entries)) => raw_children = entries,
+                Some(_) => diagnostics.push(RuntimeDiagnostic {
+                    path: paths.runtime_state_file.clone(),
+                    kind: RuntimeDiagnosticKind::Corrupt,
+                    message: "managed-child list is not an array; child records not imported"
+                        .into(),
+                }),
+            }
+        }
         Err(DocumentError::Missing) => {}
         Err(error) => diagnostics.push(document_diagnostic(&paths.runtime_state_file, error)),
     }
@@ -924,6 +963,45 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
         }
     }
     let sessions: Vec<SessionRecord> = sessions.into_values().collect();
+
+    let mut children: BTreeMap<(HarnessId, Option<PathBuf>), ManagedChildRecord> = BTreeMap::new();
+    for (index, raw_child) in raw_children.into_iter().enumerate() {
+        let child: ManagedChildRecord = match serde_json::from_value(raw_child) {
+            Ok(child) => child,
+            Err(error) => {
+                diagnostics.push(RuntimeDiagnostic {
+                    path: paths.runtime_state_file.clone(),
+                    kind: RuntimeDiagnosticKind::Corrupt,
+                    message: format!(
+                        "managed-child record {index} is invalid ({error}); not imported"
+                    ),
+                });
+                continue;
+            }
+        };
+        if child.harness.as_str().is_empty()
+            || child.reattach.base_url.trim().is_empty()
+            || child.reattach.identity.pid == 0
+            || child.reattach.identity.argv.is_empty()
+        {
+            diagnostics.push(RuntimeDiagnostic {
+                path: paths.runtime_state_file.clone(),
+                kind: RuntimeDiagnosticKind::Corrupt,
+                message: format!("managed-child record {index} is incomplete; not imported"),
+            });
+            continue;
+        }
+        let key = (child.harness.clone(), child.directory.clone());
+        if children.insert(key, child).is_some() {
+            diagnostics.push(RuntimeDiagnostic {
+                path: paths.runtime_state_file.clone(),
+                kind: RuntimeDiagnosticKind::Inconsistent,
+                message: "duplicate managed-child record for one harness scope; one copy ignored"
+                    .into(),
+            });
+        }
+    }
+    state.children = children.into_values().collect();
 
     for session in &sessions {
         if let Some(directory) = &session.directory {
@@ -1073,7 +1151,7 @@ pub(super) fn save_runtime_state(
     state: &RuntimeStateFile,
 ) -> Result<(), String> {
     let path = &paths.runtime_state_file;
-    match read_versioned_json::<RuntimeStateFile>(path) {
+    match read_versioned_json::<RawRuntimeStateFile>(path) {
         Ok(_) | Err(DocumentError::Missing) => {}
         Err(DocumentError::Newer { found }) => {
             return Err(format!(

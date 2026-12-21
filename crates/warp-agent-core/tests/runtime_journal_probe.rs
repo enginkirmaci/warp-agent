@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use warp_agent_core::harness::test_support::{FakeCreateGate, FakeHarness};
 use warp_agent_core::harness::{
     Attachment, CommandRun, ConnectionKind, Harness, HarnessCapabilities, HarnessConfig,
-    HarnessDescriptor, HarnessEvent, HarnessId, HarnessRegistry, InstanceScope, MessageRole,
-    MessageSnapshot, ModelChoice, NewSession, PartPayload, PartSnapshot, PermissionRequest, Prompt,
-    SessionId, SessionState, SessionSummary,
+    HarnessDescriptor, HarnessEvent, HarnessId, HarnessReattach, HarnessRegistry, InstanceScope,
+    ManagedChildIdentity, ManagedChildRecord, MessageRole, MessageSnapshot, ModelChoice,
+    NewSession, PartPayload, PartSnapshot, PermissionRequest, Prompt, SessionId, SessionState,
+    SessionSummary,
 };
 use warp_agent_core::runtime::{
     AutoAllowPolicy, JournalFaults, RunPromptRequest, RunState, RuntimeDiagnosticKind,
@@ -1180,6 +1181,7 @@ async fn corrupt_and_unsupported_documents_are_left_untouched_and_reported() {
     let fake = FakeHarness::new(WORKSPACE)
         .scoped(directory.clone())
         .seed_session(summary("s-valid", &directory));
+    let sender = fake.event_sender();
     let records = FakeRecords::new(&fake);
     let service = RuntimeService::with_paths(registry, paths.clone());
     service
@@ -1199,8 +1201,37 @@ async fn corrupt_and_unsupported_documents_are_left_untouched_and_reported() {
         .expect("run accepted");
     wait_prompt_calls(&records, 1).await;
     wait_sent_file(&paths, submitted.id.as_str()).await;
+    send(
+        &sender,
+        HarnessEvent::SessionStatus {
+            session: SessionId::new("s-valid"),
+            state: SessionState::Busy,
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::MessageSnapshot {
+            message: message("msg-valid", "s-valid", MessageRole::Assistant),
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::PartSnapshot {
+            part: text_part("part-valid", "s-valid", "msg-valid", "valid answer"),
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::SessionStatus {
+            session: SessionId::new("s-valid"),
+            state: SessionState::Idle,
+        },
+    );
+    let terminal = tokio::time::timeout(Duration::from_secs(5), service.wait_run(&submitted.id))
+        .await
+        .expect("valid run completes")
+        .expect("terminal run");
     service.shutdown().await.expect("shutdown");
-    let terminal = service.get_run(&submitted.id).await.expect("terminal run");
     let valid_run_file = paths
         .runs_dir
         .join(format!("{}.json", submitted.id.as_str()));
@@ -2578,7 +2609,7 @@ async fn failed_harness_event_write_rolls_back_session_and_ask_state_and_publish
 }
 
 #[tokio::test]
-async fn shutdown_refuses_and_retries_when_terminal_run_persistence_fails() {
+async fn clean_shutdown_does_not_write_a_terminal_run_state() {
     let root = scratch("shutdown-rollback");
     let paths = RuntimePaths::under(&root);
     let directory = root.join("project");
@@ -2623,22 +2654,21 @@ async fn shutdown_refuses_and_retries_when_terminal_run_persistence_fails() {
     let run_before = read_json(&run_file);
     let events = service.subscribe();
     let baseline = service.diagnostics().await.expect("diagnostics").len();
+    // A terminal-state write fault is never consumed: clean shutdown does
+    // not settle active runs. Progress/state and the run file stay intact.
     faults.fail_next_run_write_for(&submitted.id, Some(RunState::Interrupted));
-    let error = service
+    service
         .shutdown()
         .await
-        .expect_err("shutdown refuses when terminal run state cannot persist");
-    assert!(matches!(error, ServiceError::Unavailable(_)), "{error:?}");
-    assert!(
-        !service.is_shutdown(),
-        "a refused shutdown leaves the service open"
-    );
-    assert_eq!(
-        service.get_run(&submitted.id).await.expect("run").state,
-        RunState::Running,
-        "shutdown does not settle runs when its transaction fails"
-    );
+        .expect("clean shutdown preserves the active run without a terminal write");
+    assert!(service.is_shutdown());
+    let preserved = service.get_run(&submitted.id).await.expect("run");
+    assert_eq!(preserved.state, RunState::Running);
     assert_eq!(read_json(&run_file), run_before);
+    assert_eq!(
+        service.diagnostics().await.expect("diagnostics").len(),
+        baseline
+    );
     assert!(
         !drain_events(&events).iter().any(|event| matches!(
             event,
@@ -2646,13 +2676,8 @@ async fn shutdown_refuses_and_retries_when_terminal_run_persistence_fails() {
                 warp_agent_core::runtime::RunEvent::Updated(record)
             ) if record.state == RunState::Interrupted
         )),
-        "no interrupted event is published for a refused shutdown"
+        "clean shutdown publishes no interrupted event"
     );
-    assert!(service.diagnostics().await.expect("diagnostics").len() > baseline);
-    service.shutdown().await.expect("shutdown retry succeeds");
-    let terminal = service.get_run(&submitted.id).await.expect("run");
-    assert_eq!(terminal.state, RunState::Interrupted);
-    assert_eq!(read_json(&run_file)["state"], "interrupted");
 }
 
 #[tokio::test]
@@ -2768,6 +2793,250 @@ async fn current_schema_run_files_missing_required_fields_or_owner_are_rejected(
             "{tag}: the rejected run id is unknown"
         );
     }
+}
+
+fn child_state_document(directory: &Path, children: Option<Value>) -> Value {
+    let mut document = json!({
+        "schema_version": 1,
+        "workspaces": [
+            {"path": directory.to_string_lossy(), "created_ms": 5, "updated_ms": 10}
+        ],
+        "sessions": [
+            {
+                "id": "s-child-schema",
+                "harness": WORKSPACE,
+                "workspace": directory.to_string_lossy(),
+                "title": "Child schema chat",
+                "parent": null,
+                "running": false,
+                "ownership": "runtime",
+                "created_ms": 5,
+                "updated_ms": 10,
+                "origin": null
+            }
+        ],
+        "runs": [],
+        "idempotency": {}
+    });
+    if let Some(children) = children {
+        document["children"] = children;
+    }
+    document
+}
+
+async fn assert_child_state_survives(
+    tag: &str,
+    children: Option<Value>,
+) -> (
+    RuntimeService,
+    HarnessId,
+    Vec<warp_agent_core::runtime::RuntimeDiagnostic>,
+    RuntimePaths,
+    Vec<u8>,
+) {
+    let root = scratch(&format!("child-schema-{tag}"));
+    let paths = RuntimePaths::under(&root);
+    let directory = root.join("workspace");
+    std::fs::create_dir_all(&directory).expect("workspace dir");
+    let document = child_state_document(&directory, children);
+    std::fs::create_dir_all(root.as_path()).expect("state root");
+    std::fs::write(
+        &paths.runtime_state_file,
+        serde_json::to_string_pretty(&document).expect("runtime state json"),
+    )
+    .expect("runtime state writes");
+    let before = std::fs::read(&paths.runtime_state_file).expect("state bytes");
+    let (registry, workspace, _) = registry_with(false);
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    let sessions = service.list_sessions().await.expect("sessions");
+    assert_eq!(
+        sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s-child-schema"],
+        "{tag}: a bad child record must not drop valid sessions"
+    );
+    assert_eq!(sessions[0].ownership, SessionOwnership::Runtime);
+    assert!(
+        service
+            .workspaces()
+            .await
+            .expect("workspaces")
+            .iter()
+            .any(|workspace| { workspace.path == directory.to_string_lossy() }),
+        "{tag}: valid workspaces survive"
+    );
+    assert_eq!(
+        std::fs::read(&paths.runtime_state_file).expect("state bytes"),
+        before,
+        "{tag}: loading is read-only"
+    );
+    let diagnostics = service.diagnostics().await.expect("diagnostics");
+    (service, workspace, diagnostics, paths, before)
+}
+
+#[tokio::test]
+async fn malformed_child_records_are_diagnosed_per_record_without_dropping_valid_state() {
+    for (tag, children) in [
+        (
+            "missing-fields",
+            json!([{"harness": WORKSPACE, "reattach": {"base_url": "http://127.0.0.1:1"}}]),
+        ),
+        (
+            "wrong-types",
+            json!([{
+                "harness": WORKSPACE,
+                "directory": null,
+                "reattach": {
+                    "base_url": "http://127.0.0.1:1",
+                    "identity": {"pid": "not-a-pid"}
+                }
+            }]),
+        ),
+        ("not-an-object", json!(["not-a-child-record"])),
+        ("not-an-array", json!("not-a-child-list")),
+    ] {
+        let (service, workspace, diagnostics, _paths, before) =
+            assert_child_state_survives(tag, Some(children)).await;
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.kind == RuntimeDiagnosticKind::Corrupt
+                    && diagnostic.path.ends_with("runtime.json")
+                    && diagnostic.message.to_ascii_lowercase().contains("child")
+            }),
+            "{tag}: malformed child record is diagnosed per record: {diagnostics:?}"
+        );
+        // A later persisted state write accepts the document with the bad
+        // child entry (valid state was loaded) and replaces it with clean data.
+        let directory = PathBuf::from(
+            service
+                .workspaces()
+                .await
+                .expect("workspaces")
+                .first()
+                .expect("workspace")
+                .path
+                .clone(),
+        );
+        let fake = FakeHarness::new(WORKSPACE)
+            .scoped(directory.clone())
+            .seed_session(summary("s-child-write", &directory));
+        service
+            .register_instance(Box::new(fake))
+            .expect("fake registers for the state write");
+        service
+            .create_session_with_ownership(
+                &workspace,
+                Some(&directory),
+                NewSession {
+                    title: Some("writes runtime state".into()),
+                    ..NewSession::default()
+                },
+                SessionOwnership::Runtime,
+            )
+            .await
+            .expect("state write accepts a document with a bad child record");
+        assert!(
+            std::fs::read(&_paths.runtime_state_file).expect("state bytes") != before,
+            "{tag}: the later state write repaired runtime.json"
+        );
+    }
+}
+
+#[tokio::test]
+async fn duplicate_child_records_are_diagnosed_and_one_copy_is_kept() {
+    let root = scratch("child-schema-duplicate");
+    let paths = RuntimePaths::under(&root);
+    let directory = root.join("workspace");
+    std::fs::create_dir_all(&directory).expect("workspace dir");
+    let record = ManagedChildRecord {
+        harness: HarnessId::new(WORKSPACE),
+        directory: Some(directory.clone()),
+        reattach: HarnessReattach {
+            base_url: "http://127.0.0.1:4567".into(),
+            token: None,
+            identity: ManagedChildIdentity {
+                pid: 4242,
+                start_time: 7,
+                argv: vec![
+                    "opencode".into(),
+                    "serve".into(),
+                    "--hostname".into(),
+                    "127.0.0.1".into(),
+                    "--port".into(),
+                    "4567".into(),
+                ],
+                executable: Some("/usr/bin/opencode".into()),
+                cwd: Some(directory.to_string_lossy().into_owned()),
+            },
+        },
+    };
+    let child = serde_json::to_value(&record).expect("child json");
+    let document = child_state_document(&directory, Some(json!([child, child])));
+    std::fs::write(
+        &paths.runtime_state_file,
+        serde_json::to_string_pretty(&document).expect("runtime state json"),
+    )
+    .expect("runtime state writes");
+    let (registry, _workspace, _) = registry_with(false);
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    assert_eq!(
+        service
+            .list_sessions()
+            .await
+            .expect("sessions")
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s-child-schema"]
+    );
+    let diagnostics = service.diagnostics().await.expect("diagnostics");
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == RuntimeDiagnosticKind::Inconsistent
+                && diagnostic.message.contains("duplicate managed-child")
+        }),
+        "duplicate child record is diagnosed: {diagnostics:?}"
+    );
+    // A later state write persists the single kept copy, not both.
+    let directory = directory;
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-child-duplicate-write", &directory));
+    service
+        .register_instance(Box::new(fake))
+        .expect("fake registers for the state write");
+    service
+        .create_session_with_ownership(
+            &HarnessId::new(WORKSPACE),
+            Some(&directory),
+            NewSession {
+                title: Some("writes once".into()),
+                ..NewSession::default()
+            },
+            SessionOwnership::Runtime,
+        )
+        .await
+        .expect("state write succeeds");
+    let children = read_json(&paths.runtime_state_file)["children"]
+        .as_array()
+        .cloned()
+        .expect("children array");
+    assert_eq!(children.len(), 1, "one duplicate copy is kept");
+    assert_eq!(children[0]["harness"], WORKSPACE);
+}
+
+#[tokio::test]
+async fn runtime_state_without_children_is_schema_compatible() {
+    let (_service, _workspace, diagnostics, _paths, _before) =
+        assert_child_state_survives("absent", None).await;
+    assert!(
+        !diagnostics.iter().any(|diagnostic| {
+            diagnostic.path.ends_with("runtime.json") && diagnostic.message.contains("child")
+        }),
+        "an older schema-1 document without children loads cleanly: {diagnostics:?}"
+    );
 }
 
 #[tokio::test]

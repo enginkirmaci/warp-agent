@@ -10,9 +10,9 @@ use std::path::PathBuf;
 
 use super::types::{
     Agent, Command, CommandRun, FileDiff, FormAnswer, FormRequest, HarnessError, HarnessEvent,
-    HarnessHealth, HarnessId, HistoryMessage, InboxDelivery, InboxItem, McpConfig, McpServer,
-    Model, NewSession, PermissionDecision, PermissionRequest, Prompt, Provider, SessionId,
-    SessionSummary, Skill, TurnObservation, TurnObservationRequest,
+    HarnessHealth, HarnessId, HarnessReattach, HistoryMessage, InboxDelivery, InboxItem, McpConfig,
+    McpServer, Model, NewSession, PermissionDecision, PermissionRequest, Prompt, Provider,
+    SessionId, SessionSummary, Skill, TurnObservation, TurnObservationRequest,
 };
 
 /// One harness instance: its lifecycle, its catalogs, its sessions and turns,
@@ -75,6 +75,13 @@ pub trait Harness: Send + Sync {
         _request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
         Err(HarnessError::Unsupported("observe_turn"))
+    }
+
+    /// The identity/endpoint/auth of this instance's managed child, when it
+    /// started or was adopted as a reattachable managed process. Optional:
+    /// adapters with no managed child (and test doubles) return None.
+    fn managed_child(&self) -> Option<HarnessReattach> {
+        None
     }
 
     /// Create a session, optionally as a child of another.

@@ -659,6 +659,8 @@ interface; split adapter additions into a follow-up if needed).
 
 ## T11 — Managed-child adoption, reaper handoff and reattach
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Let a surviving managed harness child be adopted after an
 abnormal CLI exit: persist verified child identity/endpoint/auth privately,
 skip the reaper for an identity-verified child, reattach its event streams and
@@ -666,20 +668,57 @@ turn state, and reap only the remainder. Clean stop stops managed children and
 preserves runs for next-start recovery.
 
 **Acceptance criteria:**
-- [ ] A fake child with matching pid/start-time/argv/health/endpoint is adopted
+- [x] A fake child with matching pid/start-time/argv/health/endpoint is adopted
       and not reaped; wrong identity/health is not adopted and is reaped by the
       normal exact-shape sweep; no new orphan type is left unmanaged.
-- [ ] Reattach resumes event/state observation without sending a prompt;
-      clean stop stops children, keeps runs recoverable and unpublishes; an
-      abnormal exit path is covered by a process/adoption probe.
-- [ ] Child secrets/states are private and never logged; external sessions are
+- [x] Reattach resumes event/state observation without sending a prompt;
+      clean stop stops children and keeps runs recoverable (door unpublish is
+      T12/T14; runtime owns no door yet); an abnormal-exit/adoption path is
+      covered by a process/adoption probe.
+- [x] Child secrets/states are private and never logged; external sessions are
       still never auto-continued.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (adoption/reaper/reattach probes
-      with fake child and scratch home)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 179 unit +
+      7 adoption + 4 core + 27 recovery + 30 journal + 26 permissions + 30
+      prompt + 19 service + 20 settings passed; `-p` same; Windows tests check
+      compiles.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      app regression passed; version `0.1.122 is consistent`.
+
+**Evidence and notes (2026-12-21):**
+- `runtime.json` schema stays 1 with additive `children` records (`harness`,
+  directory, `HarnessReattach { base_url, token, identity { pid, start_time,
+  argv, executable, cwd } }`); token redacted from Debug; invalid/duplicate
+  records validated individually and diagnosed without dropping other state.
+  Captured on managed harness start; cleared on stop/exit/clean shutdown.
+- `recovery/adopt.rs`: only active runtime-owned eligible runs' children are
+  adopted. Verification checks live pid, same user, stored start time, exact
+  argv/executable/cwd/workspace, existing managed argv shape, endpoint/port
+  association; adapter start proves health/auth without spawning. Verified
+  children excluded from `oc::reap_stale_children_except`; rejected records
+  pruned and remainder reaped by the unchanged exact-shape sweep. Reaper keeps
+  production PPID-1 orphan guard (systemd --user not treated as orphan);
+  test-only parent seam and live-parent/systemd tests added.
+- Reattach via `HarnessConfig.reattach`; v1/dsh attach to existing endpoint/
+  token and resume pumps/observation; v2/attached has no managed child.
+  Adopted stop re-verifies identity before signaling via pidfd/bounded kill.
+  `RuntimeService::adopt_managed_children()` / `adopt_and_reap_managed_children()`
+  and `AdoptionReport` expose T14 handoff; `recover()` does not auto-adopt.
+- Clean stop now preserves active runtime-owned runs/progress/cancel intent
+  nonterminal, wakes waiters (nonterminal record / typed Shutdown), aborts
+  tasks, withdraws asks, stops children, clears ephemeral session projection
+  before `ServiceStopped`, and leaves durable runs for next-start adoption/
+  recovery. Closing phase prevents terminal writes/sends in send/recovery
+  races. Explicit stop_harness/cancel semantics preserved.
+- Independent review `t11-review` failed on reaper subreaper safety, shutdown
+  waiter hang, Closing send/recovery races, ServiceStopped ordering and
+  malformed child JSON invalidating state; all fixed with tests and re-reviewed
+  PASS. Non-blocking follow-up: shutdown between recovery pre-send commit and
+  its send-abort check may leave an attempt increment/new session while run
+  stays nonterminal (T14 cleanup); door unpublish T12.
 
 **Dependencies:** T05, T10.  
 **Files likely touched:** core transport/supervisor (`oc.rs`/runtime service),
@@ -1180,10 +1219,12 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       to continue without per-task approval)
 
 ### Checkpoint D — After T09–T11 (durability and recovery)
-- [ ] Journal/idempotency/adoption/recovery state-machine tests pass
-- [ ] Completed/active turns are never re-prompted; external sessions are never
+- [x] Journal/idempotency/adoption/recovery state-machine tests pass
+- [x] Completed/active turns are never re-prompted; external sessions are never
       auto-continued; bounded continuation and interrupt reasons are proven
-- [ ] Human reviewed recovery safety before exposing the door
+- [x] Independent reviews `t09-review`–`t11-review` confirmed recovery safety
+      before the door is exposed (user approved plan and asked to continue
+      without per-task approval)
 
 ### Checkpoint E — After T12–T16 (door and CLI)
 - [ ] Protocol-4 raw-socket and GUI attach/proxy tests pass

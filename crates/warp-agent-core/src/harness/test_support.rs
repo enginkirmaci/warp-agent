@@ -46,6 +46,13 @@ pub struct FakeObserveGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `send_prompt` waits on after recording the send call: a
+/// probe can hold an in-flight prompt send while shutdown starts.
+pub struct FakeSendGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
 ///
@@ -71,7 +78,10 @@ pub struct FakeHarness {
     create_gate: Option<FakeCreateGate>,
     reply_gate: Option<FakeReplyGate>,
     observe_gate: Option<FakeObserveGate>,
+    send_gate: Option<FakeSendGate>,
     turn_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
+    managed_child: Option<HarnessReattach>,
+    reattach_health: Option<bool>,
     call_threads: Option<FakeCallThreadLog>,
     script: Vec<HarnessEvent>,
     sessions: Vec<SessionSummary>,
@@ -207,6 +217,26 @@ impl FakeHarness {
     /// Hold `observe_turn` until the gate is released.
     pub fn with_observation_gate(mut self, gate: FakeObserveGate) -> Self {
         self.observe_gate = Some(gate);
+        self
+    }
+
+    /// Hold `send_prompt` after recording the call until the gate is released.
+    pub fn with_send_gate(mut self, gate: FakeSendGate) -> Self {
+        self.send_gate = Some(gate);
+        self
+    }
+
+    /// Report this managed-child attachment from `managed_child()` and from
+    /// the reattach seam's own identity/endpoint check.
+    pub fn with_managed_child(mut self, reattach: HarnessReattach) -> Self {
+        self.managed_child = Some(reattach);
+        self
+    }
+
+    /// Model adapter-owned adoption health/auth verification: a false value
+    /// makes `start` reject the reattach without spawning.
+    pub fn with_reattach_health(mut self, healthy: bool) -> Self {
+        self.reattach_health = Some(healthy);
         self
     }
 
@@ -350,6 +380,11 @@ macro_rules! impl_fake_harness {
 
             fn start(&mut self) -> Result<(), HarnessError> {
                 self.record_thread("start");
+                if self.reattach_health == Some(false) {
+                    return Err(HarnessError::Unavailable(
+                        "adopted managed child failed health verification".into(),
+                    ));
+                }
                 if let Some(error) = &self.start_error {
                     return Err(error.clone());
                 }
@@ -426,6 +461,10 @@ macro_rules! impl_fake_harness {
                     .expect("turn observations")
                     .pop_front();
                 next.unwrap_or_else(|| Ok(TurnObservation::indeterminate("no scripted turn observation")))
+            }
+
+            fn managed_child(&self) -> Option<HarnessReattach> {
+                self.managed_child.clone()
             }
 
             fn create_session(
@@ -509,6 +548,10 @@ macro_rules! impl_fake_harness {
                     .lock()
                     .expect("recorded prompts")
                     .push(prompt.clone());
+                if let Some(gate) = &self.send_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
                 if let Some(error) = &self.send_error {
                     return Err(error.clone());
                 }

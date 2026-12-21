@@ -19,8 +19,8 @@ use super::interface::Harness;
 use super::shared::{PendingApprovals, filediffs, form_answers, partition_commands};
 use super::types::*;
 use crate::oc::{
-    ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
-    ServerProcess, child_exited, find_free_port, read_question_request,
+    ApiClient, ExitProbe, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS,
+    RECONNECT_RESET_AFTER, ServerProcess, child_exited, find_free_port, read_question_request,
 };
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
@@ -294,12 +294,7 @@ impl OpenCodeV1Harness {
         self.pump = Some(task);
     }
 
-    fn spawn_health(
-        &mut self,
-        client: ApiClient,
-        stop_rx: Receiver<()>,
-        exit_probe: Arc<Mutex<Option<tokio::process::Child>>>,
-    ) {
+    fn spawn_health(&mut self, client: ApiClient, stop_rx: Receiver<()>, exit_probe: ExitProbe) {
         let tx = self.tx.clone();
         let health = Arc::clone(&self.health);
         let stream_down = Arc::clone(&self.stream_down);
@@ -361,26 +356,42 @@ impl Harness for OpenCodeV1Harness {
         if self.client.is_some() {
             return Ok(());
         }
-        let folder = self
-            .config
-            .directory
-            .as_ref()
-            .map(|directory| directory.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".into());
-        let port = find_free_port().map_err(|err| HarnessError::Failed(format!("{err:#}")))?;
-        let result = self.runtime.block_on(ServerProcess::start(
-            launch_spec(),
-            &self.config.executable,
-            &folder,
-            port,
-            |line| tracing::debug!("opencode: {line}"),
-        ));
-        let process = match result {
-            Ok(process) => process,
-            Err(err) => {
-                let detail = format!("{err:#}");
+        let process = if let Some(reattach) = self.config.reattach.clone() {
+            // Adoption seam: attach to the verified existing child, never
+            // spawn. Health is adapter-owned verification.
+            let client = ApiClient::new(&reattach.base_url);
+            if !self.runtime.block_on(client.healthy()) {
+                let detail = "adopted opencode endpoint is not healthy".to_string();
                 self.set_health(HarnessHealth::unavailable(detail.clone()));
-                return Err(HarnessError::Failed(detail));
+                return Err(HarnessError::Unavailable(detail));
+            }
+            ServerProcess::adopt(
+                &reattach.base_url,
+                reattach.token.clone(),
+                reattach.identity,
+            )
+        } else {
+            let folder = self
+                .config
+                .directory
+                .as_ref()
+                .map(|directory| directory.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".into());
+            let port = find_free_port().map_err(|err| HarnessError::Failed(format!("{err:#}")))?;
+            let result = self.runtime.block_on(ServerProcess::start(
+                launch_spec(),
+                &self.config.executable,
+                &folder,
+                port,
+                |line| tracing::debug!("opencode: {line}"),
+            ));
+            match result {
+                Ok(process) => process,
+                Err(err) => {
+                    let detail = format!("{err:#}");
+                    self.set_health(HarnessHealth::unavailable(detail.clone()));
+                    return Err(HarnessError::Failed(detail));
+                }
             }
         };
         let client = ApiClient::new(&process.base_url);
@@ -534,6 +545,10 @@ impl Harness for OpenCodeV1Harness {
                 ask_state_known: false,
             },
         ))
+    }
+
+    fn managed_child(&self) -> Option<HarnessReattach> {
+        self.process.as_ref().and_then(ServerProcess::reattach)
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -1481,9 +1496,10 @@ mod tests {
         LadderStep, OpenCodeV1Harness, V1StreamState, translate_event, translate_stream_event,
     };
     use crate::harness::{
-        Harness, HarnessConfig, HarnessError, HarnessEvent, HealthState, MessageRole, PartPayload,
-        PermissionDecision, PermissionRequest, SessionId, SessionState, TaskStatus, Todo,
-        ToolState, TurnObservation, TurnObservationRequest,
+        Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessReattach, HealthState,
+        ManagedChildIdentity, MessageRole, PartPayload, PermissionDecision, PermissionRequest,
+        SessionId, SessionState, TaskStatus, Todo, ToolState, TurnObservation,
+        TurnObservationRequest,
     };
     use crate::oc::{
         ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
@@ -1905,6 +1921,7 @@ mod tests {
         let mut harness = OpenCodeV1Harness::new(HarnessConfig {
             executable: "warp-agent-missing-opencode".into(),
             directory: Some(std::env::temp_dir()),
+            reattach: None,
         });
         assert!(matches!(
             harness.start().unwrap_err(),
@@ -1939,7 +1956,9 @@ mod tests {
                                 .next()
                                 .and_then(|line| line.split_whitespace().nth(1))
                                 .unwrap_or("/");
-                            let (status, body) = if path.starts_with("/session/s1/message") {
+                            let (status, body) = if path.starts_with("/global/health") {
+                                ("200 OK", "{}".into())
+                            } else if path.starts_with("/session/s1/message") {
                                 (
                                     "200 OK",
                                     json!([
@@ -2076,5 +2095,34 @@ mod tests {
             .observe_turn(&SessionId::new("missing"), &request)
             .expect("missing session observation");
         assert_eq!(missing, TurnObservation::MissingSession);
+    }
+
+    #[test]
+    fn v1_reattach_attaches_to_the_existing_endpoint_without_spawning() {
+        let server = FakeV1Http::start();
+        let attachment = HarnessReattach {
+            base_url: server.url.clone(),
+            token: None,
+            identity: ManagedChildIdentity {
+                pid: 0,
+                start_time: 0,
+                argv: Vec::new(),
+                executable: None,
+                cwd: None,
+            },
+        };
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig {
+            executable: "warp-agent-missing-opencode".into(),
+            directory: Some(std::env::temp_dir()),
+            reattach: Some(attachment.clone()),
+        });
+        harness
+            .start()
+            .expect("adopted v1 attach uses the healthy stored endpoint, never a new process");
+        assert_eq!(
+            harness.managed_child().map(|child| child.identity),
+            Some(attachment.identity)
+        );
+        harness.stop().expect("adopted v1 stops");
     }
 }

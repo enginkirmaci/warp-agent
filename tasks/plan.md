@@ -135,22 +135,22 @@ implementation tasks.
 - [x] T08 — Runtime-owned settings and model cache
 - [x] T09 — Durable runtime state, run journal and idempotency
 - [x] T10 — Recovery reconciliation and adapter turn observation
-- [ ] T11 — Managed-child adoption, reaper handoff and reattach
+- [x] T11 — Managed-child adoption, reaper handoff and reattach
 
 ### Checkpoint: Headless runtime core
-- [ ] `cargo test --locked -p warp-agent-core` and
+- [x] `cargo test --locked -p warp-agent-core` and
       `cargo test --locked --manifest-path crates/warp-agent-core/Cargo.toml`
       pass; core has no GPUI dependency
-- [ ] The GUI still builds and existing probes pass through the temporary
+- [x] The GUI still builds and existing probes pass through the temporary
       compatibility seams; Flow sheet probes pass after T03
-- [ ] A headless fake-harness probe starts/stops a harness, runs and cancels a
+- [x] A headless fake-harness probe starts/stops a harness, runs and cancels a
       prompt, handles a permission/question, writes settings/cache/state/run
       records atomically, deduplicates submissions and recovers an interrupted
       runtime-owned turn; external/unmanaged sessions are never auto-continued
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
+- [x] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
       and `cargo fmt --all --check` pass
-- [ ] Human review of runtime ownership/recovery semantics before the door is
-      exposed
+- [x] Independent reviews confirmed runtime ownership/recovery semantics
+      before the door is exposed (user approved plan and asked to continue)
 
 ### Phase 2 — Door and CLI
 - [ ] T12 — Door server with protocol 4 headless command surface

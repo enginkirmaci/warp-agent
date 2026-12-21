@@ -1296,6 +1296,68 @@ async fn a_failed_shutdown_keeps_failed_instances_and_retry_closes_cleanly() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_stopped_subscribers_observe_the_cleared_ephemeral_projection() {
+    let directory = workspace_dir();
+    let (registry, workspace, _shared, _attached) = fake_registry();
+    let service = RuntimeService::with_paths(registry, scratch_paths());
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary(
+            "s-projection",
+            "Projection chat",
+            None,
+            Some(&directory),
+            false,
+        ));
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    service
+        .refresh_sessions(&workspace, Some(&directory))
+        .await
+        .expect("session indexed");
+    assert_eq!(service.list_sessions().await.expect("sessions").len(), 1);
+    let events = service.subscribe();
+    let shutdown = {
+        let service = service.clone();
+        tokio::spawn(async move { service.shutdown().await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("event");
+            if matches!(
+                event,
+                RuntimeEvent::Lifecycle(LifecycleEvent::ServiceStopped)
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("ServiceStopped received");
+    // A subscriber woken by ServiceStopped must see the cleared projection,
+    // not stale sessions/pending rows that shutdown clears afterwards.
+    assert!(
+        service
+            .list_sessions()
+            .await
+            .expect("sessions after ServiceStopped")
+            .is_empty()
+    );
+    assert!(
+        service
+            .pending_asks()
+            .await
+            .expect("pending asks after ServiceStopped")
+            .is_empty()
+    );
+    shutdown
+        .await
+        .expect("shutdown task joins")
+        .expect("shutdown succeeds");
+}
+
 #[tokio::test]
 async fn a_gated_stop_blocks_late_events_and_publishes_nothing_after_stop() {
     let directory = workspace_dir();

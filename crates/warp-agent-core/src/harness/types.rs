@@ -261,6 +261,9 @@ pub struct HarnessConfig {
     pub executable: String,
     /// The folder this instance serves, when the harness is per-workspace.
     pub directory: Option<PathBuf>,
+    /// When set, `start` attaches to this verified existing managed child
+    /// instead of spawning a new process.
+    pub reattach: Option<HarnessReattach>,
 }
 
 impl HarnessConfig {
@@ -268,7 +271,73 @@ impl HarnessConfig {
         Self {
             executable: executable.into(),
             directory: None,
+            reattach: None,
         }
+    }
+}
+
+/// The verified identity of one managed harness child, captured from the
+/// actual executing process (not merely the configured executable).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedChildIdentity {
+    pub pid: u32,
+    /// OS process start time (`/proc/<pid>/stat` field 22 on Linux); a pid
+    /// alone is not identity because it can be reused.
+    pub start_time: u64,
+    /// Exact argv including the actual runtime/script after a shell shim exec.
+    pub argv: Vec<String>,
+    /// Resolved executable path when the OS exposes it.
+    #[serde(default)]
+    pub executable: Option<String>,
+    /// Resolved working directory when the OS exposes it; used to verify a
+    /// workspace child's directory association.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Endpoint/auth material and identity needed to reattach an adopted managed
+/// child without spawning. Debug redacts the launch credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessReattach {
+    /// Loopback base URL of the already-running child.
+    pub base_url: String,
+    /// Launch credential (dsh token); None for unauthenticated v1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub identity: ManagedChildIdentity,
+}
+
+impl std::fmt::Debug for HarnessReattach {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HarnessReattach")
+            .field("base_url", &self.base_url)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+/// One private durable managed-child record in `runtime.json`. The endpoint
+/// and launch credential are private data and are redacted from Debug.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedChildRecord {
+    pub harness: HarnessId,
+    /// The instance scope key (workspace folder for per-workspace harnesses,
+    /// None for an app-wide harness like dsh).
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    pub reattach: HarnessReattach,
+}
+
+impl std::fmt::Debug for ManagedChildRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ManagedChildRecord")
+            .field("harness", &self.harness)
+            .field("directory", &self.directory)
+            .field("reattach", &self.reattach)
+            .finish()
     }
 }
 

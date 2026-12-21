@@ -1914,6 +1914,103 @@ async fn shutdown_withdraws_pending_asks() {
 }
 
 #[tokio::test]
+async fn clean_stop_preserves_cancel_requested_and_withdraws_a_late_ask() {
+    let directory = workspace_dir("shutdown-cancel-asks");
+    let paths = scratch_paths();
+    let (registry, workspace) = workspace_registry();
+    let clock: Arc<dyn AutoAllowClock> = Arc::new(TestClock::new(9, 0));
+    let service =
+        RuntimeService::with_auto_allow_at(registry, paths.clone(), working_policy(true), clock);
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary(
+            "s-shutdown-cancel",
+            "Clean stop cancel",
+            &directory,
+            None,
+            false,
+        ));
+    let sender = fake.event_sender();
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    service
+        .refresh_sessions(&workspace, Some(&directory))
+        .await
+        .expect("session indexed");
+    let events = service.subscribe();
+    let submitted = service
+        .submit_prompt(RunPromptRequest::follow_up(
+            workspace,
+            Some(directory),
+            SessionId::new("s-shutdown-cancel"),
+            Prompt {
+                text: "cancel then stop".into(),
+                ..Prompt::default()
+            },
+        ))
+        .await
+        .expect("run accepted");
+    wait_until(|| records.prompt_calls().len() == 1).await;
+    send(
+        &sender,
+        HarnessEvent::SessionStatus {
+            session: SessionId::new("s-shutdown-cancel"),
+            state: SessionState::Busy,
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if service.get_run(&submitted.id).await.expect("run").accepted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("run accepted within timeout");
+    let cancelled = service.cancel_run(&submitted.id).await.expect("cancel");
+    assert!(cancelled.cancel_requested);
+    assert!(!cancelled.is_terminal());
+    // A late ask arrives after the cancel intent was recorded; clean stop
+    // must withdraw it while preserving cancel_requested and the run.
+    send(
+        &sender,
+        permission_ask("s-shutdown-cancel", "p-clean-stop-cancel"),
+    );
+    wait_pending_len(&service, 1).await;
+    service.shutdown().await.expect("clean shutdown");
+    let resolved = wait_resolved(&events, "p-clean-stop-cancel").await;
+    assert_eq!(resolved.outcome, AskOutcome::Withdrawn);
+    assert!(
+        service
+            .pending_asks()
+            .await
+            .expect("pending asks")
+            .is_empty()
+    );
+    let preserved = service.get_run(&submitted.id).await.expect("run");
+    assert!(
+        preserved.cancel_requested,
+        "clean stop preserves the pending cancel intent"
+    );
+    assert!(!preserved.is_terminal());
+    let durable = std::fs::read_to_string(
+        paths
+            .runs_dir
+            .join(format!("{}.json", submitted.id.as_str())),
+    )
+    .expect("run file");
+    let durable: serde_json::Value = serde_json::from_str(&durable).expect("run json");
+    assert_eq!(durable["cancel_requested"], true);
+    assert_ne!(durable["state"], "interrupted");
+    assert_ne!(durable["state"], "cancelled");
+    assert!(records.permission_replies().is_empty());
+    assert!(records.form_replies().is_empty());
+}
+
+#[tokio::test]
 async fn harness_death_withdraws_pending_asks() {
     let cases = [
         ("exited", HarnessEvent::Exited),

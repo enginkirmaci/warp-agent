@@ -5,8 +5,12 @@
 //! session, journal the attempt, send the bounded prompt) and applies the
 //! decision transactionally. No adapter id or protocol branch lives here.
 
+mod adopt;
 mod reconcile;
 
+pub use adopt::{
+    AdoptFailure, AdoptedChild, AdoptionReport, reap_stale_children_after_adoption, verify_record,
+};
 pub use reconcile::{
     MAX_RECOVERY_ATTEMPTS, RecoveryDecision, decide_missing_session, decide_recovery,
 };

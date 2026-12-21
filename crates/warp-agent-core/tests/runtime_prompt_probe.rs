@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 
-use warp_agent_core::harness::test_support::{FakeCreateGate, FakeHarness};
+use warp_agent_core::harness::test_support::{FakeCreateGate, FakeHarness, FakeSendGate};
 use warp_agent_core::harness::{
     ConnectionKind, Harness, HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessError,
     HarnessEvent, HarnessId, HarnessRegistry, InstanceScope, MessageRole, MessageSnapshot,
@@ -1054,7 +1054,7 @@ async fn the_convenience_api_surfaces_a_failed_run_as_a_terminal_error() {
 }
 
 #[tokio::test]
-async fn shutdown_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
+async fn shutdown_mid_run_preserves_the_run_and_never_sends_the_prompt() {
     let directory = workspace_dir("shutdown-mid-run");
     let (registry, workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, scratch_paths());
@@ -1086,32 +1086,52 @@ async fn shutdown_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
         .await
         .expect("session creation reaches the gate")
         .expect("the gate sends");
+    let waiter = {
+        let service = service.clone();
+        let id = submitted.id.clone();
+        tokio::spawn(async move { service.wait_run(&id).await })
+    };
 
     let shutdown_service = service.clone();
     let shutdown_task = tokio::spawn(async move { shutdown_service.shutdown().await });
-    let interrupted = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&submitted.id))
+    wait_until(|| service.is_shutdown()).await;
+    let woken = tokio::time::timeout(Duration::from_secs(2), waiter)
         .await
-        .expect("shutdown wakes the waiter while session creation is blocked")
-        .expect("run record");
-    assert_eq!(interrupted.state, RunState::Interrupted);
-    assert_eq!(interrupted.result, None);
-    let message = interrupted.error.expect("the interruption is named");
-    assert!(message.contains("shut down"), "{message}");
-    assert!(service.is_shutdown());
+        .expect("clean stop wakes run waiters while creation is blocked")
+        .expect("waiter joins")
+        .expect("nonterminal record");
+    assert_eq!(woken.state, RunState::Running);
+    assert!(!woken.is_terminal());
+    let preserved = service.get_run(&submitted.id).await.expect("run record");
+    assert_eq!(
+        preserved.state,
+        RunState::Running,
+        "clean shutdown leaves the active run recoverable"
+    );
+    assert_eq!(preserved.result, None);
+    assert!(preserved.error.is_none());
     assert!(
         records.prompt_calls().is_empty(),
         "no prompt is sent while session creation is blocked"
     );
 
+    // The adapter's create call still holds its lock; releasing the gate lets
+    // shutdown stop the harness without waiting on a wedged adapter forever.
     let _ = release_guard
         .0
         .as_ref()
         .expect("release channel")
         .try_send(());
-    shutdown_task
+    tokio::time::timeout(Duration::from_secs(2), shutdown_task)
         .await
+        .expect("shutdown completes once the in-flight adapter call returns")
         .expect("the shutdown task joins")
         .expect("shutdown succeeds");
+    assert_eq!(
+        service.get_run(&submitted.id).await.expect("run").state,
+        RunState::Running,
+        "releasing the blocked creation after shutdown never settles the run"
+    );
     assert!(
         records.prompt_calls().is_empty(),
         "releasing the blocked creation after shutdown never sends the prompt"
@@ -1197,7 +1217,7 @@ async fn stop_harness_mid_run_wakes_the_waiter_and_never_sends_the_prompt() {
 }
 
 #[tokio::test]
-async fn shutdown_settles_a_running_turn_without_hanging() {
+async fn shutdown_preserves_a_running_turn_without_hanging() {
     let directory = workspace_dir("shutdown-running-turn");
     let (registry, workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, scratch_paths());
@@ -1223,22 +1243,253 @@ async fn shutdown_settles_a_running_turn_without_hanging() {
         .expect("run accepted");
     wait_until(|| records.prompt_calls().len() == 1).await;
 
-    let interrupted = tokio::time::timeout(Duration::from_secs(2), async {
-        let shutdown = service.shutdown();
-        let run = service.wait_run(&submitted.id);
-        let (shutdown, run) = tokio::join!(shutdown, run);
-        shutdown.expect("shutdown succeeds");
-        run.expect("run settles")
-    })
-    .await
-    .expect("shutdown settles the running turn without hanging");
-    assert_eq!(interrupted.state, RunState::Interrupted);
-    assert_eq!(interrupted.result, None);
+    let waiter = {
+        let service = service.clone();
+        let id = submitted.id.clone();
+        tokio::spawn(async move { service.wait_run(&id).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), service.shutdown())
+        .await
+        .expect("clean shutdown completes while the turn is running")
+        .expect("shutdown succeeds");
+    let woken = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("clean stop wakes run waiters")
+        .expect("waiter joins")
+        .expect("nonterminal record");
+    assert_eq!(woken.state, RunState::Running);
+    assert!(!woken.is_terminal());
+    let preserved = service.get_run(&submitted.id).await.expect("run");
+    assert_eq!(
+        preserved.state,
+        RunState::Running,
+        "clean shutdown leaves the running turn recoverable, not interrupted"
+    );
+    assert_eq!(preserved.result, None);
+    assert!(preserved.error.is_none());
     assert_eq!(
         records.prompt_calls().len(),
         1,
         "no prompt is sent after shutdown"
     );
+    assert!(
+        service
+            .running_harnesses()
+            .await
+            .expect("running harnesses")
+            .is_empty(),
+        "clean shutdown stops the harness"
+    );
+}
+
+#[tokio::test]
+async fn clean_shutdown_wakes_wait_run_with_the_nonterminal_record() {
+    let directory = workspace_dir("shutdown-waiter");
+    let (registry, workspace) = workspace_registry();
+    let paths = scratch_paths();
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-waiter", "Waiter chat", Some(&directory)))
+        .scripted(vec![HarnessEvent::SessionStatus {
+            session: SessionId::new("s-waiter"),
+            state: SessionState::Busy,
+        }]);
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    let submitted = service
+        .submit_prompt(RunPromptRequest::new(
+            workspace,
+            Some(directory),
+            prompt("still running", ModelChoice::default()),
+        ))
+        .await
+        .expect("run accepted");
+    wait_until(|| records.prompt_calls().len() == 1).await;
+    wait_until(|| {
+        std::fs::read_to_string(paths.runs_dir.join(format!("{}.json", submitted.id)))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .get("state")
+                    .and_then(|state| state.as_str().map(str::to_string))
+            })
+            .as_deref()
+            == Some("running")
+    })
+    .await;
+
+    let waiter = {
+        let service = service.clone();
+        let id = submitted.id.clone();
+        tokio::spawn(async move { service.wait_run(&id).await })
+    };
+    service.shutdown().await.expect("clean shutdown");
+    let preserved = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("clean stop wakes wait_run")
+        .expect("waiter joins")
+        .expect("nonterminal record");
+    assert_eq!(preserved.state, RunState::Running);
+    assert!(!preserved.is_terminal());
+    assert_eq!(
+        service.get_run(&submitted.id).await.expect("run").state,
+        RunState::Running
+    );
+    let durable = std::fs::read_to_string(paths.runs_dir.join(format!("{}.json", submitted.id)))
+        .expect("run file");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&durable).expect("json")["state"],
+        "running",
+        "waking the waiter never writes a terminal state"
+    );
+}
+
+#[tokio::test]
+async fn clean_shutdown_wakes_run_prompt_with_a_typed_shutdown_result() {
+    let directory = workspace_dir("shutdown-run-prompt");
+    let (registry, workspace) = workspace_registry();
+    let paths = scratch_paths();
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-run-prompt", "Run prompt chat", Some(&directory)))
+        .scripted(vec![HarnessEvent::SessionStatus {
+            session: SessionId::new("s-run-prompt"),
+            state: SessionState::Busy,
+        }]);
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    let prompt_task = {
+        let service = service.clone();
+        let workspace = workspace.clone();
+        let directory = directory.clone();
+        tokio::spawn(async move {
+            service
+                .run_prompt(RunPromptRequest::new(
+                    workspace,
+                    Some(directory),
+                    prompt("still running", ModelChoice::default()),
+                ))
+                .await
+        })
+    };
+    wait_until(|| records.prompt_calls().len() == 1).await;
+    let run_id = wait_for_run_id(&service).await;
+    service.shutdown().await.expect("clean shutdown");
+    let result = tokio::time::timeout(Duration::from_secs(2), prompt_task)
+        .await
+        .expect("clean stop wakes run_prompt")
+        .expect("run_prompt task joins");
+    assert!(
+        matches!(result, Err(ServiceError::Shutdown)),
+        "run_prompt reports shutdown, not a terminal run: {result:?}"
+    );
+    let preserved = service.get_run(&run_id).await.expect("run");
+    assert_eq!(preserved.state, RunState::Running);
+    assert!(!preserved.is_terminal());
+    let durable =
+        std::fs::read_to_string(paths.runs_dir.join(format!("{run_id}.json"))).expect("run file");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&durable).expect("json")["state"],
+        "running"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_during_an_in_flight_prompt_send_preserves_the_run_and_wakes_waiters() {
+    let directory = workspace_dir("shutdown-in-flight-send");
+    let (registry, workspace) = workspace_registry();
+    let paths = scratch_paths();
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-in-flight", "In-flight chat", Some(&directory)))
+        .with_send_gate(FakeSendGate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    let events = service.subscribe();
+    let submitted = service
+        .submit_prompt(RunPromptRequest::new(
+            workspace,
+            Some(directory),
+            prompt("committed send", ModelChoice::default()),
+        ))
+        .await
+        .expect("run accepted");
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("send reaches the gate")
+        .expect("gate sends");
+    let waiter = {
+        let service = service.clone();
+        let id = submitted.id.clone();
+        tokio::spawn(async move { service.wait_run(&id).await })
+    };
+    let shutdown = {
+        let service = service.clone();
+        tokio::spawn(async move { service.shutdown().await })
+    };
+    wait_until(|| service.is_shutdown()).await;
+    let preserved = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("clean stop wakes wait_run while the send is in flight")
+        .expect("waiter joins")
+        .expect("record");
+    assert_eq!(preserved.state, RunState::Running);
+    assert!(!preserved.is_terminal());
+    let _ = release_tx.try_send(());
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("shutdown completes after the in-flight send returns")
+        .expect("shutdown task joins")
+        .expect("shutdown succeeds");
+    assert_eq!(records.prompt_calls().len(), 1);
+    let after = service.get_run(&submitted.id).await.expect("run");
+    assert_eq!(after.state, RunState::Running);
+    assert!(!after.is_terminal());
+    let durable = std::fs::read_to_string(paths.runs_dir.join(format!("{}.json", submitted.id)))
+        .expect("run file");
+    let durable = serde_json::from_str::<serde_json::Value>(&durable).expect("json");
+    assert_eq!(durable["state"], "running");
+    let mut terminal_events = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let RuntimeEvent::Run(RunEvent::Updated(record)) = event
+            && record.id == submitted.id
+            && record.is_terminal()
+        {
+            terminal_events.push(record);
+        }
+    }
+    assert!(
+        terminal_events.is_empty(),
+        "shutdown never publishes a terminal run for an in-flight send: {terminal_events:?}"
+    );
+}
+
+async fn wait_for_run_id(service: &RuntimeService) -> RunId {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(run) = service.list_runs().await.expect("runs").into_iter().next() {
+                return run.id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("run id within timeout")
 }
 
 #[tokio::test]

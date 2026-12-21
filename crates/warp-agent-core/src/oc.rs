@@ -14,10 +14,13 @@ use anyhow::{Context as _, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::harness::{HarnessHandle, HarnessId, LaunchSpec, Readiness};
+use crate::harness::{
+    HarnessHandle, HarnessId, HarnessReattach, LaunchSpec, ManagedChildIdentity, Readiness,
+};
 
 pub const ASK_CONFIG: &str = r#"{"$schema":"https://opencode.ai/config.json","permission":{"edit":"ask","bash":"ask","webfetch":"ask"}}"#;
 
@@ -137,22 +140,90 @@ pub struct ServerProcess {
     /// the workspace map on the net thread keeps the owning handle; None for
     /// an attached (not spawned) server — there is nothing to watch
     child: Arc<Mutex<Option<tokio::process::Child>>>,
+    exit_probe: ExitProbe,
+    /// Actual executing identity captured after readiness (or supplied for an
+    /// adopted child).
+    identity: Option<ManagedChildIdentity>,
+    /// The identity of an adopted child, if this handle represents one. Its
+    /// stop path re-verifies this before signalling.
+    adopted: Option<ManagedChildIdentity>,
 }
 
-/// True when the spawned serve process exited on its own. A taken (stopped)
-/// or never-spawned (attached) child reads false.
-pub(crate) fn child_exited(probe: &Mutex<Option<tokio::process::Child>>) -> bool {
-    let mut guard = probe.lock().expect("child lock");
-    match guard.as_mut() {
-        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-        None => false,
+/// A cheap, cloneable exit probe shared with an adapter's health task. For a
+/// spawned child it watches the `tokio::process::Child`; for an adopted child
+/// it re-checks the persisted identity so a dead or reused pid is reported.
+#[derive(Clone)]
+pub(crate) struct ExitProbe {
+    inner: Arc<ExitProbeInner>,
+}
+
+struct ExitProbeInner {
+    child: Arc<Mutex<Option<tokio::process::Child>>>,
+    adopted: Option<ManagedChildIdentity>,
+}
+
+impl ExitProbe {
+    fn new(
+        child: Arc<Mutex<Option<tokio::process::Child>>>,
+        adopted: Option<ManagedChildIdentity>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(ExitProbeInner { child, adopted }),
+        }
     }
 }
 
+/// True when the spawned process exited on its own, or when an adopted
+/// child's persisted identity no longer names a live process. A taken
+/// (stopped) spawned child reads false.
+pub(crate) fn child_exited(probe: &ExitProbe) -> bool {
+    let mut guard = probe.inner.child.lock().expect("child lock");
+    if let Some(child) = guard.as_mut() {
+        return matches!(child.try_wait(), Ok(Some(_)));
+    }
+    probe
+        .inner
+        .adopted
+        .as_ref()
+        .is_some_and(|identity| !managed_child_identity_is_current(identity))
+}
+
 impl ServerProcess {
-    /// The child-handle probe the health poll watches for an early exit.
-    pub(crate) fn exit_probe(&self) -> Arc<Mutex<Option<tokio::process::Child>>> {
-        Arc::clone(&self.child)
+    /// The exit probe the health poll watches for an early exit.
+    pub(crate) fn exit_probe(&self) -> ExitProbe {
+        self.exit_probe.clone()
+    }
+
+    /// Reattach material for a managed child this handle spawned or adopted.
+    /// An attached pre-existing healthy server (no managed child identity)
+    /// returns None.
+    pub(crate) fn reattach(&self) -> Option<HarnessReattach> {
+        let identity = self.identity.clone()?;
+        Some(HarnessReattach {
+            base_url: self.base_url.clone(),
+            token: self.token.clone(),
+            identity,
+        })
+    }
+
+    /// Wrap an already-running, verified managed child without spawning or
+    /// taking ownership of a child handle. `stop` re-verifies its identity
+    /// before signalling.
+    pub(crate) fn adopt(
+        base_url: &str,
+        token: Option<String>,
+        identity: ManagedChildIdentity,
+    ) -> Self {
+        let child: Arc<Mutex<Option<tokio::process::Child>>> = Arc::new(Mutex::new(None));
+        let exit_probe = ExitProbe::new(Arc::clone(&child), Some(identity.clone()));
+        Self {
+            base_url: base_url.to_string(),
+            token,
+            child,
+            exit_probe,
+            identity: Some(identity.clone()),
+            adopted: Some(identity),
+        }
     }
 
     /// Launch the managed child (or attach to an already healthy one) and
@@ -175,10 +246,15 @@ impl ServerProcess {
         if spec.attach_healthy && is_healthy(&client, &base_url).await {
             tracing::info!("attached to a healthy server at {base_url}");
             on_log(format!("attaching to a healthy server at {base_url}"));
+            let child: Arc<Mutex<Option<tokio::process::Child>>> = Arc::new(Mutex::new(None));
+            let exit_probe = ExitProbe::new(Arc::clone(&child), None);
             return Ok(ServerProcess {
                 base_url,
                 token: None,
-                child: Arc::new(Mutex::new(None)),
+                child,
+                exit_probe,
+                identity: None,
+                adopted: None,
             });
         }
 
@@ -211,7 +287,8 @@ impl ServerProcess {
         let mut child = command
             .spawn()
             .with_context(|| format!("'{executable}' failed to start"))?;
-        tracing::info!("spawned {executable} (pid {:?}) in {folder}", child.id());
+        let pid = child.id();
+        tracing::info!("spawned {executable} (pid {pid:?}) in {folder}");
 
         // some children print a launch credential on stdout; the wait loop
         // below polls it
@@ -254,20 +331,15 @@ impl ServerProcess {
             });
         }
 
-        let mut process = ServerProcess {
-            base_url: base_url.clone(),
-            token: None,
-            child: Arc::new(Mutex::new(Some(child))),
-        };
-
+        let child = Arc::new(Mutex::new(Some(child)));
         let deadline = std::time::Instant::now() + spec.timeout;
-        loop {
+        let token = loop {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!("{}", spec.timeout_message);
                 return Err(anyhow!("{}", spec.timeout_message));
             }
             {
-                let mut guard = process.child.lock().expect("child lock");
+                let mut guard = child.lock().expect("child lock");
                 if let Some(child) = guard.as_mut()
                     && let Ok(Some(status)) = child.try_wait()
                 {
@@ -278,28 +350,295 @@ impl ServerProcess {
             match spec.readiness {
                 Readiness::HttpHealth => {
                     if is_healthy(&client, &base_url).await {
-                        return Ok(process);
+                        break None;
                     }
                 }
                 Readiness::LaunchCredential => {
-                    let token = token_slot.lock().expect("launch credential").clone();
-                    if let Some(token) = token {
-                        process.token = Some(token);
-                        return Ok(process);
+                    let found = token_slot.lock().expect("launch credential").clone();
+                    if let Some(found) = found {
+                        break Some(found);
                     }
                 }
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
-        }
+        };
+        // Capture after readiness: an npm shim has exec'd its runtime by now,
+        // so argv/exe describe the actual executing process.
+        let identity = pid.and_then(capture_managed_child_identity);
+        let exit_probe = ExitProbe::new(Arc::clone(&child), None);
+        Ok(ServerProcess {
+            base_url,
+            token,
+            child,
+            exit_probe,
+            identity,
+            adopted: None,
+        })
     }
 
     pub fn stop(&mut self) {
+        // An adopted child has no child handle: re-verify its exact persisted
+        // identity before signalling so a reused pid is never killed.
+        if let Some(identity) = self.adopted.take() {
+            if let Err(error) = terminate_verified_managed_child(&identity) {
+                tracing::warn!("adopted managed child was not stopped: {error}");
+            }
+        }
+        self.identity = None;
         // take (not just kill): the health poll must not report a crash for a
         // process the user stopped, and kill_on_drop finishes the job
         if let Some(mut child) = self.child.lock().expect("child lock").take() {
             let _ = child.start_kill();
         }
     }
+}
+
+// ---- managed-child identity and verified adoption ------------------------
+
+/// The current process start time from `/proc/<pid>/stat`: field 22, read
+/// after the final `)` of the comm field.
+#[cfg(target_os = "linux")]
+fn start_time_from_stat(stat: &str) -> Option<u64> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The real user id that owns the current process, or None if unavailable.
+#[cfg(target_os = "linux")]
+fn current_uid() -> Option<u32> {
+    // SAFETY: getuid reads the calling process's own real user id and cannot
+    // fail.
+    Some(unsafe { libc::getuid() })
+}
+
+#[cfg(target_os = "linux")]
+fn process_uid(pid: u32) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|metadata| metadata.uid())
+}
+
+/// Capture the actual executing identity of a managed child. Captured after
+/// readiness so an npm/shell shim has already exec'd its runtime. Returns
+/// None when the platform cannot prove identity or the process does not have
+/// one of this app's exact managed launch shapes (no new orphan shape).
+#[cfg(target_os = "linux")]
+pub(crate) fn capture_managed_child_identity(pid: u32) -> Option<ManagedChildIdentity> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let start_time = start_time_from_stat(&stat)?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv: Vec<String> = argv_from_cmdline(&String::from_utf8_lossy(&cmdline))
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if argv.is_empty() || managed_child_from_cmdline(&argv.join("\0")).is_none() {
+        return None;
+    }
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned());
+    Some(ManagedChildIdentity {
+        pid,
+        start_time,
+        argv,
+        executable,
+        cwd,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn capture_managed_child_identity(_pid: u32) -> Option<ManagedChildIdentity> {
+    None
+}
+
+/// The harness id and managed port named by an identity's exact argv.
+fn managed_child_command(identity: &ManagedChildIdentity) -> Option<(HarnessId, u16)> {
+    #[cfg(unix)]
+    {
+        let cmdline = identity.argv.join("\0");
+        match managed_child_from_cmdline(&cmdline)? {
+            ManagedChild::DshWeb { port } => Some((HarnessId::new("dsh"), port)),
+            ManagedChild::OpencodeServe { port } => Some((HarnessId::new("opencode"), port)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = identity;
+        None
+    }
+}
+
+/// Whether `cwd` names the expected workspace directory. Canonicalization is
+/// best-effort; the resolved `/proc/<pid>/cwd` and the persisted folder can
+/// differ only through symlinks.
+#[cfg(target_os = "linux")]
+fn same_directory(cwd: &str, expected: &Path) -> bool {
+    let cwd = Path::new(cwd);
+    if cwd == expected {
+        return true;
+    }
+    match (std::fs::canonicalize(cwd), std::fs::canonicalize(expected)) {
+        (Ok(cwd), Ok(expected)) => cwd == expected,
+        _ => false,
+    }
+}
+
+/// Verify the live process still matches the persisted identity, belongs to
+/// this user, is one of this app's managed argv shapes for the expected
+/// harness, and (for a workspace child) serves the expected directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_managed_child_identity(
+    identity: &ManagedChildIdentity,
+    expected_harness: &HarnessId,
+    expected_directory: Option<&Path>,
+) -> Result<(), String> {
+    let Some(uid) = current_uid() else {
+        return Err("could not determine the current user".into());
+    };
+    verify_managed_child_identity_for_uid(identity, expected_harness, expected_directory, uid)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_managed_child_identity_for_uid(
+    identity: &ManagedChildIdentity,
+    expected_harness: &HarnessId,
+    expected_directory: Option<&Path>,
+    expected_uid: u32,
+) -> Result<(), String> {
+    let current = capture_managed_child_identity(identity.pid)
+        .ok_or_else(|| "the stored pid is not a live managed harness child".to_string())?;
+    if current != *identity {
+        let mut fields = Vec::new();
+        if current.pid != identity.pid {
+            fields.push("pid");
+        }
+        if current.start_time != identity.start_time {
+            fields.push("start-time");
+        }
+        if current.argv != identity.argv {
+            fields.push("argv");
+        }
+        if current.executable != identity.executable {
+            fields.push("executable");
+        }
+        if current.cwd != identity.cwd {
+            fields.push("cwd");
+        }
+        return Err(format!(
+            "the live pid no longer matches the stored start-time/argv/executable ({})",
+            fields.join(", ")
+        ));
+    }
+    if process_uid(identity.pid) != Some(expected_uid) {
+        return Err("the stored pid is not owned by this user".into());
+    }
+    let Some((harness, _)) = managed_child_command(identity) else {
+        return Err("the stored argv is not an exact managed launch shape".into());
+    };
+    if &harness != expected_harness {
+        return Err(format!(
+            "the stored child argv names harness {harness}, not {expected_harness}"
+        ));
+    }
+    if let Some(expected_directory) = expected_directory {
+        let Some(cwd) = &identity.cwd else {
+            return Err("the stored child identity has no working directory".into());
+        };
+        if !same_directory(cwd, expected_directory) {
+            return Err("the stored child working directory does not match the workspace".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_managed_child_identity(
+    _identity: &ManagedChildIdentity,
+    _expected_harness: &HarnessId,
+    _expected_directory: Option<&Path>,
+) -> Result<(), String> {
+    Err("managed-child adoption is unavailable on this platform".into())
+}
+
+/// Verify a stored loopback endpoint matches the managed child's argv port.
+pub(crate) fn verify_managed_child_endpoint(
+    identity: &ManagedChildIdentity,
+    base_url: &str,
+) -> Result<(), String> {
+    let Some((_, port)) = managed_child_command(identity) else {
+        return Err("the stored argv is not an exact managed launch shape".into());
+    };
+    let expected = format!("http://127.0.0.1:{port}");
+    if base_url.trim_end_matches('/') != expected {
+        return Err("the stored endpoint does not match the child's loopback port".into());
+    }
+    Ok(())
+}
+
+/// Whether the live process still exactly matches an adopted identity and
+/// belongs to this user. Used by exit probes and before any adopted signal.
+#[cfg(target_os = "linux")]
+fn managed_child_identity_is_current(identity: &ManagedChildIdentity) -> bool {
+    let Some(current) = capture_managed_child_identity(identity.pid) else {
+        return false;
+    };
+    current == *identity && current_uid().is_some_and(|uid| process_uid(identity.pid) == Some(uid))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn managed_child_identity_is_current(_identity: &ManagedChildIdentity) -> bool {
+    false
+}
+
+/// Re-verify an adopted child and SIGTERM exactly that process. A changed
+/// start-time/argv/executable or a reused pid is refused, never killed.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_verified_managed_child(
+    identity: &ManagedChildIdentity,
+) -> Result<(), String> {
+    if !managed_child_identity_is_current(identity) {
+        return Err("the adopted child's identity no longer matches; refusing to signal".into());
+    }
+    let handle = pidfd_open(identity.pid)
+        .map_err(|error| format!("could not open the adopted child pid: {error}"))?;
+    if !managed_child_identity_is_current(identity) {
+        return Err("the adopted child changed before signalling; refusing to signal".into());
+    }
+    pidfd_signal(&handle, libc::SIGTERM)
+        .map_err(|error| format!("could not signal the adopted child: {error}"))?;
+    // Prefer the graceful stop, but do not return while the adopted child is
+    // still alive. A pidfd names the exact process even across the wait.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        if !managed_child_identity_is_current(identity) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !managed_child_identity_is_current(identity) {
+        return Ok(());
+    }
+    pidfd_signal(&handle, libc::SIGKILL)
+        .map_err(|error| format!("could not kill the adopted child: {error}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        if !managed_child_identity_is_current(identity) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("the adopted child did not exit after SIGKILL".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn terminate_verified_managed_child(
+    _identity: &ManagedChildIdentity,
+) -> Result<(), String> {
+    Err("managed-child adoption is unavailable on this platform".into())
 }
 
 // ---- stale managed children ----------------------------------------------
@@ -467,6 +806,24 @@ fn parent_pid_from_stat(stat: &str) -> Option<u32> {
 /// A failure is logged and startup continues.
 #[cfg(unix)]
 pub fn reap_stale_children() {
+    reap_stale_children_except(&[]);
+}
+
+/// Reap orphaned managed children except the identities already adopted by
+/// the caller. A protected identity is skipped only when the live process
+/// still exactly matches it; a dead/reused pid is not protected. This is the
+/// handoff T14 uses after adoption so the remainder is swept normally.
+#[cfg(unix)]
+pub fn reap_stale_children_except(protected: &[ManagedChildIdentity]) {
+    reap_stale_children_under_parent(protected, 1);
+}
+
+/// The scan behind the public sweep, parameterized by the parent pid that
+/// means "orphaned to init". Production always passes 1; the process tests use
+/// the test user's orphan subreaper so they can exercise a real orphan sweep
+/// without teaching production to trust a live parent such as a systemd unit.
+#[cfg(unix)]
+fn reap_stale_children_under_parent(protected: &[ManagedChildIdentity], orphan_parent: u32) {
     // SAFETY: getuid reads the calling process's own real user id; it has no
     // preconditions and cannot fail.
     let current_uid = unsafe { libc::getuid() };
@@ -486,10 +843,17 @@ pub fn reap_stale_children() {
         if pid == std::process::id() {
             continue;
         }
-        let Some(child) = stale_child_at(pid, current_uid) else {
+        if protected
+            .iter()
+            .any(|identity| identity.pid == pid && managed_child_identity_is_current(identity))
+        {
+            tracing::debug!("kept adopted managed child pid {pid} out of the stale sweep");
+            continue;
+        }
+        let Some(child) = stale_child_at_under_parent(pid, current_uid, orphan_parent) else {
             continue;
         };
-        if stop_stale_child(pid, child, current_uid) {
+        if stop_stale_child(pid, child, current_uid, orphan_parent) {
             stopped += 1;
         }
     }
@@ -502,16 +866,30 @@ pub fn reap_stale_children() {
 #[cfg(not(unix))]
 pub fn reap_stale_children() {}
 
+#[cfg(not(unix))]
+pub fn reap_stale_children_except(_protected: &[ManagedChildIdentity]) {}
+
 /// Read one process's parent, owner and command line and reduce them to the
 /// stale managed child they describe.
+/// Read one process's parent, owner and command line and reduce them to the
+/// stale managed child they describe. `orphan_parent` is the only parent
+/// accepted as an orphan holder; production passes 1.
 #[cfg(unix)]
-fn stale_child_at(pid: u32, current_uid: u32) -> Option<ManagedChild> {
+fn stale_child_at_under_parent(
+    pid: u32,
+    current_uid: u32,
+    orphan_parent: u32,
+) -> Option<ManagedChild> {
     use std::os::unix::fs::MetadataExt as _;
 
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let parent = parent_pid_from_stat(&stat)?;
     let owner = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    // Only the configured orphan holder is a stale candidate. A live parent
+    // (including a systemd user service supervised by systemd --user) is never
+    // treated as an orphan.
+    let parent = if parent == orphan_parent { 1 } else { parent };
     stale_managed_child(
         &String::from_utf8_lossy(&cmdline),
         parent,
@@ -523,7 +901,7 @@ fn stale_child_at(pid: u32, current_uid: u32) -> Option<ManagedChild> {
 /// Signal one stale child through a pidfd, after re-reading it through the
 /// same pid. Returns true when the signal was sent.
 #[cfg(target_os = "linux")]
-fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32) -> bool {
+fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32, orphan_parent: u32) -> bool {
     let handle = match pidfd_open(pid) {
         Ok(handle) => handle,
         Err(err) => {
@@ -538,7 +916,7 @@ fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32) -> bool {
     // been reused in between. The handle is the proof: it names one process,
     // and a signal through it can never reach a later process that reused the
     // pid (that would be an unrelated kill).
-    if stale_child_at(pid, current_uid) != Some(child) {
+    if stale_child_at_under_parent(pid, current_uid, orphan_parent) != Some(child) {
         return false;
     }
     match pidfd_terminate(&handle) {
@@ -563,8 +941,8 @@ fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32) -> bool {
 /// Non-Linux Unix has no pidfd, so re-read the process immediately before the
 /// signal; the window between the check and the kill is as small as it can be.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32) -> bool {
-    if stale_child_at(pid, current_uid) != Some(child) {
+fn stop_stale_child(pid: u32, child: ManagedChild, current_uid: u32, orphan_parent: u32) -> bool {
+    if stale_child_at_under_parent(pid, current_uid, orphan_parent) != Some(child) {
         return false;
     }
     // SAFETY: kill sends a signal to the pid this function just checked is an
@@ -607,6 +985,12 @@ fn pidfd_open(pid: u32) -> std::io::Result<std::os::fd::OwnedFd> {
 /// SIGTERM the process a pidfd names (Linux 5.3+).
 #[cfg(target_os = "linux")]
 fn pidfd_terminate(handle: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    pidfd_signal(handle, libc::SIGTERM)
+}
+
+/// Send one signal to the exact process a pidfd names.
+#[cfg(target_os = "linux")]
+fn pidfd_signal(handle: &std::os::fd::OwnedFd, signal: libc::c_int) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
     // SAFETY: the pidfd is live for this call. A null siginfo asks the kernel
@@ -615,7 +999,7 @@ fn pidfd_terminate(handle: &std::os::fd::OwnedFd) -> std::io::Result<()> {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
             handle.as_raw_fd(),
-            libc::SIGTERM,
+            signal,
             std::ptr::null::<libc::siginfo_t>(),
             0u32,
         )
@@ -627,7 +1011,7 @@ fn pidfd_terminate(handle: &std::os::fd::OwnedFd) -> std::io::Result<()> {
     }
 }
 
-async fn is_healthy(client: &reqwest::Client, base_url: &str) -> bool {
+pub(crate) async fn is_healthy(client: &reqwest::Client, base_url: &str) -> bool {
     matches!(
         client
             .get(format!("{base_url}/global/health"))
@@ -3755,5 +4139,488 @@ mod tests {
         assert_eq!(parent_pid_from_stat("not a stat line"), None);
         assert_eq!(parent_pid_from_stat("7 (dsh) R"), None);
         assert_eq!(parent_pid_from_stat(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_identity_gone(pid: u32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if capture_managed_child_identity(pid).is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("fake child {pid} did not exit");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reaper_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_node_runtime() {
+        let available = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        assert!(
+            available,
+            "node is required to build the managed-child process fixture"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adopted_stop_requires_the_exact_identity_before_signalling() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-adopt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-fake.js");
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("script");
+        let port = find_free_port().expect("port");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "node '{}' serve --hostname 127.0.0.1 --port {} >/dev/null 2>&1 & echo $!",
+                script.display(),
+                port
+            ))
+            .current_dir(&root)
+            .output()
+            .expect("spawn orphan");
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let identity = loop {
+            if let Some(identity) = capture_managed_child_identity(pid)
+                && identity.cwd.as_deref() == Some(root.to_string_lossy().as_ref())
+            {
+                break identity;
+            }
+            assert!(std::time::Instant::now() < deadline, "identity captured");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let harness = HarnessId::new("opencode");
+        assert!(verify_managed_child_identity(&identity, &harness, Some(&root)).is_ok());
+        assert!(
+            verify_managed_child_endpoint(&identity, &format!("http://127.0.0.1:{port}")).is_ok()
+        );
+
+        let mut wrong = identity.clone();
+        wrong.start_time = wrong.start_time.saturating_add(1);
+        let mut refused = ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, wrong);
+        refused.stop();
+        assert!(
+            capture_managed_child_identity(pid).is_some(),
+            "a mismatched identity is never signalled"
+        );
+        let mut wrong_pid = identity.clone();
+        wrong_pid.pid = std::process::id();
+        let mut refused_pid =
+            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, wrong_pid);
+        refused_pid.stop();
+        assert!(
+            std::fs::metadata(format!("/proc/{}", std::process::id())).is_ok(),
+            "a changed live pid is never signalled"
+        );
+
+        let mut adopted =
+            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, identity.clone());
+        adopted.stop();
+        wait_identity_gone(pid);
+        assert!(
+            terminate_verified_managed_child(&identity).is_err(),
+            "a dead child's stale identity is never signalled"
+        );
+        // SAFETY: cleanup only; ignore ESRCH.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    static NODE_HEALTH_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    fn node_health_args(port: u16) -> Vec<String> {
+        let script = NODE_HEALTH_SCRIPT.get().expect("script path");
+        vec![
+            script.to_string_lossy().into_owned(),
+            "serve".into(),
+            "--hostname".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn started_process_captures_its_actual_identity_and_endpoint() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-start-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-health-fake.js");
+        std::fs::write(
+            &script,
+            "const http=require('http'); const p=Number(process.argv[process.argv.indexOf('--port')+1]); http.createServer((req,res)=>{ if(req.url==='/global/health'){res.writeHead(200,{'content-type':'application/json'});res.end('{}');} else {res.writeHead(404);res.end();}}).listen(p,'127.0.0.1'); setInterval(()=>{},1000);\n",
+        )
+        .expect("script");
+        let _ = NODE_HEALTH_SCRIPT.set(script);
+        let port = find_free_port().expect("port");
+        let spec = LaunchSpec {
+            args: node_health_args,
+            env: || Vec::new(),
+            readiness: Readiness::HttpHealth,
+            timeout: Duration::from_secs(5),
+            attach_healthy: false,
+            capture_line: None,
+            timeout_message: "node fake health server did not start",
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let mut process = runtime
+            .block_on(ServerProcess::start(
+                spec,
+                "node",
+                &root.to_string_lossy(),
+                port,
+                |_| {},
+            ))
+            .expect("fake managed child starts");
+        let attachment = process.reattach().expect("captured managed child identity");
+        assert_eq!(attachment.base_url, format!("http://127.0.0.1:{port}"));
+        let harness = HarnessId::new("opencode");
+        assert!(verify_managed_child_identity(&attachment.identity, &harness, Some(&root)).is_ok());
+        assert!(
+            verify_managed_child_endpoint(
+                &attachment.identity,
+                &format!("http://127.0.0.1:{port}")
+            )
+            .is_ok()
+        );
+        let pid = attachment.identity.pid;
+        process.stop();
+        wait_identity_gone(pid);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_child_with_a_live_parent_is_never_reaped() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-live-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-live-parent-fake.js");
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("script");
+        let port = find_free_port().expect("port");
+        let mut child = std::process::Command::new("node")
+            .args([
+                script.to_string_lossy().as_ref(),
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("live-parent fake child starts");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if capture_managed_child_identity(pid).is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "identity captured");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reap_stale_children_except(&[]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            capture_managed_child_identity(pid).is_some(),
+            "a managed child with a live parent is not a stale orphan"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct SystemdServiceGuard {
+        unit: String,
+        pid: u32,
+        root: std::path::PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SystemdServiceGuard {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", &self.unit])
+                .output();
+            // SAFETY: cleanup only; ignore ESRCH.
+            unsafe {
+                libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_user_service_with_managed_argv_is_not_reaped_as_an_orphan() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let probe = std::process::Command::new("systemd-run")
+            .args(["--user", "--quiet", "--wait", "--collect", "true"])
+            .output();
+        if !probe.is_ok_and(|output| output.status.success()) {
+            eprintln!("systemd user session unavailable; skipping systemd-owned process check");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-systemd-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-systemd-fake.js");
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("script");
+        let port = find_free_port().expect("port");
+        let unit = format!("warp-agent-t11-systemd-{}-{}", std::process::id(), port);
+        let started = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--quiet",
+                "--unit",
+                &unit,
+                "--property=Type=exec",
+                "--collect",
+                "node",
+                script.to_string_lossy().as_ref(),
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .output();
+        if !started.is_ok_and(|output| output.status.success()) {
+            eprintln!("systemd-run unavailable; skipping systemd-owned process check");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            let output = std::process::Command::new("systemctl")
+                .args(["--user", "show", "-p", "MainPID", "--value", &unit])
+                .output();
+            if let Ok(output) = output
+                && output.status.success()
+                && let Ok(pid) = String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .parse::<u32>()
+                && pid > 0
+                && capture_managed_child_identity(pid).is_some()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "systemd service MainPID captured"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _service = SystemdServiceGuard { unit, pid, root };
+        reap_stale_children_except(&[]);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            capture_managed_child_identity(pid).is_some(),
+            "a systemd-owned managed service is not a stale orphan"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn orphan_sweep_reaps_unprotected_children_and_keeps_a_protected_identity() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-orphan-sweep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-orphan-fake.js");
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("script");
+        let port = find_free_port().expect("port");
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "node '{}' serve --hostname 127.0.0.1 --port {} >/dev/null 2>&1 & echo $!",
+                script.display(),
+                port
+            ))
+            .current_dir(&root)
+            .output()
+            .expect("spawn orphan");
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let identity = loop {
+            if let Some(identity) = capture_managed_child_identity(pid) {
+                break identity;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "orphan identity captured"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let parent = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| parent_pid_from_stat(&stat))
+            .expect("parent pid");
+        reap_stale_children_under_parent(std::slice::from_ref(&identity), parent);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            capture_managed_child_identity(pid).is_some(),
+            "a protected exact identity is excluded from the stale sweep"
+        );
+        reap_stale_children_under_parent(&[], parent);
+        wait_identity_gone(pid);
+        // SAFETY: cleanup only; ignore ESRCH.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_verification_rejects_wrong_owner_harness_endpoint_or_fields() {
+        let _guard = reaper_test_lock();
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-verify-fake.js");
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("script");
+        let port = find_free_port().expect("port");
+        let port_text = port.to_string();
+        let mut child = std::process::Command::new("node")
+            .args([
+                script.to_string_lossy().as_ref(),
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port_text,
+            ])
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("fake child starts");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let identity = loop {
+            if let Some(identity) = capture_managed_child_identity(pid) {
+                break identity;
+            }
+            assert!(std::time::Instant::now() < deadline, "identity captured");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let opencode = HarnessId::new("opencode");
+        assert!(verify_managed_child_identity(&identity, &opencode, Some(&root)).is_ok());
+        let wrong_harness = HarnessId::new("dsh");
+        assert!(
+            verify_managed_child_identity(&identity, &wrong_harness, None).is_err(),
+            "a mismatched harness association is rejected"
+        );
+        assert!(
+            verify_managed_child_identity(&identity, &opencode, Some(&root.join("other"))).is_err(),
+            "a mismatched workspace association is rejected"
+        );
+        let wrong_port = if port == u16::MAX { 1 } else { port + 1 };
+        assert!(
+            verify_managed_child_endpoint(&identity, &format!("http://127.0.0.1:{wrong_port}"))
+                .is_err(),
+            "a mismatched endpoint port is rejected"
+        );
+        let uid = current_uid().expect("uid");
+        assert!(
+            verify_managed_child_identity_for_uid(&identity, &opencode, Some(&root), uid + 1)
+                .is_err(),
+            "an owner mismatch is rejected"
+        );
+        let mut wrong_argv = identity.clone();
+        wrong_argv.argv[1] = "/tmp/other-opencode.js".into();
+        assert!(verify_managed_child_identity(&wrong_argv, &opencode, Some(&root)).is_err());
+        let mut wrong_exe = identity.clone();
+        wrong_exe.executable = Some("/nonexistent/opencode".into());
+        assert!(verify_managed_child_identity(&wrong_exe, &opencode, Some(&root)).is_err());
+        let mut wrong_pid = identity.clone();
+        wrong_pid.pid = u32::MAX - 1;
+        assert!(verify_managed_child_identity(&wrong_pid, &opencode, None).is_err());
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

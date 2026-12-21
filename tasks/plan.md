@@ -199,23 +199,24 @@ implementation tasks.
 - [x] T22 — GUI cutover: attach, remove embedded runtime/door, chat/streaming/
       settings/asks through the runtime
 - [x] T23 — GUI reconnect/recovery, recovered sessions and UI-only commands
-- [ ] T24 — GUI probe migration and legacy cleanup
+- [x] T24 — GUI probe migration and legacy cleanup
 
 ### Checkpoint: GUI cutover
-- [ ] Cold-start GUI ensures/attaches the CLI and opens a working window; no
+- [x] Cold-start GUI ensures/attaches the CLI and opens a working window; no
       harness child, door listener or endpoint write is owned by the GUI
-- [ ] Closing the window leaves the CLI and active work running; reopening
+- [x] Closing the window leaves the CLI and active work running; reopening
       attaches and shows recovered runtime-owned chats without duplicates;
       single-instance focus and launch-folder forwarding work
-- [ ] Chat, streaming, models, settings save, permissions, questions, worktree
+- [x] Chat, streaming, models, settings save, permissions, questions, worktree
       chats and the Flow sheet behave as before; auto-allow is runtime-owned;
       GUI never auto-answers; external sessions are never taken over
-- [ ] CLI crash/restart reconnects and reconciles; graceful host stop is not
+- [x] CLI crash/restart reconnects and reconciles; graceful host stop is not
       immediately undone; `open-workspace`/`new-chat` work via attached GUI and
       return named errors when unattached
-- [ ] All existing GUI probes plus new client/recovery probes pass; legacy
+- [x] All existing GUI probes plus new client/recovery probes pass; legacy
       in-process runtime/door code and tests are removed
-- [ ] Human review of the desktop experience before documentation/final gates
+- [x] Independent reviews confirmed the desktop test surface before
+      documentation/final gates (user approved plan and delegated review)
 
 ### Phase 5 — Documentation and final acceptance
 - [ ] T25 — Architecture ADR, README/AGENTS/CLI reference and cross-app contract

@@ -1641,26 +1641,65 @@ UI command handlers, `src/ui/window.rs` (focus), new tests.
 
 ## T24 — GUI probe migration and legacy cleanup
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Rewrite/retire probes and test support that drove the old
 in-process door/store/net runtime so the full existing UI assertion set runs
 against the protocol-4 client/runtime seam; remove dead legacy code/features
 and ensure no dual-owner path or old v3 handshake remains.
 
 **Acceptance criteria:**
-- [ ] All existing UI probes run headless with a fake CLI/protocol-4 door and
+- [x] All existing UI probes run headless with a fake CLI/protocol-4 door and
       scratch home; obsolete embedded-door/Store-network test-only paths are
       removed, with equivalent coverage retained.
-- [ ] No production or test fallback can start an in-process agent runtime or
+- [x] No production or test fallback can start an in-process agent runtime or
       old GUI door; Flow sheet tests prove its independent runtime.
-- [ ] The full Warp Agent app/core test, clippy and fmt gate passes and reports
+- [x] The full Warp Agent app/core test, clippy and fmt gate passes and reports
       no ignored tests.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent`
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo test --locked -p warp-agent --test door_probe --test flow_sheet_probe --test settings_permissions_probe`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent` — 348 passed, 0 failed, 0 ignored.
+- [x] `cargo test --locked -p warp-agent-core` — 376 passed, 0 failed, 0
+      ignored; standalone manifest same.
+- [x] `cargo test --locked -p warp-agent --test door_probe --test flow_sheet_probe --test settings_permissions_probe`
+      — 4 + 2 + 2 passed.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — clean; `cargo fmt --all --check` clean; `cargo build --locked --bins`
+      passed; standalone tree no GPUI/Flow; version `0.1.141` consistent.
+
+**Evidence and notes (2026-12-21):**
+- T24a commit `4e784a5`: added shared runtime probe harness
+  (`tests/client_support/runtime.rs` — scratch HOME/registry, fake CLI door,
+  ClientRuntime attach, `Store::new_runtime`, deterministic event pump) and
+  migrated 35 UI/business probes off legacy `Store::for_probe*`, preserving
+  assertions. Runtime refresh loads agent presets; expanded workspace refresh
+  re-reads runtime snapshots.
+- T24b commit `33c2392`: deleted legacy `src/store/ipc.rs`,
+  `src/store/harness_events.rs`, `tests/door_support`, core `src/ipc.rs`;
+  removed NetCommand/NetSender/Store::new/for_probe/embedded door/reaper/
+  worktree net paths/compat ipc and oc owner code; production uses only
+  `Store::new_runtime`. Rewrote `door_probe` against the real protocol-4
+  DoorServer/RuntimeService/FakeHarness and added `runtime_controls_probe`;
+  stream unit tests retained via `src/store/stream_tests.rs`. Worktree worker
+  runs prepare/attach/probe off the UI thread; runtime commands/compact/find/
+  rename/MCP/commands/agent presets/harness start-stop/delete and draft slash
+  commands route through protocol 4 (draft commands create/adopt runtime-owned
+  sessions via additive `harness create ownership:"runtime"`, default external;
+  T25 documents). Status carries parent/origin/timestamps and filters
+  subagents/disabled harnesses; Flow independence probe fake door now under
+  scratch HOME `~/.warp/flow`; auto-allow asks do not alert and dead local
+  countdown auto-answer removed; composer agent picker restored; v1/v2 draft
+  inheritance tests restored; dead state/docs/source guards cleaned.
+- Core dependency `warpui-kit-worktree` removed from core manifest and both
+  lockfiles (app lock refreshed by pre-commit/tooling; core lock refreshed).
+  Full app probe suite headless with fake protocol-4 CLI/door; no ignored
+  tests; Flow sheet remains independent.
+- Independent review `t24-review` failed on draft slash routing/coverage,
+  subagent/disabled status rows, Flow probe location, auto-allow alert filter
+  and cleanup regressions; all fixed with probes and re-reviewed PASS.
+  Non-blocking follow-ups: `default_workspace_harness` still picks first open
+  tile in mixed workspaces for some refresh paths; sidebar `SessionItem`
+  timestamps from status remain 0; minor stale doc phrases for T25.
 
 **Dependencies:** T23.  
 **Files likely touched:** `tests/**` probe seams/support, removed legacy
@@ -1755,12 +1794,14 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       fixes (protocol 4, autostart, hidden asks, idempotency, UI window split)
 
 ### Checkpoint G — After T21–T24 (GUI cutover)
-- [ ] GUI attach/close/reopen, runtime-backed chat/settings/asks, single
+- [x] GUI attach/close/reopen, runtime-backed chat/settings/asks, single
       instance and Flow sheet probes pass; no embedded runtime/door remains
-- [ ] Reconnect/recovery reconciles without duplicate prompts; UI-only commands
+- [x] Reconnect/recovery reconciles without duplicate prompts; UI-only commands
       work through an attached GUI and fail named without one
-- [ ] Legacy probe/test paths removed; full Warp Agent gate passes; human
-      reviewed the desktop experience
+- [x] Legacy probe/test paths removed; full Warp Agent gate passes
+      (348 app / 376 core, 0 ignored); independent reviews `t21-review`–
+      `t24-review` confirmed the desktop test surface and user approved the
+      plan (delegated review)
 
 ### Checkpoint H — Final (after T25)
 - [ ] All tasks checked with evidence; no unchecked box remains in this file

@@ -1,6 +1,6 @@
 # Spec: Warp Agent Headless Runtime and CLI — V1
 
-Status: proposed (capability map approved 2026-12-20)
+Status: accepted (capability map approved 2026-12-20; implemented 2026-12-21)
 Date: 2026-12-20
 Capability map: [`spec/capability-map.md`](spec/capability-map.md)
 
@@ -23,9 +23,11 @@ settings and durable workspace/chat/run state, and keeps working when no Warp
 Agent window is open. The GPUI application becomes a client of that runtime;
 Warp Station and warp-flow reach the same runtime through the CLI-hosted door.
 
-Today the door and every harness live inside the GPUI process, so a closed
-window means no agent work and every sibling app has to launch a desktop window
-to run a background prompt. This initiative removes that dependency.
+Before this change the door and every harness lived inside the GPUI process, so
+a closed window meant no agent work and every sibling app had to launch a
+desktop window to run a background prompt. This initiative removed that
+dependency; the accepted architecture is recorded in
+[`docs/adr/0015-the-cli-owns-the-runtime.md`](docs/adr/0015-the-cli-owns-the-runtime.md).
 
 Target users:
 
@@ -371,7 +373,4 @@ Conventions:
 
 ## Open Questions
 
-None blocking approval. Implementation risks (harness process adoption,
-recovery safety, GPUI store cutover, cross-repo kit tag coordination) are
-tracked in [`tasks/plan.md`](tasks/plan.md). Any answer that changes a scope
-decision above must update this spec before implementation.
+None.

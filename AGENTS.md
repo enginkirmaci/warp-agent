@@ -2,92 +2,158 @@
 
 Read [`../warp-suite/AGENTS.md`](../warp-suite/AGENTS.md) first. This file adds
 only the app-specific facts. The user-facing description is in
-[`README.md`](README.md).
+[`README.md`](README.md); the CLI reference is [`docs/cli.md`](docs/cli.md) and
+the architecture decision is
+[`docs/adr/0015-the-cli-owns-the-runtime.md`](docs/adr/0015-the-cli-owns-the-runtime.md).
 
 ## Shape
 
-A library (`warp_agent`) plus a thin GUI binary: `src/lib.rs` owns the module
-list and `run()`, `src/main.rs` only carries the Windows console attribute and
-calls `warp_agent::run()`. The boundary exists so a probe can open the real
-`WarpWindow`. A second console binary, `src/bin/warp-agent-cli.rs`, imports only
-`warp_agent_core` and the suite platform crates; it never imports this library
-or the UI framework. Its host/client/doctor logic lives in the core
-(`host.rs`, `client.rs`, `doctor.rs`), with the CLI contract in
-[`docs/cli.md`](docs/cli.md). Keep `default-run = "warp-agent"` and
-`gui_bin = "warp-agent"` in `app.toml`.
+The package builds two binaries. `warp-agent` is the GPUI desktop app: a library
+(`warp_agent`) plus a thin `src/main.rs` that carries the Windows console
+attribute and calls `warp_agent::run()`. `warp-agent-cli` is the console
+companion: `src/bin/warp-agent-cli.rs` plus its `actions.rs`/`read.rs` modules;
+it imports only `warp_agent_core` and the suite platform crates, never this
+library or GPUI, and never launches the GUI. Keep `default-run = "warp-agent"`
+and `gui_bin = "warp-agent"` in `app.toml`.
 
-The app's files live at the current suite layout only: `~/.warp/agent` for
-settings, UI state, the model cache, the General workspace and the door
-endpoint, and `~/.warp/logs` for logs. `settings.json`, `ui.json` and the model
-cache are versioned documents at the current `schema_version`; an unversioned,
-older-schema or non-object file is unsupported — load logs it, reads defaults
-and leaves the file untouched, with no importer.
+`crates/warp-agent-core` is the UI-free runtime: paths, logging, settings and
+model cache, harness adapters (`harness/`, `oc.rs`, `dsh.rs`), the runtime
+service and durable state/recovery, the protocol-4 door server and blocking
+client, host lifecycle (`host.rs`), doctor (`doctor.rs`) and query payload
+mapping (`query.rs`). The GUI is a client: `src/startup.rs` resolves and
+attaches to the headless host, `src/client.rs` is the protocol-4 adapter,
+`src/flow_runtime.rs` runs the Flow door client on its own worker, and
+`src/store/**` is presentation/view state over runtime events and snapshots.
+
+The runtime is the single writer of `~/.warp/agent/settings.json`,
+`cache/models.json`, `runtime.json`, `runs/` and the door endpoint; the GUI
+writes only `ui.json` under `~/.warp/agent`. `~/.warp/logs` is the suite's
+shared log directory and the General workspace lives at
+`~/.warp/agent/general`. Current-schema versioned documents are the only
+supported format: an unversioned, older-schema, non-object or newer document is
+left untouched, read as defaults and named as unsupported, with no importer.
 
 ## Startup order
 
 1. `logging::initialize()`; keep the guard. Then
    `services::install_panic_hook()`.
-2. `ipc::try_forward(&folders)` — a live instance takes the launch folders and
-   this process exits; a second launch never opens a second window.
-3. `Store::new`, `bootstrap::init` (the retheme closure re-derives
-   `store.fonts` and `store.accent`), then the composer key bindings, the
-   launch folders, the net-event pump and the countdown loop.
+2. `startup::launch_folders` and `startup::prepare`: resolve the companion
+   `warp-agent-cli` beside the registered `warp-agent` (shared
+   `warpui_kit_platform::agent` helper, no PATH fallback), ensure the headless
+   host, and attach as the one GUI (`gui-attach`) over protocol 4. A second GUI
+   gets `gui-already-attached` (the host sends `focus` to the attached GUI),
+   forwards its launch folders as `open-workspace`, and exits without a window. A
+   missing companion, spawn failure, old/unknown owner, auth refusal or timeout
+   shows the named startup error view and exits; there is no embedded fallback.
+3. Inside `application().run`: spawn the GUI-owned Flow worker and start
+   `Store::new_runtime` over the attached client; run `bootstrap::init`, bind
+   the composer/Flow keys, open launch folders, pump client events and Flow
+   events on separate lanes, run the 1 Hz tick, start font-scale tracking, open
+   the window, and on quit/window-close call `Store::shutdown` (local client and
+   Flow worker only) and quit. Never send door `shutdown` from the GUI.
 
 ## Headless host and CLI
 
-`serve` is the only command that initializes logging and owns a runtime. It
-takes the cross-platform file lock `~/.warp/agent/instance.lock`, treats a live
-protocol-4 endpoint as idempotent success, and refuses an old/unknown owner
-without stealing it. `start` spawns `serve` detached only when no listener
-answers; `stop` never auto-starts and never kills an old owner; `doctor` is
-standalone, read-only and creates no file or log. The CLI prints the family
-version line before touching paths, and its help/version/usage paths create no
-files. Tests set `WARP_AGENT_DISABLE_REAP=1` on spawned hosts so the process
-table sweep never touches the developer machine (adoption still runs).
+`serve` is the only command that initializes shared logging and owns a runtime.
+It takes the OS lock `~/.warp/agent/instance.lock`, treats a live protocol-4
+endpoint as idempotent success, refuses an old/unknown owner without stealing or
+killing it, adopts/reaps/recover runtime state before publishing, and runs a
+final port-aware admission before writing `ipc.token`/`ipc.port`. It installs
+signal watchers before recovery and cleans up on a signal during startup.
+`start` is a detached `serve` launcher with the short-lived `start.lock`
+single-flight; `stop` is passive and never kills an old owner; `doctor` is
+standalone/read-only and creates no file or log. Help, version and usage errors
+answer before touching paths and create no files. Tests set
+`WARP_AGENT_DISABLE_REAP=1` on spawned hosts so the machine-wide orphan sweep
+never touches the developer machine (adoption still runs).
 `warp_agent_core::client::DoorClient` is the shared blocking protocol-4 client
-for the CLI and later headless commands.
+used by the CLI and headless commands.
 
-## The door (owned here)
+`warpui_kit_platform::agent` is the shared companion resolver/ensure helper:
+`companion_path` only accepts an executable `warp-agent-cli[.exe]` beside the
+verified registered `warp-agent`; `probe` is passive; `ensure_started` blocks
+single-flight, spawns `serve` detached with null stdio (no console on Windows),
+re-reads endpoint files and waits for an authenticated protocol-4 ping. It never
+launches the GUI. Call the blocking ensure off a UI thread.
 
-The wire contract lives in `warpui_kit_platform::door`; warp-agent is the
-server and Warp Station is the client. Endpoints are
-`~/.warp/agent/ipc.{port,token}`: one token line, then one `{"id", "cmd"}`
-request and one answer.
+## The protocol-4 door (CLI-owned)
 
-- Commands: `ping`, `open-workspace`, `new-chat`, `run-prompt`, `cancel`,
-  `models`, `status`, and the `harness`/`subscribe`/`unsubscribe` namespace.
-- `run-prompt`'s run id is the door's, not the client's: the answer keeps the
-  client's `id` and adds the minted `run`. Two connections may both ask with
-  id 1, so the door mints above the client namespace and translates a client's
-  `cancel`/`run` filter back.
-- The reader owns its socket on a task of its own and hands over whole lines;
-  the connection's `select!` must never poll a `read_line` future it may drop
-  (tokio's `read_line` is not cancel safe).
-- Quit waits (bounded) for the net thread to confirm its adapters and children
-  are stopped and the door unpublished.
-- The app works fully standalone; a missing client changes nothing.
-- **Changing a command, a field or an endpoint file name is a cross-app
-  contract change: update Warp Station in the same commit.**
+The wire contract's shared constants live in `warpui_kit_platform::door`
+(`PROTOCOL = 4`); the server is `warp_agent_core::door` and the headless client
+is `warp_agent_core::client`. Endpoints stay
+`~/.warp/agent/ipc.{port,token}`: one token line, then `{"id", "cmd", ...}`
+requests/answers and unsolicited pushes.
+
+- Commands: `ping`, `status`, `models`, `run-prompt`, `run`, `runs`, `cancel`,
+  `harness`, `subscribe`/`unsubscribe`, `settings`/`settings-set`, `asks`,
+  `shutdown`, `gui-attach`, `gui-reply`, and GUI-only `open-workspace`/`new-chat`.
+- `run-prompt` answers immediately with a durable `{run, state}`; client
+  idempotency keys dedupe before any prompt is sent. `run`/`runs`/`cancel` and
+  run subscriptions use the durable id; snapshots never include prompts or
+  transcripts. A prompt into an external session is refused with `invalid:`.
+- Ownership: `harness create` records an **external** session by default; the
+  GUI's draft slash/catalog path passes `"ownership": "runtime"`. `fork`
+  inherits the parent's ownership; `harness send_prompt` turns are client-owned.
+  External/unmanaged sessions are persisted but never adopted, auto-continued
+  or auto-deleted; an explicit runtime-owned prompt into an unmanaged session
+  records it as runtime-owned.
+- GUI control: `gui-attach` is exclusive per live connection; a second attach
+  gets `gui-already-attached` and the live GUI gets a `focus` push.
+  `gui-call`/`gui-reply` proxy `open-workspace`/`new-chat` with bounded waits;
+  without a GUI they answer `gui-required:`, and a mid-call disconnect answers
+  `gui-disconnected:`. Closing the GUI connection detaches it and never stops
+  the runtime.
+- Pending asks: `asks` (and `status.asks`, refreshed by status pushes) expose
+  pending permissions/questions plus the runtime auto-allow policy; `ask`
+  pushes carry `asked`/`updated`/`resolved`/`reply-failed`. Replies stay in the
+  harness namespace (`reply_permission`/`reply_form`). The runtime arms and
+  ticks auto-allow and never auto-answers questions; the GUI only renders and
+  sends manual replies.
+- Hidden background sessions stay out of `status`, `chat list`, `harness
+  sessions`/`session` and all raw harness content, except the four ask lifecycle
+  events (`permission-asked`/`permission-replied`/`question-asked`/
+  `question-resolved`) and the ask reply/introspection methods (`permissions`,
+  `forms`, `reply_permission`, `reply_form`); every other hidden-session call
+  returns `not-found: session ...`.
+- The reader owns its socket cancel-safely on its own task; never poll a
+  `read_line` future that may be dropped. A dropped client connection must not
+  cancel a durable mutation.
+- **Changing a command, field, endpoint file or error prefix is a cross-app
+  contract change: update `warp-suite/README.md`, the shared kit constants and
+  Warp Station/warp-flow/GUI in the same landing window.**
+
+## Ownership and recovery
+
+Only runtime-owned prompt turns (door `run-prompt`, CLI `run`, GUI chat sends
+through the runtime) auto-recover. Recovery is bounded and same-session: a
+completed/active turn is never re-prompted, a waiting question stays waiting,
+an idle turn gets a bounded continuation prompt, an unrecoverable turn is
+explicitly `interrupted`/`failed`, and cancel wins. Clean `stop` preserves
+recoverable runtime-owned runs for the next start; explicit `cancel` stays
+cancelled. Verified surviving managed children are adopted before the exact-shape
+reaper runs. Auto-allow follows current settings headlessly; questions are never
+auto-answered; exactly-once tool side effects are not promised. Flow's harness
+sessions and workflow gates are external to all of this.
 
 ## The Flow surface
 
-`src/flow.rs` is the client of warp-flow's own door; warp-flow owns it and the
-contract is [warp-suite's cross-app
-contracts](https://github.com/enginkirmaci/warp-suite/blob/main/README.md#cross-app-contracts).
-`runs` is pull-only, so it is polled every 3 s. The token is regenerated every
-launch, so the endpoint files are re-read on every attempt and an absent door
+`src/flow.rs` is the client of warp-flow's own door; `src/flow_runtime.rs` runs
+it on a GUI-owned OS thread/tokio runtime with its own event lane, independent
+of the agent client. warp-flow owns the contract (see warp-suite's cross-app
+contracts). `runs` is pull-only and polled every 3 s; the token is regenerated
+every launch, so endpoint files are re-read on every attempt and an absent door
 is a normal, named state — never a panic, never a blocked UI.
-
 **Starting a run has no verb on purpose**: it stays warp-flow's action. Do not
-add a start verb, a tile kind or a second board here — the door exists so both
-UIs answer one writer (ADR-0012).
+add a start verb, a tile kind or a second board here (ADR-0012).
 
 ## Harnesses
 
-`oc.rs` owns the `opencode serve` children (one per workspace) and `dsh.rs` the
-one shared `dsh web`; `harness/` holds the `Harness` trait, the registry and
-the two adapters that translate each wire format into the typed
-`HarnessEvent`. No store code parses a harness format.
+`crates/warp-agent-core/src/oc.rs` owns the `opencode serve` children (one per
+workspace) and `dsh.rs` the one shared `dsh web`; `harness/` holds the
+`Harness` trait, the registry and the adapters that translate each wire format
+into the typed `HarnessEvent`. The host owns every managed child and its
+reaper; the GUI never spawns or reaps a harness child, and no store code parses
+a harness format.
 
 - dsh's launch token is exchanged at `/connect` for a `dsh-auth-*` cookie that
   dies with its WebSocket, so every reconnect re-exchanges it.
@@ -98,8 +164,8 @@ the two adapters that translate each wire format into the typed
   follow opts in with `assistantStream: true` (an older server that refuses it
   is retried without, so a chat never goes dark for a nicer stream), live part
   ids follow `fold_assistant_message`'s numbering so the durable commit
-  replaces them in place, and a chunk gap or an abandoned attempt retracts
-  the rows instead of splicing text the log never committed.
+  replaces them in place, and a chunk gap or an abandoned attempt retracts the
+  rows instead of splicing text the log never committed.
 - A reconnect rebuilds that presentation from the follow's own baseline
   (`assistantStream.activeAttempt.stream`, the compact runs the server keeps
   for reconnecting followers) by folding it through the same rule: the text
@@ -127,8 +193,10 @@ the two adapters that translate each wire format into the typed
   `tool-{callId}`, the durable `tool/call`'s own); its arguments may not parse
   until complete, so the row carries the name and state and the input lands
   when the prefix parses.
-- All network work is on a dedicated OS thread with its own tokio runtime.
-  Never do file IO, HTTP or process work on the GPUI main thread.
+- All network/file/process work stays off the GPUI main thread: the CLI host
+  runs its own tokio runtime and manages children, while the GUI's protocol-4
+  client has its own OS thread. Never do file IO, HTTP or process work on the
+  GPUI main thread.
 
 ## Runs and their tree
 
@@ -149,12 +217,16 @@ session's agent working" for chats and runs alike.
 - One tree, three readers: the flyout (`tile_agents`, re-based so a direct
   child reads depth 0), the title bar's panel (`panel_rows`), and the door's
   status. The chip and the OS title count **chats**, never runs.
+- The runtime status snapshot carries each session's `parent`, `origin`,
+  `created_ms` and `updated_ms` plus ownership. The GUI uses those rows as the
+  authority for its workspace/chat lists, drops external and disabled-harness
+  rows and files subagent rows under their parent instead of the sidebar.
 - A subagent is never a sidebar chat, even when a list row forgot its parent:
   `origin: subagent` is enough.
-- Every ask lands in the **root chat** of its lineage; a subagent's own chat
-  shows *Needs you* on its row but draws no card. Closing a chat re-parks its
-  pending cards (`repark_pending_cards`), because dsh has no pull that could
-  restore one.
+- Every ask lands in the **root chat** of its lineage (the ask contract's
+  `owner_session`); a subagent's own chat shows *Needs you* on its row but
+  draws no card. Closing a chat re-parks its pending cards
+  (`repark_pending_cards`), because dsh has no pull that could restore one.
 - Stop routes by depth: a child goes through `subagents/interruptByUser`,
   a chat through `session/cancel` (`harness/dsh.rs`'s `interrupt_call`).
 
@@ -173,9 +245,9 @@ and the player is `warpui_kit_platform::alert`; neither grows here.
   the existing 1 Hz countdown loop, **above** `tick_countdowns`'s early return —
   a store with no auto-allow countdown has no tick at all otherwise.
 - Two filters are load-bearing: a subagent's `session.idle` is not its own
-  event (its parent is still working), and a permission the auto-allow
-  countdown armed is not an ask (the app is already answering it). Without them
-  every turn rings and a self-answered card says "Needs you".
+  event (its parent is still working), and a permission the runtime's
+  auto-allow countdown owns is not an ask (the runtime is already answering
+  it). Without them every turn rings and a self-answered card says "Needs you".
 - `session.idle` hands its `(stopped, elapsed)` to both surfaces from one read
   (`note_turn_duration`), so the transcript's "done in …" line and the alert
   cannot disagree.
@@ -184,8 +256,11 @@ and the player is `warpui_kit_platform::alert`; neither grows here.
 
 A chat can run in a worktree of its repository; `warpui-kit-worktree` owns
 every rule (create, list, remove, prune, attach, branch naming) and this app
-never runs git itself. A worktree in `ui.json` is an ordinary workspace entry,
-so the settings contract did not change.
+never runs git itself. The GUI's worktree worker creates the checkout off the
+UI thread before a draft's first send, installs the folder as a workspace and
+passes it to the runtime as the prompt's workspace; the runtime accepts the
+folder and never runs git. A worktree in `ui.json` is an ordinary workspace
+entry, so the settings contract did not change.
 
 ## The patch folds
 
@@ -202,13 +277,17 @@ wheel step be read as transcript scrolling.
   band inside the family's `fold_body`, which is also what keeps a long patch
   from growing its transcript row without limit.
 - `tests/diff_fold_probe.rs` asserts the mounted scroller, so a drift back to
-  `render_diff` fails in a drawn window. `plans/diff-view.md` phase 6 and the
-  kit's `diff_consumers_probe` name the same contract from the other side.
+  `render_diff` fails in a drawn window. warp-suite's `plans/diff-view.md`
+  phase 6 and the kit's `diff_consumers_probe` name the same contract from the
+  other side.
 
 ## Tests
 
-`cargo test -p warp-agent` runs the probes; the capture hooks are
-`WARP_AGENT_PAGE`, `WARP_AGENT_SHORTCUTS=1` and `WARP_AGENT_FLOW=1`.
+`cargo test --locked -p warp-agent` and `-p warp-agent-core` run the probes;
+the capture hooks are `WARP_AGENT_PAGE`, `WARP_AGENT_SHORTCUTS=1` and
+`WARP_AGENT_FLOW=1`. Probes use a scratch `HOME`, fake protocol-4 hosts/doors
+and fake harnesses; none opens a real Warp Agent window, launches a real
+harness or touches the developer's `~/.warp/agent`.
 
 The shared build cache and the `.cargo/config.toml` kit override are in
 [`local-setup.md`](../warp-suite/docs/agents/local-setup.md).
@@ -233,15 +312,17 @@ press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
 
 ## Platform notes
 
-- The packaged Windows exe uses `windows_subsystem = "windows"`; debug builds
-  keep the console.
-- Managed `serve`/`dsh` children are spawned from transient blocking workers,
-  so Linux `PR_SET_PDEATHSIG` must not be used: it fires when the *parent
-  thread* exits and killed every child ~20 s after launch. The app owns the
-  child through `kill_on_drop`/`StopServer`, and `oc::reap_stale_children()`
-  sweeps managed shapes orphaned by a SIGKILL on startup. **If you add a
-  long-lived child, give it the same cleanup and add its argv shape to that
-  sweep.**
+- The packaged Windows GUI exe uses `windows_subsystem = "windows"`; debug
+  builds keep the console. `warp-agent-cli` is a console binary with no
+  `windows_subsystem`, and the suite build stages both executables beside each
+  other.
+- Managed harness children are spawned by the host's blocking workers, so
+  Linux `PR_SET_PDEATHSIG` must not be used: it fires when the *parent thread*
+  exits and killed every child ~20 s after launch. The host owns a child through
+  `kill_on_drop`/`StopServer`; `oc::reap_stale_children_except` sweeps managed
+  shapes orphaned by a SIGKILL on startup, skipping identity-verified adopted
+  children. **If you add a long-lived child, give it the same cleanup and add
+  its argv shape to that sweep.**
 - Composer key overrides are bound inside the bootstrap with `Some("Input")`
   and `Some("Composer > Input")` contexts. Do not make them global.
 
@@ -250,7 +331,13 @@ press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
 - Swap the official crates.io `gpui`/`gpui_platform`/`gpui-kit` pins for a
   fork or remap; keep them in step with the suite's pins.
 - Move network work onto the UI thread or make the store block on a request.
-- Change the door contract without Warp Station in the same commit.
+- Add an embedded/in-process runtime or a GUI-owned door, harness child,
+  endpoint write or settings/cache/runtime write.
+- Change the protocol-4 door contract, endpoint path or error prefixes without
+  updating warp-suite's cross-app contract and Warp Station/warp-flow/GUI in
+  the same landing window.
+- Auto-continue or auto-delete an external/unmanaged session, auto-answer a
+  question, or re-send an accepted prompt on reconnect/recovery.
 - Add a second markdown renderer or diff renderer; the kit owns both.
-- Add a per-app build script or installer; the warp-installer engine and its shared
-  installer template own those.
+- Add a per-app build script or installer; the warp-installer engine and its
+  shared installer template own those.

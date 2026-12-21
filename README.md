@@ -1,9 +1,15 @@
 # Warp Agent
 
-A desktop chat client for coding agents. One `opencode serve` per workspace, a
-shared tile grid of chats, streaming markdown replies, inline permission and
-question cards, and per-chat message queues. Chats can also run on DeepSeek
-Harness, and each chat can run in its own git worktree.
+A desktop chat client for coding agents, backed by a headless runtime it shares
+with the rest of the suite. The `warp-agent-cli` host supervises the harness
+processes (one `opencode serve` per workspace, a shared `dsh web`) and attaches
+to an OpenCode v2 shared service; it owns the model catalogs, settings, durable
+sessions and prompt runs, and the protocol-4 loopback door. The GPUI window
+attaches to that host as a client; Warp Station and warp-flow use the same door.
+
+The window has a shared tile grid of chats, streaming markdown replies, inline
+permission and question cards, queued messages and per-chat worktrees. Chats
+can also run on DeepSeek Harness, and each chat can run in its own git worktree.
 
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
@@ -23,24 +29,39 @@ cargo run --release  # release build (LTO, stripped)
 The first build fetches GPUI from the zed git repository and takes a while. It
 needs the usual Wayland/Vulkan development packages.
 
-The console companion `warp-agent-cli` runs the headless host and diagnostics
-without the UI. See [docs/cli.md](docs/cli.md):
+The console companion `warp-agent-cli` is built from the same package, links
+only the headless core and suite platform crates, and never launches the GUI.
+It runs the headless host and diagnostics. See [docs/cli.md](docs/cli.md):
 
 ```sh
 cargo run --locked --bin warp-agent-cli -- start --json
 cargo run --locked --bin warp-agent-cli -- doctor --json
+cargo run --locked --bin warp-agent-cli -- status
 cargo run --locked --bin warp-agent-cli -- stop
 ```
 
+Opening the window resolves `warp-agent-cli` beside the registered
+`warp-agent` executable (the directory in `~/.warp/apps.json`; there is no
+`PATH` or neighbour fallback), ensures the headless host, and attaches as its
+one GUI client. A missing companion, spawn failure, old/unknown door owner,
+auth refusal or timeout is a named startup error with no in-process fallback.
+The host is a background lifetime: closing the window detaches the GUI and
+leaves the runtime, its harness children and runtime-owned work running; use
+`warp-agent-cli stop` to stop the host. A second GUI launch is refused
+attachment, focuses the existing window and forwards its launch folders as
+`open-workspace`.
+
 Warp Agent needs a harness to talk to: `opencode` on your `PATH`, or `dsh` for
-DeepSeek Harness chats. The app works fully standalone; its door is the
-warp-agent door, with Warp Station as its client.
+DeepSeek Harness chats. The runtime works with no Warp Agent window open;
+Warp Station's wands/summaries and warp-flow's step sessions reach the same
+host. Warp Agent's Flow sheet remains an independent client of warp-flow's own
+door.
 
 ## What it does
 
-- **Workspaces**: the sidebar lists folders, and each spawns or attaches to its
-  own `opencode serve` on a free port — several run at once. A built-in
-  **General** workspace leads the list.
+- **Workspaces**: the sidebar lists folders; the runtime starts or attaches a
+  harness for each workspace — several run at once. A built-in **General**
+  workspace leads the list.
 - **A shared tile grid**: chats from different workspaces sit side by side, and
   switching workspaces never clears the grid.
 - **Streaming replies** through the family's markdown renderer: headings,
@@ -49,8 +70,9 @@ warp-agent door, with Warp Station as its client.
   rows with expandable details and diffs.
 - **Queued messages**: Enter while a turn runs queues the message (Steer / Edit
   / Remove), and it is sent when the session goes idle.
-- **Permission cards** with Allow / Always / Deny and an auto-allow countdown
-  that is quick during working hours and long at lunch and off hours.
+- **Permission cards** with Allow / Always / Deny and a runtime-owned
+  auto-allow countdown that is quick during working hours and long at lunch and
+  off hours. Questions always wait for a person.
 - **Subagent runs at any depth**: a chat's `Tasks & agents` flyout shows its
   whole run tree, indented, each row with its status. A running run shows
   *Running* in the title bar's panel too, and Stop aborts that run alone. Every
@@ -59,34 +81,49 @@ warp-agent door, with Warp Station as its client.
   the chat reopens.
 - **Worktree chats**: the composer's worktree toggle creates
   `<repo>/.worktrees/<branch>` on the first send and runs the chat there, so
-  the main checkout stays where its owner left it.
-- **Model, variant and agent pickers** fed by every running server, with a
+  the main checkout stays where its owner left it. The runtime accepts the
+  worktree folder as the prompt workspace; the GUI's worktree kit owns the git
+  rules.
+- **Model, variant and agent pickers** fed by the runtime's catalogs, with a
   context-usage readout in the tile corner.
+- **Durable runtime-owned work**: prompt runs are recorded under
+  `~/.warp/agent/runs/` and runtime-owned turns recover after a
+  `warp-agent-cli` restart. Hidden background runs stay out of chat lists;
+  questions remain parked; harness sessions owned by another client such as
+  warp-flow are preserved but never auto-continued.
 
 ## Where it keeps its files
 
-| Path | What |
-| --- | --- |
-| `~/.warp/agent/settings.json` | the versioned settings |
-| `~/.warp/agent/ui.json` | the window and layout state |
-| `~/.warp/agent/cache/models.json` | the model catalog cache |
-| `~/.warp/agent/ipc.port`, `ipc.token` | the loopback door endpoint |
-| `~/.warp/agent/instance.lock` | the single-host OS lock (pid/version diagnostic) |
-| `~/.warp/agent/start.lock` | transient start-flight lock (one CLI starter spawns the host) |
-| `~/.warp/logs/` | the suite's shared rolling logs |
+| Path | Owner | What |
+| --- | --- | --- |
+| `~/.warp/agent/settings.json` | runtime host (single writer; GUI edits go through the door) | the versioned settings, including auto-allow and harness choices |
+| `~/.warp/agent/ui.json` | GUI | window, layout/workspace presentation, pins and drafts |
+| `~/.warp/agent/cache/models.json` | runtime host | the versioned model catalog cache |
+| `~/.warp/agent/runtime.json` | runtime host | versioned workspace/session/run index and ownership |
+| `~/.warp/agent/runs/<run-id>.json` | runtime host | one durable runtime-owned run record per run |
+| `~/.warp/agent/ipc.port`, `ipc.token` | runtime host | the loopback protocol-4 door endpoint |
+| `~/.warp/agent/instance.lock` | runtime host | the single-host OS lock (pid/version diagnostic) |
+| `~/.warp/agent/start.lock` | CLI `start` | transient start-flight lock (one CLI starter spawns the host) |
+| `~/.warp/agent/general/` | runtime host | the General workspace directory |
+| `~/.warp/logs/` | suite | shared rolling logs; never tokens, prompts or transcripts |
 
-Settings, UI state and the model cache are versioned JSON at the current
-schema. An unversioned, older-schema or non-object file is unsupported: the app
-logs it, reads defaults and leaves the file untouched. These are the only
-locations the app reads and writes; there is no migration from an older layout.
+Settings, UI state, the model cache, runtime state and run files are versioned
+JSON at the current schema. An unversioned, older-schema, newer-schema or non-object file is
+unsupported: the reader logs it, reads defaults and leaves the file untouched;
+there is no migration from an older layout and no old-schema importer. The
+runtime owns and writes `settings.json`, `cache/models.json`, `runtime.json`,
+`runs/` and the endpoint; the GUI writes only `ui.json` and reads runtime state
+through the door.
 
-The warp-agent door is a token-authenticated NDJSON server on `127.0.0.1` that
-Warp Station drives: `ping`, `open-workspace`, `new-chat`, `run-prompt`,
-`cancel`, `models`, `status`, and the `harness`/`subscribe`/`unsubscribe`
-namespace.
-Changing its commands, fields, file names or location is a cross-app contract
-change. A `run-prompt` answer carries the client's request id in `id` and the
-door-minted run id in `run`; a client may cancel and filter with either.
+The warp-agent door is a token-authenticated NDJSON server on `127.0.0.1`,
+owned by the CLI host, at protocol 4. Warp Station and warp-flow are clients;
+`open-workspace` and `new-chat` require an attached Warp Agent window and
+otherwise answer `gui-required:`. Changing its commands, fields, file names or
+location is a cross-app contract change: update the contract in
+[warp-suite's README](https://github.com/enginkirmaci/warp-suite#cross-app-contracts)
+and the clients in the same landing window. The full local contract is in
+[docs/cli.md](docs/cli.md), [spec/SPEC-agent-ipc.md](spec/SPEC-agent-ipc.md)
+and [docs/adr/0015-the-cli-owns-the-runtime.md](docs/adr/0015-the-cli-owns-the-runtime.md).
 
 ## License
 

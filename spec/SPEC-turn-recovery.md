@@ -1,17 +1,17 @@
 # Spec: Turn Recovery — V1
 
-Status: proposed
+Status: accepted (implemented 2026-12-21)
 Parent spec: [`SPEC.md`](../SPEC.md)
 Capability map: [`spec/capability-map.md`](capability-map.md)
 
 ## Objective
 
-Make runtime-owned prompt work survive a CLI restart. A runtime-owned turn that
-was queued, running or waiting when the host exited must not disappear:
-completed results are kept, active turns continue in the same harness session,
-and an unrecoverable turn is reported clearly instead of being silently
-replayed. This applies to turns submitted by `run-prompt`, `warp-agent-cli
-run` and chat prompts sent through the runtime.
+Runtime-owned prompt work survives a CLI restart. A runtime-owned turn that was
+queued, running or waiting when the host exited does not disappear: completed
+results are kept, active turns continue in the same harness session, and an
+unrecoverable turn is reported clearly instead of being silently replayed. This
+applies to turns submitted by `run-prompt`, `warp-agent-cli run` and chat
+prompts sent through the runtime.
 
 The rule that protects other applications is equally important: harness
 sessions created by an external client (warp-flow's `harness create` path) are
@@ -23,7 +23,7 @@ The user previously chose "active turns should automatically recover and
 continue" over a process-lifetime-only state model. This module defines the
 durable mechanism and the safety limits.
 
-## Current Behavior
+## Before this change
 
 - There is no runtime journal. Runs, sessions, pending cancels, permissions,
   questions and background cleanup exist only in the GPUI `Store`; a process
@@ -39,7 +39,7 @@ durable mechanism and the safety limits.
 - The door's run ids are per-process (minted above the client's request-id
   namespace) and disappear with the process.
 
-## New Behavior
+## Accepted behavior
 
 ### Durable model
 
@@ -141,16 +141,16 @@ durable mechanism and the safety limits.
 
 ### Adapter observation requirement
 
-The harness interface gains a narrow, optional observation capability that
-lets recovery establish whether a session's current turn is active, waiting,
+The harness interface has a narrow, optional observation capability that lets
+recovery establish whether a session's current turn is active, waiting,
 terminal or indeterminate and where its transcript cursor is. Adapters that
-can provide it implement it (dsh's follow/active-attempt state and opencode-v2's
-attached service are the first targets; opencode v1 uses transcript/quiet
-window evidence where available). Where an adapter cannot provide sufficient
-evidence, recovery must fall back to the conservative `interrupted` outcome
-above rather than guessing. Adapter additions must use the same `Harness`
-interface and error vocabulary and must not be adapter-specific branches in the
-runtime's recovery state machine.
+provide it implement `observe_turn` (dsh's follow/active-attempt state and
+opencode-v2's attached service are the first targets; opencode v1 uses
+transcript/quiet-window evidence where available). Where an adapter cannot
+provide sufficient evidence, recovery falls back to the conservative
+`interrupted` outcome above rather than guessing. Observation stays behind the
+same `Harness` interface and error vocabulary, with no adapter-specific
+branches in the runtime's recovery state machine.
 
 ### External harness sessions
 
@@ -199,23 +199,30 @@ cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings
 cargo fmt --all --check
 ```
 
-The plan adds a multi-process probe that starts the real CLI with a fake
-harness, kills it at each journal boundary, restarts it and asserts the
-outcomes below.
+Multi-process probes start the real CLI with a fake harness, kill it at each
+journal boundary, restart it and assert the outcomes below.
 
 ## Project Structure
 
 ```text
-crates/warp-agent-core/src/recovery/
+crates/warp-agent-core/src/runtime/
   journal.rs           durable run records, idempotency, atomic state
+  persistence.rs       versioned runtime/run document storage
+  runs.rs, turns.rs    durable run records and prompt-turn tracking
+crates/warp-agent-core/src/recovery/
   adopt.rs             verified managed-child adoption and reaper handoff
   reconcile.rs         recovery state machine and adapter observation
-crates/warp-agent-core/src/runtime/
-  sessions.rs          ownership records and session index
-  permissions.rs       persisted/rebuilt asks and auto-allow policy
+crates/warp-agent-core/src/harness/observation.rs
+                       adapter-neutral turn observation types/classifier
+crates/warp-agent-core/src/runtime/sessions.rs
+                       ownership records and session index
+crates/warp-agent-core/src/runtime/permissions.rs
+                       persisted/rebuilt asks and auto-allow policy
 crates/warp-agent-core/tests/
   recovery_probe.rs    state-machine and restart tests
-  recovery_process.rs  real CLI + fake harness process tests (if split)
+  adoption_probe.rs    managed-child adoption/reaper tests
+  runtime_journal_probe.rs, runtime_prompt_probe.rs
+                       durability/order/idempotency probes
 ```
 
 ## Code Style
@@ -302,6 +309,5 @@ match observation {
 
 ## Open Questions
 
-None blocking. The recovery continuation text and exact adapter observation
-shapes are implementation details to be pinned by tests in the first recovery
-task.
+None. The recovery continuation text and adapter observation shapes are pinned
+by the recovery/adapter probes.

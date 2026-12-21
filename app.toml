@@ -6,7 +6,10 @@ gui_bin = "warp-agent"
 icon_prefix = "warpagent"
 scalable_svg = "packaging/linux/icons/warpagent.svg"
 notes = """
-Chat client over opencode serve and dsh web. Owns the loopback door protocol
-(~/.warp/agent/ipc.port + ipc.token) Warp Station consumes: changing door
-commands, the file names or the location is a cross-app contract change.
+Desktop chat client over a CLI-owned headless runtime (warp-agent-cli beside
+the registered warp-agent executable). The runtime owns harnesses, settings,
+state, runs and the protocol-4 loopback door (~/.warp/agent/ipc.port +
+ipc.token) that Warp Station and warp-flow consume; the GUI attaches as a
+client. Changing door commands, fields, the file names or the location is a
+cross-app contract change.
 """

@@ -33,11 +33,12 @@ warp-agent-cli --version | -V
 
 `--help`/`--version` answer before any path lookup, door probe, state or
 logging and create no files. `--version`/`-V` takes precedence wherever it
-appears (including alongside help or a command); otherwise help is recognized
-as the first argument (`help`, `--help`, `-h`) or as a subcommand `--help`.
-Exit codes are `0` success, `1` command failure and `2` usage error. Normal data
-goes to stdout, errors go to stderr; `--json` prints exactly one JSON document
-on stdout. No command launches a GUI.
+appears (including alongside help or a command) and prints the family support
+line `Warp Agent <version> (<commit>) · <channel>`; otherwise help is
+recognized as the first argument (`help`, `--help`, `-h`) or as a subcommand
+`--help`. Exit codes are `0` success, `1` command failure and `2` usage error.
+Normal data goes to stdout, errors go to stderr; `--json` prints exactly one
+JSON document on stdout. No command launches a GUI.
 
 ## Lifecycle
 
@@ -78,7 +79,8 @@ on stdout. No command launches a GUI.
 ```
 
 `started` is true when this invocation spawned the host; an existing owner is
-reported with its real pid and `"started": false`. `stop --json` prints:
+reported with its real pid and `"started": false`. `pid` is the host pid when
+known and may be `null`. `stop --json` prints:
 
 ```json
 {"status": "stopped", "endpoint": "127.0.0.1:12345", "port": 12345}
@@ -88,7 +90,7 @@ reported with its real pid and `"started": false`. `stop --json` prints:
 
 Aside from the explicit `start` command and foreground `serve`, only `run`,
 `workspace open`, `chat new` and `harness start` auto-start or ensure the host
-(through the shared `ensure_host_started` helper, which spawns
+(through the CLI's own `ensure_host_started` helper, which spawns
 `warp-agent-cli serve` detached and waits for protocol 4). Read/query commands,
 `cancel`, `harness stop` and `harness call` never auto-start; when no host is
 running they print `Warp Agent is not running (run \`warp-agent-cli start\`)`
@@ -101,13 +103,13 @@ otherwise surface the door's `gui-required:` error (exit 1).
 
 | Command | Auto-start | Output / behavior |
 | --- | --- | --- |
-| `run --prompt TEXT [--workspace PATH\|general] [--session SESSION] [--harness ID] [--model M] [--variant V] [--background] [--no-wait] [--json]` | yes | Submits a runtime-owned `run-prompt` through the door with a generated idempotency key. `--workspace general` is forwarded as `general`; `--session` follows up without needing `--workspace` (external Flow sessions are refused by the door as `invalid:`, exit 1); `--background` is forwarded and hides the chat from GUI chat lists. `--no-wait` prints `{run, state}` and exits 0 after acceptance. Default waits for a terminal snapshot: completed prints the final assistant text (human) or the snapshot JSON and exits 0; failed/cancelled/interrupted print the snapshot JSON (with `--json`) and state/error on stderr, exiting 1. Human completed output is just the assistant text; the prompt is never echoed. |
+| `run --prompt TEXT [--workspace PATH\|general] [--session SESSION] [--harness ID] [--model M] [--variant V] [--background] [--no-wait] [--json]` | yes | Submits a runtime-owned `run-prompt` through the door with a generated idempotency key. Without `--workspace` or `--session` the run uses the General workspace; `--workspace general` is forwarded as `general`; `--session` follows up without needing `--workspace` (external Flow sessions are refused by the door as `invalid:`, exit 1); `--background` is forwarded and hides the chat from GUI chat lists and status/chat listings. `--no-wait` prints `{run, state}` and exits 0 after acceptance. Default waits for a terminal snapshot: completed prints the final assistant text (human) or the snapshot JSON and exits 0; failed/cancelled/interrupted print the snapshot JSON (with `--json`) and state/error on stderr, exiting 1. Human completed output is just the assistant text; the prompt is never echoed. |
 | `cancel <RUN> [--json]` | no | Door `cancel` by durable id. Pending cancels are polled boundedly (60 s); exit 0 only when the run is/ends `cancelled`. Unknown ids, already-terminal non-cancelled states, refusals and timeouts exit 1. JSON is `{run, state, cancelled, error?}`; human prints the same fields and state/error errors on stderr. |
 | `workspace open <PATH> [--json]` | yes | Door `open-workspace` proxied to the attached GUI; the GUI's result payload is printed as the JSON document (human output prints its fields). Without a GUI: `gui-required:` exit 1. |
 | `chat new --workspace PATH\|general [--prefill TEXT] [--auto-send] [--harness ID] [--model M] [--variant V] [--json]` | yes | Door `new-chat` proxied to the attached GUI with the supplied fields (`workspace`, optional `prefill`/`harness`/`model`/`variant`, `auto_send: true` when `--auto-send`). Prints the GUI result payload (human fields); `gui-required:` exit 1 when unattached. |
 | `harness start <ID> [--json]` | yes | Door `harness` method `start`; JSON `{harness, action: "start", ok, ...}` and human fields. |
 | `harness stop <ID> [--json]` | no | Door `harness` method `stop`; same report shape with `action: "stop"`; passive. |
-| `harness call <METHOD> [--params JSON] [--json]` | no | Low-level door `harness` namespace call. `--params` must be a valid JSON object (local usage exit 2 otherwise); omitted means `{}`. `--json` prints the method payload verbatim, human prints its fields. Unknown/refused methods exit 1 with the door prefix. |
+| `harness call <METHOD> [--params JSON] [--json]` | no | Low-level door `harness` namespace call. `--params` must be a valid JSON object (local usage exit 2 otherwise); omitted means `{}`. `--json` prints the method payload with the door framing (`id`/`ok`) stripped, human prints its fields. Unknown/refused methods exit 1 with the door prefix. |
 
 `run` while waiting uses the durable run id/idempotency key. If the connection
 drops after submission or mid-wait, the CLI reconnects passively (bounded to a
@@ -133,20 +135,22 @@ through the harness namespace (the host may persist its child record).
 those reads write nothing. When no host is running read commands print exactly
 `Warp Agent is not running (run \`warp-agent-cli start\`)` on stderr and exit 1;
 an old v3/unknown owner, auth refusal or timeout is a named error and exit 1.
-Unknown ids/refusals from the door keep their prefixes (`not-found:`,
-`unknown:`, `disabled:`, `invalid:`) and exit 1. Strict argument errors exit 2
-before any connection. `--json` prints one JSON document on stdout; human
-output is built from the same typed values (`warp_agent_core::query`).
+Unknown ids/refusals from the door keep their stable prefixes (`unknown:`,
+`disabled:`, `unavailable:`, `unsupported:`, `invalid:`, `not-found:`,
+`gui-required:`, `gui-disconnected:`, `gui-already-attached:`) and exit 1.
+Strict argument errors exit 2 before any connection. `--json` prints one JSON
+document on stdout; human output is built from the same typed values
+(`warp_agent_core::query`).
 
 | Command | JSON shape (fields preserved from the door) |
 | --- | --- |
-| `status [--json]` | object: `protocol`, `endpoint`, `pid`, `gui_attached`, `workspaces`, `harnesses`, `runs` and `run_summary` (door status counts) |
+| `status [--json]` | object: `protocol`, `endpoint`, `pid`, `gui_attached`, `workspaces`, `harnesses`, `runs` and `run_summary` (door status counts). A `workspaces[].sessions[]` row forwarded here is `id/title/harness/running/ownership`; the door's own status payload also carries `parent`, `origin`, `created_ms`, `updated_ms` and `asks`. The CLI `status` document does not forward `asks` or those extra session fields; `chat list`/`chat show` carry the lineage and timestamps. |
 | `models [--harness ID] [--refresh] [--json]` | object: `models` (flat keys), `catalog` (key/harness/variants/context_limit), `harnesses` (id/label). Omitted `--harness` lists enabled catalogs; the door requires `--harness` with `--refresh` |
 | `runs [--limit N] [--json]` | object `{"runs": [...]}` newest-first summaries; default limit 20, `0` = all; no prompts/results/transcripts |
 | `runs show <RUN> [--json]` | one run snapshot object including `result`/`error` when present; never the prompt/transcript |
 | `workspace list [--json]` | object `{"workspaces": [...]}` from the host status (path/name/general/connected/running/sessions) |
-| `chat list [--harness ID] [--json]` | object `{"chats": [...], "sessions": [...]}` with the same runtime-owned rows (id/session/session_id/title/harness/workspace/directory/running/ownership/parent/timestamps); external/unmanaged and hidden background sessions are excluded |
-| `chat show <SESSION> [--json]` | session metadata (flattened + nested `session`), `messages` (bounded newest messages), `transcript` (`{"messages": [...], "message_count": N, "truncated": bool}`), `message_count`, `shown_messages`, `truncated`. The only read command that prints transcript bodies |
+| `chat list [--harness ID] [--json]` | object `{"chats": [...], "sessions": [...]}` with the same runtime-owned rows (`id`, `session`, `session_id`, `title`, `harness`, `workspace`, `directory`, `running`, `ownership`, `parent`, `origin`, `created_ms`, `updated_ms`); external/unmanaged and hidden background sessions are excluded |
+| `chat show <SESSION> [--json]` | session metadata (flattened `id`/`session_id`/`title`/`harness`/`workspace`/`directory`/`running`/`ownership`/`parent`/`origin`/`created_ms`/`updated_ms` plus nested `session`), `messages` (bounded newest messages), `transcript` (`{"messages": [...], "message_count": N, "truncated": bool}`), `message_count`, `shown_messages`, `truncated`. The only read command that prints transcript bodies |
 | `harness list [--json]` | object `{"harnesses": [...]}` with enabled harnesses: id/label/connection/enabled/available/state/executable/capabilities |
 | `harness health <ID> [--json]` | object with `id`, metadata fields, `state`, `detail`, `health` (`{state, detail}`) and nested `metadata` |
 
@@ -170,6 +174,26 @@ General); app-wide harnesses ignore the folder.
 it as `invalid: refresh requires a harness` (exit 1). Empty harness/run/session/
 health ids are local usage errors (exit 2).
 
+## Session ownership and the harness namespace
+
+`harness create` records a session as **external** by default, which is what
+warp-flow and other cross-app clients get. The GUI's draft slash-command and
+catalog sessions pass `"ownership": "runtime"` so the runtime keeps the draft
+session promptable and visible to the GUI's `run-prompt` path; a fork inherits
+its parent's ownership. The `"ownership"` field is optional, defaults to
+`external`, and accepts only `external` or `runtime` (any other value is
+`invalid:`). `harness send_prompt` turns are client-owned even in a
+runtime-owned session and are never auto-continued.
+
+`run-prompt` (and therefore `run`) creates or adopts a runtime-owned session.
+Prompting an external session is refused with `invalid:` and that session is
+never shown by `chat list`, never adopted and never auto-continued. Hidden
+background sessions are excluded from `status`, `chat list`, `harness sessions`
+and `harness session`, but keep the ask-only contract below. The harness
+namespace's `permissions`, `forms`, `reply_permission` and `reply_form` methods
+remain callable for them; every other hidden-session harness call returns
+`not-found: session ...`.
+
 ## Hidden background sessions (protocol-4 ask contract)
 
 A background prompt run's session stays hidden from `status`, `chat list`,
@@ -188,7 +212,7 @@ session, so Station's replies reach the adapter. `send_prompt`, `transcript`,
 `session`/listing and every other hidden-session harness call continue to
 return `not-found: session ...`. `harness call`, `cancel` and the CLI's
 passive actions remain passive; this is a cross-app protocol-4 contract
-shared with Warp Station T19.
+shared with Warp Station.
 
 ## Doctor
 

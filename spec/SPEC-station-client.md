@@ -1,23 +1,23 @@
 # Spec: Warp Station Client — V1
 
-Status: proposed
+Status: accepted (implemented 2026-12-21)
 Parent spec: [`SPEC.md`](../SPEC.md)
 Capability map: [`spec/capability-map.md`](capability-map.md)
 
 ## Objective
 
-Update Warp Station so its AI features run against the CLI-owned runtime
-without opening the Warp Agent window. Background work (wands, daily summaries,
-tagging, model/harness metadata) must auto-start the headless `warp-agent-cli`
-on explicit actions and keep it independent of any GUI. UI actions that remain
-window actions (`open-workspace`, `new-chat`, worktree chats) must ensure or
-launch the Warp Agent GUI and surface the CLI's `gui-required:` /
-`gui-disconnected:` errors instead of pretending a window opened.
+Warp Station's AI features run against the CLI-owned runtime without opening
+the Warp Agent window. Background work (wands, daily summaries, tagging,
+model/harness metadata) auto-starts the headless `warp-agent-cli` on explicit
+actions and stays independent of any GUI. UI actions that remain window actions
+(`open-workspace`, `new-chat`, worktree chats) ensure or launch the Warp Agent
+GUI and surface the CLI's `gui-required:` / `gui-disconnected:` errors instead
+of pretending a window opened.
 
 Station's own settings, UI, queued runs and UX stay as they are apart from the
 necessary labels, launch resolution and error text.
 
-## Current Behavior
+## Before this change
 
 - `crates/warp-station-core/src/warp.rs` connects to `~/.warp/agent/ipc.*`.
   `connect_or_launch` launches the registered **GUI** `warp-agent` binary
@@ -32,12 +32,12 @@ necessary labels, launch resolution and error text.
 - UI actions call door `open-workspace` and `new-chat` (the latter for worktree
   chats), which open/require the Warp Agent window. The titlebar "Open Warp
   Agent" action calls `open_in_warp("general")` through the door.
-- Station already follows protocol 3, reads the endpoint/token fresh on each
-  connect, uses `hide_console` + detached spawn, and sends run-prompt requests
-  that wait for their final answer; a run retries once if the model returned
-  no text. Cancellation targets the connection's request/run id.
+- Station followed the earlier protocol (v3), read the endpoint/token fresh on
+  each connect, used `hide_console` + detached spawn, and sent run-prompt
+  requests that waited for their final answer; a run retried once if the model
+  returned no text. Cancellation targeted the connection's request/run id.
 
-## New Behavior
+## Accepted behavior
 
 ### Resolution and startup
 
@@ -72,7 +72,7 @@ necessary labels, launch resolution and error text.
 
 ### Headless AI paths
 
-- The agent door client is updated from protocol 3 to protocol 4:
+- The agent door client is updated from the earlier protocol to protocol 4:
   - `run-prompt` now returns immediately with a durable run id; Station
     subscribes/queries to await terminal state and consumes run-state/progress
     frames plus existing harness events.
@@ -121,18 +121,17 @@ necessary labels, launch resolution and error text.
 
 ### Docs and tests
 
-- Update Station README/AGENTS/app.toml notes, UI copy ("start warp-agent",
-  summary disabled text, settings labels/tooltips) and test fixtures from the
-  old GUI-door/launch assumptions to the CLI/runtime world. Keep the user's
-  settings and AI controls unchanged unless copy is required.
-- Probe registries/directories for the companion CLI alongside the fake GUI;
-  existing probes that only created `warp-agent` must add the companion (or
-  assert the new missing-CLI error).
-- Add probes:
+- Station README/AGENTS/app.toml notes, UI copy, summary disabled text,
+  settings labels/tooltips and test fixtures describe the CLI/runtime world.
+  The user's settings and AI controls are unchanged apart from required copy.
+- Probes install the companion CLI alongside the fake GUI in their registries/
+  directories; probes that only created `warp-agent` add the companion or
+  assert the missing-CLI error.
+- Probes cover:
   - a background wand/summary/tags action spawns `warp-agent-cli` and never
     spawns the GUI;
   - no auto-start on passive watcher/catalog paths;
-  - protocol-3 door refusal and missing-CLI repair error;
+  - old-door refusal and missing-CLI repair error;
   - `open-workspace`/`new-chat` ensures/launches the GUI and returns/surfaces
     `gui-required:` when unattached; worktree chat path;
   - run-prompt protocol 4: immediate run id, terminal push/query, cancel by
@@ -157,8 +156,8 @@ crates/warp-station-core/src/process.rs    detached spawn/hide console (reused o
 src/net.rs                                 network loops use CLI for background, GUI for UI actions
 src/store/mod.rs                           launch/readiness split, error/status handling
 src/main.rs                                first-run registry repair remains GUI app; copy
-src/ui/**                                  UI-action launch, error and copy updates
-tests/**                                   fake companion CLI/GUI fixtures and new probes
+src/ui/**                                  UI-action launch, error and copy
+tests/**                                   fake companion CLI/GUI fixtures and probes
 ```
 
 ## Code Style
@@ -198,7 +197,7 @@ tests/**                                   fake companion CLI/GUI fixtures and n
   and auto-commit UX remains.
 - Open-world/worktree UI actions ensure/launch the GUI and report
   `gui-required:`/`gui-disconnected:` correctly rather than falsely succeeding.
-- Existing Station tests and new headless/GUI-action probes pass; lint/format
+- Station tests and headless/GUI-action probes pass; lint/format
   gates pass.
 
 ## Out of Scope
@@ -211,4 +210,4 @@ tests/**                                   fake companion CLI/GUI fixtures and n
 
 ## Open Questions
 
-None blocking.
+None.

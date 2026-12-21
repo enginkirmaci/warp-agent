@@ -1,24 +1,24 @@
 # Spec: Runtime Core — V1
 
-Status: proposed
+Status: accepted (implemented 2026-12-21)
 Parent spec: [`SPEC.md`](../SPEC.md)
 Capability map: [`spec/capability-map.md`](capability-map.md)
 
 ## Objective
 
-Move all agent execution and runtime state out of the GPUI application into a
-UI-free library crate, `warp-agent-core`. The library must let a headless host
-start and supervise harness backends, track workspaces and sessions, execute
-prompt turns, apply permission policy and expose a typed event stream without
-opening a window or importing GPUI. The desktop application keeps presentation
-and user interaction; the CLI and the application both use this one runtime.
+All agent execution and runtime state live in a UI-free library crate,
+`warp-agent-core`. The library lets a headless host start and supervise harness
+backends, track workspaces and sessions, execute prompt turns, apply permission
+policy and expose a typed event stream without opening a window or importing
+GPUI. The desktop application keeps presentation and user interaction; the CLI
+and the application both use this one runtime.
 
 The target user is indirect: every client (GUI, Warp Station, warp-flow and the
 CLI) depends on the runtime behaving the same with or without a window. Success
 means one complete prompt turn, permission decision, model lookup and session
 query work headlessly against the same adapters the app uses today.
 
-## Current Behavior
+## Before this change
 
 - The GUI process starts everything: `warp-agent` builds a GPUI `Store`, spawns
   the net thread and starts the door inside `oc::net_main`; there is no
@@ -37,36 +37,44 @@ query work headlessly against the same adapters the app uses today.
   `opencode-v2` can attach to an external shared service. Orphans are reaped
   on startup by exact argv shape.
 
-## New Behavior
+## Accepted behavior
 
 ### Crate boundary and layout
 
-Create `crates/warp-agent-core` with no `gpui` dependency. Move, do not fork,
-the UI-free cluster: `paths`, `AppSettings` (the former settings module minus
-GUI-only `UiState`), `harness/**`, `dsh.rs`, `oc.rs` transport/supervisor,
-`json`/test helpers that need no GPUI, and the new runtime modules:
+`crates/warp-agent-core` is the UI-free crate, with no `gpui` dependency. It
+owns the UI-free cluster — `paths`, `AppSettings` (the former settings module
+minus GUI-only `UiState`), `harness/**`, `dsh.rs`, `oc.rs`
+transport/supervisor, `json`/test helpers that need no GPUI — and the runtime,
+recovery, door and host modules:
 
 ```text
 crates/warp-agent-core/src/
   lib.rs
   paths.rs
+  logging.rs
   settings.rs            AppSettings + load/save/validation
-  harness/               moved trait, types, registry, host and adapters
+  harness/               trait, types, registry, host, adapters and observation
   oc.rs, dsh.rs          transport, managed children, server supervision
+  client.rs, host.rs     blocking protocol-4 client, serve/admission lifecycle
+  doctor.rs, query.rs    read-only diagnostics, typed CLI report mapping
+  door.rs, protocol.rs   protocol-4 server and wire payloads/ask contract
   runtime/
     mod.rs
     service.rs           command/event loop, supervision, lifecycle
-    state.rs             versioned workspace/session index
-    sessions.rs          session tracking and ownership
+    state.rs, persistence.rs, journal.rs
+                          versioned workspace/session/run state and atomic journal
+    sessions.rs, runs.rs, turns.rs
+                          ownership, durable runs, prompt-turn tracking
     permissions.rs       pending asks and auto-allow scheduler
     settings.rs          runtime-owned settings mutation
-  protocol.rs            agent-specific wire types (door in turn-recovery/ipc)
+  recovery/
+    reconcile.rs, adopt.rs
+                          recovery policy and managed-child adoption
 ```
 
-The GUI re-exports moved types during migration if that keeps the cutover
-smaller, but `warp-agent-core` must build and test without GPUI. The app's
-`src/flow.rs` Flow-sheet client stays in the GUI (or moves to a GUI-side client
-module); it must no longer be started by `oc::net_main`.
+`warp-agent-core` builds and tests without GPUI. The app re-exports the moved
+`harness`/`oc` types; the GUI's `src/flow.rs` Flow-sheet client runs on its own
+`src/flow_runtime.rs` worker, independent of the agent client.
 
 ### Runtime responsibilities
 
@@ -134,7 +142,8 @@ The runtime service is the only owner of:
 ### Events and commands
 
 The runtime exposes a typed command interface and an event stream to the host
-that owns it (the CLI). It does not open sockets or parse CLI arguments itself.
+that owns it (the CLI). It does not parse CLI arguments itself; the protocol-4
+door is its socket layer.
 Events carry harness and session identifiers and are enough for the GUI to
 rebuild what it shows: session list/session changes, turn state, streamed
 harness events, pending permissions/questions, model catalog changes, run
@@ -143,8 +152,9 @@ subscriber for a headless run to finish.
 
 ### Preserved semantics
 
-- Workspace folders are normalized; `general` names the built-in Tasks
-  workspace. The runtime does not add a UI row for a prompt that carries its
+- Workspace folders are normalized; `general` names the built-in General
+  workspace (shown as Tasks in the GUI sidebar). The runtime does not add a UI
+  row for a prompt that carries its
   own context.
 - Harness selection and model/variant resolution follow current defaults and
   settings.
@@ -175,10 +185,10 @@ the app gate.
 
 ## Project Structure
 
-New crate files and moved modules are listed in the crate layout above. Tests
-live beside core modules for pure state/unit cases and under
-`crates/warp-agent-core/tests/` for harness/service integration probes. The
-app's UI tests remain in `tests/`.
+Core files are listed in the crate layout above. Tests live beside core modules
+for pure state/unit cases and under `crates/warp-agent-core/tests/` for
+harness/service/recovery/door integration probes. The app's UI tests remain in
+`tests/`.
 
 ## Code Style
 
@@ -208,9 +218,8 @@ app's UI tests remain in `tests/`.
 - **Ownership:** runtime-created vs `harness create` vs discovered sessions;
   runtime-owned may be recovered, external/unmanaged never auto-prompted or
   auto-deleted.
-- **Migration regression:** existing harness/adapter tests move with their
-  modules, with store-dependent test cases rewritten against runtime fakes or
-  kept in the app.
+- **Regression:** harness/adapter tests cover the moved modules, with
+  store-dependent cases against runtime fakes or in the app.
 - **No-GPUI check:** standalone
   `cargo tree --manifest-path crates/warp-agent-core/Cargo.toml --edges normal`
   must not contain `gpui`, `gpui-kit` or `gpui-platform` (or an equivalent CI
@@ -260,4 +269,4 @@ app's UI tests remain in `tests/`.
 
 ## Open Questions
 
-None blocking.
+None.

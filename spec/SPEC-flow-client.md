@@ -1,30 +1,30 @@
 # Spec: warp-flow Client — V1
 
-Status: proposed
+Status: accepted (implemented 2026-12-21)
 Parent spec: [`SPEC.md`](../SPEC.md)
 Capability map: [`spec/capability-map.md`](capability-map.md)
 
 ## Objective
 
-Update warp-flow's agent client so its workflow steps reach the CLI-owned
-headless runtime and can start it on demand, without requiring a Warp Agent
-window. Flow keeps owning every workflow decision: it creates its own harness
-sessions, sends their prompts, observes their events and enforces every question/
-approval gate and retry rule. The agent runtime must never auto-continue a
-Flow-owned session or answer Flow's gates behind its back.
+warp-flow's agent client reaches the CLI-owned headless runtime and starts it
+on demand, without requiring a Warp Agent window. Flow keeps owning every
+workflow decision: it creates its own harness sessions, sends their prompts,
+observes their events and enforces every question/approval gate and retry rule.
+The agent runtime never auto-continues a Flow-owned session or answers Flow's
+gates behind its back.
 
 The target user runs flows from the warp-flow app or `warp-flow-cli` with Warp
 Agent closed. Success is a step that starts the runtime when needed, preserves
 the existing waiting/blocked/retry semantics when the runtime cannot start, and
 never gains new automatic continuation or approval behaviour.
 
-## Current Behavior
+## Before this change
 
 - `crates/warp-flow-core/src/door.rs` is the known client for warp-agent's
   door: `DoorClient::local`/`DoorClient::connect` read
-  `~/.warp/agent/ipc.{token,port}` (1 s wait for a mid-write file) and speak
-  protocol 3 framing. `DoorHarnessFactory::local`/`DoorHarness::local` connect
-  per step.
+  `~/.warp/agent/ipc.{token,port}` (1 s wait for a mid-write file) and spoke the
+  then-current protocol framing (v3). `DoorHarnessFactory::local`/
+  `DoorHarness::local` connect per step.
 - The app's host driver (`src/host.rs`) and `src/bin/warp-flow-cli.rs` use the
   local factory; the workflow editor's catalog (`src/ui/screens/workflow.rs`)
   uses the local client. Nothing in warp-flow starts warp-agent; a missing door
@@ -41,7 +41,7 @@ never gains new automatic continuation or approval behaviour.
   link launches the GUI; all other reachability text tells the user to start
   Warp Agent.
 
-## New Behavior
+## Accepted behavior
 
 ### Reachability and protocol
 
@@ -100,17 +100,15 @@ never gains new automatic continuation or approval behaviour.
 
 ### UI and CLI presentation
 
-- `warp-flow-cli` gains the same headless autostart for its run dispatch; its
-  existing exit codes, `--dry-run`, resume rules and argument surface do not
-  change. A missing/unstartable CLI still reports the named unavailable state.
-- UI text that currently says "Warp Agent is not running; start it" / "waiting
-  for the warp-agent door" is updated to the CLI world: the runtime/CLI is
-  started on demand for a run, and a persistent failure names the missing CLI
-  or old door and the repair/update step. Keep the titlebar "Open Warp Agent"
-  action opening the GUI; it is not required for a run.
-- README/AGENTS/ADR-0011 and app.toml notes are updated to describe the
-  headless CLI runtime, the protocol-4 requirement and the CLI companion
-  resolve/start contract.
+- `warp-flow-cli` has the same headless autostart for its run dispatch; its
+  exit codes, `--dry-run`, resume rules and argument surface are unchanged. A
+  missing/unstartable CLI reports the named unavailable state.
+- UI text describes the CLI world: the runtime/CLI is started on demand for a
+  run, and a persistent failure names the missing CLI or old door and the
+  repair/update step. The titlebar "Open Warp Agent" action opens the GUI; it is
+  not required for a run.
+- README/AGENTS/ADR-0011 and app.toml notes describe the headless CLI runtime,
+  the protocol-4 requirement and the CLI companion resolve/start contract.
 
 ## Commands
 
@@ -211,4 +209,4 @@ not duplicate the retry/detached-spawn logic.
 
 ## Open Questions
 
-None blocking.
+None.

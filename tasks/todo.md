@@ -1219,6 +1219,8 @@ actions probes, `README.md`, `AGENTS.md`, `app.toml`, ADR-0011.
 
 ## T19 — Warp Station headless AI client path
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Switch Warp Station's agent client to protocol 4 and the
 headless CLI: resolve/ensure the companion for explicit background actions,
 keep watchers/catalog passive, handle async run-prompt/run/cancel/subscribe via
@@ -1226,22 +1228,72 @@ durable ids and reconnect/idempotency, and never launch the GUI for background
 work.
 
 **Acceptance criteria:**
-- [ ] Background summary/wand/tag actions spawn/reuse a fake headless CLI and
+- [x] Background summary/wand/tag actions spawn/reuse a fake headless CLI and
       never the GUI; monitor/watcher and passive catalog paths never start a
       host; missing companion/driver errors are named/once.
-- [ ] Protocol-4 submit returns/uses a durable run id; completion is observed
+- [x] Protocol-4 submit returns/uses a durable run id; completion is observed
       via push/query; cancel targets that id; reconnect after host loss
       re-queries/resubmits with the same idempotency key and does not duplicate
       the turn; empty-answer retry no longer creates a second run.
-- [ ] Old v3 doors are rejected; auth races/endpoint rotation retry while
+- [x] Old v3 doors are rejected; auth races/endpoint rotation retry while
       starting; Station settings, queued-run order, summaries/auto-commit and
       tagging behavior remain unchanged.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-station-core`
-- [ ] `cargo test --locked -p warp-station`
-- [ ] `cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml`
+      — 318 lib + 8 cli + 12 git + 17 merge + 2 spawn + 17 warp_headless
+      passed. (The standalone core crate is not a workspace member; the card's
+      `-p warp-station-core` cannot resolve its dev-deps, so the repo's
+      manifest-path form was used.)
+- [x] `cargo test --locked -p warp-station` — full app suite passed (incl.
+      `worktrees_probe`, new `warp_headless_probe` 5/5, `warp_approval_probe`
+      1/1).
+- [x] `cargo clippy --locked --all-targets -p warp-station -- -D warnings` and
+      core manifest-path clippy — clean.
+- [x] `cargo fmt --all --check` — clean.
+
+**Evidence and notes (2026-12-21):**
+- Warp Station commit `ef24e42` (version 0.1.166), paired with warp-agent
+  cross-app door contract commit `f6388fc` (version 0.1.131). Core standalone
+  `Cargo.lock` had stale 0.1.154 vs manifest 0.1.165; synced one version line
+  so `--locked` core gates run.
+- `warp-station-core/src/warp.rs`: protocol-4 auth+ping requires version 4 +
+  app `warp-agent`, rejects old/unknown owners with guidance; passive
+  `connect`/watchers/catalog vs new `connect_or_start*` using shared T02 kit
+  ensure helper (registry companion, detached spawn, bounded wait, token
+  rotation retry, single-flight, no GUI/PATH fallback); `PromptRun` with
+  stable idempotency across reconnect/requery/resubmit; `run_prompt_durable`
+  observes terminal through run-state/progress pushes and `run` queries;
+  cancel targets durable run id before/after reconnect; typed Completed/
+  Failed/Cancelled/Interrupted; empty completed answer is terminal/no retry.
+  Existing model/harness/status shapes and permission/form reply connections
+  preserved; legacy `connect_or_launch` documented as GUI-only for T20.
+- `src/net.rs`/`src/store/mod.rs`: summary/wand/tag/bulk-tag background
+  actions use ensure and PromptRun with one globally unique `next_ai_key`
+  (pid+nanos+seq) per logical action; summary/wand append event id, bulk-tag
+  attempts derive from one action key, single tags fresh. Store readiness
+  resolves companion via kit; `warp_launch` remains GUI-only; queued order/
+  summaries/auto-commit/tags/settings unchanged. `LoadModels` passive except
+  explicit refresh; watcher/harness catalog passive.
+- Hidden background asks: warp-agent door now forwards only permission/
+  question ask lifecycle harness frames for hidden sessions and allows
+  reply_permission/reply_form/permissions/forms while suppressing transcripts
+  and other hidden frames; new door_wire test proves it. Station fake-door
+  probes assert hidden permission/question asks surface named `WandApproval`
+  cards with no auto-answer and replies reach the door; `warp_approval_probe`
+  renders/answers cards in the real window.
+- Tests: new core `warp_headless_probe` 17, app `warp_headless_probe` 5,
+  `warp_approval_probe` 1, `tests/common` fake GUI+companion fixtures; updated
+  existing probe fixtures and fake doors (per-connection threads in
+  worktrees); split_probe fixture race fixed; source guards check background
+  arm autostart/no GUI/forbidden verbs.
+- Independent review `t19-review` failed on hidden background asks being
+  dropped (dead approval flow) and idempotency keys reused across Station
+  restarts; fixed via cross-app door contract and unique action keys, then
+  re-reviewed PASS. Non-blocking follow-ups: tag runs still ignore harness
+  events (unchanged; no card for tag asks), subscribe-before-submit is
+  fire-and-forget, pending ask not replayed after a connection drop, T20 copy
+  pending.
 
 **Dependencies:** T12, T14, T02.  
 **Files likely touched:** `crates/warp-station-core/src/warp.rs`, `src/net.rs`,

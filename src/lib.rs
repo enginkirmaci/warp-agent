@@ -4,6 +4,7 @@
 //! integration probes can open the real window (see `tests/`).
 
 mod assets;
+pub mod client;
 pub mod flow;
 pub mod flow_runtime;
 // The UI-free cluster lives in `crates/warp-agent-core`; these re-exports keep

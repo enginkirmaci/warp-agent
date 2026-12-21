@@ -30,6 +30,6 @@ pub use sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
 pub use settings::{RuntimeDefaults, RuntimePaths};
 pub use state::{
     JournalFaults, MAX_IDEMPOTENCY_KEY_LEN, RuntimeDiagnostic, RuntimeDiagnosticKind,
-    WorkspaceRecord,
+    WorkspaceRecord, normalize_workspace_path,
 };
 pub use turns::RunPromptRequest;

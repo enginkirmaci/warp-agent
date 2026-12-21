@@ -708,6 +708,42 @@ fn tombstone_session(
     )
 }
 
+/// Sessions the door must not project: permanent retired tombstones plus the
+/// sessions of active background runs this runtime created. A background run
+/// retires its session before it settles terminal, so the active-run half
+/// covers the window before the tombstone lands.
+fn hidden_session_contains(state: &ServiceState, harness: &HarnessId, session: &SessionId) -> bool {
+    if state
+        .retired_sessions
+        .contains(&(harness.clone(), session.clone()))
+    {
+        return true;
+    }
+    state.runs.values().any(|entry| {
+        !entry.record.is_terminal()
+            && entry.record.background
+            && entry.record.session_created_by_run
+            && &entry.record.harness == harness
+            && entry.record.session.as_ref() == Some(session)
+    })
+}
+
+fn hidden_sessions(state: &ServiceState) -> BTreeSet<(HarnessId, SessionId)> {
+    let mut hidden = state.retired_sessions.clone();
+    for entry in state.runs.values() {
+        if entry.record.is_terminal()
+            || !entry.record.background
+            || !entry.record.session_created_by_run
+        {
+            continue;
+        }
+        if let Some(session) = &entry.record.session {
+            hidden.insert((entry.record.harness.clone(), session.clone()));
+        }
+    }
+    hidden
+}
+
 /// Apply a terminal outcome to an entry without touching its watch channel;
 /// the caller publishes the run event first and wakes waiters afterwards so a
 /// `wait_run` return always has the terminal event queued for subscribers.
@@ -2645,6 +2681,174 @@ impl RuntimeService {
         .await
     }
 
+    /// Fork one session through the adapter and record the fork in the
+    /// session index with the inherited ownership. The harness starts on
+    /// demand; an unmanaged parent forks as unmanaged, while a runtime or
+    /// external parent's owned fork keeps that owner (an existing record for
+    /// the same id is never downgraded).
+    pub async fn fork_session_with_ownership(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        session: &SessionId,
+        before: Option<&str>,
+        ownership: SessionOwnership,
+    ) -> Result<SessionRecord, ServiceError> {
+        let key = self.resolve_key(harness, directory, true)?;
+        let handle = self.ensure_started_key(key.clone()).await?;
+        let parent = session.clone();
+        let before = before.map(str::to_string);
+        let summary = tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).fork_session(&parent, before.as_deref())
+        })
+        .await
+        .map_err(|error| task_failure("fork session", &error))?
+        .map_err(ServiceError::from)?;
+        let forked = summary.id.clone();
+        let record_directory = summary.directory.clone().or_else(|| key.1.clone());
+        self.transact(|state, updates| {
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            if state
+                .retired_sessions
+                .contains(&(key.0.clone(), forked.clone()))
+            {
+                return Err(ServiceError::Invalid(format!(
+                    "session {forked} was retired and cannot be recreated"
+                )));
+            }
+            if ownership == SessionOwnership::Runtime
+                && let Some(existing) = state.sessions.get(&key.0, &forked)
+                && existing.ownership == SessionOwnership::External
+            {
+                return Ok(existing.clone());
+            }
+            let event = state
+                .sessions
+                .record_created(&key.0, summary, record_directory, ownership);
+            let record = state
+                .sessions
+                .get(&key.0, &forked)
+                .cloned()
+                .ok_or_else(|| {
+                    ServiceError::from(HarnessError::Failed(format!(
+                        "session {forked} was not recorded"
+                    )))
+                })?;
+            if let Some(event) = event {
+                updates.event(RuntimeEvent::Session(event));
+            }
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Rename a session through the adapter and update the session index/title
+    /// in one typed runtime path. Hidden (background/tombstoned) sessions are
+    /// not addressable through this visible-session mutation.
+    pub async fn rename_session(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        session: &SessionId,
+        title: &str,
+    ) -> Result<SessionRecord, ServiceError> {
+        if title.trim().is_empty() {
+            return Err(ServiceError::Invalid("title is required".into()));
+        }
+        let key = self.resolve_key(harness, directory, true)?;
+        if self.is_session_hidden(&key.0, session) {
+            return Err(ServiceError::UnknownSession {
+                harness: key.0,
+                session: session.clone(),
+            });
+        }
+        let handle = self.ensure_started_key(key.clone()).await?;
+        let session_for_adapter = session.clone();
+        let title_for_adapter = title.to_string();
+        tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).rename_session(&session_for_adapter, &title_for_adapter)
+        })
+        .await
+        .map_err(|error| task_failure("rename session", &error))?
+        .map_err(ServiceError::from)?;
+        let title = title.to_string();
+        self.transact(move |state, updates| {
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            if hidden_session_contains(state, &key.0, session) {
+                return Err(ServiceError::UnknownSession {
+                    harness: key.0.clone(),
+                    session: session.clone(),
+                });
+            }
+            let event = state.sessions.record_event(
+                &key.0,
+                key.1.as_deref(),
+                &HarnessEvent::SessionChanged {
+                    session: session.clone(),
+                    title: Some(title),
+                    parent: None,
+                    agent: None,
+                },
+            );
+            if let Some(event) = event {
+                updates.event(RuntimeEvent::Session(event));
+            }
+            state.sessions.get(&key.0, session).cloned().ok_or_else(|| {
+                ServiceError::UnknownSession {
+                    harness: key.0.clone(),
+                    session: session.clone(),
+                }
+            })
+        })
+        .await
+    }
+
+    /// Delete a session through the adapter and remove/retire it from the
+    /// visible index. The tombstone prevents late harness events or refreshes
+    /// from resurrecting it, matching background retirement's visibility rule.
+    pub async fn delete_session(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        session: &SessionId,
+    ) -> Result<(), ServiceError> {
+        let key = self.resolve_key(harness, directory, true)?;
+        if self.is_session_hidden(&key.0, session) {
+            return Err(ServiceError::UnknownSession {
+                harness: key.0,
+                session: session.clone(),
+            });
+        }
+        let handle = self.ensure_started_key(key.clone()).await?;
+        let session_for_adapter = session.clone();
+        tokio::task::spawn_blocking(move || {
+            lock_harness(&handle).delete_session(&session_for_adapter)
+        })
+        .await
+        .map_err(|error| task_failure("delete session", &error))?
+        .map_err(ServiceError::from)?;
+        self.transact(move |state, updates| {
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            if hidden_session_contains(state, &key.0, session) {
+                return Err(ServiceError::UnknownSession {
+                    harness: key.0.clone(),
+                    session: session.clone(),
+                });
+            }
+            if let Some(event) = tombstone_session(state, &key.0, session) {
+                updates.event(RuntimeEvent::Session(event));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Claim an unmanaged session for an owner through the service. An
     /// existing `external` or `runtime` owner is preserved, so this cannot
     /// adopt an external session or downgrade a runtime-owned one; the current
@@ -2698,6 +2902,20 @@ impl RuntimeService {
                 harness: harness.clone(),
                 session: session.clone(),
             })
+    }
+
+    /// Every hidden session for this service lifetime: retired tombstones and
+    /// sessions created by active background runs. The T12 door filters raw
+    /// harness events and status/session listings with this projection.
+    pub async fn hidden_sessions(&self) -> Result<Vec<(HarnessId, SessionId)>, ServiceError> {
+        let state = lock_state(&self.shared);
+        Ok(hidden_sessions(&state).into_iter().collect())
+    }
+
+    /// The hidden-session predicate for one harness/session pair.
+    pub fn is_session_hidden(&self, harness: &HarnessId, session: &SessionId) -> bool {
+        let state = lock_state(&self.shared);
+        hidden_session_contains(&state, harness, session)
     }
 
     /// Submit a runtime-owned prompt turn and return its queued snapshot

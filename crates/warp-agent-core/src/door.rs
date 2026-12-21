@@ -1,0 +1,1561 @@
+//! Protocol-4 headless door server.
+//!
+//! The server is owned by the CLI host: it binds loopback TCP, publishes the
+//! shared `warpui_kit_platform::door` endpoint files, authenticates one line
+//! per connection and then speaks NDJSON requests/answers plus unsolicited
+//! pushes. It has no UI or legacy door/net-thread dependency; every command
+//! routes through [`RuntimeService`]. GUI attachment/proxying is T13: while no
+//! GUI is attached the two UI-only commands answer `gui-required:`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_channel::Receiver as EventReceiver;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use warpui_kit_platform::door::{self, MAX_LINE, cmd, token_matches};
+
+use crate::harness::call::{self, Call};
+use crate::harness::{HarnessId, ModelChoice, Prompt, SessionId};
+use crate::paths::AppPaths;
+use crate::protocol;
+use crate::runtime::{
+    HarnessAvailability, HarnessMetadata, LifecycleEvent, RunEvent, RunId, RunState, RuntimeEvent,
+    RuntimeService, ServiceError, SessionOwnership, SessionRecord, normalize_workspace_path,
+};
+use crate::settings::AppSettings;
+
+pub use warpui_kit_platform::door::PROTOCOL;
+
+pub const GUI_REQUIRED: &str = "gui-required: no Warp Agent window is attached";
+pub const GUI_DISCONNECTED: &str =
+    "gui-disconnected: the Warp Agent window closed before answering";
+
+const CMD_SETTINGS: &str = "settings";
+const CMD_SETTINGS_SET: &str = "settings-set";
+const CMD_SHUTDOWN: &str = "shutdown";
+const DEFAULT_RUNS_LIMIT: usize = 20;
+
+/// One connection's filtered stream subscription.
+#[derive(Clone, Debug)]
+struct Subscription {
+    id: String,
+    harness: Option<String>,
+    session: Option<String>,
+    run: Option<String>,
+}
+
+struct DoorShared {
+    runtime: RuntimeService,
+    endpoint_dir: PathBuf,
+    port: u16,
+    token: String,
+    /// Set by the shutdown command or `DoorServer::shutdown`; stops accepting
+    /// and starts the one graceful-stop manager.
+    shutdown_tx: watch::Sender<bool>,
+    /// Set after the runtime stopped, before client connections are asked to
+    /// send `subscribe-closed`; drives connection close deterministically.
+    closing_tx: watch::Sender<bool>,
+    closed_tx: watch::Sender<bool>,
+    shutdown_error: Mutex<Option<String>>,
+    push_tx: broadcast::Sender<String>,
+    connections: Mutex<Vec<JoinHandle<()>>>,
+    /// Detached request handlers. Connection close never aborts these (a
+    /// dropped client must not cancel a durable mutation); finished handles
+    /// are pruned at request/connection boundaries and active ones are
+    /// aborted only by the graceful host-shutdown manager.
+    handlers: Mutex<Vec<JoinHandle<()>>>,
+    /// Coalescing signal for status pushes; the status task rebuilds the
+    /// snapshot off the runtime-event loop so slow harness health reads never
+    /// delay run-state/progress frames.
+    status_tx: watch::Sender<u64>,
+    /// T13 replaces this with the exclusive GUI attachment state. T12 always
+    /// reports false and answers the two UI-only commands with `gui-required:`.
+    gui_attached: AtomicBool,
+}
+
+/// A running headless door. `start` binds/publishes and returns this handle;
+/// `wait` resolves after graceful shutdown has closed clients and unpublished
+/// the endpoint.
+#[derive(Clone)]
+pub struct DoorServer {
+    shared: Arc<DoorShared>,
+    pub port: u16,
+    pub token: String,
+    pub endpoint_dir: PathBuf,
+}
+
+/// Handle alias for host lifecycle code that treats the server as a handle.
+pub type DoorHandle = DoorServer;
+
+/// Module-level convenience matching the legacy `ipc::start` call shape.
+pub async fn start(
+    runtime: RuntimeService,
+    endpoint_dir: impl Into<PathBuf>,
+) -> anyhow::Result<DoorServer> {
+    DoorServer::start(runtime, endpoint_dir).await
+}
+
+impl DoorServer {
+    /// Bind a loopback listener, generate a fresh token, publish the endpoint
+    /// (token then port, both private) and start serving immediately. Endpoint
+    /// admission/single-owner rules belong to the host (T14).
+    pub async fn start(
+        runtime: RuntimeService,
+        endpoint_dir: impl Into<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        let endpoint_dir = endpoint_dir.into();
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let token = door::random_token();
+        std::fs::create_dir_all(&endpoint_dir)?;
+        publish_endpoint(&endpoint_dir, &token, port)?;
+        let (shutdown_tx, _) = watch::channel(false);
+        let (closing_tx, _) = watch::channel(false);
+        let (closed_tx, _) = watch::channel(false);
+        let (push_tx, _) = broadcast::channel::<String>(16);
+        let (status_tx, _) = watch::channel(0u64);
+        let shared = Arc::new(DoorShared {
+            runtime: runtime.clone(),
+            endpoint_dir: endpoint_dir.clone(),
+            port,
+            token: token.clone(),
+            shutdown_tx,
+            closing_tx,
+            closed_tx,
+            shutdown_error: Mutex::new(None),
+            push_tx,
+            connections: Mutex::new(Vec::new()),
+            handlers: Mutex::new(Vec::new()),
+            status_tx,
+            gui_attached: AtomicBool::new(false),
+        });
+        let events = runtime.subscribe();
+        let status_handle = tokio::spawn(status_loop(Arc::clone(&shared)));
+        let event_handle = tokio::spawn(event_loop(Arc::clone(&shared), events));
+        let accept_handle = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
+        tokio::spawn(manager_loop(
+            Arc::clone(&shared),
+            accept_handle,
+            event_handle,
+            status_handle,
+        ));
+        Ok(Self {
+            shared,
+            port,
+            token,
+            endpoint_dir,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn endpoint_dir(&self) -> &Path {
+        &self.endpoint_dir
+    }
+
+    /// Alias for [`Self::endpoint_dir`].
+    pub fn dir(&self) -> &Path {
+        &self.endpoint_dir
+    }
+
+    /// Ask the host to stop gracefully and wait until clients are closed, the
+    /// runtime stopped and the endpoint was unpublished. Returns the runtime
+    /// shutdown error, if one occurred.
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
+        self.shared.shutdown_tx.send_replace(true);
+        self.wait().await
+    }
+
+    /// Wait for the graceful shutdown started by the `shutdown` command (or
+    /// [`Self::shutdown`]) to complete.
+    pub async fn wait(&self) -> anyhow::Result<()> {
+        let mut closed = self.shared.closed_tx.subscribe();
+        wait_true(&mut closed).await;
+        self.shared
+            .shutdown_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .map_or(Ok(()), |error| Err(anyhow::anyhow!(error)))
+    }
+}
+
+/// Start the door and wait until it shuts down. T14's `serve` calls this after
+/// it has acquired host ownership and started/recovered the runtime.
+pub async fn serve(
+    runtime: RuntimeService,
+    endpoint_dir: impl Into<PathBuf>,
+) -> anyhow::Result<()> {
+    let server = DoorServer::start(runtime, endpoint_dir).await?;
+    server.wait().await
+}
+
+/// Publish the token first, then the port, both private. On a port-write
+/// failure remove only the token we just wrote.
+fn publish_endpoint(dir: &Path, token: &str, port: u16) -> std::io::Result<()> {
+    let token_path = door::token_file_in(dir);
+    let port_path = door::port_file_in(dir);
+    door::write_private(&token_path, token)?;
+    door::restrict_perms(&token_path);
+    if let Err(error) = door::write_private(&port_path, &format!("{port}\n")) {
+        let _ = std::fs::remove_file(&token_path);
+        return Err(error);
+    }
+    door::restrict_perms(&port_path);
+    Ok(())
+}
+
+/// Remove only files whose contents still name this host's port/token; a
+/// foreign publication is left untouched.
+fn unpublish_endpoint(dir: &Path, token: &str, port: u16) {
+    let ours = |path: &Path, expected: &str| {
+        std::fs::read_to_string(path).is_ok_and(|current| current.trim() == expected)
+    };
+    let port_path = door::port_file_in(dir);
+    if ours(&port_path, &port.to_string()) {
+        let _ = std::fs::remove_file(port_path);
+    }
+    let token_path = door::token_file_in(dir);
+    if ours(&token_path, token) {
+        let _ = std::fs::remove_file(token_path);
+    }
+}
+
+async fn wait_true(rx: &mut watch::Receiver<bool>) -> bool {
+    loop {
+        if *rx.borrow() {
+            return true;
+        }
+        if rx.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+async fn accept_loop(listener: TcpListener, shared: Arc<DoorShared>) {
+    let mut shutdown = shared.shutdown_tx.subscribe();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_true(&mut shutdown) => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else { break };
+                let push_rx = shared.push_tx.subscribe();
+                let closing_rx = shared.closing_tx.subscribe();
+                let task_shared = Arc::clone(&shared);
+                let handle = tokio::spawn(connection_loop(stream, task_shared, push_rx, closing_rx));
+                if let Ok(mut connections) = shared.connections.lock() {
+                    connections.push(handle);
+                }
+            }
+        }
+    }
+    drop(listener);
+}
+
+/// The one graceful-stop manager: stop accepting, let the runtime persist runs
+/// and stop children, then close clients with `subscribe-closed`, unpublish
+/// only our endpoint and mark the door closed.
+async fn manager_loop(
+    shared: Arc<DoorShared>,
+    accept_task: JoinHandle<()>,
+    event_task: JoinHandle<()>,
+    status_task: JoinHandle<()>,
+) {
+    let mut shutdown = shared.shutdown_tx.subscribe();
+    wait_true(&mut shutdown).await;
+    let _ = accept_task.await;
+    let result = shared.runtime.shutdown().await;
+    event_task.abort();
+    let _ = event_task.await;
+    status_task.abort();
+    let _ = status_task.await;
+    shared.closing_tx.send_replace(true);
+    abort_handlers(&shared).await;
+    let handles = {
+        let mut connections = shared
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *connections)
+    };
+    // One overall deadline for all connections, not a fresh timeout per
+    // client: a hostile/broken peer must not stretch shutdown linearly.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for mut handle in handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || timeout(remaining, &mut handle).await.is_err() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+    unpublish_endpoint(&shared.endpoint_dir, &shared.token, shared.port);
+    if let Err(error) = result {
+        *shared
+            .shutdown_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.to_string());
+    }
+    shared.closed_tx.send_replace(true);
+}
+
+/// Turn runtime events into protocol push frames. Status pushes are rebuilt
+/// from the runtime snapshot so the door never maintains a second projection.
+async fn event_loop(shared: Arc<DoorShared>, events: EventReceiver<RuntimeEvent>) {
+    let mut progress_seen: HashMap<String, Option<String>> = HashMap::new();
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(_) => {
+                shared.shutdown_tx.send_replace(true);
+                break;
+            }
+        };
+        match event {
+            RuntimeEvent::Lifecycle(LifecycleEvent::ServiceStopped) => {
+                shared.shutdown_tx.send_replace(true);
+                break;
+            }
+            RuntimeEvent::Harness { harness, event, .. } => {
+                if protocol::harness_event_session(&event)
+                    .is_some_and(|session| shared.runtime.is_session_hidden(&harness, session))
+                {
+                    // Hidden background sessions are internal to their run:
+                    // raw harness frames (including transcript parts) never
+                    // reach the door, while run-state/progress still does.
+                    continue;
+                }
+                let frame = protocol::harness_event_frame(&harness, &event);
+                let _ = shared.push_tx.send(frame.to_string());
+                if harness_status_changes(&event) {
+                    notify_status(&shared);
+                }
+            }
+            RuntimeEvent::Session(_) | RuntimeEvent::Lifecycle(_) => {
+                notify_status(&shared);
+            }
+            RuntimeEvent::Run(run_event) => {
+                let (record, submitted) = match run_event {
+                    RunEvent::Submitted(record) => (record, true),
+                    RunEvent::Updated(record) => (record, false),
+                };
+                let run = record.id.as_str().to_string();
+                let previous = progress_seen.insert(run.clone(), record.last_progress.clone());
+                let mut state = serde_json::to_value(protocol::run_snapshot(&record))
+                    .unwrap_or_else(|_| json!({}));
+                state["event"] = json!("run-state");
+                let _ = shared.push_tx.send(state.to_string());
+                if !submitted || previous.is_none() {
+                    let progress = json!({
+                        "event": "run-progress",
+                        "run": run,
+                        "state": record.state.as_wire(),
+                        "harness": record.harness.as_str(),
+                        "session": record.session.as_ref().map(SessionId::as_str),
+                        "background": record.background,
+                        "accepted": record.accepted,
+                        "sent": record.sent,
+                        "progress": record.last_progress,
+                        "updated_at": record.updated_ms,
+                    });
+                    let _ = shared.push_tx.send(progress.to_string());
+                }
+                notify_status(&shared);
+            }
+            RuntimeEvent::Ask(_) => {}
+        }
+    }
+}
+
+fn harness_status_changes(event: &crate::harness::HarnessEvent) -> bool {
+    matches!(
+        event,
+        crate::harness::HarnessEvent::Connected
+            | crate::harness::HarnessEvent::Disconnected { .. }
+            | crate::harness::HarnessEvent::Exited
+            | crate::harness::HarnessEvent::Health(_)
+            | crate::harness::HarnessEvent::SessionCreated { .. }
+            | crate::harness::HarnessEvent::SessionChanged { .. }
+            | crate::harness::HarnessEvent::SessionDeleted { .. }
+            | crate::harness::HarnessEvent::SessionStatus { .. }
+    )
+}
+
+fn notify_status(shared: &DoorShared) {
+    shared.status_tx.send_modify(|generation| {
+        *generation = generation.wrapping_add(1);
+    });
+}
+
+/// Rebuild and broadcast status off the runtime-event loop. The watch carries
+/// only the latest generation, so a burst of events coalesces naturally, and a
+/// slow harness health read cannot delay run terminal pushes.
+async fn status_loop(shared: Arc<DoorShared>) {
+    let mut status_rx = shared.status_tx.subscribe();
+    loop {
+        if status_rx.changed().await.is_err() {
+            break;
+        }
+        if let Ok(status) = build_status(&shared).await {
+            let frame = json!({"event": "status", "data": status});
+            let _ = shared.push_tx.send(frame.to_string());
+        }
+    }
+}
+
+async fn abort_handlers(shared: &DoorShared) {
+    let handles = {
+        let mut handlers = shared
+            .handlers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *handlers)
+    };
+    for handle in &handles {
+        handle.abort();
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+}
+
+fn spawn_line_reader(
+    mut reader: BufReader<OwnedReadHalf>,
+) -> (mpsc::Receiver<String>, JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel::<String>(64);
+    let handle = tokio::spawn(async move {
+        while let Some(line) = read_line(&mut reader).await {
+            if tx.send(line).await.is_err() {
+                return;
+            }
+        }
+    });
+    (rx, handle)
+}
+
+/// One NDJSON line; `None` drops the connection (EOF, error or over the cap).
+async fn read_line(reader: &mut BufReader<OwnedReadHalf>) -> Option<String> {
+    let mut limited = reader.take(MAX_LINE as u64 + 1);
+    let mut line = String::new();
+    match limited.read_line(&mut line).await {
+        Ok(0) => None,
+        Ok(_) if line.len() > MAX_LINE => None,
+        Ok(_) => Some(line),
+        Err(_) => None,
+    }
+}
+
+async fn write_pump(mut write: OwnedWriteHalf, mut lines: mpsc::Receiver<String>) {
+    while let Some(line) = lines.recv().await {
+        let broken = write.write_all(line.as_bytes()).await.is_err()
+            || write.write_all(b"\n").await.is_err()
+            || write.flush().await.is_err();
+        if broken {
+            return;
+        }
+    }
+}
+
+async fn close_connection(
+    lines_tx: mpsc::Sender<String>,
+    reader: JoinHandle<()>,
+    mut writer: JoinHandle<()>,
+    shared: &DoorShared,
+    flush_writer: bool,
+) {
+    reader.abort();
+    prune_handlers(shared);
+    drop(lines_tx);
+    if flush_writer {
+        if timeout(Duration::from_secs(5), &mut writer).await.is_err() {
+            writer.abort();
+            let _ = writer.await;
+        }
+    } else {
+        // The client is gone; do not keep its connection task alive waiting
+        // for detached request handlers that still hold a lines sender.
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
+fn prune_handlers(shared: &DoorShared) {
+    let mut handlers = shared
+        .handlers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    handlers.retain(|handle| !handle.is_finished());
+}
+
+async fn connection_loop(
+    stream: TcpStream,
+    shared: Arc<DoorShared>,
+    mut push_rx: broadcast::Receiver<String>,
+    mut closing_rx: watch::Receiver<bool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let (read, write) = stream.into_split();
+    let (lines_tx, lines_rx) = mpsc::channel::<String>(64);
+    let writer = tokio::spawn(write_pump(write, lines_rx));
+    let (mut lines_in, reader) = spawn_line_reader(BufReader::new(read));
+
+    // Auth handshake: exactly one auth line, then NDJSON forever. An auth
+    // failure answers `{"ok":false,"error":"auth"}` and closes.
+    let first = tokio::select! {
+        biased;
+        _ = wait_true(&mut closing_rx) => None,
+        line = lines_in.recv() => line,
+    };
+    let Some(line) = first else {
+        close_connection(lines_tx, reader, writer, &shared, true).await;
+        return;
+    };
+    let authed = serde_json::from_str::<Value>(&line)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("auth")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .is_some_and(|provided| token_matches(&provided, &shared.token));
+    if !authed {
+        let _ = lines_tx
+            .send(json!({"ok": false, "error": "auth"}).to_string())
+            .await;
+        close_connection(lines_tx, reader, writer, &shared, true).await;
+        return;
+    }
+    if lines_tx
+        .send(json!({"ok": true}).to_string())
+        .await
+        .is_err()
+    {
+        close_connection(lines_tx, reader, writer, &shared, false).await;
+        return;
+    }
+
+    let subscriptions = Arc::new(Mutex::new(Vec::<Subscription>::new()));
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_true(&mut closing_rx) => {
+                let closed = json!({
+                    "event": "subscribe-closed",
+                    "reason": "app shutting down",
+                });
+                let _ = lines_tx.send(closed.to_string()).await;
+                break;
+            }
+            pushed = push_rx.recv() => {
+                match pushed {
+                    Ok(text) => {
+                        if forward_push(&text, &subscriptions, &lines_tx).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if *closing_rx.borrow() {
+                            continue;
+                        }
+                        let overflow = json!({
+                            "event": "subscribe-overflow",
+                            "error": "event stream lagged; resubscribe",
+                        });
+                        if lines_tx.send(overflow.to_string()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = lines_in.recv() => {
+                let Some(line) = incoming else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let parsed = match serde_json::from_str::<Value>(&line) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        let frame = door::answer_frame(0, Err(format!("invalid: bad frame: {error}")));
+                        if lines_tx.send(frame.to_string()).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let Some(object) = parsed.as_object() else {
+                    let frame = door::answer_frame(0, Err("invalid: frame must be an object".into()));
+                    if lines_tx.send(frame.to_string()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let Some(id) = object.get("id").and_then(Value::as_u64) else {
+                    let frame = door::answer_frame(0, Err("invalid: missing or invalid id".into()));
+                    if lines_tx.send(frame.to_string()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                if object.contains_key("ok") {
+                    let frame = door::answer_frame(id, Err("invalid: reserved field ok".into()));
+                    if lines_tx.send(frame.to_string()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let Some(command) = object
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty()) else {
+                    let frame = door::answer_frame(id, Err("invalid: cmd is required".into()));
+                    if lines_tx.send(frame.to_string()).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let command = command.to_string();
+                let task_shared = Arc::clone(&shared);
+                let task_lines = lines_tx.clone();
+                let task_subscriptions = Arc::clone(&subscriptions);
+                {
+                    let mut handlers = shared
+                        .handlers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    handlers.retain(|handle| !handle.is_finished());
+                    handlers.push(tokio::spawn(async move {
+                        handle_request(
+                            id,
+                            command,
+                            parsed,
+                            task_shared,
+                            task_lines,
+                            task_subscriptions,
+                        )
+                        .await;
+                    }));
+                }
+            }
+        }
+    }
+    let host_closing = *closing_rx.borrow();
+    close_connection(lines_tx, reader, writer, &shared, host_closing).await;
+}
+
+/// Returns Err when the connection writer is gone.
+async fn forward_push(
+    text: &str,
+    subscriptions: &Mutex<Vec<Subscription>>,
+    lines_tx: &mpsc::Sender<String>,
+) -> Result<(), ()> {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        lines_tx.send(text.to_string()).await.map_err(|_| ())?;
+        return Ok(());
+    };
+    let event = value.get("event").and_then(Value::as_str).unwrap_or("");
+    if event == "status" || event == "subscribe-closed" || event == "subscribe-overflow" {
+        lines_tx.send(text.to_string()).await.map_err(|_| ())?;
+        return Ok(());
+    }
+    let subscriptions = subscriptions
+        .lock()
+        .map(|subscriptions| subscriptions.clone())
+        .unwrap_or_default();
+    let harness_event = event == "harness-event";
+    let run_event = event == "run-state" || event == "run-progress";
+    if !harness_event && !run_event {
+        lines_tx.send(text.to_string()).await.map_err(|_| ())?;
+        return Ok(());
+    }
+    for subscription in subscriptions {
+        if frame_matches(&subscription, &value, harness_event, run_event) {
+            let mut frame = value.clone();
+            frame["subscription"] = json!(subscription.id);
+            lines_tx.send(frame.to_string()).await.map_err(|_| ())?;
+        }
+    }
+    Ok(())
+}
+
+fn frame_matches(
+    subscription: &Subscription,
+    frame: &Value,
+    harness_event: bool,
+    run_event: bool,
+) -> bool {
+    if let Some(harness) = &subscription.harness
+        && frame.get("harness").and_then(Value::as_str) != Some(harness.as_str())
+    {
+        return false;
+    }
+    if let Some(session) = &subscription.session
+        && frame.get("session").and_then(Value::as_str) != Some(session.as_str())
+    {
+        return false;
+    }
+    if let Some(run) = &subscription.run {
+        if harness_event {
+            return false;
+        }
+        if frame.get("run").and_then(Value::as_str) != Some(run.as_str()) {
+            return false;
+        }
+    }
+    harness_event || run_event
+}
+
+async fn handle_request(
+    id: u64,
+    command: String,
+    request: Value,
+    shared: Arc<DoorShared>,
+    lines: mpsc::Sender<String>,
+    subscriptions: Arc<Mutex<Vec<Subscription>>>,
+) {
+    let is_shutdown = command == CMD_SHUTDOWN;
+    let result = dispatch_command(&command, id, &request, &shared, &subscriptions).await;
+    let answer = door::answer_frame(id, result);
+    let _ = lines.send(answer.to_string()).await;
+    if is_shutdown {
+        // The answer is queued on this connection's writer before the manager
+        // starts runtime shutdown and closes connections.
+        shared.shutdown_tx.send_replace(true);
+    }
+}
+
+async fn dispatch_command(
+    command: &str,
+    id: u64,
+    request: &Value,
+    shared: &Arc<DoorShared>,
+    subscriptions: &Arc<Mutex<Vec<Subscription>>>,
+) -> Result<Value, String> {
+    match command {
+        cmd::PING => Ok(json!({"version": PROTOCOL, "app": protocol::APP})),
+        cmd::STATUS => build_status(shared).await,
+        cmd::MODELS => {
+            let harness = optional_harness(request)?;
+            let refresh = optional_bool(request, "refresh")?.unwrap_or(false);
+            models_for(shared, harness, refresh, request).await
+        }
+        cmd::RUN_PROMPT => run_prompt(shared, request).await,
+        cmd::RUN => run_snapshot_command(shared, request).await,
+        cmd::RUNS => runs_command(shared, request).await,
+        cmd::CANCEL => cancel_command(shared, request).await,
+        cmd::HARNESS => harness_command(shared, request).await,
+        cmd::SUBSCRIBE => subscribe_command(id, request, subscriptions),
+        cmd::UNSUBSCRIBE => unsubscribe_command(id, request, subscriptions),
+        CMD_SETTINGS => {
+            let settings = shared.runtime.settings().await.map_err(door_error)?;
+            Ok(json!({"settings": settings}))
+        }
+        CMD_SETTINGS_SET => settings_set(shared, request).await,
+        CMD_SHUTDOWN => Ok(json!({"shutting_down": true})),
+        cmd::OPEN_WORKSPACE | cmd::NEW_CHAT => Err(GUI_REQUIRED.to_string()),
+        other => Err(format!("invalid: unknown command: {other}")),
+    }
+}
+
+fn door_error(error: ServiceError) -> String {
+    match error {
+        ServiceError::UnknownRun(run) => format!("not-found: run {run}"),
+        ServiceError::UnknownSession { session, .. } => format!("not-found: session {session}"),
+        ServiceError::UnknownAsk(ask) => format!("not-found: ask {ask}"),
+        other => other.to_string(),
+    }
+}
+
+fn invalid(message: impl Into<String>) -> String {
+    format!("invalid: {}", message.into())
+}
+
+fn optional_string(request: &Value, key: &str) -> Result<Option<String>, String> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(invalid(format!("{key} must be a string"))),
+    }
+}
+
+fn optional_bool(request: &Value, key: &str) -> Result<Option<bool>, String> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(invalid(format!("{key} must be a boolean"))),
+    }
+}
+
+fn required_string(request: &Value, key: &str) -> Result<String, String> {
+    optional_string(request, key)?.ok_or_else(|| invalid(format!("{key} is required")))
+}
+
+fn optional_harness(request: &Value) -> Result<Option<HarnessId>, String> {
+    Ok(optional_string(request, "harness")?.map(HarnessId::new))
+}
+
+fn required_harness(params: &Value) -> Result<HarnessId, String> {
+    Ok(HarnessId::new(required_string(params, "harness")?))
+}
+
+fn general_workspace() -> PathBuf {
+    AppPaths::general_workspace_path()
+}
+
+fn normalized_workspace(path: &Path) -> PathBuf {
+    if path == general_workspace().as_path() {
+        general_workspace()
+    } else {
+        PathBuf::from(normalize_workspace_path(path))
+    }
+}
+
+fn resolve_workspace(value: Option<&str>, require_exists: bool) -> Result<PathBuf, String> {
+    match value.map(str::trim) {
+        None | Some("") | Some("general") => Ok(general_workspace()),
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if require_exists && !path.exists() {
+                return Err(invalid(format!(
+                    "folder does not exist: {}",
+                    path.display()
+                )));
+            }
+            Ok(normalized_workspace(&path))
+        }
+    }
+}
+
+/// Resolve the instance/session directory for harness/model/status calls:
+/// explicit `workspace`, then explicit `directory`, then the named session's
+/// directory, then the first known workspace, then General.
+async fn command_directory(
+    shared: &DoorShared,
+    harness: &HarnessId,
+    params: &Value,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(workspace) = params.get("workspace") {
+        if !workspace.is_null() {
+            let workspace = workspace
+                .as_str()
+                .ok_or_else(|| invalid("workspace must be a string"))?;
+            return resolve_workspace(Some(workspace), false).map(Some);
+        }
+    }
+    if let Some(directory) = params.get("directory") {
+        if !directory.is_null() {
+            let directory = directory
+                .as_str()
+                .ok_or_else(|| invalid("directory must be a string"))?;
+            if !directory.trim().is_empty() {
+                return Ok(Some(normalized_workspace(Path::new(directory.trim()))));
+            }
+        }
+    }
+    if let Some(session) = optional_string(params, "session")? {
+        let session = SessionId::new(session);
+        if let Ok(record) = shared.runtime.get_session(harness, &session).await
+            && let Some(directory) = record.directory
+        {
+            return Ok(Some(normalized_workspace(&directory)));
+        }
+    }
+    if let Ok(workspaces) = shared.runtime.workspaces().await
+        && let Some(first) = workspaces.first()
+    {
+        return Ok(Some(normalized_workspace(Path::new(&first.path))));
+    }
+    Ok(Some(general_workspace()))
+}
+
+async fn harness_metadata_list(
+    shared: &DoorShared,
+) -> Result<(Vec<HarnessMetadata>, AppSettings), String> {
+    let metadata = shared.runtime.harnesses().await.map_err(door_error)?;
+    let settings = shared.runtime.settings().await.map_err(door_error)?;
+    Ok((metadata, settings))
+}
+
+async fn harness_json_list(shared: &DoorShared) -> Result<Vec<Value>, String> {
+    let (metadata, settings) = harness_metadata_list(shared).await?;
+    Ok(metadata
+        .iter()
+        .filter(|metadata| !matches!(metadata.availability, HarnessAvailability::Disabled))
+        .map(|metadata| {
+            protocol::harness_metadata_json(
+                metadata,
+                &settings.harness_executable(metadata.id.as_str()),
+            )
+        })
+        .collect())
+}
+
+async fn ensure_harness(
+    shared: &DoorShared,
+    harness: &HarnessId,
+) -> Result<(HarnessMetadata, Vec<HarnessMetadata>), String> {
+    let (metadata, _) = harness_metadata_list(shared).await?;
+    let found = metadata
+        .iter()
+        .find(|metadata| &metadata.id == harness)
+        .cloned()
+        .ok_or_else(|| format!("unknown: harness {harness}"))?;
+    if matches!(found.availability, HarnessAvailability::Disabled) {
+        return Err(format!("disabled: harness {harness} is disabled"));
+    }
+    Ok((found, metadata))
+}
+
+async fn hidden_session_set(
+    shared: &DoorShared,
+) -> Result<BTreeSet<(HarnessId, SessionId)>, String> {
+    Ok(shared
+        .runtime
+        .hidden_sessions()
+        .await
+        .map_err(door_error)?
+        .into_iter()
+        .collect())
+}
+
+async fn models_for(
+    shared: &DoorShared,
+    requested: Option<HarnessId>,
+    refresh: bool,
+    request: &Value,
+) -> Result<Value, String> {
+    if refresh && requested.is_none() {
+        return Err(invalid("refresh requires a harness"));
+    }
+    let (metadata, _) = harness_metadata_list(shared).await?;
+    if let Some(harness) = &requested {
+        let found = metadata.iter().find(|metadata| &metadata.id == harness);
+        match found {
+            None => return Err(format!("unknown: harness {harness}")),
+            Some(metadata) if matches!(metadata.availability, HarnessAvailability::Disabled) => {
+                return Err(format!("disabled: harness {harness} is disabled"));
+            }
+            Some(_) => {}
+        }
+        let directory = command_directory(shared, harness, request).await?;
+        let cache = shared.runtime.model_cache().await.map_err(door_error)?;
+        if refresh || !cache.iter().any(|model| &model.harness == harness) {
+            shared
+                .runtime
+                .refresh_models(harness, directory.as_deref())
+                .await
+                .map_err(door_error)?;
+        }
+    } else {
+        let cache = shared.runtime.model_cache().await.map_err(door_error)?;
+        if cache.is_empty() {
+            // A no-harness request is a cache lookup; when the cache is empty,
+            // try the runtime default once, but keep the answer useful (empty
+            // catalog + enabled harnesses) if that backend is unavailable.
+            let default = shared.runtime.runtime_defaults().harness;
+            let directory = command_directory(shared, &default, request).await?;
+            let _ = shared
+                .runtime
+                .refresh_models(&default, directory.as_deref())
+                .await;
+        }
+    }
+    let cache = shared.runtime.model_cache().await.map_err(door_error)?;
+    let (metadata, _) = harness_metadata_list(shared).await?;
+    Ok(protocol::models_payload(
+        &cache,
+        requested.as_ref(),
+        &metadata,
+    ))
+}
+
+async fn run_prompt(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let prompt_text = request
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|prompt| !prompt.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| invalid("prompt is required"))?;
+    let session = optional_string(request, "session")?.map(SessionId::new);
+    let mut harness = optional_string(request, "harness")?.map(HarnessId::new);
+    if harness.is_none() {
+        if let Some(session) = &session {
+            let sessions = shared.runtime.list_sessions().await.map_err(door_error)?;
+            let Some(record) = sessions.iter().find(|record| {
+                &record.id == session
+                    && !shared
+                        .runtime
+                        .is_session_hidden(&record.harness, &record.id)
+            }) else {
+                return Err(format!("not-found: session {session}"));
+            };
+            harness = Some(record.harness.clone());
+        } else {
+            harness = Some(shared.runtime.runtime_defaults().harness);
+        }
+    }
+    let harness = harness.expect("harness resolved above");
+    let session_record = if let Some(session) = &session {
+        let record = shared
+            .runtime
+            .get_session(&harness, session)
+            .await
+            .map_err(door_error)?;
+        if shared.runtime.is_session_hidden(&harness, session) {
+            return Err(format!("not-found: session {session}"));
+        }
+        Some(record)
+    } else {
+        None
+    };
+    let defaults = shared.runtime.runtime_defaults();
+    let model = optional_string(request, "model")?.or(defaults.model.clone());
+    let mut variant = optional_string(request, "variant")?;
+    if variant.is_none() && defaults.variant_highest {
+        if let Some(model_key) = model.as_deref()
+            && let Ok(cache) = shared.runtime.model_cache().await
+            && let Some(entry) = cache
+                .iter()
+                .find(|entry| entry.harness == harness && entry.key == model_key)
+            && let Some(highest) = entry
+                .variants
+                .iter()
+                .max_by_key(|variant| crate::variant_rank(variant))
+        {
+            variant = Some(highest.clone());
+        }
+    }
+    let variant = variant.or(defaults.variant.clone());
+    let agent = optional_string(request, "agent")?.or(defaults.agent.clone());
+    let background = optional_bool(request, "background")?.unwrap_or(false);
+    let idempotency = match request.get("idempotency") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => Some(key.clone()),
+        Some(_) => return Err(invalid("idempotency must be a string")),
+    };
+    let explicit_workspace = match request.get("workspace") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(workspace)) => Some(resolve_workspace(Some(workspace), true)?),
+        Some(_) => return Err(invalid("workspace must be a string")),
+    };
+    let session_directory = session_record
+        .as_ref()
+        .and_then(|record| record.directory.as_deref())
+        .map(normalized_workspace);
+    let workspace = if let Some(session_directory) = session_directory {
+        if let Some(explicit_workspace) = &explicit_workspace
+            && explicit_workspace != &session_directory
+        {
+            return Err(invalid(format!(
+                "workspace does not match the session directory {}",
+                session_directory.display()
+            )));
+        }
+        Some(session_directory)
+    } else if explicit_workspace.is_some() {
+        explicit_workspace
+    } else if session.is_some() {
+        // App-scoped session without a folder: let the runtime keep its
+        // app-scoped key rather than inventing a workspace.
+        None
+    } else {
+        Some(general_workspace())
+    };
+    let choice = ModelChoice {
+        model: model.clone(),
+        agent: agent.clone(),
+        variant: variant.clone(),
+    };
+    let prompt = Prompt {
+        text: prompt_text,
+        choice,
+        background,
+        attachments: Vec::new(),
+        command: None,
+    };
+    let mut submit = match session {
+        Some(session) => {
+            crate::runtime::RunPromptRequest::follow_up(harness.clone(), workspace, session, prompt)
+        }
+        None => crate::runtime::RunPromptRequest::new(harness.clone(), workspace, prompt),
+    };
+    submit = submit.with_background(background);
+    if let Some(key) = idempotency {
+        submit = submit.with_idempotency_key(key);
+    }
+    let record = shared
+        .runtime
+        .submit_prompt(submit)
+        .await
+        .map_err(door_error)?;
+    Ok(json!({
+        "run": record.id.as_str(),
+        "state": record.state.as_wire(),
+    }))
+}
+
+async fn run_snapshot_command(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let run = required_string(request, "run")?;
+    let record = shared
+        .runtime
+        .get_run(&RunId::new(run))
+        .await
+        .map_err(door_error)?;
+    serde_json::to_value(protocol::run_snapshot(&record))
+        .map_err(|error| invalid(format!("run snapshot: {error}")))
+}
+
+async fn runs_command(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let limit = match request.get("limit") {
+        None | Some(Value::Null) => DEFAULT_RUNS_LIMIT,
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| invalid("limit must be a non-negative integer"))?
+            as usize,
+        Some(_) => return Err(invalid("limit must be a non-negative integer")),
+    };
+    let mut runs = shared.runtime.list_runs().await.map_err(door_error)?;
+    if limit != 0 && runs.len() > limit {
+        runs.truncate(limit);
+    }
+    let summaries: Vec<protocol::RunSummary> = runs.iter().map(protocol::run_summary).collect();
+    Ok(json!({"runs": summaries}))
+}
+
+async fn cancel_command(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let run = required_string(request, "run")?;
+    let record = shared
+        .runtime
+        .cancel_run(&RunId::new(run))
+        .await
+        .map_err(door_error)?;
+    let cancelled = record.cancel_requested || record.state == RunState::Cancelled;
+    Ok(json!({
+        "run": record.id.as_str(),
+        "cancelled": cancelled,
+        "state": record.state.as_wire(),
+    }))
+}
+
+async fn harness_command(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let raw_method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|method| !method.is_empty())
+        .ok_or_else(|| invalid("method is required"))?
+        .to_string();
+    let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+    if !params.is_object() {
+        return Err(invalid("params must be an object"));
+    }
+    let method = raw_method.replace('-', "_");
+    let special = matches!(
+        method.as_str(),
+        "metadata"
+            | "list_harnesses"
+            | "status"
+            | "models"
+            | "sessions"
+            | "session"
+            | "health"
+            | "start"
+            | "stop"
+            | "create"
+            | "fork"
+            | "rename"
+            | "delete"
+    );
+    if !special && !call::known(&method) {
+        return Err(format!("unsupported: harness method {raw_method}"));
+    }
+    match method.as_str() {
+        "metadata" | "list_harnesses" | "status" => {
+            Ok(json!({"harnesses": harness_json_list(shared).await?}))
+        }
+        "models" => {
+            let harness = required_harness(&params)?;
+            let refresh = optional_bool(&params, "refresh")?.unwrap_or(false);
+            models_for(shared, Some(harness), refresh, &params).await
+        }
+        "sessions" => {
+            let filter = optional_string(&params, "harness")?.map(HarnessId::new);
+            let hidden = hidden_session_set(shared).await?;
+            let sessions = shared.runtime.list_sessions().await.map_err(door_error)?;
+            let sessions: Vec<Value> = sessions
+                .iter()
+                .filter(|record| {
+                    !hidden.contains(&(record.harness.clone(), record.id.clone()))
+                        && filter
+                            .as_ref()
+                            .is_none_or(|harness| &record.harness == harness)
+                })
+                .map(protocol::session_record_json)
+                .collect();
+            Ok(json!({"sessions": sessions}))
+        }
+        "session" => {
+            let session = SessionId::new(required_string(&params, "session")?);
+            let harness = optional_string(&params, "harness")?.map(HarnessId::new);
+            let hidden = hidden_session_set(shared).await?;
+            let record = if let Some(harness) = harness {
+                let record = shared
+                    .runtime
+                    .get_session(&harness, &session)
+                    .await
+                    .map_err(door_error)?;
+                if hidden.contains(&(record.harness.clone(), record.id.clone())) {
+                    return Err(format!("not-found: session {session}"));
+                }
+                record
+            } else {
+                let sessions = shared.runtime.list_sessions().await.map_err(door_error)?;
+                sessions
+                    .into_iter()
+                    .find(|record| {
+                        record.id == session
+                            && !hidden.contains(&(record.harness.clone(), record.id.clone()))
+                    })
+                    .ok_or_else(|| format!("not-found: session {session}"))?
+            };
+            Ok(protocol::session_record_json(&record))
+        }
+        "health" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let health = shared
+                .runtime
+                .health(&harness, directory.as_deref())
+                .await
+                .map_err(door_error)?;
+            Ok(call::health_json(&health))
+        }
+        "start" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            shared
+                .runtime
+                .start_harness(&harness, directory.as_deref())
+                .await
+                .map_err(door_error)?;
+            Ok(json!({"ok": true}))
+        }
+        "stop" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            shared
+                .runtime
+                .stop_harness(&harness, directory.as_deref())
+                .await
+                .map_err(door_error)?;
+            Ok(json!({"ok": true}))
+        }
+        "create" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let parsed = Call::parse("create", &params, directory.as_deref())
+                .map_err(|error| invalid(error))?;
+            let Call::Create { mut spec } = parsed else {
+                return Err(invalid("create parameters"));
+            };
+            spec.directory = spec.directory.map(|path| normalized_workspace(&path));
+            let record = shared
+                .runtime
+                .create_session_with_ownership(
+                    &harness,
+                    directory.as_deref(),
+                    spec,
+                    SessionOwnership::External,
+                )
+                .await
+                .map_err(door_error)?;
+            Ok(protocol::session_record_json(&record))
+        }
+        "fork" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let parsed = Call::parse("fork", &params, directory.as_deref())
+                .map_err(|error| invalid(error))?;
+            let Call::Fork { session, before } = parsed else {
+                return Err(invalid("fork parameters"));
+            };
+            if shared.runtime.is_session_hidden(&harness, &session) {
+                return Err(format!("not-found: session {session}"));
+            }
+            let parent = shared
+                .runtime
+                .get_session(&harness, &session)
+                .await
+                .map_err(door_error)?;
+            let record = shared
+                .runtime
+                .fork_session_with_ownership(
+                    &harness,
+                    directory.as_deref(),
+                    &session,
+                    before.as_deref(),
+                    parent.ownership,
+                )
+                .await
+                .map_err(door_error)?;
+            Ok(protocol::session_record_json(&record))
+        }
+        "rename" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let parsed = Call::parse("rename", &params, directory.as_deref())
+                .map_err(|error| invalid(error))?;
+            let Call::Rename { session, title } = parsed else {
+                return Err(invalid("rename parameters"));
+            };
+            if shared.runtime.is_session_hidden(&harness, &session) {
+                return Err(format!("not-found: session {session}"));
+            }
+            shared
+                .runtime
+                .rename_session(&harness, directory.as_deref(), &session, &title)
+                .await
+                .map_err(door_error)?;
+            Ok(json!({"ok": true}))
+        }
+        "delete" => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let parsed = Call::parse("delete", &params, directory.as_deref())
+                .map_err(|error| invalid(error))?;
+            let Call::Delete { session } = parsed else {
+                return Err(invalid("delete parameters"));
+            };
+            if shared.runtime.is_session_hidden(&harness, &session) {
+                return Err(format!("not-found: session {session}"));
+            }
+            shared
+                .runtime
+                .delete_session(&harness, directory.as_deref(), &session)
+                .await
+                .map_err(door_error)?;
+            Ok(json!({"ok": true}))
+        }
+        _ => {
+            let harness = required_harness(&params)?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            if let Some(session) = optional_string(&params, "session")? {
+                let hidden = shared
+                    .runtime
+                    .is_session_hidden(&harness, &SessionId::new(session.clone()));
+                if hidden {
+                    return Err(format!("not-found: session {session}"));
+                }
+            }
+            shared
+                .runtime
+                .call(&harness, directory.as_deref(), &method, &params)
+                .await
+                .map_err(door_error)
+        }
+    }
+}
+
+async fn settings_set(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+    let raw = if let Some(settings) = request.get("settings") {
+        if !settings.is_object() {
+            return Err(invalid("settings must be an object"));
+        }
+        settings.clone()
+    } else {
+        let mut object = request.as_object().cloned().unwrap_or_default();
+        object.remove("id");
+        object.remove("cmd");
+        if object.is_empty() {
+            return Err(invalid("settings is required"));
+        }
+        Value::Object(object)
+    };
+    let default_shape = serde_json::to_value(AppSettings::default())
+        .map_err(|error| invalid(format!("settings shape: {error}")))?;
+    let default_shape = default_shape
+        .as_object()
+        .ok_or_else(|| invalid("settings shape is not an object"))?;
+    let raw_object = raw
+        .as_object()
+        .ok_or_else(|| invalid("settings must be an object"))?;
+    for key in default_shape.keys() {
+        if !raw_object.contains_key(key) {
+            return Err(invalid(format!("settings is incomplete: missing {key}")));
+        }
+    }
+    let candidate: AppSettings =
+        serde_json::from_value(raw).map_err(|error| invalid(format!("settings: {error}")))?;
+    let saved = shared
+        .runtime
+        .set_settings(candidate)
+        .await
+        .map_err(door_error)?;
+    Ok(json!({"settings": saved}))
+}
+
+fn subscribe_command(
+    request_id: u64,
+    request: &Value,
+    subscriptions: &Arc<Mutex<Vec<Subscription>>>,
+) -> Result<Value, String> {
+    let id = match request.get("subscription") {
+        None | Some(Value::Null) => request_id.to_string(),
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(_) => return Err(invalid("subscription must be a string")),
+    };
+    let harness = optional_string(request, "harness")?;
+    let session = optional_string(request, "session")?;
+    let run = match request.get("run") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(run)) if !run.trim().is_empty() => Some(run.trim().to_string()),
+        Some(_) => return Err(invalid("run filter must be a string")),
+    };
+    let subscription = Subscription {
+        id: id.clone(),
+        harness,
+        session,
+        run,
+    };
+    let mut guard = subscriptions
+        .lock()
+        .map_err(|_| "invalid: subscription state unavailable".to_string())?;
+    guard.retain(|existing| existing.id != id);
+    guard.push(subscription);
+    Ok(json!({"subscription": id}))
+}
+
+fn unsubscribe_command(
+    request_id: u64,
+    request: &Value,
+    subscriptions: &Arc<Mutex<Vec<Subscription>>>,
+) -> Result<Value, String> {
+    let id = match request.get("subscription") {
+        None | Some(Value::Null) => request_id.to_string(),
+        Some(Value::String(id)) if !id.trim().is_empty() => id.trim().to_string(),
+        Some(Value::Number(number)) => number.to_string(),
+        Some(_) => return Err(invalid("subscription must be a string")),
+    };
+    let mut guard = subscriptions
+        .lock()
+        .map_err(|_| "invalid: subscription state unavailable".to_string())?;
+    guard.retain(|existing| existing.id != id);
+    Ok(json!({"subscription": id, "unsubscribed": true}))
+}
+
+async fn build_status(shared: &DoorShared) -> Result<Value, String> {
+    let workspaces = shared.runtime.workspaces().await.map_err(door_error)?;
+    let sessions = shared.runtime.list_sessions().await.map_err(door_error)?;
+    let hidden = hidden_session_set(shared).await?;
+    let sessions: Vec<SessionRecord> = sessions
+        .into_iter()
+        .filter(|session| !hidden.contains(&(session.harness.clone(), session.id.clone())))
+        .collect();
+    let running = shared
+        .runtime
+        .running_harnesses()
+        .await
+        .map_err(door_error)?;
+    let runs = shared.runtime.list_runs().await.map_err(door_error)?;
+    let harnesses = harness_json_list(shared).await?;
+    let general = general_workspace();
+    let general_text = general.to_string_lossy().into_owned();
+    let general_normalized = normalized_workspace(&general)
+        .to_string_lossy()
+        .into_owned();
+    let workspaces: Vec<Value> = workspaces
+        .iter()
+        .map(|workspace| {
+            let is_general = workspace.path == general_text || workspace.path == general_normalized;
+            let name = if is_general {
+                "General".to_string()
+            } else {
+                Path::new(&workspace.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| workspace.path.clone())
+            };
+            let workspace_sessions: Vec<&SessionRecord> = sessions
+                .iter()
+                .filter(|session| {
+                    session.directory.as_ref().is_some_and(|directory| {
+                        normalize_workspace_path(directory) == workspace.path
+                    })
+                })
+                .collect();
+            let connected = running.iter().any(|metadata| {
+                metadata
+                    .directory
+                    .as_ref()
+                    .is_some_and(|directory| normalize_workspace_path(directory) == workspace.path)
+            });
+            let running_sessions = workspace_sessions
+                .iter()
+                .filter(|session| session.running)
+                .count();
+            let sessions: Vec<Value> = workspace_sessions
+                .iter()
+                .map(|session| {
+                    json!({
+                        "id": session.id.as_str(),
+                        "title": session.title,
+                        "harness": session.harness.as_str(),
+                        "running": session.running,
+                        "ownership": protocol::ownership_wire(session.ownership),
+                    })
+                })
+                .collect();
+            json!({
+                "path": workspace.path,
+                "name": name,
+                "general": is_general,
+                "connected": connected,
+                "running": running_sessions,
+                "sessions": sessions,
+            })
+        })
+        .collect();
+    let runs_summary = protocol::run_counts(&runs);
+    Ok(json!({
+        "workspaces": workspaces,
+        "harnesses": harnesses,
+        "gui_attached": shared.gui_attached.load(Ordering::SeqCst),
+        "runs": runs_summary.clone(),
+        // Additive alias for clients that prefer the explicit summary name;
+        // `runs` stays the compact counts object (never a prompt/transcript).
+        "run_summary": runs_summary,
+    }))
+}

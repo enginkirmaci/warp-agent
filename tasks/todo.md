@@ -729,6 +729,8 @@ preserves runs for next-start recovery.
 
 ## T12 — Door server with protocol-4 headless command surface
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Move/implement the door server in the headless runtime:
 loopback listener, auth/framing, endpoint publication, protocol-4 commands
 (`ping`, `status`, `models`, `harness`, `run-prompt`, `run`, `runs`, `cancel`,
@@ -737,22 +739,58 @@ loopback listener, auth/framing, endpoint publication, protocol-4 commands
 error prefixes. GUI attachment itself is T13; no GUI is required here.
 
 **Acceptance criteria:**
-- [ ] Raw-socket tests authenticate correctly, reject malformed/oversized/
+- [x] Raw-socket tests authenticate correctly, reject malformed/oversized/
       unknown requests, and exercise every headless command.
-- [ ] `run-prompt` returns an immediate durable id/state, idempotency keys
+- [x] `run-prompt` returns an immediate durable id/state, idempotency keys
       dedupe, `run`/`runs`/`cancel`/run-subscriptions work across reconnect,
       and completion/progress use stable run ids; settings commands validate/
       persist via runtime; shutdown gracefully returns then stops.
-- [ ] `open-workspace`/`new-chat` return `gui-required:` when no GUI is
+- [x] `open-workspace`/`new-chat` return `gui-required:` when no GUI is
       attached; endpoint files are private/owned by this host and unpublished
       safely; no GPUI dependency.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent-core` (door wire tests, raw sockets,
-      scratch home)
-- [ ] `cargo test --locked -p warp-agent`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 179 unit +
+      7 adoption + 4 core + 21 door_wire + 27 recovery + 30 journal + 26
+      permissions + 30 prompt + 19 service + 20 settings passed; `-p` same.
+- [x] `cargo test --locked -p warp-agent` — app regression passed.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; standalone tree has no GPUI/Flow;
+      version `0.1.123 is consistent`; Windows core check reported clean.
+
+**Evidence and notes (2026-12-21):**
+- New core `door.rs`/`protocol.rs`: protocol-4 loopback NDJSON server over
+  RuntimeService with `DoorServer::start`/`serve`, handle wait/shutdown, kit
+  auth/framing/MAX_LINE/token; token-first 0600 endpoint publication and
+  content-matched safe unpublish. Token/prompt/transcript never logged or
+  echoed. Reader owns BufReader cancel-safely; pushes via writer queue.
+  Detached service-owned request handlers survive connection close so durable
+  mutations finish; handlers prune and shutdown uses one overall 5 s deadline.
+- Commands: ping 4; status with workspaces/harnesses/gui_attached false/run
+  summary (legacy fields) and coalesced off-loop status pushes; models with
+  refresh/lazy start/cache; harness namespace preserving legacy shapes with
+  create External, fork ownership inheritance, send_prompt client-owned and
+  raw, hidden-session refusal, typed rename/delete index updates; run-prompt
+  immediate durable id/state with idempotency, defaults/session directory
+  inference, external refusal; run/runs/cancel durable ids and stripped
+  snapshots (no prompt/transcript); subscribe/unsubscribe per-connection
+  filters + overflow/closed frames + stable run frames/reconnect; settings/
+  settings-set full-snapshot validation and live persistence; shutdown answer
+  then graceful stop; open-workspace/new-chat `gui-required:`. Workspaces are
+  normalized at the door boundary.
+- Hidden background sessions: runtime exposes hidden predicate (retired
+  tombstones + active background run-created sessions); door filters raw
+  harness events, status/session listings and refusals. T13 GUI attach/proxy
+  and T14 host admission remain separate.
+- Independent review `t12-review` failed on connection-close cancelling
+  durable mutations, hidden sessions exposed, raw rename/delete routing and
+  unnormalized workspaces; fixes plus settings full-snapshot, numeric filter,
+  workspace/session mismatch, status-push offload, handler pruning/deadline
+  and expanded wire tests (21) re-reviewed PASS. Non-blocking notes: transient
+  pre-bind hidden SessionCreated/Status frame, rename adapter side effect
+  before index check, tiny shutdown handler-spawn race, half-close drain
+  behavior.
 
 **Dependencies:** T01, T05–T11.  
 **Files likely touched:** `crates/warp-agent-core/src/{door.rs,protocol.rs}`,

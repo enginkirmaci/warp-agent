@@ -153,7 +153,7 @@ implementation tasks.
       before the door is exposed (user approved plan and asked to continue)
 
 ### Phase 2 — Door and CLI
-- [ ] T12 — Door server with protocol 4 headless command surface
+- [x] T12 — Door server with protocol 4 headless command surface
 - [ ] T13 — GUI attachment and UI-only command forwarding
 - [ ] T14 — CLI binary, service lifecycle, packaging and CI
 - [ ] T15 — CLI query/read commands, JSON and exit-code contract

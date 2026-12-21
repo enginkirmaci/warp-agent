@@ -285,7 +285,7 @@ pub(super) fn validate_idempotency_key(key: &str) -> Result<(), String> {
 /// Normalize a workspace folder for the durable index: canonicalize when the
 /// folder exists, strip Windows verbatim prefixes, and trim trailing separators
 /// while keeping filesystem roots intact.
-pub(super) fn normalize_workspace_path(path: &Path) -> String {
+pub fn normalize_workspace_path(path: &Path) -> String {
     let trimmed = path.to_string_lossy();
     let trimmed = trimmed.trim();
     let mut full = std::fs::canonicalize(trimmed)

@@ -16,12 +16,14 @@
 mod util;
 pub use util::{decode_base64, variant_rank};
 
+pub mod door;
 pub mod dsh;
 pub mod harness;
 pub mod ipc;
 pub mod logging;
 pub mod oc;
 pub mod paths;
+pub mod protocol;
 pub mod recovery;
 pub mod runtime;
 pub mod settings;

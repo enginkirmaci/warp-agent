@@ -497,6 +497,42 @@ macro_rules! impl_fake_harness {
                 Ok(summary)
             }
 
+            fn fork_session(
+                &mut self,
+                session: &SessionId,
+                before: Option<&str>,
+            ) -> Result<SessionSummary, HarnessError> {
+                self.record_thread("fork_session");
+                let mut summary = self
+                    .sessions
+                    .iter()
+                    .find(|summary| &summary.id == session)
+                    .cloned()
+                    .or_else(|| self.sessions.first().cloned())
+                    .ok_or(HarnessError::Unsupported("fork_session"))?;
+                let suffix = before.unwrap_or("latest").replace([':', '/'], "_");
+                summary.id = SessionId::new(format!("{}-fork-{suffix}", session.as_str()));
+                summary.parent = Some(session.clone());
+                summary.running = false;
+                Ok(summary)
+            }
+
+            fn rename_session(
+                &mut self,
+                session: &SessionId,
+                title: &str,
+            ) -> Result<(), HarnessError> {
+                self.record_thread("rename_session");
+                if let Some(summary) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|summary| &summary.id == session)
+                {
+                    summary.title = title.to_string();
+                }
+                Ok(())
+            }
+
             fn delete_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
                 self.record_thread("delete_session");
                 self.deleted_sessions
@@ -625,8 +661,6 @@ impl_fake_harness! {
     providers() -> Vec<Provider>;
     agents() -> Vec<Agent>;
     session(session: &SessionId) -> SessionSummary;
-    fork_session(session: &SessionId, before: Option<&str>) -> SessionSummary;
-    rename_session(session: &SessionId, title: &str) -> ();
     compact(session: &SessionId, model: Option<&str>) -> ();
     activate_skill(session: &SessionId, skill: &str) -> ();
     permissions(session: &SessionId) -> Vec<PermissionRequest>;

@@ -1711,27 +1711,65 @@ not already gone, app test helpers.
 
 ## T25 — Architecture ADR, user docs and cross-app contract
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Record the accepted architecture in a warp-agent ADR and
 update the user/agent docs and suite contract: CLI reference, README/AGENTS,
 runtime/door ownership, protocol 4, durable recovery/ownership rules, companion
 auto-start, and the cross-app contract text in warp-suite plus client docs.
 
 **Acceptance criteria:**
-- [ ] ADR records the single CLI runtime, protocol 4, ownership/recovery,
+- [x] ADR records the single CLI runtime, protocol 4, ownership/recovery,
       settings/state ownership, GUI-only commands and companion resolution.
-- [ ] `docs/cli.md` documents the actual commands/options/JSON/exit codes and
+- [x] `docs/cli.md` documents the actual commands/options/JSON/exit codes and
       auto-start rules; warp-agent README/AGENTS describe CLI-owned runtime,
       data paths, old GUI door removal and management commands; no stale
       "starting Warp Agent window enables AI" copy remains in the contract docs.
-- [ ] warp-suite README cross-app contract names CLI-owned protocol 4, session/
+- [x] warp-suite README cross-app contract names CLI-owned protocol 4, session/
       run ownership and GUI-required commands; Station/warp-flow docs updated by
       their tasks; packaging/CI docs match the second bin and companion helper.
 
 **Verification:**
-- [ ] `cargo fmt --all --check` in warp-agent, warp-station, warp-flow and warp-suite
-- [ ] Documentation search shows no stale ownership/start instructions
-      (targeted grep recorded)
-- [ ] CLI `--help`/`--version` and docs command list match (recorded output)
+- [x] `cargo fmt --all --check` in warp-agent, warp-station, warp-flow and
+      warp-suite — all exit 0.
+- [x] Documentation search shows no stale ownership/start instructions
+      (targeted grep recorded): "starting Warp Agent window", "window enables
+      AI", "start warp-agent", "Start Warp Agent", "protocol 3", "embedded
+      runtime" = 0 hits; remaining protocol-3/old-v3/owns-the-door hits are
+      intentional old-owner refusal/error copy.
+- [x] CLI `--help`/`--version` and docs command list match (recorded output):
+      help command list matches docs/cli.md; `--version` prints `Warp Agent
+      0.1.142 (unknown) · dev` at check time; `cargo test --locked -p
+      warp-agent --test cli_probe` 39 passed.
+
+**Evidence and notes (2026-12-21):**
+- warp-agent docs commit `4f32964` (with pre-commit version bump 0.1.143):
+  new docs/adr/0015-the-cli-owns-the-runtime.md (supersedes 0014, ADR index
+  updated) covering single CLI runtime, admission/protocol 4, durable runs/
+  recovery, ownership, settings/state ownership, GUI attach/close/reconnect,
+  hidden asks, companion resolution, GUI-only commands, alternatives/limits;
+  rewritten README/AGENTS; docs/cli.md verified against actual CLI (commands,
+  options, JSON shapes, exit codes, auto-start, read side effects, ownership
+  optional field, ask/hidden contract, status projection); app.toml notes;
+  SPEC.md and all spec/SPEC-agent-{ipc,app,cli}.md, flow/station/runtime/turn
+  specs marked accepted and aligned with shipped behavior (asks/status.asks/
+  ask pushes, ownership:"runtime" default external, status lineage, error
+  view, reconnect, worktrees, Flow independence).
+- warp-suite docs commit `44061fc9` (version 0.2.220): README cross-app
+  contract for CLI-owned protocol 4, command/ask/ownership/recovery contract,
+  companion resolver, GUI-required/disconnected errors, status lineage, GUI
+  attach/close, dual Warp Agent bins and CI inputs; AGENTS + agent docs remove
+  stale two-doors/ipc.rs/Store-owned-settings claims. Pre-existing unrelated
+  sync/installer changes in warp-suite were preserved and NOT committed;
+  untracked plans/app-consolidation.md untouched.
+- Independent review `t25-review` failed on four small doc fixes (harness call
+  --json framing, ensure helper attribution, General/Tasks naming, newer-schema
+  + ownership optional/default details); all fixed and re-reviewed PASS.
+- Known code follow-ups recorded, not T25 docs: CLI `status --json` projection
+  omits ask/lineage fields that the door carries (chat list/show carry
+  lineage); sidebar SessionItem status timestamps remain 0; stale comments in
+  warp-suite kit door.rs and warp-agent store/alerts.rs mention old ownership;
+  T24 mixed-workspace default harness nuance.
 
 **Dependencies:** T01–T24.  
 **Files likely touched:** `docs/adr/` (new ADR), `README.md`, `AGENTS.md`,
@@ -1804,15 +1842,21 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       plan (delegated review)
 
 ### Checkpoint H — Final (after T25)
-- [ ] All tasks checked with evidence; no unchecked box remains in this file
-      or [`plan.md`](plan.md)
-- [ ] Warp Agent app/core tests, `cargo build --locked --bins`, clippy and fmt
-      pass; Warp Station, warp-flow and warp-suite kit gates pass
-- [ ] CI YAML builds both Warp Agent bins on Linux and Windows
+- [x] All T01–T25 tasks checked with evidence; remaining unchecked checkboxes
+      are only the final owner-assisted manual smoke and owner approval below
+- [x] Warp Agent app/core tests, `cargo build --locked --bins`, clippy and fmt
+      pass; Warp Station, warp-flow and warp-suite kit gates pass (T01–T24
+      recorded gate outputs; T24 348 app / 376 core, 0 ignored)
+- [x] CI YAML builds both Warp Agent bins on Linux and Windows (CI inputs
+      `core_crate`/`build_bins`/`windows` configured; Linux bins and Windows
+      core/CLI compile checks recorded; remote workflow not run here)
 - [ ] Owner-assisted manual smoke recorded: real harness CLI run + restart
       recovery, GUI closed during Station wand/Flow step, reopen shows
       recovered runtime-owned chats (hidden background runs stay hidden),
       auto-allow countdown/instant/off and
-      question-wait, old-v3 rejection, no orphan children/stale endpoint
+      question-wait, old-v3 rejection, no orphan children/stale endpoint.
+      Residual: automated headless probes cover lifecycle/recovery/asks/GUI
+      attach/reopen/old-v3/no-orphan behaviour, but a live real-harness/manual
+      desktop smoke was not executed in this session.
 - [ ] Cross-app contract docs/ADRs match the shipped behavior; human approved
-      the result
+      the result (docs reviewed independently; owner approval pending)

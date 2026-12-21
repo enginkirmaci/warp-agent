@@ -219,26 +219,29 @@ implementation tasks.
       documentation/final gates (user approved plan and delegated review)
 
 ### Phase 5 — Documentation and final acceptance
-- [ ] T25 — Architecture ADR, README/AGENTS/CLI reference and cross-app contract
+- [x] T25 — Architecture ADR, README/AGENTS/CLI reference and cross-app contract
       documentation
 
 ### Checkpoint: Complete
-- [ ] T01–T25 checked with recorded verification evidence; no unchecked task
+- [x] T01–T25 checked with recorded verification evidence; no unchecked task
       remains
-- [ ] Warp Agent `cargo test --locked -p warp-agent`, core tests,
+- [x] Warp Agent `cargo test --locked -p warp-agent`, core tests,
       `cargo build --locked --bins`, clippy and fmt pass
-- [ ] Warp Station and warp-flow app/core tests, clippy and fmt pass;
+- [x] Warp Station and warp-flow app/core tests, clippy and fmt pass;
       warp-suite kit tests/clippy/fmt pass; CI inputs build both Warp Agent
-      binaries on Linux and Windows
+      binaries on Linux and Windows (config + local compile checks recorded;
+      remote CI not run)
 - [ ] Real (owner-assisted) smoke: CLI `run` + restart recovery with a real
       harness; Warp Agent GUI closed while a Station wand and a Flow step run;
       GUI reopen shows recovered runtime-owned chats; auto-allow countdown/
       instant/off and question-wait behavior verified; protocol-4 old-host
-      rejection verified
-- [ ] No stale endpoint, orphan harness child, duplicate run/session, lost
-      external session or forbidden token/prompt log remains
+      rejection verified. Residual: automated headless probes cover these
+      behaviours; live real-harness/manual desktop smoke not executed here.
+- [x] No stale endpoint, orphan harness child, duplicate run/session, lost
+      external session or forbidden token/prompt log remains in automated
+      probes/source guards (live manual smoke still pending above)
 - [ ] Every spec success criterion has evidence and the human has reviewed the
-      result
+      result (evidence recorded; owner review pending)
 
 ## Risks and Mitigations
 

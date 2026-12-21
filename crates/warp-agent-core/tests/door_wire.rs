@@ -13,9 +13,10 @@ use warpui_kit_platform::door::MAX_LINE;
 use warp_agent_core::door::{DoorServer, PROTOCOL};
 use warp_agent_core::harness::test_support::{FakeCreateGate, FakeHarness, FakeSendGate};
 use warp_agent_core::harness::{
-    ConnectionKind, Harness, HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessEvent,
-    HarnessId, HarnessRegistry, InstanceScope, MessageRole, MessageSnapshot, Model, PartPayload,
-    PartSnapshot, Prompt, SessionId, SessionState, SessionSummary,
+    ConnectionKind, FormAnswer, FormField, FormFieldKind, FormRequest, Harness,
+    HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessEvent, HarnessId,
+    HarnessRegistry, InstanceScope, MessageRole, MessageSnapshot, Model, PartPayload, PartSnapshot,
+    PermissionDecision, PermissionRequest, Prompt, SessionId, SessionState, SessionSummary,
 };
 use warp_agent_core::runtime::{RuntimePaths, RuntimeService, SessionOwnership};
 
@@ -101,6 +102,8 @@ fn text_part(part_id: &str, session: &str, message_id: &str, text: &str) -> Part
 #[derive(Clone)]
 struct Records {
     prompt_calls: Arc<Mutex<Vec<(SessionId, Prompt)>>>,
+    permission_replies: Arc<Mutex<Vec<(SessionId, String, PermissionDecision)>>>,
+    form_replies: Arc<Mutex<Vec<(SessionId, String, FormAnswer)>>>,
 }
 
 struct DoorEnv {
@@ -141,6 +144,8 @@ impl DoorEnv {
         let sender = fake.event_sender();
         let records = Records {
             prompt_calls: Arc::clone(&fake.prompt_calls),
+            permission_replies: Arc::clone(&fake.permission_replies),
+            form_replies: Arc::clone(&fake.form_replies),
         };
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -1871,5 +1876,243 @@ fn status_pushes_do_not_block_run_state_pushes() {
         frame["run"] == run_id && frame["state"] == "completed"
     });
     assert_eq!(completed["result"], "nonblocking answer");
+    env.shutdown();
+}
+
+#[test]
+fn hidden_background_ask_events_forward_but_transcripts_stay_hidden() {
+    let env = DoorEnv::start_with("hidden-ask-events", |fake, workspace| {
+        fake.seed_session(summary("s-2", workspace))
+    });
+    let mut wire = env.authed();
+    wire.call_ok("subscribe", json!({"subscription": "sub"}));
+    let answer = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": PROMPT_SECRET,
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+            "background": true,
+        }),
+    );
+    let run_id = answer["run"].as_str().expect("background run").to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.prompt_count() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(env.prompt_count(), 1);
+
+    // Hidden transcript/status/error/command frames stay private.
+    env.send(HarnessEvent::MessageSnapshot {
+        message: message("hidden-msg", "s-1", MessageRole::Assistant),
+    });
+    env.send(HarnessEvent::PartSnapshot {
+        part: text_part(
+            "hidden-part",
+            "s-1",
+            "hidden-msg",
+            "hidden-transcript-secret",
+        ),
+    });
+    env.send(HarnessEvent::SessionStatus {
+        session: SessionId::new("s-1"),
+        state: SessionState::Busy,
+    });
+    env.send(HarnessEvent::CommandOutput {
+        session: SessionId::new("s-1"),
+        result: Ok("hidden-command-output".into()),
+    });
+
+    // Approval and question asks/resolutions for the hidden run are the one
+    // raw harness-event class Station needs for its cards.
+    env.send(HarnessEvent::PermissionAsked {
+        request: PermissionRequest {
+            id: "perm-1".into(),
+            session: SessionId::new("s-1"),
+            action: "bash".into(),
+            resources: vec!["rm -rf build".into()],
+            message: Some("Allow the build cleanup?".into()),
+            diff: Some("--- a/build\n+++ b/build\n".into()),
+        },
+    });
+    env.send(HarnessEvent::QuestionAsked {
+        request: FormRequest {
+            id: "form-1".into(),
+            session: SessionId::new("s-1"),
+            title: "Which target?".into(),
+            fields: vec![FormField {
+                id: "target".into(),
+                title: "Target".into(),
+                kind: FormFieldKind::Text,
+                required: true,
+                options: vec![],
+            }],
+        },
+    });
+    env.send(HarnessEvent::PermissionReplied {
+        session: Some(SessionId::new("s-1")),
+        request: "perm-1".into(),
+        decision: PermissionDecision::Once,
+    });
+    env.send(HarnessEvent::QuestionResolved {
+        session: Some(SessionId::new("s-1")),
+        request: "form-1".into(),
+        summary: Some("target=release".into()),
+    });
+
+    let asked = wire.read_until_event("harness-event", |frame| frame["type"] == "permission-asked");
+    assert_eq!(asked["session"], "s-1");
+    assert_eq!(asked["harness"], WORKSPACE);
+    assert_eq!(asked["data"]["id"], "perm-1");
+    assert_eq!(asked["data"]["action"], "bash");
+    assert_eq!(asked["data"]["resources"], json!(["rm -rf build"]));
+    assert_eq!(asked["data"]["message"], "Allow the build cleanup?");
+
+    let question =
+        wire.read_until_event("harness-event", |frame| frame["type"] == "question-asked");
+    assert_eq!(question["session"], "s-1");
+    assert_eq!(question["data"]["id"], "form-1");
+    assert_eq!(question["data"]["title"], "Which target?");
+    assert_eq!(question["data"]["fields"][0]["id"], "target");
+
+    let replied = wire.read_until_event("harness-event", |frame| {
+        frame["type"] == "permission-replied"
+    });
+    assert_eq!(replied["session"], "s-1");
+    assert_eq!(replied["data"]["id"], "perm-1");
+    assert_eq!(replied["data"]["decision"], "once");
+
+    let resolved = wire.read_until_event("harness-event", |frame| {
+        frame["type"] == "question-resolved"
+    });
+    assert_eq!(resolved["session"], "s-1");
+    assert_eq!(resolved["data"]["id"], "form-1");
+    assert_eq!(resolved["data"]["summary"], "target=release");
+
+    // No transcript/message/part/status/error/command frame for the hidden
+    // session reached the wire, and no hidden content leaked anywhere.
+    let allowed = [
+        "permission-asked",
+        "question-asked",
+        "permission-replied",
+        "question-resolved",
+    ];
+    assert!(
+        wire.seen_pushes.iter().all(|frame| {
+            !(frame["event"] == "harness-event"
+                && frame["session"] == "s-1"
+                && !allowed.contains(&frame["type"].as_str().unwrap_or("")))
+        }),
+        "only ask events may carry a hidden session: {:?}",
+        wire.seen_pushes
+    );
+    for frame in &wire.seen_pushes {
+        let text = frame.to_string();
+        for secret in ["hidden-transcript-secret", "hidden-command-output"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+    }
+
+    // Station's ask introspection/reply methods are allowed for the hidden
+    // session and reach the adapter.
+    // The door must let introspection through for the hidden session; the
+    // test fake does not implement these catalogs, so reaching its
+    // Unsupported answer (rather than not-found) proves the hidden refusal
+    // was bypassed.
+    let permissions = wire.call_err(
+        "harness",
+        json!({
+            "method": "permissions",
+            "params": {"harness": WORKSPACE, "session": "s-1"}
+        }),
+    );
+    assert_eq!(
+        permissions, "unsupported: harness operation permissions",
+        "hidden permissions introspection must reach the adapter: {permissions}"
+    );
+    let forms = wire.call_err(
+        "harness",
+        json!({
+            "method": "forms",
+            "params": {"harness": WORKSPACE, "session": "s-1"}
+        }),
+    );
+    assert_eq!(
+        forms, "unsupported: harness operation forms",
+        "hidden forms introspection must reach the adapter: {forms}"
+    );
+    let replied = wire.call_ok(
+        "harness",
+        json!({
+            "method": "reply_permission",
+            "params": {
+                "harness": WORKSPACE,
+                "session": "s-1",
+                "request": "perm-1",
+                "decision": "always"
+            }
+        }),
+    );
+    assert_eq!(replied["ok"], true, "{replied}");
+    let formed = wire.call_ok(
+        "harness",
+        json!({
+            "method": "reply_form",
+            "params": {
+                "harness": WORKSPACE,
+                "session": "s-1",
+                "form": "form-1",
+                "values": {"target": "release"}
+            }
+        }),
+    );
+    assert_eq!(formed["ok"], true, "{formed}");
+    {
+        let replies = env
+            .records
+            .permission_replies
+            .lock()
+            .expect("permission replies");
+        assert_eq!(
+            replies.as_slice(),
+            &[(
+                SessionId::new("s-1"),
+                "perm-1".to_string(),
+                PermissionDecision::Always
+            )]
+        );
+    }
+    {
+        let replies = env.records.form_replies.lock().expect("form replies");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].0, SessionId::new("s-1"));
+        assert_eq!(replies[0].1, "form-1");
+        assert_eq!(replies[0].2.values.get("target"), Some(&json!("release")));
+    }
+
+    // Transcript and prompt-sending stay refused for the hidden session.
+    for (method, params) in [
+        (
+            "send_prompt",
+            json!({"harness": WORKSPACE, "session": "s-1", "text": "blocked"}),
+        ),
+        (
+            "transcript",
+            json!({"harness": WORKSPACE, "session": "s-1"}),
+        ),
+        ("session", json!({"harness": WORKSPACE, "session": "s-1"})),
+    ] {
+        let error = wire.call_err("harness", json!({"method": method, "params": params}));
+        assert!(
+            error.starts_with("not-found: session"),
+            "{method} must stay refused for hidden session: {error}"
+        );
+    }
+    assert!(
+        wire.seen_pushes
+            .iter()
+            .any(|frame| frame["event"] == "run-state" && frame["run"] == run_id),
+        "run state still flows for the hidden background run"
+    );
     env.shutdown();
 }

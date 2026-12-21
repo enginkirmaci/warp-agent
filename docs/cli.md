@@ -170,6 +170,26 @@ General); app-wide harnesses ignore the folder.
 it as `invalid: refresh requires a harness` (exit 1). Empty harness/run/session/
 health ids are local usage errors (exit 2).
 
+## Hidden background sessions (protocol-4 ask contract)
+
+A background prompt run's session stays hidden from `status`, `chat list`,
+`harness sessions` and `harness session`. Its raw harness-event pushes
+(`session-*`, `message-*`, `part-*`, `command-output`, errors, catalogs and
+other non-ask frames) are suppressed. The one allowed raw harness-event class
+is the approval/question ask lifecycle: `permission-asked`,
+`permission-replied`, `question-asked` and `question-resolved` are forwarded
+on the existing `harness-event` subscription (with the hidden session id and
+harness), so Warp Station can draw and resolve cards for the hidden background
+run. Run-state/progress pushes keep carrying the stable durable run id.
+
+The harness namespace likewise allows the ask reply/introspection methods
+`permissions`, `forms`, `reply_permission` and `reply_form` for a hidden
+session, so Station's replies reach the adapter. `send_prompt`, `transcript`,
+`session`/listing and every other hidden-session harness call continue to
+return `not-found: session ...`. `harness call`, `cancel` and the CLI's
+passive actions remain passive; this is a cross-app protocol-4 contract
+shared with Warp Station T19.
+
 ## Doctor
 
 `doctor` is standalone and read-only: it starts no host, harness or GUI and

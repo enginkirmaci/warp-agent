@@ -24,6 +24,16 @@
 //!   closed before answering`; timeout: `unavailable: gui call timed out`.
 //! - `gui-reply` unknown/duplicate correlation: safe `not-found: gui call ...`
 //!   ack error; the caller is never resolved a second time.
+//!
+//! Hidden background sessions (protocol-4 cross-app ask contract):
+//! - Raw harness event pushes for a hidden session are suppressed, except
+//!   `permission-asked`, `permission-replied`, `question-asked` and
+//!   `question-resolved`, which are forwarded so an attached client (Warp
+//!   Station) can display and resolve approval/question cards.
+//! - The harness namespace permits `permissions`, `forms`, `reply_permission`
+//!   and `reply_form` for a hidden session so those cards can be answered.
+//!   `send_prompt`, `transcript`, session introspection and every other hidden
+//!   session call still return `not-found: session ...`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -42,7 +52,7 @@ use tokio::time::timeout;
 use warpui_kit_platform::door::{self, MAX_LINE, cmd, token_matches};
 
 use crate::harness::call::{self, Call};
-use crate::harness::{HarnessId, ModelChoice, Prompt, SessionId};
+use crate::harness::{HarnessEvent, HarnessId, ModelChoice, Prompt, SessionId};
 use crate::paths::AppPaths;
 use crate::protocol;
 use crate::runtime::{
@@ -455,6 +465,27 @@ async fn manager_loop(
     shared.closed_tx.send_replace(true);
 }
 
+/// Hidden background sessions suppress raw harness content, but approval and
+/// question asks/resolutions are the protocol-4 ask contract Station needs.
+fn hidden_background_ask_event(event: &HarnessEvent) -> bool {
+    matches!(
+        event,
+        HarnessEvent::PermissionAsked { .. }
+            | HarnessEvent::PermissionReplied { .. }
+            | HarnessEvent::QuestionAsked { .. }
+            | HarnessEvent::QuestionResolved { .. }
+    )
+}
+
+/// The hidden-session harness methods Station may call to show or answer ask
+/// cards. Everything else stays hidden (`not-found: session ...`).
+fn hidden_session_ask_method(method: &str) -> bool {
+    matches!(
+        method,
+        "reply_permission" | "reply_form" | "permissions" | "forms"
+    )
+}
+
 /// Turn runtime events into protocol push frames. Status pushes are rebuilt
 /// from the runtime snapshot so the door never maintains a second projection.
 async fn event_loop(shared: Arc<DoorShared>, events: EventReceiver<RuntimeEvent>) {
@@ -473,12 +504,16 @@ async fn event_loop(shared: Arc<DoorShared>, events: EventReceiver<RuntimeEvent>
                 break;
             }
             RuntimeEvent::Harness { harness, event, .. } => {
-                if protocol::harness_event_session(&event)
-                    .is_some_and(|session| shared.runtime.is_session_hidden(&harness, session))
+                if !hidden_background_ask_event(&event)
+                    && protocol::harness_event_session(&event)
+                        .is_some_and(|session| shared.runtime.is_session_hidden(&harness, session))
                 {
                     // Hidden background sessions are internal to their run:
-                    // raw harness frames (including transcript parts) never
-                    // reach the door, while run-state/progress still does.
+                    // transcript/message/part/status content never reaches the
+                    // door, while run-state/progress still does. Ask lifecycle
+                    // events are allowed through so an attached client can
+                    // show and resolve approval/question cards (protocol-4
+                    // cross-app ask contract).
                     continue;
                 }
                 let frame = protocol::harness_event_frame(&harness, &event);
@@ -1811,7 +1846,7 @@ async fn harness_command(shared: &DoorShared, request: &Value) -> Result<Value, 
                 let hidden = shared
                     .runtime
                     .is_session_hidden(&harness, &SessionId::new(session.clone()));
-                if hidden {
+                if hidden && !hidden_session_ask_method(&method) {
                     return Err(format!("not-found: session {session}"));
                 }
             }

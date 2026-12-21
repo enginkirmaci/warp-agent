@@ -187,7 +187,7 @@ pub struct DoorServer {
 /// Handle alias for host lifecycle code that treats the server as a handle.
 pub type DoorHandle = DoorServer;
 
-/// Module-level convenience matching the legacy `ipc::start` call shape.
+/// Module-level convenience: start the door and return its handle.
 pub async fn start(
     runtime: RuntimeService,
     endpoint_dir: impl Into<PathBuf>,
@@ -1764,14 +1764,19 @@ async fn harness_command(shared: &DoorShared, request: &Value) -> Result<Value, 
                 return Err(invalid("create parameters"));
             };
             spec.directory = spec.directory.map(|path| normalized_workspace(&path));
+            // `create` is external by default (Flow and other cross-app
+            // clients). A GUI that opens a draft session for a slash command
+            // passes `"ownership": "runtime"` so the runtime keeps that
+            // session promptable and visible to the GUI's run-prompt path.
+            let ownership = match params.get("ownership") {
+                None | Some(Value::Null) => SessionOwnership::External,
+                Some(Value::String(value)) if value == "external" => SessionOwnership::External,
+                Some(Value::String(value)) if value == "runtime" => SessionOwnership::Runtime,
+                Some(_) => return Err(invalid("ownership must be \"external\" or \"runtime\"")),
+            };
             let record = shared
                 .runtime
-                .create_session_with_ownership(
-                    &harness,
-                    directory.as_deref(),
-                    spec,
-                    SessionOwnership::External,
-                )
+                .create_session_with_ownership(&harness, directory.as_deref(), spec, ownership)
                 .await
                 .map_err(door_error)?;
             Ok(protocol::session_record_json(&record))
@@ -2018,6 +2023,16 @@ async fn build_status(shared: &DoorShared) -> Result<Value, String> {
                         "harness": session.harness.as_str(),
                         "running": session.running,
                         "ownership": protocol::ownership_wire(session.ownership),
+                        // Lineage and timestamps are additive fields: a
+                        // subagent session must stay out of the sidebar while
+                        // still reachable from its parent's Agents section.
+                        "parent": session.parent.as_ref().map(SessionId::as_str),
+                        "origin": match session.origin {
+                            Some(crate::oc::SessionOrigin::Subagent) => Some("subagent"),
+                            None => None,
+                        },
+                        "updated_ms": session.updated_ms,
+                        "created_ms": session.created_ms,
                     })
                 })
                 .collect();

@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent-core"
-version = "0.1.140"
+version = "0.1.141"
 edition = "2024"
 description = "Headless Warp Agent runtime core — harness transports, settings and the legacy in-process owner; no UI dependencies"
 license = "GPL-3.0"
@@ -12,7 +12,6 @@ publish = false
 # `default-features = false`: the assets feature is the app's UI half; the
 # core takes only the io/logging/config/door/platform halves
 warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-platform", default-features = false }
-warpui-kit-worktree = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-worktree" }
 
 # third-party
 anyhow = "1"

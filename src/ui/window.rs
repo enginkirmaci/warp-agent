@@ -5428,13 +5428,7 @@ impl WarpWindow {
                     let toggle_id = id.clone();
                     let armed = self.harness_disable_arm.as_deref() == Some(id.as_str());
                     let attached_state = if crate::harness::attached(&descriptor.id) {
-                        Some(
-                            store
-                                .read(cx)
-                                .attached_status(&descriptor.id)
-                                .cloned()
-                                .unwrap_or_else(|| "stopped".into()),
-                        )
+                        Some(store.read(cx).harness_server(&descriptor.id).state)
                     } else {
                         None
                     };
@@ -5491,30 +5485,25 @@ impl WarpWindow {
                         },
                     ));
                     field!(field_label, &key, None::<&str>);
-                    // Enabling a harness only makes it available; the attach
-                    // itself had no control anywhere, so a stopped adapter
-                    // could not be started (or stopped) from the page that
-                    // reports it. The row is the attached harness's own
-                    // start/stop, and its state word sits under the label.
+                    // Enabling a harness only makes it available; the row is
+                    // the harness server's own runtime-owned start/stop, and
+                    // its state word sits under the label.
                     if let Some(attached_state) = attached_state {
                         let server_id = descriptor.id.clone();
                         let server_key = id.clone();
-                        let live = store_server.read(cx).attached(&server_id).is_some();
-                        // an attach on the background executor: the row must
-                        // say so, because the adapter is not there yet and a
-                        // second Start would be a no-op
-                        let connecting = store_server.read(cx).is_attaching(&server_id);
-                        // The arm's own status word, which is what the
-                        // harness's row already reads: `attached_status` holds
-                        // a failure detail when the attach could not connect,
-                        // and is absent once it did — so "started" is the
-                        // adapter's presence, not a string it writes.
+                        // the runtime owns the harness process: the row reads
+                        // its reported state and an in-flight call
+                        let server_view = store_server.read(cx).harness_server(&server_id);
+                        let live = server_view.live;
+                        // a start/stop call in flight: a second Start would be
+                        // a no-op and the row says so
+                        let connecting = server_view.connecting;
                         let state_word = if live {
                             "started".to_string()
                         } else if connecting {
                             "connecting…".to_string()
                         } else {
-                            attached_state
+                            server_view.error.clone().unwrap_or(attached_state)
                         };
                         let stop_armed =
                             live && self.harness_stop_arm.as_deref() == Some(server_key.as_str());
@@ -5538,12 +5527,12 @@ impl WarpWindow {
                             fonts.font_control,
                             true,
                             move |_, _, cx| {
-                                let live = store.read(cx).attached(&server_id).is_some();
+                                let live = store.read(cx).harness_server(&server_id).live;
                                 if !live {
-                                    // the composer's own attach path: connects
-                                    // the adapter and records why it failed
+                                    // the runtime starts the harness; the GUI
+                                    // only asks and reads the status snapshot
                                     store.update(cx, |store, cx| {
-                                        store.ensure_attached(&server_id, cx)
+                                        store.start_harness(&server_id, cx)
                                     });
                                     entity.update(cx, |_, cx| cx.notify());
                                     return;
@@ -5562,23 +5551,10 @@ impl WarpWindow {
                                     return;
                                 }
                                 entity.update(cx, |this, _| this.harness_stop_arm = None);
-                                // the door's own stop: detach the adapter, end
-                                // its pump and record "disconnected"
+                                // the runtime stops the harness: the GUI asks
+                                // and the status snapshot answers
                                 store.update(cx, |store, cx| {
-                                    let (reply, mut answer) = tokio::sync::oneshot::channel();
-                                    store.handle_ipc(
-                                        crate::ipc::IpcCommand::Harness {
-                                            method: "stop".into(),
-                                            params: serde_json::json!({
-                                                "harness": server_id.as_str(),
-                                            }),
-                                            reply,
-                                        },
-                                        cx,
-                                    );
-                                    if let Ok(Err(err)) = answer.try_recv() {
-                                        tracing::warn!("harness stop failed: {err}");
-                                    }
+                                    store.stop_harness(&server_id, cx);
                                 });
                                 entity.update(cx, |_, cx| cx.notify());
                             },
@@ -5704,9 +5680,6 @@ impl WarpWindow {
                     let store = this.store.clone();
                     store.update(cx, |store, cx| {
                         store.retarget_untouched_drafts(was, picked.clone(), cx);
-                        if crate::harness::shared_server(&picked) {
-                            store.ensure_shared_server(cx);
-                        }
                     });
                     cx.notify();
                 });

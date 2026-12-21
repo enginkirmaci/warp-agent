@@ -1,11 +1,12 @@
 //! The GUI's own Flow runtime: warp-flow's door client runs on a background
-//! thread/runtime of its own (not the agent net thread) and reports its events
-//! on its own lane, which the app pumps into the store separately from the
-//! agent `UiEvent` lane.
+//! thread/runtime of its own (not the agent runtime client) and reports its
+//! events on its own lane, which the app pumps into the store separately from
+//! the agent runtime events.
 //!
 //! The door is `tests/flow_support`: std threads speaking the published
 //! contract, so the probe proves the seam without warp-flow running.
 
+mod client_support;
 mod flow_support;
 
 use std::path::{Path, PathBuf};
@@ -14,9 +15,61 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use warp_agent::flow::{FlowCommand, FlowEvent, Timing};
 use warp_agent::flow_runtime::FlowRuntime;
-use warp_agent::oc::{self, NetCommand};
 
 use flow_support::{FakeDoor, board_run, question, repos_with_run};
+
+/// A scratch home for the agent endpoint next to the Flow one. Holds the
+/// per-binary HOME lock so the env mutation cannot race another probe.
+struct AgentHome {
+    home: PathBuf,
+    old_home: Option<std::ffi::OsString>,
+    old_profile: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl AgentHome {
+    fn new(tag: &str) -> Self {
+        let lock = HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = std::env::temp_dir().join(format!(
+            "warp-agent-flow-runtime-home-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("scratch home");
+        let old_home = std::env::var_os("HOME");
+        let old_profile = std::env::var_os("USERPROFILE");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+        }
+        Self {
+            home,
+            old_home,
+            old_profile,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for AgentHome {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.old_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.old_profile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
 
 /// A disposable folder under the system temp dir.
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -188,85 +241,58 @@ fn flow_events_reach_their_own_lane_without_the_agent_net_thread() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A scratch home for the net thread's own door and Flow's default endpoint.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<std::ffi::OsString>,
-    old_profile: Option<std::ffi::OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home = scratch_dir(name);
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
-
-static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
-fn spawning_the_agent_net_thread_does_not_start_a_flow_client() {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let home = HomeGuard::new("net-only");
-    // Publish a fake warp-flow door exactly where the Flow client would look
-    // under this scratch home.
-    let door = FakeDoor::start(&home.home.join(".warp").join("flow"));
-    let (net_handle, net, _ui_tx, _ui_events) = oc::spawn_net_thread();
+fn spawning_the_agent_client_runtime_does_not_start_a_flow_client() {
+    // The Flow and agent runtimes are independent: starting the GUI's agent
+    // protocol-4 client against the agent door never reads or connects the
+    // warp-flow door.
+    let home = AgentHome::new("agent-independent");
+    let agent_dir = home.home.join(".warp").join("agent");
+    let mut agent_door = client_support::FakeDoor::start(&agent_dir);
+    // The real Flow client reads ~/.warp/flow, so the fake Flow door must live
+    // there: runs_calls staying zero then proves nothing started a Flow poll.
+    let flow_dir = home.home.join(".warp").join("flow");
+    let flow_door = FakeDoor::start(&flow_dir);
+    let _seed = seed(&flow_door, &home.home, "Untouched");
 
-    // Once the net thread has published its own door, a Flow client started by
-    // the same thread would already have connected and asked `runs` once.
-    let agent_door = home.home.join(".warp").join("agent").join("ipc.port");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !agent_door.is_file() {
+    let (events_tx, events_rx) = async_channel::unbounded();
+    let mut runtime = warp_agent::client::ClientRuntime::spawn_with(
+        agent_dir,
+        events_tx,
+        warp_agent::client::Timing {
+            connect: Duration::from_millis(500),
+            call: Duration::from_secs(2),
+            retry: Duration::from_millis(20),
+        },
+    );
+    // wait for the agent attach, then give Flow's poll a chance to run if it
+    // were wrongly driven by the agent runtime
+    let deadline = Instant::now() + Duration::from_secs(5);
+    'attach: loop {
+        while let Ok(event) = events_rx.try_recv() {
+            if matches!(
+                event,
+                warp_agent::client::ClientEvent::State(warp_agent::client::ClientState::Attached)
+            ) {
+                break 'attach;
+            }
+        }
         assert!(
             Instant::now() < deadline,
-            "the net thread publishes its door"
+            "the agent client runtime attaches to its door"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(
-        door.runs_calls(),
+        flow_door.runs_calls(),
         0,
-        "the agent net thread must not connect warp-flow's door"
+        "the agent runtime never starts the Flow client"
     );
-
-    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-    net.send(NetCommand::Shutdown { ack: ack_tx });
-    ack_rx
-        .recv_timeout(Duration::from_secs(3))
-        .expect("the net thread acknowledges shutdown");
-    let _ = net_handle.join();
-    door.close();
+    runtime.stop();
+    agent_door.stop();
+    flow_door.close();
+    let _ = std::fs::remove_dir_all(&flow_dir);
 }
 
 #[test]

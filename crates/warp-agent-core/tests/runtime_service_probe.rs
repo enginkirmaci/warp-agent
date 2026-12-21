@@ -2074,6 +2074,64 @@ fn runtime_sources_reference_no_gui_door_net_thread_or_cli_types() {
     }
 }
 
+/// No legacy GUI-owned door or net thread survives anywhere in the core: not
+/// the IPC module, not the old request/event channel types, not the old entry
+/// points. The headless runtime + `door` module are the only transport.
+#[test]
+fn core_sources_have_no_legacy_gui_door_or_net_thread() {
+    fn rust_files(directory: &Path, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("read core sources") {
+            let path = entry.expect("core source entry").path();
+            if path.is_dir() {
+                rust_files(&path, files);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                files.push(path);
+            }
+        }
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.join("src");
+    assert!(
+        !root.join("ipc.rs").exists(),
+        "the legacy in-process GUI door module is deleted"
+    );
+    let library = std::fs::read_to_string(root.join("lib.rs")).expect("read core lib.rs");
+    assert!(
+        !library.contains("mod ipc"),
+        "no ipc module is declared from lib.rs"
+    );
+    assert!(
+        library.contains("pub mod door;") && library.contains("pub mod runtime;"),
+        "the headless door + runtime are the exported transport"
+    );
+
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    files.sort();
+    assert!(!files.is_empty(), "the core owns source files");
+    for file in files {
+        let text = std::fs::read_to_string(&file).expect("read core source");
+        for needle in [
+            "NetCommand",
+            "NetSender",
+            "spawn_net_thread",
+            "spawn_for_probe",
+            "IpcCommand",
+            "FIRST_RUN_ID",
+            "net_loop",
+            "net_main",
+            "ApiRequest",
+        ] {
+            assert!(
+                !text.contains(needle),
+                "{} still references legacy GUI door/net token {needle:?}",
+                file.display()
+            );
+        }
+    }
+}
+
 /// A stub harness that owns a private tokio runtime, like the built-in
 /// adapters. Dropping it from an async worker is forbidden by tokio, so the
 /// service must release the stopped instance on a blocking worker.

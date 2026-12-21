@@ -1,365 +1,553 @@
-//! The door itself, on a real store: two live connections, a broadcast push
-//! landing between the bytes of one request, and two `run-prompt`s that both
-//! use request id 1.
+//! The protocol-4 door on a real headless runtime and a fake harness.
 //!
-//! This is the coverage the door had none of. It pins the two failures that
-//! the store's own tests cannot see:
+//! The GUI-owned door is gone: the CLI host owns the one door, and the app is
+//! a client of it. This probe pins the wire contract the GUI and Station rely
+//! on, with two raw connections against the real door:
 //!
-//! - the reader is a task of its own, so a push mid-request cannot eat the
-//!   half-read frame (tokio's `read_line` is not cancel safe) — the
-//!   interleaved request is answered, not lost;
-//! - the door mints its own run ids, so a second client's id 1 does not
-//!   overwrite the first client's run in the store's app-wide map, and a
-//!   cancel still names the right run.
+//! - two clients' `run-prompt` requests mint distinct durable run ids, and a
+//!   cancel names exactly one run without touching the other;
+//! - a push arriving between the bytes of a half-written request cannot eat
+//!   that request (the reader is a task of its own);
+//! - a run's answer is the durable run id, `run-state` pushes carry it, and a
+//!   dead backend settles the run instead of parking a client forever.
 //!
-//! Both clients are driven through raw sockets on the published contract
-//! (auth line, `{"id","cmd",…}` → `{"id","ok",…}` plus pushes), so a wire
-//! mistake on either side shows up here.
+//! No GPUI window, no legacy in-process door and no GUI net thread is involved.
 
-mod door_support;
-
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use door_support::{DoorEnv, PATIENCE, Wire};
-use gpui::TestAppContext;
 use serde_json::{Value, json};
-use warp_agent::ipc::FIRST_RUN_ID;
-use warp_agent::store::Store;
+use warp_agent_core::door::DoorServer;
+use warp_agent_core::harness::test_support::FakeHarness;
+use warp_agent_core::harness::{
+    ConnectionKind, Harness, HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessEvent,
+    HarnessId, HarnessRegistry, InstanceScope, MessageRole, MessageSnapshot, Model, PartPayload,
+    PartSnapshot, SessionId, SessionState, SessionSummary, TurnObservation,
+};
+use warp_agent_core::runtime::{RuntimePaths, RuntimeService};
 
-/// Sends one `run-prompt` without waiting for its answer. The door answers
-/// only once the turn idles, which the probe controls, so the prompt's
-/// bookkeeping is inspectable while it is live.
-fn send_prompt(env: &DoorEnv, client: &mut Wire, id: u64) {
-    client.say(&json!({
-        "id": id,
-        "cmd": "run-prompt",
-        "prompt": "probe",
-        "workspace": env.workspace,
-        "background": true,
-    }));
+const HARNESS: &str = "fake-door";
+const PATIENCE: Duration = Duration::from_secs(10);
+
+fn workspace_factory(config: HarnessConfig) -> Box<dyn Harness> {
+    let mut fake = FakeHarness::new(HARNESS);
+    if let Some(directory) = config.directory {
+        fake = fake.scoped(directory);
+    }
+    Box::new(fake)
 }
 
-/// Reads the answer to one run-prompt, idling the turn of the run it is
-/// waiting on.
-///
-/// The session is found **through the run**, not by position: two prompts sent
-/// side by side reach the backend in whatever order the net thread schedules
-/// them, so "the session at index 1" is not reliably the second client's — the
-/// first draft of this probe idled the wrong turn now and then and hung until
-/// its deadline.
-fn read_answer(
-    env: &DoorEnv,
-    cx: &mut TestAppContext,
-    store: &gpui::Entity<Store>,
-    client: &mut Wire,
-    id: u64,
-    run: u64,
+fn registry() -> (HarnessRegistry, HarnessId) {
+    let mut registry = HarnessRegistry::new();
+    registry
+        .register(HarnessDescriptor {
+            id: HarnessId::new(HARNESS),
+            label: "Fake door harness",
+            default_executable: "fake-door",
+            connection: ConnectionKind::Managed,
+            scope: InstanceScope::Workspace,
+            capabilities: HarnessCapabilities::OPENCODE_V1,
+            launch: None,
+            factory: Some(workspace_factory),
+        })
+        .expect("fake descriptor registers");
+    (registry, HarnessId::new(HARNESS))
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "warp-agent-door-probe-{}-{tag}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("scratch root");
+    root
+}
+
+fn summary(id: &str, directory: &std::path::Path) -> SessionSummary {
+    SessionSummary {
+        id: SessionId::new(id),
+        title: "Door chat".into(),
+        parent: None,
+        directory: Some(directory.to_path_buf()),
+        updated_ms: 10,
+        created_ms: 5,
+        running: false,
+        origin: None,
+    }
+}
+
+fn message(id: &str, session: &str, role: MessageRole) -> MessageSnapshot {
+    MessageSnapshot {
+        id: id.into(),
+        session: SessionId::new(session),
+        role,
+        created_ms: 1,
+        completed_ms: if role == MessageRole::Assistant {
+            Some(100)
+        } else {
+            None
+        },
+        provider: Some("test".into()),
+        model: Some("model".into()),
+        error: None,
+        tokens: None,
+        cost_micros: None,
+    }
+}
+
+fn text_part(part_id: &str, session: &str, message_id: &str, text: &str) -> PartSnapshot {
+    PartSnapshot {
+        id: part_id.into(),
+        session: SessionId::new(session),
+        message_id: message_id.into(),
+        payload: PartPayload::Text(text.into()),
+    }
+}
+
+struct DoorEnv {
+    rt: tokio::runtime::Runtime,
+    root: PathBuf,
+    workspace: PathBuf,
+    door: DoorServer,
+    sender: async_channel::Sender<HarnessEvent>,
+}
+
+impl DoorEnv {
+    fn start(tag: &str) -> Self {
+        let root = scratch(tag);
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let paths = RuntimePaths::under(root.join("state"));
+        let (registry, harness) = registry();
+        let fake = FakeHarness::new(HARNESS)
+            .scoped(workspace.clone())
+            .seed_session(summary("s-a", &workspace))
+            .seed_session(summary("s-b", &workspace))
+            .seed_models(vec![Model {
+                key: "provider/model-a".into(),
+                provider: "provider".into(),
+                variants: vec!["low".into(), "high".into()],
+                context_limit: 4096,
+            }])
+            .with_turn_observation(TurnObservation::active());
+        let sender = fake.event_sender();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let endpoint = root.join("endpoint");
+        let start_workspace = workspace.clone();
+        let door = rt.block_on(async move {
+            let runtime = RuntimeService::with_paths(registry, paths);
+            runtime
+                .register_instance(Box::new(fake))
+                .expect("fake instance registers");
+            runtime
+                .refresh_sessions(&harness, Some(&start_workspace))
+                .await
+                .expect("initial session index");
+            DoorServer::start(runtime, endpoint)
+                .await
+                .expect("door starts")
+        });
+        Self {
+            rt,
+            root,
+            workspace,
+            door,
+            sender,
+        }
+    }
+
+    fn authed(&self) -> Wire {
+        Wire::authed_at(self.door.port(), self.door.token())
+    }
+
+    fn send(&self, event: HarnessEvent) {
+        self.sender.try_send(event).expect("fake event sends");
+    }
+
+    fn complete_turn(&self, session: &str, answer: &str) {
+        self.send(HarnessEvent::SessionStatus {
+            session: SessionId::new(session),
+            state: SessionState::Busy,
+        });
+        self.send(HarnessEvent::MessageSnapshot {
+            message: message("msg-door", session, MessageRole::Assistant),
+        });
+        self.send(HarnessEvent::PartSnapshot {
+            part: text_part("part-door", session, "msg-door", answer),
+        });
+        self.send(HarnessEvent::SessionStatus {
+            session: SessionId::new(session),
+            state: SessionState::Idle,
+        });
+    }
+
+    fn shutdown(&self) {
+        self.rt
+            .block_on(self.door.shutdown())
+            .expect("door shuts down");
+    }
+}
+
+impl Drop for DoorEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Wire {
+    writer: std::net::TcpStream,
+    reader: BufReader<std::net::TcpStream>,
+    next_id: u64,
+    seen: Vec<Value>,
+}
+
+impl Wire {
+    fn connect(port: u16) -> Wire {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect to door");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(8)))
+            .expect("write timeout");
+        let reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        Wire {
+            writer: stream,
+            reader,
+            next_id: 1,
+            seen: Vec::new(),
+        }
+    }
+
+    fn authed_at(port: u16, token: &str) -> Wire {
+        let mut wire = Wire::connect(port);
+        wire.say(&json!({"auth": token}));
+        let welcome = wire.read_frame().expect("welcome frame");
+        assert_eq!(welcome, json!({"ok": true}), "welcome frame");
+        wire
+    }
+
+    fn say(&mut self, value: &Value) {
+        self.write_raw(&format!("{value}\n"));
+    }
+
+    fn write_raw(&mut self, text: &str) {
+        self.writer
+            .write_all(text.as_bytes())
+            .expect("socket write");
+        self.writer.flush().expect("socket flush");
+    }
+
+    fn read_frame(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(
+                serde_json::from_str(&line)
+                    .unwrap_or_else(|error| panic!("door sent invalid JSON ({error}): {line:?}")),
+            ),
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::ConnectionReset {
+                    None
+                } else {
+                    panic!("door read failed: {error}")
+                }
+            }
+        }
+    }
+
+    fn request(&mut self, id: u64, cmd: &str, params: Value) -> Value {
+        let mut frame = json!({"id": id, "cmd": cmd});
+        if let (Some(target), Some(extra)) = (frame.as_object_mut(), params.as_object()) {
+            for (key, value) in extra {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        self.say(&frame);
+        loop {
+            let frame = self.read_frame().expect("answer frame");
+            if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                return frame;
+            }
+            self.seen.push(frame);
+        }
+    }
+
+    fn call(&mut self, cmd: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.request(id, cmd, params)
+    }
+
+    fn call_ok(&mut self, cmd: &str, params: Value) -> Value {
+        let frame = self.call(cmd, params);
+        assert_eq!(frame["ok"], true, "{cmd} answer: {frame}");
+        frame
+    }
+
+    fn read_until(&mut self, what: &str, mut predicate: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(index) = self.seen.iter().position(&mut predicate) {
+                return self.seen.remove(index);
+            }
+            if let Some(frame) = self.read_frame()
+                && predicate(&frame)
+            {
+                return frame;
+            } else if let Some(frame) = None::<Value> {
+                let _ = frame;
+            }
+            assert!(Instant::now() < deadline, "door delivered {what}");
+        }
+    }
+}
+
+/// Polls one run snapshot until `done` holds, printing the last answer on
+/// timeout so a stuck state names itself.
+fn wait_run(
+    wire: &mut Wire,
+    run: &str,
+    label: &str,
+    mut done: impl FnMut(&Value) -> bool,
 ) -> Value {
     let deadline = Instant::now() + PATIENCE;
-    let mut idled = false;
     loop {
-        env.pump(cx, store);
-        if !idled
-            && let Some(session) = store.read_with(cx, |store, _| store.probe_session_for_run(run))
-        {
-            env.idle(cx, store, &session);
-            idled = true;
-        }
-        if let Some(frame) = client.read(env, cx, store, Duration::from_millis(50)) {
-            assert_eq!(frame["id"], id, "the answer names the client's request");
-            return frame;
+        let snapshot = wire.call_ok("run", json!({"run": run}));
+        if done(&snapshot) {
+            return snapshot;
         }
         assert!(
             Instant::now() < deadline,
-            "the run-prompt answers within {PATIENCE:?}"
+            "run {run} never reached {label}; last snapshot: {snapshot}"
         );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-/// Reads frames until one answers request `want`, returning it and whatever
-/// else arrived first. A cancel and the run it cancelled both answer, and the
-/// order is the door's to choose.
-fn read_until_id(
-    env: &DoorEnv,
-    cx: &mut TestAppContext,
-    store: &gpui::Entity<Store>,
-    client: &mut Wire,
-    want: u64,
-) -> (Value, Vec<Value>) {
-    let deadline = Instant::now() + PATIENCE;
-    let mut others = Vec::new();
-    loop {
-        if let Some(frame) = client.read(env, cx, store, Duration::from_millis(50)) {
-            if frame.get("id").and_then(Value::as_u64) == Some(want) {
-                return (frame, others);
-            }
-            others.push(frame);
-            continue;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "request {want} answers within {PATIENCE:?}"
-        );
-    }
-}
-
-/// The run id a `run-prompt` answer carries.
-fn run_id(answer: &Value) -> u64 {
-    answer
-        .get("run")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| panic!("the answer carries the door's run id: {answer}"))
-}
-
-#[gpui_kit::gpui::test]
-fn two_clients_get_their_own_runs(cx: &mut TestAppContext) {
-    let _turn = DoorEnv::lock_home();
+#[test]
+fn two_door_clients_get_their_own_runs_and_cancel_only_their_own() {
     let env = DoorEnv::start("two-clients");
-    let store = env.store(cx);
-    let mut first = env.connect();
-    let mut second = env.connect();
+    let mut first = env.authed();
+    let mut second = env.authed();
+    let workspace = env.workspace.to_string_lossy().to_string();
 
-    // both clients start at request id 1, as every fresh connection does, and
-    // both name the same request id for their prompt. Both prompts go out
-    // before either answer is read: the fake backend holds each turn open, so
-    // both runs are live at once — which is exactly what the old app-wide map
-    // could not do.
-    send_prompt(&env, &mut first, 1);
-    send_prompt(&env, &mut second, 1);
-    let live = env.wait_for_runs(cx, &store, 2, PATIENCE);
-    assert_eq!(
-        live.len(),
-        2,
-        "the store tracks both runs side by side, not one per id 1: {live:?}"
+    // Both connections use request id 1: the door's run ids are its own.
+    let first_answer = first.request(
+        1,
+        "run-prompt",
+        json!({
+            "prompt": "first client's prompt",
+            "workspace": workspace,
+            "harness": HARNESS,
+            "session": "s-a",
+        }),
     );
-    for run in &live {
-        assert!(
-            *run >= FIRST_RUN_ID,
-            "the door mints run ids above the client namespace, got {run}"
-        );
-    }
-
-    let before = store.read_with(cx, |store, _| store.probe_ipc_runs());
-    // a cancel in the client's own namespace reaches its own run while that
-    // run is still live. The client only ever knew request id 1.
-    first.say(&json!({"id": 2, "cmd": "cancel", "run": 1}));
-    let (cancelled, others) = read_until_id(&env, cx, &store, &mut first, 2);
-    assert_eq!(
-        cancelled["ok"], true,
-        "the cancel itself answers: {cancelled}"
+    let second_answer = second.request(
+        1,
+        "run-prompt",
+        json!({
+            "prompt": "second client's prompt",
+            "workspace": workspace,
+            "harness": HARNESS,
+            "session": "s-b",
+        }),
     );
-    assert_eq!(
-        cancelled["cancelled"], true,
-        "the cancel resolved to this client's run: {cancelled}"
-    );
-    // its run's reply sender dropped with the entry: the waiting request
-    // answers "cancelled", exactly as a Station run reads it
-    let first_answer = others
-        .iter()
-        .find(|frame| frame.get("id") == Some(&json!(1)))
-        .unwrap_or_else(|| panic!("the cancelled run answers too: {others:?}"));
-    assert_eq!(first_answer["ok"], false);
-    assert_eq!(first_answer["error"], "cancelled");
+    assert_eq!(first_answer["ok"], true, "{first_answer}");
+    assert_eq!(second_answer["ok"], true, "{second_answer}");
+    assert_eq!(first_answer["id"], 1);
+    assert_eq!(second_answer["id"], 1);
+    let first_run = first_answer["run"].as_str().expect("run id").to_string();
+    let second_run = second_answer["run"].as_str().expect("run id").to_string();
+    assert_ne!(first_run, second_run, "two runs never share one durable id");
 
-    // a cancel naming an id this connection never used does not reach a live
-    // run: the second client's own run is untouched
-    second.say(&json!({"id": 2, "cmd": "cancel", "run": 2}));
-    let (stranger, _) = read_until_id(&env, cx, &store, &mut second, 2);
-    assert_eq!(
-        stranger["cancelled"], false,
-        "an id this connection never used does not name a run: {stranger}"
-    );
-
-    // The cancelled run has already left the map, so the one still live is the
-    // second client's — found by what is left, not by an index in `before`.
-    let surviving = store.read_with(cx, |store, _| store.probe_ipc_runs());
-    let second_run = *surviving
-        .iter()
-        .find(|run| before.contains(run))
-        .expect("the second client's run is still live after the first was cancelled");
-    let second_answer = read_answer(&env, cx, &store, &mut second, 1, second_run);
-    let second_id = run_id(&second_answer);
-    assert_eq!(second_answer["ok"], true, "the untouched run answers");
-    assert!(
-        second_id >= FIRST_RUN_ID,
-        "the surviving answer carries the door's run id: {second_answer}"
-    );
-
-    // the cancelled run is not in the map and the survivor's answer is the
-    // one that arrived: the two clients never shared a single run
-    let first_id = before
-        .iter()
-        .copied()
-        .find(|run| *run != second_id)
-        .expect("the first client's run was live before its cancel");
-    assert_ne!(first_id, second_id);
-    let live = store.read_with(cx, |store, _| store.probe_ipc_runs());
-    assert!(
-        !live.contains(&first_id),
-        "the cancelled run ({first_id}) is not still live: {live:?}"
-    );
-}
-
-/// A `run-log` push is rewritten to the id this connection asked with. Warp
-/// Station's run loop drops every log line whose `run` is not its own request
-/// id, so the door must not leak its minted id onto the wire for a client that
-/// only ever knew that request id.
-#[gpui_kit::gpui::test]
-fn run_log_lines_come_back_in_the_clients_own_id(cx: &mut TestAppContext) {
-    let _turn = DoorEnv::lock_home();
-    let env = DoorEnv::start("run-log");
-    let store = env.store(cx);
-    let mut client = env.connect();
-    send_prompt(&env, &mut client, 1);
-    let live = env.wait_for_runs(cx, &store, 1, PATIENCE);
-    let minted = live[0];
-    assert!(minted >= FIRST_RUN_ID);
-
-    // the store's own log line for the run, as it broadcasts it. The
-    // connection has no subscription, so the frame goes out unchanged in
-    // shape but with this connection's own id in `run`.
-    env.push(json!({"event": "run-log", "run": minted, "line": "prompt queued"}));
-    let frame = client.expect_frame(&env, cx, &store, PATIENCE, "the run-log line");
-    assert_eq!(frame["event"], "run-log");
-    assert_eq!(
-        frame["run"], 1,
-        "the log line names the request id this client used: {frame}"
-    );
-    assert_eq!(frame["line"], "prompt queued");
-}
-
-/// The AG1 regression: a push that lands between the bytes of a request must
-/// not cost that request its head. With the old `select!` over `read_line`,
-/// the push branch was polled first (`biased`), the partially read frame was
-/// dropped, the tail parsed as a bad frame, and this `run-prompt` never
-/// answered.
-#[gpui_kit::gpui::test]
-fn a_push_between_the_bytes_of_a_request_does_not_lose_it(cx: &mut TestAppContext) {
-    let _turn = DoorEnv::lock_home();
-    let env = DoorEnv::start("push-mid-request");
-    let store = env.store(cx);
-    let mut client = env.connect();
-    // a subscription so the push has somewhere to go on this connection; the
-    // unfiltered shape is what a Station run opens before its prompt
-    client.say(&json!({"id": 1, "cmd": "subscribe", "subscription": "probe"}));
-    let ack = client.expect_frame(&env, cx, &store, PATIENCE, "the subscribe ack");
-    assert_eq!(ack["subscription"], "probe");
-
-    // one request, written in two halves, with a push between them
-    let frame = json!({
-        "id": 2,
-        "cmd": "run-prompt",
-        "prompt": "probe",
-        "workspace": env.workspace,
-        "background": true,
-    })
-    .to_string();
-    let (head, tail) = frame.split_at(frame.len() / 2);
-    client.write(head);
-    // the door's read is now parked mid-frame; a push is what used to poach it
-    std::thread::sleep(Duration::from_millis(50));
-    env.push(json!({"event": "status", "data": {"workspaces": []}}));
-    std::thread::sleep(Duration::from_millis(50));
-    client.write(tail);
-    client.write("\n");
-
-    // frames may arrive in either order: the push and the answer share the
-    // connection, and that is the point — neither may swallow the other
-    let mut answered = None;
-    let mut pushed = 0;
-    let mut idled = false;
-    let deadline = Instant::now() + PATIENCE;
-    while answered.is_none() && Instant::now() < deadline {
-        env.pump(cx, &store);
-        if !idled && let Some(session) = env.held_sessions().first().cloned() {
-            env.idle(cx, &store, &session);
-            idled = true;
-        }
-        let Some(frame) = client.read(&env, cx, &store, Duration::from_millis(100)) else {
-            continue;
-        };
-        if frame.get("id") == Some(&json!(2)) {
-            answered = Some(frame);
-        } else {
-            assert_eq!(frame["event"], "status", "only the push is interleaved");
-            pushed += 1;
-        }
-    }
-    let answered = answered.expect("the interleaved request is answered, not lost");
-    assert_eq!(
-        answered["ok"], true,
-        "the interleaved request is not read as a bad frame: {answered}"
-    );
-    assert!(
-        run_id(&answered) >= FIRST_RUN_ID,
-        "the answer carries the minted run id: {answered}"
-    );
-    assert!(
-        pushed >= 1,
-        "the push was delivered instead of being dropped with the frame"
-    );
-}
-
-/// The C regression: a server that dies after the run's session exists must
-/// still answer the run.
-///
-/// The sweep used to name only runs with `session_id.is_none()`, the parked
-/// drafts. Once the session existed the run's reply was parked on the turn's
-/// idle, and a dead server can never idle a turn — so the `oneshot` sender sat
-/// in the store for the process lifetime and the client, which reads
-/// `run-prompt` without a timeout, waited forever. `ServerCrashed` now fails
-/// every run the key owns.
-#[gpui_kit::gpui::test]
-fn a_crashed_server_answers_a_run_that_already_has_its_session(cx: &mut TestAppContext) {
-    let _turn = DoorEnv::lock_home();
-    let env = DoorEnv::start("crash-session");
-    let store = env.store(cx);
-    let mut client = env.connect();
-    send_prompt(&env, &mut client, 1);
-    // the fake backend hands the run its session and holds the turn open, so
-    // the run is in exactly the state the old predicate skipped
-    let live = env.wait_for_runs(cx, &store, 1, PATIENCE);
-    let run = live[0];
-    let deadline = Instant::now() + PATIENCE;
-    let session = loop {
-        env.pump(cx, &store);
-        if let Some(session) = store.read_with(cx, |store, _| store.probe_session_for_run(run)) {
-            break session;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the run binds its session within {PATIENCE:?}"
-        );
-    };
-    assert!(
-        store.read_with(cx, |store, _| store.probe_ipc_runs().contains(&run)),
-        "the run is still live while its turn is open"
-    );
-
-    // the workspace's server dies under it
-    store.update(cx, |store, cx| {
-        store.on_net_event(
-            warp_agent::oc::UiEvent::ServerCrashed {
-                ws_key: env.workspace.clone(),
-            },
-            cx,
-        );
+    // Both runs are live; cancelling the first leaves the second alone.
+    wait_run(&mut first, &second_run, "active", |run| {
+        matches!(
+            run["state"].as_str(),
+            Some("queued" | "running" | "waiting")
+        )
     });
+    let cancelled = first.call_ok("cancel", json!({"run": first_run}));
+    assert_eq!(cancelled["cancelled"], true);
+    // the harness acknowledges the interrupt by ending its turn; only then is
+    // the cancelled run terminal
+    env.send(HarnessEvent::SessionStatus {
+        session: SessionId::new("s-a"),
+        state: SessionState::Idle,
+    });
+    let first_snapshot = wait_run(&mut first, &first_run, "cancelled", |run| {
+        run["state"] == "cancelled"
+    });
+    assert_eq!(first_snapshot["cancel_requested"], true);
+    let second_snapshot = first.call_ok("run", json!({"run": second_run}));
+    assert!(
+        matches!(
+            second_snapshot["state"].as_str(),
+            Some("queued" | "running" | "waiting")
+        ),
+        "the other client's run is untouched: {second_snapshot}"
+    );
 
-    let answer = client.expect_frame(&env, cx, &store, PATIENCE, "the crashed run answers");
-    assert_eq!(answer["id"], 1, "the answer names the client's request");
+    // The second run still completes with its own answer.
+    env.complete_turn("s-b", "second client's answer");
+    let completed = wait_run(&mut first, &second_run, "completed", |run| {
+        run["state"] == "completed"
+    });
+    assert_eq!(completed["result"], "second client's answer");
+    assert_eq!(completed["session"], "s-b");
+
+    env.shutdown();
+}
+
+#[test]
+fn a_push_between_the_bytes_of_a_request_does_not_lose_it() {
+    let env = DoorEnv::start("push-mid-request");
+    let mut reader = env.authed();
+    reader.call_ok("subscribe", json!({"subscription": "all"}));
+    let mut trigger = env.authed();
+    let workspace = env.workspace.to_string_lossy().to_string();
+
+    // Half a request sits on the wire with no newline yet.
+    reader.write_raw("{\"id\":42,\"cmd\":\"ru");
+    // The other connection causes runtime events, which push status/run-state
+    // frames to every subscribed connection while the frame is half-read.
+    let started = trigger.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "push mid request",
+            "workspace": workspace,
+            "harness": HARNESS,
+            "session": "s-a",
+            "background": true,
+        }),
+    );
+    let run = started["run"].as_str().expect("run id").to_string();
+    // A push lands before the half-written request is completed.
+    let push = reader.read_until("a status push", |frame| {
+        frame.get("event").and_then(Value::as_str) == Some("status")
+            || frame.get("event").and_then(Value::as_str) == Some("run-state")
+    });
+    assert!(
+        push.get("event").and_then(Value::as_str).is_some(),
+        "the interleaved push is a door push: {push}"
+    );
+
+    // Finishing the request now gets its answer: the push did not eat the
+    // half-read frame.
+    reader.write_raw("ns\"}\n");
+    let answer = reader.read_until("the runs answer", |frame| {
+        frame.get("id").and_then(Value::as_u64) == Some(42)
+    });
+    assert_eq!(answer["ok"], true, "{answer}");
+    let runs = answer["runs"].as_array().expect("runs array");
+    assert!(
+        runs.iter()
+            .any(|entry| entry["run"].as_str() == Some(run.as_str())),
+        "the runs answer names the live run: {answer}"
+    );
+
+    env.shutdown();
+}
+
+#[test]
+fn run_state_pushes_carry_the_durable_run_id_and_cancel_targets_it() {
+    let env = DoorEnv::start("run-state");
+    let mut wire = env.authed();
+    wire.call_ok("subscribe", json!({"subscription": "all"}));
+    let workspace = env.workspace.to_string_lossy().to_string();
+    let answer = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "watch my run",
+            "workspace": workspace,
+            "harness": HARNESS,
+            "session": "s-a",
+            "background": true,
+        }),
+    );
+    let run = answer["run"].as_str().expect("run id").to_string();
+    let pushed = wire.read_until("a run-state push", |frame| {
+        frame["event"] == "run-state" && frame["run"].as_str() == Some(run.as_str())
+    });
     assert_eq!(
-        answer["ok"], false,
-        "a run with no server is an error, not a forever wait: {answer}"
+        pushed["run"],
+        run.as_str(),
+        "the push names the durable run"
+    );
+    assert_ne!(
+        pushed["id"],
+        json!(1),
+        "the push is not a client request id"
+    );
+
+    let cancelled = wire.call_ok("cancel", json!({"run": run}));
+    assert_eq!(cancelled["cancelled"], true);
+    let terminal = wire.read_until("the cancelled run-state", |frame| {
+        frame["event"] == "run-state"
+            && frame["run"].as_str() == Some(run.as_str())
+            && frame["state"] == "cancelled"
+    });
+    assert_eq!(terminal["state"], "cancelled");
+
+    env.shutdown();
+}
+
+#[test]
+fn a_dead_backend_settles_the_run_instead_of_parking_the_client() {
+    let env = DoorEnv::start("dead-backend");
+    let mut wire = env.authed();
+    let workspace = env.workspace.to_string_lossy().to_string();
+    let answer = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "will die with the harness",
+            "workspace": workspace,
+            "harness": HARNESS,
+            "session": "s-a",
+        }),
+    );
+    let run = answer["run"].as_str().expect("run id").to_string();
+    // the fake child dies under the running turn
+    env.send(HarnessEvent::Exited);
+    let snapshot = wait_run(&mut wire, &run, "a terminal failure", |run| {
+        matches!(
+            run["state"].as_str(),
+            Some("failed" | "interrupted" | "cancelled")
+        )
+    });
+    assert_eq!(
+        snapshot["state"], "failed",
+        "a dead backend fails the run: {snapshot}"
     );
     assert!(
-        answer["error"]
+        snapshot["error"]
             .as_str()
-            .is_some_and(|error| error.contains("crashed")),
-        "the error says why the run ended: {answer}"
+            .is_some_and(|error| error.contains("exited")),
+        "the run names why it ended: {snapshot}"
     );
-    assert!(
-        !store.read_with(cx, |store, _| store.probe_ipc_runs().contains(&run)),
-        "the failed run leaves the map instead of parking its sender: session {session}"
+    // a later run still starts a fresh harness rather than waiting forever
+    let next = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "next run",
+            "workspace": env.workspace.to_string_lossy(),
+            "harness": HARNESS,
+            "session": "s-b",
+        }),
     );
+    let next_run = next["run"].as_str().expect("run id").to_string();
+    assert_ne!(next_run, run);
+
+    env.shutdown();
 }

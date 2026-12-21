@@ -4,6 +4,7 @@ impl Store {
         &mut self,
         data: &serde_json::Value,
         v2: bool,
+        auto_answered: bool,
         cx: &mut Context<Self>,
     ) {
         let (Some(id), Some(session_id)) = (
@@ -94,20 +95,6 @@ impl Store {
         if !self.is_app_session(&owner) {
             return;
         }
-        if self.auto_allow && !self.runtime_mode {
-            if self.settings.auto_allow_instant {
-                // "allow immediately": answer on the next tick instead of
-                // drawing a random wait
-                self.countdowns.insert(id.clone(), 0);
-            } else {
-                let range = self.auto_allow_range();
-                let seconds = range.0 + (rand_0_to(range.1 - range.0));
-                self.countdowns.insert(id.clone(), seconds);
-            }
-        }
-        // a countdown arm means the app already owns this ask and will answer
-        // it: the person is not being waited on, so no alert and no bell
-        let auto_answered = self.countdowns.contains_key(&id);
         // the toast names what is being asked, in one line: a v2 ask's
         // resources arrive newline-joined and a fold would make a card nobody
         // can read at a glance
@@ -125,95 +112,12 @@ impl Store {
         self.repaint(cx);
     }
 
-    /// Random auto-allow wait: quick during working hours, long over lunch and off hours.
-    fn auto_allow_range(&self) -> (i64, i64) {
-        let hour = Local::now().hour() as i64;
-        let s = &self.settings;
-        let away = (hour >= s.lunch_start_hour && hour < s.lunch_end_hour)
-            || hour >= s.off_hours_start_hour
-            || hour < s.workday_start_hour;
-        let (min, max) = if away {
-            (s.auto_allow_away_min_seconds, s.auto_allow_away_max_seconds)
-        } else {
-            (
-                s.auto_allow_default_min_seconds,
-                s.auto_allow_default_max_seconds,
-            )
-        };
-        let min = min.max(0);
-        (min, max.max(min))
-    }
-
-    /// Called once per second by the countdown tick; answers "always" for due asks.
-    pub fn tick_countdowns(&mut self, cx: &mut Context<Self>) {
-        // the alert tick rides the same beat and must run first: its focus poll
-        // and the toast ttl are what the countdown's own early return (no
-        // pending countdown) would otherwise skip entirely
+    /// Called once per second: the notices' focus poll/toast TTL and the
+    /// runtime outcome drain. Auto-allow countdowns are runtime-owned and
+    /// arrive as ask updates; the GUI never counts them down or answers.
+    pub fn tick(&mut self, cx: &mut Context<Self>) {
         self.tick_notices(cx);
-        // a background attach answers on its own lane; the 1 Hz tick is a
-        // backstop for the drain task, so a missed wake never strands a boot
-        self.drain_attaches(cx);
         self.drain_runtime(cx);
-        // the idle-server sweep piggybacks on the 1 Hz tick at a slower cadence
-        if self
-            .last_idle_sweep
-            .map(|last| last.elapsed() >= std::time::Duration::from_secs(30))
-            .unwrap_or(true)
-        {
-            self.last_idle_sweep = Some(Instant::now());
-            self.sweep_idle_servers(cx);
-        }
-        if self.countdowns.is_empty() {
-            return;
-        }
-        let mut due: Vec<String> = Vec::new();
-        for (id, left) in self.countdowns.iter_mut() {
-            *left -= 1;
-            if *left <= 0 {
-                due.push(id.clone());
-            }
-        }
-        for id in &due {
-            self.countdowns.remove(id);
-        }
-        for id in due {
-            // only still-pending items fire
-            if self
-                .find_permission(&id)
-                .map(|p| p.is_pending())
-                .unwrap_or(false)
-                && self.auto_allow
-            {
-                self.respond_permission(&id, "always", true, cx);
-            }
-        }
-        // refresh the visible countdown labels — make_mut only the pending
-        // permission items themselves: the snapshot/render side keeps Arc
-        // clones alive, so an unguarded make_mut would deep-copy every item
-        // of every tile once per second. Per-tile revision bumps only: the
-        // 1 Hz tick must not rebuild the sidebar or the other tiles.
-        let mut touched: Vec<String> = Vec::new();
-        for tile in &mut self.open_tiles {
-            let mut changed = false;
-            for item in &mut tile.items {
-                let Some(left) = (match item.as_ref() {
-                    ChatItem::Permission(p) => self.countdowns.get(&p.id).copied(),
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                if let ChatItem::Permission(p) = Arc::make_mut(item) {
-                    p.auto_countdown = Some(left);
-                    changed = true;
-                }
-            }
-            if changed {
-                touched.push(tile.key.clone());
-            }
-        }
-        for key in touched {
-            self.touch_tile(&key, cx);
-        }
     }
 
     fn find_permission(&self, permission_id: &str) -> Option<&PermissionItem> {
@@ -277,82 +181,33 @@ impl Store {
             }
         }
         let Some(session_id) = session_id else { return };
-        if self.runtime_mode {
-            // Runtime owns auto-allow: the GUI never auto-answers. A manual
-            // click is forwarded through the harness namespace instead.
-            if is_auto {
-                return;
-            }
-            let harness = self.session_harness(&session_id);
-            let decision = match response {
-                "always" => "always",
-                "reject" => "reject",
-                _ => "once",
-            };
-            let params = serde_json::json!({
-                "harness": harness.as_str(),
-                "session": session_id,
-                "request": permission_id,
-                "decision": decision,
-            });
-            self.runtime_reply_ask(
-                "permission",
-                permission_id,
-                harness.as_str(),
-                &session_id,
-                "reply_permission",
-                params,
-                false,
-                cx,
-            );
+        // Runtime owns auto-allow: the GUI never auto-answers. A manual click
+        // is forwarded through the harness namespace instead.
+        if is_auto {
             return;
         }
-        if self.session_is_attached(&session_id) {
-            let harness = self.session_harness(&session_id);
-            let decision = match response {
-                "always" => crate::harness::PermissionDecision::Always,
-                "reject" => crate::harness::PermissionDecision::Reject,
-                _ => crate::harness::PermissionDecision::Once,
-            };
-            let label = crate::harness::label(&harness);
-            let result = self.attached_mut(&harness).map_or_else(
-                || Err(format!("{label} is not attached")),
-                |adapter| {
-                    adapter
-                        .reply_permission(
-                            &crate::harness::SessionId::new(session_id.clone()),
-                            permission_id,
-                            decision,
-                        )
-                        .map_err(|err| err.to_string())
-                },
-            );
-            match result {
-                Ok(()) => self.resolve_permission(permission_id, "answered".into(), is_auto),
-                Err(err) => self.resolve_permission(permission_id, err, is_auto),
-            }
-            self.repaint(cx);
-            return;
-        }
-        let Some(ws_key) = self.net_key_for_session(&session_id) else {
-            self.resolve_permission(permission_id, "server unavailable".to_string(), is_auto);
-            return;
+        let harness = self.session_harness(&session_id);
+        let decision = match response {
+            "always" => "always",
+            "reject" => "reject",
+            _ => "once",
         };
-        // a stopped/failed workspace would swallow the request silently and the
-        // card would sit at "sending…" forever
-        if !self.runtimes.contains_key(&ws_key) {
-            self.resolve_permission(permission_id, "server unavailable".to_string(), is_auto);
-            return;
-        }
-        let response = response.to_string();
-        let request = ApiRequest::RespondPermission {
-            session_id: session_id.clone(),
-            permission_id: permission_id.to_string(),
-            response,
-        };
-        self.net.send(NetCommand::Request { ws_key, request });
-        // the card flipped to "sending…" — repaint now, not on the next event
-        self.repaint(cx);
+        let params = serde_json::json!({
+            "harness": harness.as_str(),
+            "session": session_id,
+            "request": permission_id,
+            "decision": decision,
+        });
+        self.runtime_reply_ask(
+            "permission",
+            permission_id,
+            harness.as_str(),
+            &session_id,
+            "reply_permission",
+            params,
+            false,
+            cx,
+        );
     }
 
     pub(super) fn resolve_permission(&mut self, permission_id: &str, label: String, is_auto: bool) {
@@ -377,13 +232,6 @@ impl Store {
                 }
             }
         }
-    }
-
-    pub(super) fn on_permission_replied(&mut self, data: &serde_json::Value) {
-        let Some(request_id) = data.get("requestID").and_then(serde_json::Value::as_str) else {
-            return;
-        };
-        self.resolve_permission(request_id, "answered elsewhere".into(), false);
     }
 
     // ---- question tool asks ----
@@ -514,77 +362,35 @@ impl Store {
             })
             .collect::<Vec<_>>()
             .join(" · ");
-        if self.runtime_mode {
-            let harness = self.session_harness(&session_id);
-            let mut values = serde_json::Map::new();
-            for (field, answer) in field_ids.iter().zip(answers.iter()) {
-                values.insert(
-                    field.clone(),
-                    if answer.len() == 1 {
-                        serde_json::json!(answer[0])
-                    } else {
-                        serde_json::json!(answer)
-                    },
-                );
-            }
-            let params = serde_json::json!({
-                "harness": harness.as_str(),
-                "session": session_id,
-                "form": question_id,
-                "values": serde_json::Value::Object(values),
-            });
-            self.runtime_reply_ask(
-                "question",
-                question_id,
-                harness.as_str(),
-                &session_id,
-                "reply_form",
-                params,
-                false,
-                cx,
+        let harness = self.session_harness(&session_id);
+        let mut values = serde_json::Map::new();
+        for (field, answer) in field_ids.iter().zip(answers.iter()) {
+            values.insert(
+                field.clone(),
+                if answer.len() == 1 {
+                    serde_json::json!(answer[0])
+                } else {
+                    serde_json::json!(answer)
+                },
             );
-            let _ = summary;
-            return;
         }
-        if self.session_is_attached(&session_id) {
-            // an attached adapter lives in the store, not the net worker;
-            // sending this through NetCommand::Request would be dropped for
-            // want of an instance and the card would stay on "sending …"
-            let harness = self.session_harness(&session_id);
-            let result = self
-                .attached
-                .get_mut(&harness)
-                .ok_or_else(|| format!("{} is not attached", crate::harness::label(&harness)))
-                .and_then(|adapter| {
-                    adapter
-                        .reply_form(
-                            &crate::harness::SessionId::new(session_id),
-                            question_id,
-                            crate::harness::bridge::form_answer_for_ids(&field_ids, answers),
-                        )
-                        .map_err(|err| format!("{err:#}"))
-                });
-            match result {
-                Ok(()) => self.resolve_question(question_id, &summary),
-                Err(err) => self.resolve_question(question_id, &format!("reply failed: {err}")),
-            }
-            self.repaint(cx);
-            return;
-        }
-        let Some(ws_key) = self.net_key_for_session(&session_id) else {
-            self.resolve_question(question_id, "server unavailable");
-            return;
-        };
-        self.net.send(NetCommand::Request {
-            ws_key,
-            request: ApiRequest::ReplyQuestion {
-                session_id,
-                request_id: question_id.to_string(),
-                field_ids,
-                answers,
-            },
+        let params = serde_json::json!({
+            "harness": harness.as_str(),
+            "session": session_id,
+            "form": question_id,
+            "values": serde_json::Value::Object(values),
         });
-        self.repaint(cx);
+        self.runtime_reply_ask(
+            "question",
+            question_id,
+            harness.as_str(),
+            &session_id,
+            "reply_form",
+            params,
+            false,
+            cx,
+        );
+        let _ = summary;
     }
 
     pub fn dismiss_question(&mut self, question_id: &str, cx: &mut Context<Self>) {
@@ -604,38 +410,23 @@ impl Store {
             }
         }
         let Some(session_id) = session_id else { return };
-        if self.runtime_mode {
-            let harness = self.session_harness(&session_id);
-            let params = serde_json::json!({
-                "harness": harness.as_str(),
-                "session": session_id,
-                "form": question_id,
-                "values": {},
-            });
-            self.runtime_reply_ask(
-                "question",
-                question_id,
-                harness.as_str(),
-                &session_id,
-                "reply_form",
-                params,
-                false,
-                cx,
-            );
-            return;
-        }
-        let Some(ws_key) = self.net_key_for_session(&session_id) else {
-            self.resolve_question(question_id, "server unavailable");
-            return;
-        };
-        self.net.send(NetCommand::Request {
-            ws_key,
-            request: ApiRequest::RejectQuestion {
-                session_id,
-                request_id: question_id.to_string(),
-            },
+        let harness = self.session_harness(&session_id);
+        let params = serde_json::json!({
+            "harness": harness.as_str(),
+            "session": session_id,
+            "form": question_id,
+            "values": {},
         });
-        self.repaint(cx);
+        self.runtime_reply_ask(
+            "question",
+            question_id,
+            harness.as_str(),
+            &session_id,
+            "reply_form",
+            params,
+            false,
+            cx,
+        );
     }
 
     // ---- question interaction ----

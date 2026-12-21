@@ -1,10 +1,10 @@
-//! T22 runtime-client mode for the Store.
+//! The protocol-4 runtime client seam for the Store.
 //!
-//! Production startup attaches the protocol-4 CLI runtime before the window
-//! opens and constructs the Store with this mode. Commands go through the T21
+//! Production startup attaches the CLI-owned runtime before the window opens
+//! and constructs the Store over this client. Commands go through the client
 //! adapter (`ClientSender`); runtime events arrive on the client lane and are
-//! applied here (or pumped by the app). Legacy probe-only transport stays in
-//! the old Store methods until T24 migrates those probes.
+//! applied here (or pumped by the app). There is no in-process runtime or
+//! older transport behind this module.
 
 use super::*;
 use crate::client::{
@@ -13,25 +13,53 @@ use crate::client::{
 use crate::harness::HarnessId;
 use serde_json::{Value, json};
 
+/// The per-chat knobs a forwarded `new-chat` gui-call carries. Grouped so the
+/// store methods stay under the argument-count lint and the fields move
+/// together through the seed path.
+#[derive(Clone, Debug, Default)]
+pub struct DoorModel {
+    pub model: Option<String>,
+    pub harness: Option<HarnessId>,
+    pub variant: Option<String>,
+}
+
+/// One top-level row from the runtime status snapshot after external,
+/// disabled-harness and subagent rows have been filtered out.
+struct StatusSession {
+    id: String,
+    title: String,
+    running: bool,
+}
+
+/// The workspace a forwarded GUI command names: `general` (or empty) is the
+/// built-in Tasks workspace; anything else must exist on disk.
+fn resolve_gui_workspace(workspace: &str) -> Result<String, String> {
+    if workspace.is_empty() || workspace == "general" {
+        return Ok(crate::paths::AppPaths::general_workspace_path()
+            .to_string_lossy()
+            .into_owned());
+    }
+    let normalized = super::normalize_dir(workspace);
+    if !std::path::Path::new(&normalized).exists() {
+        return Err(format!("folder does not exist: {normalized}"));
+    }
+    Ok(normalized)
+}
+
 impl Store {
     /// Construct the production store over an attached protocol-4 runtime.
     ///
-    /// The legacy net lane is a closed dummy: no in-process runtime, harness,
-    /// door or listener exists in this mode. The runtime's `settings`/`status`/
-    /// `models`/`asks` snapshots initialize the store; UI presentation state
-    /// (`ui.json`) is the only file the store may write.
+    /// No in-process runtime, harness, door or listener exists in this mode.
+    /// The runtime's `settings`/`status`/`models`/`asks` snapshots initialize
+    /// the store; UI presentation state (`ui.json`) is the only file the
+    /// store may write.
     pub fn new_runtime(
         cx: &mut App,
         sender: ClientSender,
         runtime: ClientRuntime,
         flow_sender: crate::flow::FlowSender,
     ) -> Entity<Self> {
-        // Reuse the legacy builder for the pure presentation fields, then
-        // switch transport to the runtime client immediately. No legacy net
-        // thread is started; the dummy lane has no receiver.
-        let (net_tx, _net_rx) = async_channel::unbounded();
-        let entity = Self::build(cx, crate::oc::NetSender(net_tx), flow_sender, true);
-        let tx = entity.read(cx).runtime_tx.clone();
+        let entity = Self::build(cx, flow_sender);
         entity.update(cx, |store, cx| {
             store.runtime_ensure = Some(std::sync::Arc::new(|| {
                 warpui_kit_platform::agent::ensure_started_within(
@@ -54,7 +82,7 @@ impl Store {
                     let alive = store
                         .update(cx, |store, cx| {
                             store.drain_runtime(cx);
-                            store.runtime_mode
+                            store.client_runtime.is_some()
                         })
                         .unwrap_or(false);
                     if !alive {
@@ -63,19 +91,18 @@ impl Store {
                 }
             })
             .detach();
+            // restored presentation workspaces probe their repository so the
+            // sidebar can nest existing worktree chats once the probe answers
+            let folders: Vec<String> = store
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.folder_path().to_string())
+                .collect();
+            for folder in folders {
+                store.probe_repository(&folder);
+            }
         });
-        let _ = tx;
         entity
-    }
-
-    /// Whether this store is attached to the CLI-owned protocol-4 runtime.
-    pub fn is_runtime_mode(&self) -> bool {
-        self.runtime_mode
-    }
-
-    /// The client sender in runtime mode (for probes/UI actions).
-    pub fn runtime_sender(&self) -> Option<ClientSender> {
-        self.client.clone()
     }
 
     fn spawn_reply(
@@ -108,6 +135,23 @@ impl Store {
                     }
                 };
                 let _ = tx.send_blocking(outcome);
+            });
+    }
+
+    /// Run one protocol-4 harness/catalog/control call on a worker thread and
+    /// hand its answer to the store's outcome lane. The closure may make more
+    /// than one request (the command catalog asks for commands and skills).
+    pub(super) fn spawn_call(
+        sender: ClientSender,
+        tx: async_channel::Sender<RuntimeOutcome>,
+        call: RuntimeCall,
+        make: impl FnOnce(ClientSender) -> Result<Value, ClientError> + Send + 'static,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("runtime-call".into())
+            .spawn(move || {
+                let result = make(sender);
+                let _ = tx.send_blocking(RuntimeOutcome::Call { call, result });
             });
     }
 
@@ -183,6 +227,24 @@ impl Store {
                         .subscribe("gui", crate::client::SubscriptionFilter::default())
                         .recv_blocking();
                     let models = sender.models(None, false).recv_blocking();
+                    // The agent picker reads the selected harness's presets; the
+                    // runtime owns them, so the initial bundle asks for them with
+                    // the settings snapshot's default harness.
+                    let default_harness = settings
+                        .as_ref()
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("settings")
+                                .unwrap_or(value)
+                                .get("default_harness")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "opencode".to_string());
+                    let agents = sender
+                        .harness_call("agents", json!({"harness": default_harness}))
+                        .recv_blocking();
                     let asks = sender.asks().recv_blocking();
                     let runs = sender.runs(Some(100)).recv_blocking();
                     Ok(RuntimeSnapshots {
@@ -190,6 +252,7 @@ impl Store {
                         settings,
                         status,
                         models,
+                        agents,
                         asks,
                         runs,
                     })
@@ -198,14 +261,9 @@ impl Store {
             });
     }
 
-    /// Save all settings through the runtime in runtime mode. Legacy probes
-    /// keep the old direct writer until T24; production never calls it.
+    /// Save all settings through the runtime (`settings-set`).
     pub fn save_settings(&mut self, cx: &mut Context<Self>) {
-        if self.runtime_mode {
-            self.request_settings(cx, true);
-        } else {
-            self.settings.save();
-        }
+        self.request_settings(cx, true);
     }
 
     /// Test seam: replace the headless-host ensure used on unexpected loss.
@@ -225,14 +283,6 @@ impl Store {
     #[doc(hidden)]
     pub fn probe_runtime_settled(&self) -> bool {
         !self.runtime_reconciling
-    }
-
-    /// Test seam: let the runtime send path exercise the legacy worktree
-    /// prepare step for a probe that pins the worktree UI state machine until
-    /// T24b gives the GUI a runtime-safe worktree worker.
-    #[doc(hidden)]
-    pub fn probe_enable_worktree_prepare(&mut self) {
-        self.probe_worktree_prepare = true;
     }
 
     pub(super) fn runtime_fail(&mut self, detail: impl Into<String>, cx: &mut Context<Self>) {
@@ -334,29 +384,7 @@ impl Store {
                 Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
             },
             RuntimeOutcome::Agents { result } => match result {
-                Ok(value) => {
-                    let agents: Vec<crate::oc::AgentInfo> = value
-                        .get("agents")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|agent| {
-                            Some(crate::oc::AgentInfo {
-                                name: agent.get("name")?.as_str()?.to_string(),
-                                mode: agent
-                                    .get("mode")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("primary")
-                                    .to_string(),
-                                hidden: agent
-                                    .get("hidden")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                            })
-                        })
-                        .collect();
-                    self.on_net_event(UiEvent::AgentsLoaded { result: Ok(agents) }, cx);
-                }
+                Ok(value) => self.runtime_apply_agents(&value, cx),
                 Err(error) => self.runtime_fail(format!("agents failed: {error}"), cx),
             },
             RuntimeOutcome::AskReply {
@@ -396,7 +424,7 @@ impl Store {
                         .runtime_recovered_notes
                         .remove(&session_id)
                         .unwrap_or_default();
-                    self.on_net_event(
+                    self.on_ui_event(
                         UiEvent::MessagesLoaded {
                             ws_key: path,
                             session_id: session_id.clone(),
@@ -456,6 +484,10 @@ impl Store {
                         Ok(value) => self.runtime_apply_models(&value, cx),
                         Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
                     }
+                    match snapshots.agents {
+                        Ok(value) => self.runtime_apply_agents(&value, cx),
+                        Err(error) => self.runtime_fail(format!("agents failed: {error}"), cx),
+                    }
                     match snapshots.asks {
                         Ok(value) => self.runtime_apply_asks_snapshot(&value, cx),
                         Err(error) => self.runtime_fail(format!("asks failed: {error}"), cx),
@@ -497,6 +529,8 @@ impl Store {
                     self.runtime_fail(error, cx);
                 }
             },
+            RuntimeOutcome::UiEvent(event) => self.on_ui_event(event, cx),
+            RuntimeOutcome::Call { call, result } => self.on_runtime_call(call, result, cx),
             RuntimeOutcome::Ensure { result } => {
                 self.runtime_ensuring = false;
                 match result {
@@ -682,18 +716,124 @@ impl Store {
         self.request_runtime_snapshots(cx);
     }
 
+    /// Drops the chat rows a just-disabled harness owned. The runtime will
+    /// still report those session records, so the status filter drops them;
+    /// doing it at the toggle keeps the sidebar honest before the next push.
+    pub(super) fn prune_disabled_harness_chats(
+        &mut self,
+        harness: &HarnessId,
+        cx: &mut Context<Self>,
+    ) {
+        let mut disabled: HashSet<String> = self
+            .ui
+            .harness_by_session
+            .iter()
+            .filter(|(_, mapped)| *mapped == harness)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for workspace in &self.workspaces {
+            for session in &workspace.state.sessions {
+                if self.session_harness(session) == *harness {
+                    disabled.insert(session.clone());
+                }
+            }
+        }
+        if disabled.is_empty() {
+            return;
+        }
+        let tile_keys: Vec<String> = self
+            .tile_by_session
+            .iter()
+            .filter(|(session, _)| disabled.contains(*session))
+            .map(|(_, key)| key.clone())
+            .collect();
+        for key in tile_keys {
+            self.detach_tile(&key, cx);
+        }
+        for id in &disabled {
+            self.workspace_by_session.remove(id);
+            self.runtime_session_workspace.remove(id);
+            self.title_by_session.remove(id);
+            self.ui.harness_by_session.remove(id);
+            self.runtime_set_subagent_listing(id, None, 0);
+            self.subagent_by_session.remove(id);
+            self.running_by_session.remove(id);
+            self.turn_start_by_session.remove(id);
+            self.user_stopped_by_session.remove(id);
+            self.drop_pending(std::slice::from_ref(id));
+            self.drop_retries(std::slice::from_ref(id));
+            for workspace in &mut self.workspaces {
+                workspace.state.sessions.retain(|session| session != id);
+                workspace.chats.retain(|chat| chat.id != *id);
+            }
+        }
+        self.sessions.retain(|chat| !disabled.contains(&chat.id));
+        self.sync_run_rows();
+        self.refresh_tile_agents();
+        self.save_state();
+        self.repaint(cx);
+    }
+
+    /// Keeps the listed-children map in step with the status snapshot: a
+    /// child is filed under one parent, never in two lists, and a row that is
+    /// no longer a child disappears from every list.
+    fn runtime_set_subagent_listing(
+        &mut self,
+        session_id: &str,
+        parent_id: Option<&str>,
+        updated_ms: i64,
+    ) {
+        self.subagent_chats.remove(session_id);
+        for children in self.subagent_chats.values_mut() {
+            children.retain(|child| child.session_id != session_id);
+        }
+        if let Some(parent_id) = parent_id {
+            let children = self
+                .subagent_chats
+                .entry(parent_id.to_string())
+                .or_default();
+            children.push(SubagentChat {
+                session_id: session_id.to_string(),
+                parent_session_id: parent_id.to_string(),
+                updated_ms,
+            });
+            children.sort_by_key(|child| std::cmp::Reverse(child.updated_ms));
+        }
+        self.subagent_chats
+            .retain(|_, children| !children.is_empty());
+    }
+
     #[allow(clippy::type_complexity)]
     fn runtime_apply_status(&mut self, value: &Value, cx: &mut Context<Self>) {
+        if let Some(harnesses) = value.get("harnesses").and_then(Value::as_array) {
+            self.runtime_harnesses.clear();
+            for harness in harnesses {
+                let Some(id) = harness.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let state = harness
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stopped")
+                    .to_string();
+                self.runtime_harnesses
+                    .insert(HarnessId::new(id), RuntimeHarness { state });
+            }
+        }
         let Some(workspaces) = value.get("workspaces").and_then(Value::as_array) else {
             return;
         };
         let mut active_sessions: HashSet<String> = HashSet::new();
-        let mut changes: Vec<(String, Vec<(String, String, HarnessId, bool)>)> = Vec::new();
+        let mut changes: Vec<(String, Vec<StatusSession>, bool)> = Vec::new();
         for workspace in workspaces {
             let Some(path) = workspace.get("path").and_then(Value::as_str) else {
                 continue;
             };
-            let mut rows: Vec<(String, String, HarnessId, bool)> = Vec::new();
+            let connected = workspace
+                .get("connected")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut rows: Vec<StatusSession> = Vec::new();
             for session in workspace
                 .get("sessions")
                 .and_then(Value::as_array)
@@ -715,6 +855,14 @@ impl Store {
                     .and_then(Value::as_str)
                     .map(HarnessId::new)
                     .unwrap_or_else(|| self.settings.default_harness_id());
+                // A chat whose harness is disabled can never be listed or
+                // resumed: the runtime would still report its record, so the
+                // GUI drops it here rather than growing a ghost sidebar row.
+                if !self.harness_enabled(&harness) {
+                    self.ui.harness_by_session.remove(id);
+                    self.title_by_session.remove(id);
+                    continue;
+                }
                 let title = session
                     .get("title")
                     .and_then(Value::as_str)
@@ -724,14 +872,69 @@ impl Store {
                     .get("running")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let parent = session
+                    .get("parent")
+                    .and_then(Value::as_str)
+                    .filter(|parent| !parent.is_empty() && *parent != id)
+                    .map(str::to_string);
+                let origin_subagent =
+                    session.get("origin").and_then(Value::as_str) == Some("subagent");
+                let updated_ms = session
+                    .get("updated_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 self.runtime_origin_sessions.insert(id.to_string());
-                rows.push((id.to_string(), title, harness, running));
                 active_sessions.insert(id.to_string());
+                self.workspace_by_session
+                    .insert(id.to_string(), path.to_string());
+                self.runtime_session_workspace
+                    .insert(id.to_string(), path.to_string());
+                self.title_by_session.insert(id.to_string(), title.clone());
+                self.ui
+                    .harness_by_session
+                    .insert(id.to_string(), harness.clone());
+                if parent.is_some() || origin_subagent {
+                    // A subagent is never a sidebar chat: file it under its
+                    // parent for the Agents tree and keep it out of the list.
+                    self.track_session_parent(
+                        Some(id),
+                        parent.as_deref(),
+                        true,
+                        origin_subagent.then_some("subagent"),
+                        origin_subagent.then_some("subagent"),
+                    );
+                    self.runtime_set_subagent_listing(id, parent.as_deref(), updated_ms);
+                    continue;
+                }
+                self.track_session_parent(Some(id), None, true, None, None);
+                self.runtime_set_subagent_listing(id, None, updated_ms);
+                rows.push(StatusSession {
+                    id: id.to_string(),
+                    title,
+                    running,
+                });
             }
-            changes.push((path.to_string(), rows));
+            changes.push((path.to_string(), rows, connected));
         }
         let mut changed = false;
-        for (path, rows) in changes {
+        for (path, rows, connected) in changes {
+            // The runtime reports whether a harness is running for this
+            // workspace: it is this workspace's live runtime fact, never a
+            // GUI-owned server process.
+            if connected {
+                self.runtimes.insert(
+                    path.clone(),
+                    WorkspaceRuntime {
+                        stream_status: crate::oc::StreamStatus::Connected,
+                        healthy: None,
+                    },
+                );
+            } else {
+                self.runtimes.remove(&path);
+            }
+            if let Some(ws) = self.workspace_by_path_mut(&path) {
+                ws.is_running = connected;
+            }
             if !self.workspaces.iter().any(|w| w.folder_path() == path) {
                 let state = WorkspaceState {
                     path: path.clone(),
@@ -749,20 +952,14 @@ impl Store {
                 .unwrap_or_default();
             let mut ids = Vec::new();
             let mut chats = Vec::new();
-            for (id, title, harness, running) in &rows {
+            for row in &rows {
+                let id = &row.id;
                 if !ids.contains(id) {
                     ids.push(id.clone());
                 }
-                self.workspace_by_session.insert(id.clone(), path.clone());
-                self.runtime_session_workspace
-                    .insert(id.clone(), path.clone());
-                self.title_by_session.insert(id.clone(), title.clone());
-                self.ui
-                    .harness_by_session
-                    .insert(id.clone(), harness.clone());
                 chats.push(SessionItem {
                     id: id.clone(),
-                    title: title.clone(),
+                    title: row.title.clone(),
                     updated_ms: 0,
                     created_ms: 0,
                     is_pinned: self.ui.pins.contains_key(id),
@@ -772,13 +969,13 @@ impl Store {
                         .and_then(|key| self.tile_by_key(key))
                         .and_then(|tile| tile.session_id.as_deref())
                         == Some(id.as_str()),
-                    is_running: *running || self.running_by_session.contains(id),
+                    is_running: row.running || self.running_by_session.contains(id),
                     is_editing: false,
                     draft_title: String::new(),
                 });
                 // Seed the running set from the authoritative list as well.
                 if !self.turn_start_by_session.contains_key(id) {
-                    self.set_running(Some(id), *running);
+                    self.set_running(Some(id), row.running);
                 }
             }
             if let Some(ws) = self.workspace_by_path_mut(&path) {
@@ -799,6 +996,8 @@ impl Store {
                     self.title_by_session.remove(&id);
                     self.ui.harness_by_session.remove(&id);
                     self.runtime_session_workspace.remove(&id);
+                    self.runtime_set_subagent_listing(&id, None, 0);
+                    self.subagent_by_session.remove(&id);
                 }
             }
             if self.selected_workspace.as_deref() == Some(path.as_str()) {
@@ -824,6 +1023,8 @@ impl Store {
             self.title_by_session.remove(&id);
             self.ui.harness_by_session.remove(&id);
             self.runtime_session_workspace.remove(&id);
+            self.runtime_set_subagent_listing(&id, None, 0);
+            self.subagent_by_session.remove(&id);
         }
         // Only workspaces/sessions previously owned by a runtime snapshot are
         // pruned when absent now. Presentation workspaces (General, ui.json,
@@ -892,6 +1093,8 @@ impl Store {
             self.runtime_session_workspace.remove(session);
             self.title_by_session.remove(session);
             self.ui.harness_by_session.remove(session);
+            self.runtime_set_subagent_listing(session, None, 0);
+            self.subagent_by_session.remove(session);
             for workspace in &mut self.workspaces {
                 workspace.state.sessions.retain(|id| id != session);
                 workspace.chats.retain(|chat| chat.id != *session);
@@ -955,13 +1158,21 @@ impl Store {
                 self.sessions.clear();
             }
         }
+        self.is_server_running = self
+            .selected_workspace
+            .as_deref()
+            .is_some_and(|path| self.runtimes.contains_key(path));
+        if let Some(path) = self.selected_workspace.clone()
+            && !self.mcp_names.contains_key(&path)
+        {
+            self.runtime_refresh_mcp_names(&path, cx);
+        }
         self.sync_run_rows();
-        if changed {
+        self.refresh_tile_agents();
+        if changed && !self.runtime_reconciling {
             self.save_state();
         }
-        if self.runtime_mode {
-            self.restore_previous_session(cx);
-        }
+        self.restore_previous_session(cx);
         self.repaint(cx);
     }
 
@@ -1473,6 +1684,7 @@ impl Store {
             .harness_by_session
             .insert(session.to_string(), HarnessId::new(harness));
         let request = ask.get("request").cloned().unwrap_or_else(|| json!({}));
+        let countdown = ask.get("auto_countdown").and_then(Value::as_i64);
         match kind {
             "permission" => {
                 let data = json!({
@@ -1483,7 +1695,10 @@ impl Store {
                     "message": request.get("message").cloned(),
                     "diff": request.get("diff").cloned(),
                 });
-                self.on_permission_asked(&data, true, cx);
+                // The runtime arms auto-allow before the ask reaches the GUI;
+                // an armed countdown means the runtime will answer it, so the
+                // alert filter must see that before the card can raise Needs you.
+                self.on_permission_asked(&data, true, countdown.is_some(), cx);
             }
             "question" => {
                 let questions: Vec<Value> = request
@@ -1520,7 +1735,6 @@ impl Store {
         }
         let harness = HarnessId::new(harness);
         // Runtime owns the countdown: show the recorded value, never arm one.
-        let countdown = ask.get("auto_countdown").and_then(Value::as_i64);
         self.runtime_apply_countdown(id, countdown);
         self.ui
             .harness_by_session
@@ -1563,6 +1777,88 @@ impl Store {
         }
         let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
         let ws_key = self.runtime_ws_key(harness, session);
+        // The runtime's ask lane is the one source of pending cards and
+        // notices; raw harness ask frames are not a second UI source.
+        if matches!(
+            kind,
+            "permission-asked" | "permission-replied" | "question-asked" | "question-resolved"
+        ) {
+            return;
+        }
+        match kind {
+            "connected" => {
+                self.runtime_set_stream_status(&ws_key, crate::oc::StreamStatus::Connected, cx);
+                return;
+            }
+            "reconnecting" => {
+                let attempt = data.get("attempt").and_then(Value::as_u64).unwrap_or(1) as u32;
+                self.runtime_set_stream_status(
+                    &ws_key,
+                    crate::oc::StreamStatus::Reconnecting { attempt },
+                    cx,
+                );
+                return;
+            }
+            "disconnected" | "exited" => {
+                self.runtime_set_stream_status(&ws_key, crate::oc::StreamStatus::Failed, cx);
+                return;
+            }
+            "health" => {
+                let healthy = match data.get("state").and_then(Value::as_str) {
+                    Some("ready") => Some(true),
+                    Some("unavailable") | Some("starting") => Some(false),
+                    _ => return,
+                };
+                if let Some(runtime) = self.runtimes.get_mut(&ws_key)
+                    && runtime.healthy != healthy
+                {
+                    runtime.healthy = healthy;
+                    self.repaint(cx);
+                }
+                return;
+            }
+            "command-output" => {
+                let ok = data.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let text = if ok {
+                    match data.get("text").and_then(Value::as_str) {
+                        Some(text) if !text.trim().is_empty() => text.to_string(),
+                        _ => "Command finished.".to_string(),
+                    }
+                } else {
+                    data.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("command failed")
+                        .to_string()
+                };
+                if let Some(session) = session {
+                    self.post_note_for_session(session, &text, !ok);
+                    self.repaint(cx);
+                }
+                return;
+            }
+            "error" => {
+                let message = data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("harness error")
+                    .to_string();
+                let retryable = data
+                    .get("retryable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let event = json!({
+                    "type": "session.error",
+                    "properties": {
+                        "sessionID": session.unwrap_or_default(),
+                        "error": {"data": {"message": message, "isRetryable": retryable}},
+                    },
+                });
+                self.handle_stream_event(&ws_key, &event, cx);
+                return;
+            }
+            "models-loaded" | "agents-loaded" | "commands-loaded" | "skills-loaded" => return,
+            _ => {}
+        }
         let event = match kind {
             "session-created" | "session-changed" => {
                 let session_id = session.unwrap_or_default();
@@ -1587,7 +1883,7 @@ impl Store {
                 })
             }
             "session-deleted" => {
-                self.on_net_event(
+                self.on_ui_event(
                     UiEvent::SessionDeleted {
                         session_id: session.unwrap_or_default().to_string(),
                         result: Ok(()),
@@ -1630,58 +1926,6 @@ impl Store {
                 "sessionID": session.unwrap_or_default(),
                 "todos": data.get("todos").cloned().unwrap_or_else(|| json!([])),
             }}),
-            "permission-asked" => json!({"type": "permission.v2.asked", "properties": {
-                "id": data.get("id").cloned().unwrap_or(Value::Null),
-                "sessionID": session.unwrap_or_default(),
-                "action": data.get("action").cloned().unwrap_or(Value::Null),
-                "resources": data.get("resources").cloned().unwrap_or_else(|| json!([])),
-                "metadata": {
-                    "command": data.get("message").cloned().unwrap_or(Value::Null),
-                    "diff": data.get("diff").cloned().unwrap_or(Value::Null),
-                },
-            }}),
-            "question-asked" => {
-                let questions: Vec<Value> = data
-                    .get("fields")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(|field| {
-                        let options: Vec<Value> = field
-                            .get("options")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .map(|option| json!({"label": option, "description": ""}))
-                            .collect();
-                        json!({
-                            "id": field.get("id").cloned().unwrap_or(Value::Null),
-                            "fieldID": field.get("id").cloned().unwrap_or(Value::Null),
-                            "question": field.get("title").cloned().unwrap_or(Value::Null),
-                            "header": field.get("title").cloned().unwrap_or(Value::Null),
-                            "multiple": field.get("kind").and_then(Value::as_str) == Some("multiselect"),
-                            "options": options,
-                        })
-                    })
-                    .collect();
-                json!({"type": "question.asked", "properties": {
-                    "id": data.get("id").cloned().unwrap_or(Value::Null),
-                    "sessionID": session.unwrap_or_default(),
-                    "questions": questions,
-                }})
-            }
-            "question-resolved" => {
-                if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    self.resolve_question(
-                        id,
-                        data.get("summary")
-                            .and_then(Value::as_str)
-                            .unwrap_or("answered"),
-                    );
-                    self.repaint(cx);
-                }
-                return;
-            }
             _ => return,
         };
         self.handle_stream_event(&ws_key, &event, cx);
@@ -1763,12 +2007,865 @@ impl Store {
         }
     }
 
+    /// The Settings server row's view of one harness, read from the runtime's
+    /// own status snapshot and our in-flight start/stop requests.
+    pub fn harness_server(&self, harness: &HarnessId) -> HarnessServerView {
+        let state = self
+            .runtime_harnesses
+            .get(harness)
+            .map(|entry| entry.state.clone())
+            .unwrap_or_else(|| "stopped".to_string());
+        let pending = self.harness_pending.contains(harness);
+        HarnessServerView {
+            live: state == "ready",
+            connecting: pending || state == "starting",
+            state,
+            error: self.harness_errors.get(harness).cloned(),
+        }
+    }
+
+    fn harness_params(&self, harness: &HarnessId) -> Value {
+        let mut params = json!({"harness": harness.as_str()});
+        if crate::harness::workspace_scoped(harness)
+            && let Some(workspace) = self.selected_workspace.clone()
+        {
+            params["workspace"] = json!(workspace);
+        }
+        params
+    }
+
+    /// Start one harness through the runtime. The runtime owns the process;
+    /// the GUI only asks and reads the resulting status snapshot.
+    pub fn start_harness(&mut self, harness: &HarnessId, cx: &mut Context<Self>) {
+        if self.harness_pending.contains(harness) || self.harness_server(harness).live {
+            return;
+        }
+        let Some(sender) = self.client.clone() else {
+            self.harness_errors
+                .insert(harness.clone(), "the runtime is not attached".into());
+            self.repaint(cx);
+            return;
+        };
+        self.harness_pending.insert(harness.clone());
+        self.harness_errors.remove(harness);
+        let params = self.harness_params(harness);
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::HarnessStart {
+                harness: harness.clone(),
+            },
+            move |sender| sender.harness_call("start", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    /// Stop one harness through the runtime.
+    pub fn stop_harness(&mut self, harness: &HarnessId, cx: &mut Context<Self>) {
+        if self.harness_pending.contains(harness) {
+            return;
+        }
+        let Some(sender) = self.client.clone() else {
+            self.harness_errors
+                .insert(harness.clone(), "the runtime is not attached".into());
+            self.repaint(cx);
+            return;
+        };
+        self.harness_pending.insert(harness.clone());
+        self.harness_errors.remove(harness);
+        let params = self.harness_params(harness);
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::HarnessStop {
+                harness: harness.clone(),
+            },
+            move |sender| sender.harness_call("stop", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    fn runtime_apply_agents(&mut self, value: &Value, cx: &mut Context<Self>) {
+        let agents: Vec<crate::oc::AgentInfo> = value
+            .get("agents")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|agent| {
+                Some(crate::oc::AgentInfo {
+                    name: agent.get("name")?.as_str()?.to_string(),
+                    mode: agent
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("primary")
+                        .to_string(),
+                    hidden: agent
+                        .get("hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect();
+        self.on_ui_event(UiEvent::AgentsLoaded { result: Ok(agents) }, cx);
+    }
+
+    fn runtime_apply_call(
+        &mut self,
+        call: RuntimeCall,
+        result: Result<Value, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        match call {
+            RuntimeCall::DraftSession {
+                tile_key,
+                harness,
+                workspace,
+            } => {
+                self.runtime_draft_creating.remove(&tile_key);
+                let ws_key = if crate::harness::shared_server(&harness) {
+                    harness.as_str().to_string()
+                } else {
+                    workspace.clone().unwrap_or_default()
+                };
+                match result {
+                    Ok(record) => {
+                        if let Some(session) = self.runtime_adopt_created_session(
+                            &tile_key,
+                            &harness,
+                            workspace.as_deref(),
+                            &record,
+                            cx,
+                        ) {
+                            let pending = self.runtime_pending_draft_command.remove(&tile_key);
+                            if let Some((name, args)) = pending {
+                                self.runtime_execute_command(&session, name, args, cx);
+                            }
+                            // The adopted session is now the chat's session; a
+                            // refresh also clears any menu loading that began
+                            // while the create was in flight.
+                            self.runtime_refresh_commands(&tile_key, cx);
+                        } else {
+                            self.runtime_pending_draft_command.remove(&tile_key);
+                            if !ws_key.is_empty() {
+                                self.commands_loading.remove(&ws_key);
+                            }
+                            if self.tile_by_key(&tile_key).is_some() {
+                                self.tile_note(
+                                    &tile_key,
+                                    "Could not start a chat: the runtime returned no session id.",
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.runtime_pending_draft_command.remove(&tile_key);
+                        if !ws_key.is_empty() {
+                            self.commands_loading.remove(&ws_key);
+                        }
+                        if self.tile_by_key(&tile_key).is_some() {
+                            self.tile_note(
+                                &tile_key,
+                                &format!("Could not start a chat: {error}"),
+                                true,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::Rename { session_id, title } => match result {
+                Ok(_) => {
+                    self.adopt_session_title(&session_id, &title, cx);
+                    self.sort_sessions();
+                    self.sync_workspace_chats(cx);
+                }
+                Err(error) => {
+                    tracing::warn!("rename failed: {error}");
+                    self.announce(&format!("Rename failed: {error}"), true, cx);
+                }
+            },
+            RuntimeCall::Commands { ws_key } => {
+                self.commands_loading.remove(&ws_key);
+                match result {
+                    Ok(value) => {
+                        let local: Vec<CommandInfo> = self
+                            .commands
+                            .get(&ws_key)
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|command| command.source == "local")
+                            .collect();
+                        let mut merged = local;
+                        for (key, source) in [("commands", "command"), ("skills", "skill")] {
+                            for entry in value
+                                .get(key)
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                            {
+                                let Some(name) = entry.get("name").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                merged.push(CommandInfo {
+                                    name_lower: name.to_lowercase(),
+                                    name: name.to_string(),
+                                    description: entry
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    source: source.to_string(),
+                                });
+                            }
+                        }
+                        self.commands.insert(ws_key.clone(), merged);
+                        if !self.is_shared_key(&ws_key) {
+                            self.ensure_local_opencode_commands(&ws_key);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!("command catalog refresh failed for {ws_key}: {error}");
+                    }
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::FindFiles { ws_key, query } => {
+                if let Ok(value) = result {
+                    let paths = value
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|path| path.as_str().map(str::to_string))
+                        .collect();
+                    self.file_results = Some(FileSuggest {
+                        ws_key,
+                        query,
+                        paths,
+                    });
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::Compact { session_id } => {
+                match result {
+                    Ok(_) => self.post_note_for_session(&session_id, "Context compacted.", false),
+                    Err(error) => self.post_note_for_session(
+                        &session_id,
+                        &format!("Compact failed: {error}"),
+                        true,
+                    ),
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::Command { session_id } => {
+                if let Err(error) = result {
+                    self.post_note_for_session(&session_id, &error.to_string(), true);
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::McpNames { ws_key } => {
+                if let Ok(value) = result {
+                    let names: Vec<String> = value
+                        .get("servers")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|server| {
+                            server
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .collect();
+                    self.mcp_names.insert(ws_key.clone(), names.clone());
+                    // a fresh server starts every configured MCP server; keep
+                    // the user's toggle-off (or the settings master switch) in
+                    // force
+                    if (self.settings.mcp_disabled || self.mcp_disabled.contains(&ws_key))
+                        && !names.is_empty()
+                    {
+                        let harness = self.default_workspace_harness(&ws_key);
+                        self.runtime_mcp_toggle(&ws_key, &harness, names, true);
+                    }
+                    self.repaint(cx);
+                }
+            }
+            RuntimeCall::McpToggle { ws_key, disabling } => {
+                if let Err(error) = result {
+                    tracing::warn!(
+                        "mcp {} failed for {ws_key}: {error}",
+                        if disabling { "disable" } else { "enable" }
+                    );
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::HarnessStart { harness } => {
+                self.harness_pending.remove(&harness);
+                match result {
+                    Ok(_) => {
+                        self.harness_errors.remove(&harness);
+                        self.runtime_harnesses.insert(
+                            harness,
+                            RuntimeHarness {
+                                state: "ready".into(),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.harness_errors.insert(harness, error.to_string());
+                    }
+                }
+                self.repaint(cx);
+            }
+            RuntimeCall::HarnessStop { harness } => {
+                self.harness_pending.remove(&harness);
+                match result {
+                    Ok(_) => {
+                        self.harness_errors.remove(&harness);
+                        self.runtime_harnesses.insert(
+                            harness,
+                            RuntimeHarness {
+                                state: "stopped".into(),
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.harness_errors.insert(harness, error.to_string());
+                    }
+                }
+                self.repaint(cx);
+            }
+        }
+    }
+
+    fn on_runtime_call(
+        &mut self,
+        call: RuntimeCall,
+        result: Result<Value, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.runtime_apply_call(call, result, cx);
+    }
+
+    /// The harness a workspace-scoped catalog/MCP call addresses: the harness
+    /// of the focused tile in that workspace, else the default harness.
+    pub(super) fn default_workspace_harness(&self, folder: &str) -> HarnessId {
+        self.open_tiles
+            .iter()
+            .find(|tile| self.tile_ws_key(&tile.key).as_deref() == Some(folder))
+            .map(|tile| tile.harness.clone())
+            .unwrap_or_else(|| self.settings.default_harness_id())
+    }
+
+    /// Ask the runtime for one workspace's slash-command and skill catalogs.
+    pub(super) fn runtime_refresh_commands(&mut self, tile_key: &str, cx: &mut Context<Self>) {
+        let Some(ws_key) = self.tile_net_key_or(tile_key) else {
+            return;
+        };
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return;
+        };
+        let harness = tile.harness.clone();
+        let session = tile.session_id.clone();
+        let workspace = self.tile_ws_key(tile_key);
+        self.commands_loading.insert(ws_key.clone());
+        if crate::harness::workspace_scoped(&harness) {
+            self.ensure_local_opencode_commands(&ws_key);
+        }
+        // The shared dsh server scopes both catalogs to a session. A draft has
+        // none yet, so create and adopt one first; this is also the session
+        // `/compact` and later messages then reuse.
+        if session.is_none() && crate::harness::shared_server(&harness) {
+            self.runtime_create_draft_session(tile_key, cx);
+            self.repaint(cx);
+            return;
+        }
+        let Some(sender) = self.client.clone() else {
+            self.commands_loading.remove(&ws_key);
+            return;
+        };
+        let mut params = json!({"harness": harness.as_str()});
+        if let Some(workspace) = workspace {
+            params["workspace"] = json!(workspace);
+        }
+        if let Some(session) = session {
+            params["session"] = json!(session);
+        }
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::Commands {
+                ws_key: ws_key.clone(),
+            },
+            move |sender| {
+                let commands = sender
+                    .harness_call("commands", params.clone())
+                    .recv_blocking()?;
+                let skills = sender.harness_call("skills", params).recv_blocking()?;
+                Ok(json!({
+                    "commands": commands.get("commands").cloned().unwrap_or_else(|| json!([])),
+                    "skills": skills.get("skills").cloned().unwrap_or_else(|| json!([])),
+                }))
+            },
+        );
+        self.repaint(cx);
+    }
+
+    /// Run one listed slash command/skill in an existing runtime session.
+    pub(super) fn runtime_execute_command(
+        &mut self,
+        session_id: &str,
+        name: String,
+        args: String,
+        cx: &mut Context<Self>,
+    ) {
+        let harness = self.session_harness(session_id);
+        let workspace = self
+            .workspace_by_session
+            .get(session_id)
+            .cloned()
+            .or_else(|| self.selected_workspace.clone());
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let mut params = json!({
+            "harness": harness.as_str(),
+            "session": session_id,
+            "command": name,
+            "text": args,
+        });
+        if let Some(workspace) = workspace {
+            params["workspace"] = json!(workspace);
+        }
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::Command {
+                session_id: session_id.to_string(),
+            },
+            move |sender| sender.harness_call("run_command", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    /// Compact one runtime session through the harness route.
+    pub(super) fn runtime_compact_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let harness = self.session_harness(session_id);
+        let workspace = self
+            .workspace_by_session
+            .get(session_id)
+            .cloned()
+            .or_else(|| self.selected_workspace.clone());
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let mut params = json!({"harness": harness.as_str(), "session": session_id});
+        if let Some(workspace) = workspace {
+            params["workspace"] = json!(workspace);
+        }
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::Compact {
+                session_id: session_id.to_string(),
+            },
+            move |sender| sender.harness_call("compact", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    /// Ask the runtime for the requesting tile's workspace `@` filename
+    /// matches. The harness is the tile's own (or its session's), never some
+    /// other open tile's backend in the same folder.
+    pub(super) fn runtime_find_files(&mut self, ws_key: String, harness: HarnessId, query: String) {
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let params = json!({
+            "harness": harness.as_str(),
+            "workspace": ws_key,
+            "query": query,
+        });
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::FindFiles {
+                ws_key: ws_key.clone(),
+                query: query.clone(),
+            },
+            move |sender| sender.harness_call("find_files", params).recv_blocking(),
+        );
+    }
+
+    /// Ask the runtime for one workspace's configured MCP server names.
+    pub(super) fn runtime_refresh_mcp_names(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if folder.trim().is_empty() || self.client.is_none() {
+            return;
+        }
+        let harness = self.default_workspace_harness(folder);
+        if !crate::harness::workspace_scoped(&harness) {
+            return;
+        }
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let params = json!({"harness": harness.as_str(), "workspace": folder});
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::McpNames {
+                ws_key: folder.to_string(),
+            },
+            move |sender| sender.harness_call("mcp_list", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    pub(super) fn runtime_mcp_toggle(
+        &mut self,
+        ws_key: &str,
+        harness: &HarnessId,
+        names: Vec<String>,
+        disabling: bool,
+    ) {
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let method = if disabling {
+            "mcp_disconnect"
+        } else {
+            "mcp_connect"
+        };
+        let params: Vec<(String, Value)> = names
+            .into_iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    json!({
+                        "harness": harness.as_str(),
+                        "workspace": ws_key,
+                        "name": name,
+                    }),
+                )
+            })
+            .collect();
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::McpToggle {
+                ws_key: ws_key.to_string(),
+                disabling,
+            },
+            move |sender| {
+                for (_, params) in params {
+                    sender.harness_call(method, params).recv_blocking()?;
+                }
+                Ok(json!({"ok": true}))
+            },
+        );
+    }
+
+    /// Slash-command routing for the runtime send path: opencode's compact
+    /// is app-owned, dsh's compact and every listed command/skill go through
+    /// the harness command route. A draft gets its runtime-owned session
+    /// first, is adopted into the tile, and then runs the command; the
+    /// session is the same one later messages use.
+    fn runtime_try_slash(&mut self, tile_key: &str, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return false;
+        };
+        if !text.starts_with('/') {
+            return false;
+        }
+        let harness = tile.harness.clone();
+        let session = tile.session_id.clone();
+        let commands = self.tile_commands(tile_key).to_vec();
+        let slash_name = text
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or("")
+            .to_string();
+        let slash_args = text
+            .strip_prefix('/')
+            .and_then(|rest| rest.split_once(char::is_whitespace))
+            .map(|(_, args)| args.trim().to_string())
+            .unwrap_or_default();
+        let server_compact = commands
+            .iter()
+            .any(|command| command.name == "compact" && command.source != "local");
+        // opencode's compact is app-owned; an untouched draft has nothing to
+        // summarize and must not create a session just to say so.
+        if crate::harness::workspace_scoped(&harness) && slash_name == "compact" && !server_compact
+        {
+            if let Some(tile) = self.tile_by_key_mut(tile_key) {
+                tile.input.clear();
+                tile.history_index = 0;
+            }
+            self.record_prompt(text);
+            match session {
+                Some(session) => self.compact_opencode_session(&session, &slash_args, cx),
+                None => {
+                    self.tile_note(
+                        tile_key,
+                        "Nothing to compact yet — send a message first.",
+                        true,
+                        cx,
+                    );
+                    self.repaint(cx);
+                }
+            }
+            return true;
+        }
+        // dsh expands `/compact` through its command RPC, whether or not the
+        // catalog already listed it, and whether the chat is a draft or not.
+        if crate::harness::shared_server(&harness) && slash_name == "compact" {
+            self.runtime_try_command(
+                tile_key,
+                text,
+                "compact".into(),
+                slash_args,
+                session.as_deref(),
+                cx,
+            );
+            return true;
+        }
+        if let Some((name, args)) = parse_slash_command(text, &commands) {
+            self.runtime_try_command(tile_key, text, name, args, session.as_deref(), cx);
+            return true;
+        }
+        false
+    }
+
+    /// Consumes one slash command: an existing session runs it immediately; a
+    /// draft creates and adopts a runtime-owned session first, then runs it.
+    fn runtime_try_command(
+        &mut self,
+        tile_key: &str,
+        text: &str,
+        name: String,
+        args: String,
+        session: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tile) = self.tile_by_key_mut(tile_key) {
+            tile.input.clear();
+            tile.history_index = 0;
+        }
+        self.record_prompt(text);
+        if let Some(session) = session {
+            self.runtime_execute_command(session, name, args, cx);
+            return;
+        }
+        self.runtime_pending_draft_command
+            .insert(tile_key.to_string(), (name, args));
+        self.runtime_create_draft_session(tile_key, cx);
+        self.repaint(cx);
+    }
+
+    /// Creates a runtime-owned session for a draft through the harness
+    /// `create` route. The answer is adopted into the tile before a pending
+    /// slash command (or the catalog refresh) continues on that session.
+    fn runtime_create_draft_session(&mut self, tile_key: &str, cx: &mut Context<Self>) {
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return;
+        };
+        if tile.session_id.is_some() || self.runtime_draft_creating.contains(tile_key) {
+            return;
+        }
+        let harness = tile.harness.clone();
+        let workspace = self
+            .draft_workspace(tile_key)
+            .or_else(|| self.tile_ws_key(tile_key))
+            .or_else(|| self.selected_workspace.clone());
+        let Some(sender) = self.client.clone() else {
+            self.runtime_pending_draft_command.remove(tile_key);
+            if let Some(ws_key) = self.tile_net_key_or(tile_key) {
+                self.commands_loading.remove(&ws_key);
+            }
+            self.tile_note(tile_key, "Not connected to the runtime.", true, cx);
+            self.repaint(cx);
+            return;
+        };
+        self.runtime_draft_creating.insert(tile_key.to_string());
+        let mut params = json!({
+            "harness": harness.as_str(),
+            "title": DRAFT_TITLE,
+            "ownership": "runtime",
+        });
+        if let Some(workspace) = &workspace {
+            params["workspace"] = json!(workspace);
+        }
+        let tx = self.runtime_tx.clone();
+        Self::spawn_call(
+            sender,
+            tx,
+            RuntimeCall::DraftSession {
+                tile_key: tile_key.to_string(),
+                harness,
+                workspace,
+            },
+            move |sender| sender.harness_call("create", params).recv_blocking(),
+        );
+        self.repaint(cx);
+    }
+
+    /// Adopts a runtime-owned session created for a draft: the tile binds to
+    /// it and the sidebar/maps learn it like any other runtime chat.
+    fn runtime_adopt_created_session(
+        &mut self,
+        tile_key: &str,
+        harness: &HarnessId,
+        workspace: Option<&str>,
+        record: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let session = record
+            .get("session")
+            .or_else(|| record.get("session_id"))
+            .and_then(Value::as_str)
+            .filter(|session| !session.is_empty())
+            .map(str::to_string)?;
+        let title = record
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(DRAFT_TITLE)
+            .to_string();
+        let tile = self.tile_by_key_mut(tile_key)?;
+        tile.session_id = Some(session.clone());
+        tile.harness = harness.clone();
+        tile.title = title.clone();
+        self.tile_by_session
+            .insert(session.clone(), tile_key.to_string());
+        self.title_by_session.insert(session.clone(), title);
+        let path = workspace
+            .map(str::to_string)
+            .or_else(|| self.tile_ws_key(tile_key))
+            .or_else(|| self.draft_workspace(tile_key));
+        self.runtime_register_session(&session, harness, path.as_deref(), cx);
+        Some(session)
+    }
+
+    /// Apply one harness stream-status transition to the workspace's runtime
+    /// row, with the reconnect notes the transcript and gauge show.
+    pub(super) fn runtime_set_stream_status(
+        &mut self,
+        ws_key: &str,
+        status: crate::oc::StreamStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtimes.get_mut(ws_key) else {
+            return;
+        };
+        let update = match (&runtime.stream_status, &status) {
+            (
+                crate::oc::StreamStatus::Reconnecting { .. },
+                crate::oc::StreamStatus::Reconnecting { .. },
+            ) => true,
+            (current, incoming) => current != incoming,
+        };
+        if !update {
+            return;
+        }
+        runtime.stream_status = status;
+        match status {
+            crate::oc::StreamStatus::Connected => {
+                self.settle_reconnect_note(ws_key, cx);
+            }
+            crate::oc::StreamStatus::Reconnecting { attempt } => {
+                let attempt = attempt.min(crate::oc::RECONNECT_MAX_ATTEMPTS);
+                self.reconnect_note(
+                    ws_key,
+                    &format!(
+                        "Connection lost — reconnecting… ({attempt}/{}).",
+                        crate::oc::RECONNECT_MAX_ATTEMPTS
+                    ),
+                    true,
+                    cx,
+                );
+            }
+            crate::oc::StreamStatus::Failed => {
+                self.reconnect_note(ws_key, "Event stream is down.", true, cx);
+            }
+        }
+        self.repaint(cx);
+    }
+
+    /// Opens a workspace from a forwarded GUI command or a launch arg: adds
+    /// it when missing, selects it; the runtime owns its sessions and harness.
+    pub fn open_workspace_at(
+        &mut self,
+        folder: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let path = resolve_gui_workspace(folder)?;
+        if !self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == path)
+        {
+            self.add_workspace(&path, cx);
+            if !self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == path)
+            {
+                return Err(format!("could not add workspace: {path}"));
+            }
+        }
+        self.select_workspace(&path, cx);
+        Ok(json!({"workspace": path}))
+    }
+
+    /// Seed a new chat's composer and picker from a forwarded `new-chat`
+    /// command. The runtime creates the session on the draft's first send.
+    pub(super) fn seed_tile_from_call(
+        &mut self,
+        tile_key: &str,
+        prefill: String,
+        model: DoorModel,
+    ) {
+        let Some(selected_model) = model.model.filter(|model| !model.trim().is_empty()) else {
+            if let Some(tile) = self.tile_by_key_mut(tile_key)
+                && !prefill.is_empty()
+            {
+                tile.input = prefill;
+            }
+            return;
+        };
+        let variants = self.variants_by_model.clone();
+        let prefer_highest = self.settings.default_variant_highest;
+        if let Some(tile) = self.tile_by_key_mut(tile_key) {
+            if !prefill.is_empty() {
+                tile.input = prefill;
+            }
+            tile.selected_model = Some(selected_model);
+            tile.apply_variant_list(&variants, prefer_highest);
+            // an explicit pick wins over the "highest by default" setting
+            if let Some(variant) = model.variant.filter(|variant| !variant.trim().is_empty()) {
+                tile.selected_variant = Some(variant);
+            }
+        }
+    }
+
     fn runtime_gui_new_chat(
         &mut self,
         workspace: &str,
         prefill: String,
         auto_send: bool,
-        model: crate::ipc::DoorModel,
+        model: DoorModel,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         if let Some(harness) = &model.harness
@@ -1784,7 +2881,7 @@ impl Store {
         if let Some(harness) = model.harness.clone() {
             self.set_tile_harness(&tile_key, harness, cx);
         }
-        self.ipc_seed_tile(&tile_key, prefill, model);
+        self.seed_tile_from_call(&tile_key, prefill, model);
         if auto_send {
             self.send_from_tile(&tile_key, cx);
         }
@@ -1822,7 +2919,7 @@ impl Store {
                     .get("auto_send")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let model = crate::ipc::DoorModel {
+                let model = DoorModel {
                     model: params
                         .get("model")
                         .and_then(Value::as_str)
@@ -1859,7 +2956,7 @@ impl Store {
     }
 
     /// Open a runtime-owned chat: fetch its transcript through the runtime
-    /// harness namespace (never a dead legacy GetMessages/start-server path).
+    /// harness namespace.
     pub(super) fn runtime_open_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(tile_key) = self.tile_by_session.get(session_id).cloned() {
             self.focus_tile(&tile_key, cx);
@@ -1917,12 +3014,42 @@ impl Store {
         if self.worktree_guard(tile_key, cx) {
             return;
         }
-        if self.probe_worktree_prepare && self.worktree_prepare(tile_key, cx) {
+        if self.worktree_prepare(tile_key, cx) {
             return;
         }
         let existing_session = self
             .tile_by_key(tile_key)
             .and_then(|tile| tile.session_id.clone());
+        if self.runtime_try_slash(tile_key, &text, cx) {
+            return;
+        }
+        let attachments = self
+            .tile_by_key_mut(tile_key)
+            .map(|tile| std::mem::take(&mut tile.attachments))
+            .unwrap_or_default();
+        let choice = self
+            .tile_by_key(tile_key)
+            .map(super::chat_flow::attached_choice)
+            .unwrap_or_default();
+        if let Some(tile) = self.tile_by_key_mut(tile_key) {
+            tile.input.clear();
+            tile.history_index = 0;
+        }
+        self.record_prompt(&text);
+        self.runtime_dispatch_prompt(tile_key, existing_session, text, attachments, choice, cx);
+    }
+
+    /// Put one runtime prompt on the wire for a tile: optimistic transcript and
+    /// run state, a durable GUI idempotency key, and the run-prompt request.
+    pub(super) fn runtime_dispatch_prompt(
+        &mut self,
+        tile_key: &str,
+        session: Option<String>,
+        text: String,
+        attachments: Vec<AttachmentItem>,
+        choice: crate::harness::ModelChoice,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tile) = self.tile_by_key(tile_key) else {
             return;
         };
@@ -1931,40 +3058,47 @@ impl Store {
             .or_else(|| self.tile_ws_key(tile_key))
             .or_else(|| self.selected_workspace.clone());
         let harness = tile.harness.clone();
-        let choice = super::chat_flow::attached_choice(tile);
-        let _attachments = std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
         let key = self.next_key;
         self.next_key += 1;
-        if let Some(tile) = self.tile_by_key_mut(tile_key) {
+        if let Some(tile) = self.tile_by_key_mut(tile_key)
+            && !text.trim().is_empty()
+        {
             tile.items.push(Arc::new(ChatItem::UserMessage {
                 key,
                 text: text.clone(),
                 created_ms: 0,
             }));
-            tile.input.clear();
-            tile.history_index = 0;
         }
-        self.record_prompt(&text);
-        let session = existing_session.clone();
-        let tile_key_string = tile_key.to_string();
         let request = RunPrompt {
-            prompt: text,
+            prompt: text.clone(),
             workspace: workspace.clone(),
             session: session.clone(),
             harness: Some(harness.as_str().to_string()),
-            model: choice.model,
-            variant: choice.variant,
-            agent: choice.agent,
+            model: choice.model.clone(),
+            variant: choice.variant.clone(),
+            agent: choice.agent.clone(),
             background: false,
             idempotency: Some(format!("gui-{}-{}", std::process::id(), key)),
         };
         if let Some(session) = &session {
+            self.last_prompt_by_session.insert(
+                session.clone(),
+                PromptPayload {
+                    text,
+                    attachments,
+                    model: choice.model,
+                    variant: choice.variant,
+                    agent: choice.agent,
+                    attempts: 0,
+                },
+            );
             self.set_running(Some(session), true);
             self.turn_start_by_session
                 .insert(session.clone(), Instant::now());
         }
         if let Some(sender) = self.client.clone() {
             let tx = self.runtime_tx.clone();
+            let tile_key_string = tile_key.to_string();
             Self::spawn_reply(
                 cx,
                 sender,
@@ -1976,6 +3110,31 @@ impl Store {
             );
         }
         self.repaint(cx);
+    }
+
+    /// Replay a stored prompt for a retryable turn error through the runtime.
+    pub(super) fn runtime_retry_session(
+        &mut self,
+        session_id: &str,
+        payload: &PromptPayload,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {
+            return;
+        };
+        let choice = crate::harness::ModelChoice {
+            model: payload.model.clone(),
+            variant: payload.variant.clone(),
+            agent: payload.agent.clone(),
+        };
+        self.runtime_dispatch_prompt(
+            &tile_key,
+            Some(session_id.to_string()),
+            payload.text.clone(),
+            payload.attachments.clone(),
+            choice,
+            cx,
+        );
     }
 
     pub(super) fn runtime_cancel_session(
@@ -2200,28 +3359,28 @@ fn runtime_part_json(frame: &Value, data: &Value) -> Value {
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("pending");
-            let mut legacy = json!({"status": match kind {
+            let mut state = json!({"status": match kind {
                 "completed" => "completed",
                 "failed" => "error",
                 "running" => "running",
                 _ => "pending",
             }});
             if let Some(input) = payload.get("input") {
-                legacy["input"] = input.clone();
+                state["input"] = input.clone();
             }
             if let Some(title) = payload.get("title") {
-                legacy["title"] = title.clone();
+                state["title"] = title.clone();
             }
             if let Some(metadata) = payload.get("metadata") {
-                legacy["metadata"] = metadata.clone();
+                state["metadata"] = metadata.clone();
             }
             if let Some(output) = state.get("output") {
-                legacy["output"] = output.clone();
+                state["output"] = output.clone();
             }
             if let Some(message) = state.get("message") {
-                legacy["error"] = message.clone();
+                state["error"] = message.clone();
             }
-            part["state"] = legacy;
+            part["state"] = state;
         }
         "file" => {
             part["url"] = payload.get("url").cloned().unwrap_or(Value::Null);

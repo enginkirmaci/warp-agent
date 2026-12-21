@@ -21,9 +21,9 @@
 //! ## Where it runs
 //!
 //! The driver is spawned on the GUI's own Flow runtime
-//! (`crate::flow_runtime`), never on the agent net thread and never on the UI
-//! thread. It reports [`FlowEvent`]s on its own event lane (a second pump
-//! beside the agent `UiEvent` pump); commands arrive over an `async_channel`
+//! (`crate::flow_runtime`), never on the agent runtime client and never on the
+//! UI thread. It reports [`FlowEvent`]s on its own event lane (a second pump
+//! beside the agent runtime event pump); commands arrive over an `async_channel`
 //! the store owns ([`FlowSender`]). No file read, no connect and no socket wait
 //! happens in a render path: the render reads what the driver already put in
 //! the store.
@@ -62,7 +62,7 @@ use warpui_kit_platform::paths;
 
 /// The app the door belongs to; the surface names it in one line.
 pub const APP: &str = "warp-flow";
-/// warp-flow's own wire version (not warp-agent's `ipc::PROTOCOL`). Each door's
+/// warp-flow's own wire version (not warp-agent's protocol-4 door). Each door's
 /// version moves with its own client; the client asks for nothing newer.
 pub const PROTOCOL: u32 = 1;
 /// The schema version of every document the door answers.
@@ -992,7 +992,7 @@ impl FlowSender {
 }
 
 /// Run the client until the app drops the command channel. Spawned on the
-/// GUI's own Flow runtime (`crate::flow_runtime`), not on the agent net thread.
+/// GUI's own Flow runtime (`crate::flow_runtime`), not on the agent runtime.
 pub async fn drive(
     endpoint: PathBuf,
     events: async_channel::Sender<FlowEvent>,

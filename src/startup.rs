@@ -1,10 +1,10 @@
-//! T22 GUI startup: ensure the protocol-4 runtime through the shared companion
+//! GUI startup: ensure the protocol-4 runtime through the shared companion
 //! resolver, attach this window, or act as the second-launch client.
 //!
 //! All network/process waits happen before the GPUI application starts (or on
-//! the client adapter's own thread for later events); no legacy in-process
-//! harness, net thread, door listener or stale-child reaper is involved and
-//! there is no PATH/neighbour fallback for the companion.
+//! the client adapter's own thread for later events); no in-process harness,
+//! door listener or stale-child reaper is involved and there is no
+//! PATH/neighbour fallback for the companion.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

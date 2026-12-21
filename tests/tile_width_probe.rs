@@ -23,8 +23,19 @@
 
 mod client_support;
 use client_support::runtime::HomeGuard;
+use serde_json::json;
 
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
+
+/// This probe measures the composer chrome without an agent picker: no
+/// presets are published, which is the fixture the width ladder was measured
+/// against (the agent pill's own gate is pinned by `tile_density_probe`).
+fn width_home(name: &str) -> HomeGuard {
+    let home = HomeGuard::new(name);
+    home.door
+        .set_harness_response("agents", json!({"agents": []}));
+    home
+}
 use warp_agent::store::{ChatItem, ChatLayout, PermissionItem};
 use warp_agent::ui::tile::TileDensity;
 use warp_agent::ui::window::WarpWindow;
@@ -132,7 +143,7 @@ fn mount<'a>(
 
 #[gpui_kit::gpui::test]
 fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("width-ladder");
+    let home = width_home("width-ladder");
 
     // Each step once: a 981 px window hands a one-chat grid the whole stage
     // (a full pane), and the widths below it walk the ladder down. Two windows
@@ -244,7 +255,7 @@ fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_narrow_pane_still_names_the_chat(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("width-narrow-title");
+    let home = width_home("width-narrow-title");
 
     // The reason the ladder exists: at 234 px the head spent its width on a
     // three-word state, and the chat's own name was left one character.
@@ -277,7 +288,7 @@ fn a_narrow_pane_still_names_the_chat(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("width-offer");
+    let home = width_home("width-offer");
 
     // Allow and Deny are the two answers the card exists to collect; Always is
     // the convenience one, and it is a word on a row that has no room.
@@ -309,7 +320,7 @@ fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
 /// anyway, and its `spark` glyph keeps saying so.
 #[gpui_kit::gpui::test]
 fn a_narrow_composer_names_the_model_and_the_effort(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("pills-narrow");
+    let home = width_home("pills-narrow");
 
     for width in [481f32, 391.] {
         let (_window, cx) = mount(cx, &home, width);
@@ -354,7 +365,7 @@ fn a_narrow_composer_names_the_model_and_the_effort(cx: &mut TestAppContext) {
 /// outline when not — and the first thing a narrow pane had to drop anyway.
 #[gpui_kit::gpui::test]
 fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("pills-no-allow-word");
+    let home = width_home("pills-no-allow-word");
 
     // Even a full pane: this is not the width ladder's call, it is the
     // control's own — a lit glyph is a word.
@@ -381,7 +392,7 @@ fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
 /// flex; the effort keeps its whole word.
 #[gpui_kit::gpui::test]
 fn a_two_chat_row_truncates_the_model_before_the_effort(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("width-two-chat-row");
+    let home = width_home("width-two-chat-row");
     cx.update(|cx| {
         gpui_kit::init(cx);
         let fonts = warp_agent::theme::active_tokens();

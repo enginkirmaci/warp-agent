@@ -5,7 +5,7 @@
 //! Everything here arrives already parsed from the client (`crate::flow`) on
 //! the GUI's own background Flow runtime (`crate::flow_runtime`), through the
 //! app's own Flow event pump (a second `pump::spawn` beside the agent
-//! `UiEvent` pump). A render only reads this struct, so the sheet never
+//! runtime event pump). A render only reads this struct, so the sheet never
 //! touches a socket, a file or a lock.
 
 use std::collections::{HashMap, HashSet};

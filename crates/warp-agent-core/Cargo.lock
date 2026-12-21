@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.140"
+version = "0.1.141"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1745,7 +1745,6 @@ dependencies = [
  "tracing-appender",
  "warpui-kit-build",
  "warpui-kit-platform",
- "warpui-kit-worktree",
 ]
 
 [[package]]
@@ -1770,14 +1769,6 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "warpui-kit-worktree"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
-dependencies = [
- "anyhow",
 ]
 
 [[package]]

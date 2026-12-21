@@ -8,12 +8,11 @@ pub mod client;
 pub mod flow;
 pub mod flow_runtime;
 // The UI-free cluster lives in `crates/warp-agent-core`; these re-exports keep
-// the app's existing `crate::oc` / `crate::harness` / `crate::ipc` / ... paths
-// working through the extraction. The legacy in-process net thread and door
-// are the core's compatibility section until T22 replaces them.
+// the app's existing `crate::oc` / `crate::harness` paths working through the
+// extraction. The GUI speaks protocol 4 to the CLI-owned runtime.
 #[cfg(test)]
 use warp_agent_core::dsh;
-pub use warp_agent_core::{harness, ipc, oc};
+pub use warp_agent_core::{harness, oc};
 use warp_agent_core::{logging, paths};
 pub mod notices;
 mod services;
@@ -30,37 +29,13 @@ use gpui_platform::application;
 use store::Store;
 use ui::window::WarpWindow;
 
-/// How long a quit waits for the net thread to report its children stopped.
-/// Well under gpui's own `SHUTDOWN_TIMEOUT` (200 ms) so our wait can never be
-/// the reason a quit is cut short; a normal stop answers in milliseconds,
-/// because stopping an adapter only signals its child.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Waits on the net thread's stop acknowledgement, bounded so a wedged lane
-/// cannot delay the exit past the platform's own quit budget.
-async fn stop_with_deadline(waited: std::sync::mpsc::Receiver<()>, timeout: std::time::Duration) {
-    let started = std::time::Instant::now();
-    loop {
-        match waited.try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if started.elapsed() >= timeout {
-                    tracing::warn!("the net thread did not confirm its stop in {timeout:?}");
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        }
-    }
-}
-
-/// The app's one startup: net thread, store, shared bootstrap, key bindings,
+/// The app's one startup: runtime attach, store, shared bootstrap, key bindings,
 /// the window and its shutdown hook.
 pub fn run() {
     let _log_guard = logging::initialize();
     services::install_panic_hook();
 
-    // T22: the GUI owns no harness, net thread, door listener or child-reaper.
+    // The GUI owns no harness, runtime loop, door listener or child-reaper.
     // Ensure the registered CLI companion and attach over protocol 4, or exit
     // as the second instance after focusing the live window/forwarding folders.
     let folders = startup::launch_folders(std::env::args().skip(1));
@@ -184,7 +159,7 @@ pub fn run() {
             });
 
             // Flow events → the Flow sheet's state; a second pump on its own
-            // lane, never mixed into the agent `UiEvent` lane.
+            // lane, never mixed into the agent runtime event lane.
             warpui_kit_core::pump::spawn(cx, flow_events_rx, {
                 let store = store.downgrade();
                 move |cx, event| {
@@ -196,7 +171,7 @@ pub fn run() {
                 }
             });
 
-            // count down auto-allow timers once per second
+            // tick notices and drain runtime results once per second
             let countdown_store = store.downgrade();
             cx.spawn(async move |cx| {
                 loop {
@@ -204,7 +179,7 @@ pub fn run() {
                         .timer(std::time::Duration::from_secs(1))
                         .await;
                     if let Some(store) = countdown_store.upgrade() {
-                        store.update(cx, |s, cx| s.tick_countdowns(cx));
+                        store.update(cx, |s, cx| s.tick(cx));
                     } else {
                         break;
                     }
@@ -236,17 +211,13 @@ pub fn run() {
             .detach_and_log_err(cx);
 
             // A quit detaches only: Store::shutdown stops the local client and
-            // Flow worker; the CLI runtime and its work survive. The bounded
-            // wait shape stays so this code never holds GPUI's exit budget.
+            // Flow worker; the CLI runtime and its work survive.
             let quit_store = store.downgrade();
             cx.on_app_quit(move |cx| {
-                let waited = quit_store
-                    .upgrade()
-                    .map(|store| store.update(cx, |s, _| s.shutdown_and_wait()));
-                async move {
-                    let Some(waited) = waited else { return };
-                    stop_with_deadline(waited, STOP_TIMEOUT).await;
+                if let Some(store) = quit_store.upgrade() {
+                    store.update(cx, |s, _| s.shutdown());
                 }
+                async move {}
             })
             .detach();
 
@@ -262,54 +233,4 @@ pub fn run() {
 
             cx.activate(true);
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A quit's stop wait is bounded: a net thread that never acknowledges
-    /// must not hold the exit, and an answered one returns at once.
-    #[test]
-    fn the_stop_wait_is_bounded_and_returns_on_ack() {
-        let (ack, waited) = std::sync::mpsc::sync_channel(1);
-        ack.send(()).expect("the ack slot");
-        let started = std::time::Instant::now();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a current-thread runtime for one future");
-        runtime.block_on(stop_with_deadline(waited, STOP_TIMEOUT));
-        assert!(
-            started.elapsed() < STOP_TIMEOUT,
-            "an ack ends the wait immediately"
-        );
-
-        // nobody ever answers: the wait still ends, at its deadline
-        let (_ack, waited) = std::sync::mpsc::sync_channel::<()>(1);
-        let started = std::time::Instant::now();
-        runtime.block_on(stop_with_deadline(waited, STOP_TIMEOUT));
-        assert!(
-            started.elapsed() >= STOP_TIMEOUT,
-            "an unanswered stop waits its bounded window, then gives up"
-        );
-    }
-
-    /// The quit path's stop asks the store for the acknowledgement, and the
-    /// store's own shutdown is what sends the per-server stops first.
-    #[gpui_kit::gpui::test]
-    fn shutdown_and_wait_asks_for_a_stop_and_hands_back_its_ack(cx: &mut gpui::TestAppContext) {
-        let _lock = store::test_support::lock_home();
-        let _home = store::test_support::HomeGuard::new();
-        let (store, net) = cx.update(Store::for_probe_with_net);
-        let waited = store.update(cx, |store, _| store.shutdown_and_wait());
-        let command = std::iter::from_fn(|| net.try_recv().ok())
-            .find(|command| matches!(command, oc::NetCommand::Shutdown { .. }))
-            .expect("the quit path asks the net thread to stop");
-        let oc::NetCommand::Shutdown { ack } = command else {
-            unreachable!()
-        };
-        ack.send(()).expect("the ack is accepted");
-        assert!(waited.try_recv().is_ok(), "the ack reaches the quit wait");
-    }
 }

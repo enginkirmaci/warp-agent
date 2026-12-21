@@ -1,14 +1,13 @@
 //! GUI-side protocol-4 client adapter for the CLI-owned Warp Agent runtime.
 //!
-//! This is the seam T22 will connect to the store; T21 deliberately leaves the
-//! legacy in-process runtime/door as the production default and never starts
-//! this adapter from `run()`.
+//! `run()` attaches this adapter before building the store; there is no
+//! in-process runtime or embedded door behind it.
 //!
 //! ## Threading and ownership
 //!
 //! [`ClientRuntime`] owns one dedicated OS thread with its own current-thread
 //! tokio runtime. All endpoint-file reads, socket I/O, timeouts and reconnects
-//! happen there, never on the GPUI thread and never on the legacy net thread.
+//! happen there, never on the GPUI thread and never on the runtime's own lane.
 //! The adapter only **reads** the published endpoint files; it never binds the
 //! door, writes endpoint/state files, launches a GUI, or spawns a harness/CLI
 //! child.
@@ -31,9 +30,9 @@
 //!
 //! The adapter never creates a session for an event, never auto-answers or
 //! arms an ask, never uses `harness send_prompt` for a chat, and never re-sends
-//! a pending prompt after reconnect. Those decisions stay with the store/T22/
-//! T23 and the runtime's durable run/idempotency path. Subscriptions are
-//! per-connection: an automatic re-attach does not replay them, so T23's
+//! a pending prompt after reconnect. Those decisions stay with the store and
+//! the runtime's durable run/idempotency path. Subscriptions are
+//! per-connection: an automatic re-attach does not replay them, so the store's
 //! reconciliation explicitly re-subscribes and fetches the initial snapshots.
 
 use std::collections::HashMap;
@@ -569,7 +568,7 @@ pub struct ClientRuntime {
 
 impl ClientRuntime {
     /// Start the adapter for the app's published endpoint and default clocks.
-    /// Not called from `run()` during T21; T22 wires production startup.
+    /// Production startup wires this before the store is built.
     pub fn spawn(events: async_channel::Sender<ClientEvent>) -> Self {
         Self::spawn_with(endpoint_dir(), events, Timing::default())
     }

@@ -2162,3 +2162,80 @@ fn asks_command_status_and_ask_pushes_expose_the_ask_contract() {
     let after = wire.call_ok("asks", json!({}));
     assert!(after["asks"].as_array().is_some_and(|asks| asks.is_empty()));
 }
+
+#[test]
+fn status_sessions_carry_lineage_and_create_can_record_runtime_ownership() {
+    let env = DoorEnv::start_with("status-lineage", |fake, workspace| {
+        fake.seed_session(SessionSummary {
+            id: SessionId::new("s-child"),
+            title: "Child chat".into(),
+            parent: Some(SessionId::new("s-1")),
+            directory: Some(workspace.to_path_buf()),
+            updated_ms: 33,
+            created_ms: 11,
+            running: false,
+            origin: Some(warp_agent_core::oc::SessionOrigin::Subagent),
+        })
+    });
+    let mut wire = env.authed();
+
+    let status = wire.call_ok("status", json!({}));
+    let workspace = status["workspaces"]
+        .as_array()
+        .expect("workspaces")
+        .iter()
+        .find(|workspace| workspace["path"] == env.workspace.to_string_lossy().as_ref())
+        .expect("workspace in status");
+    let sessions = workspace["sessions"].as_array().expect("sessions");
+    let root = sessions
+        .iter()
+        .find(|session| session["id"] == "s-1")
+        .expect("root session in status");
+    assert!(root["parent"].is_null(), "a top-level chat has no parent");
+    assert!(root["origin"].is_null(), "a top-level chat is no subagent");
+    let child = sessions
+        .iter()
+        .find(|session| session["id"] == "s-child")
+        .expect("child session in status");
+    assert_eq!(child["parent"], "s-1");
+    assert_eq!(child["origin"], "subagent");
+    assert_eq!(child["updated_ms"], 33);
+    assert_eq!(child["created_ms"], 11);
+
+    // The GUI's draft command path creates a runtime-owned session through the
+    // harness namespace; the default create stays external for Flow.
+    let created = wire.call_ok(
+        "harness",
+        json!({
+            "method": "create",
+            "params": {
+                "harness": WORKSPACE,
+                "workspace": env.workspace,
+                "title": "Command chat",
+                "ownership": "runtime",
+            },
+        }),
+    );
+    assert_eq!(created["ownership"], "runtime");
+    let session = created["session"].as_str().expect("session id");
+    let status = wire.call_ok("status", json!({}));
+    assert!(
+        status["workspaces"]
+            .as_array()
+            .expect("workspaces")
+            .iter()
+            .flat_map(|workspace| { workspace["sessions"].as_array().into_iter().flatten() })
+            .any(|row| row["id"] == session && row["ownership"] == "runtime"),
+        "the created session is visible in status as runtime-owned: {status}"
+    );
+    let bad = wire.call_err(
+        "harness",
+        json!({
+            "method": "create",
+            "params": {"harness": WORKSPACE, "ownership": "someone"},
+        }),
+    );
+    assert!(bad.starts_with("invalid:"), "{bad}");
+
+    env.shutdown();
+}

@@ -20,20 +20,13 @@ impl Store {
     }
 
     pub(super) fn flush_pending_permissions(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(pending) = self.pending_by_session.remove(session_id) {
-            // snapshot remaining countdowns first (items move under a &mut self borrow)
-            let lefts: Vec<Option<i64>> = pending
-                .iter()
-                .map(|i| self.countdowns.get(&i.id).copied())
-                .collect();
-            if let Some(tile) = self.tile_for_session_mut(session_id) {
-                for (mut item, left) in pending.into_iter().zip(lefts) {
-                    // the countdown ran while the card was parked — show what's left
-                    if let Some(left) = left {
-                        item.auto_countdown = Some(left);
-                    }
-                    tile.items.push(Arc::new(ChatItem::Permission(item)));
-                }
+        if let Some(pending) = self.pending_by_session.remove(session_id)
+            && let Some(tile) = self.tile_for_session_mut(session_id)
+        {
+            // the item already carries the runtime's current countdown: ask
+            // updates apply to parked cards too
+            for item in pending {
+                tile.items.push(Arc::new(ChatItem::Permission(item)));
             }
         }
         let _ = cx;
@@ -108,15 +101,6 @@ impl Store {
         for session in asking {
             self.mark_attention(&session, true);
         }
-    }
-
-    pub(super) fn pull_pending_questions(&mut self, ws_key: &str, session_id: &str) {
-        self.net.send(NetCommand::Request {
-            ws_key: ws_key.to_string(),
-            request: ApiRequest::GetQuestions {
-                for_session: session_id.to_string(),
-            },
-        });
     }
 
     /// Rebuilds the rows: *Needs you* is derived from whether the session has
@@ -215,7 +199,6 @@ impl Store {
         self.sync_run_rows();
         self.update_sidebar_running();
         self.refresh_tile_agents();
-        self.ipc_push_status();
     }
 
     /// The subagent entry point, kept so the stream arms name their intent.
@@ -622,10 +605,10 @@ impl Store {
             self.focus_tile(&tile_key, cx);
             return;
         }
-        let Some(path) = self.effective_workspace_path(session_id) else {
+        if self.effective_workspace_path(session_id).is_none() {
             return;
-        };
-        self.open_session_into_grid(&path, session_id, cx);
+        }
+        self.runtime_open_session(session_id, cx);
     }
 
     /// Opens the clicked sidebar chat: focuses its tile when one exists, otherwise
@@ -647,122 +630,9 @@ impl Store {
             self.focus_tile(&tile_key, cx);
             return;
         }
-        let Some(path) = self.workspace_by_session.get(session_id).cloned() else {
-            return;
-        };
-        if self.runtime_mode {
-            self.runtime_open_session(session_id, cx);
+        if !self.workspace_by_session.contains_key(session_id) {
             return;
         }
-        self.open_session_into_grid(&path, session_id, cx);
-    }
-
-    /// Loads a chat into a grid tile through its own workspace's server, starting
-    /// that server if needed; the selected workspace is left alone.
-    pub fn open_session_into_grid(
-        &mut self,
-        ws_path: &str,
-        session_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if self.runtime_mode {
-            self.runtime_open_session(session_id, cx);
-            return;
-        }
-        if let Some(ws) = self.workspace_by_path_mut(ws_path) {
-            ws.set_expanded(true); // the opened chat's row belongs in a visible sidebar section
-        }
-        self.touch_server_activity(ws_path);
-        // an attached harness has no per-workspace server to start: its
-        // adapter lives in the store and its own message log is the history
-        // read. Routing it through the workspace's v1 server (the fallthrough
-        // below) either never starts one — a disabled v1 parked the click
-        // forever — or asks the wrong backend for the session.
-        if self.session_is_attached(session_id) {
-            self.open_attached_session(session_id, cx);
-            return;
-        }
-        if self.session_is_shared(session_id) {
-            let shared = self.shared_key();
-            if !self.runtimes.contains_key(&shared) {
-                self.ensure_shared_server(cx);
-                self.pending_opens.push((shared, session_id.to_string()));
-                self.repaint(cx);
-                return;
-            }
-            self.net.send(NetCommand::Request {
-                ws_key: shared,
-                request: ApiRequest::GetMessages {
-                    session_id: session_id.to_string(),
-                },
-            });
-            self.repaint(cx);
-            return;
-        }
-        if !self.runtimes.contains_key(ws_path) {
-            self.start_workspace(ws_path, cx);
-            self.pending_opens
-                .push((ws_path.to_string(), session_id.to_string()));
-            self.repaint(cx);
-            return;
-        }
-        self.net.send(NetCommand::Request {
-            ws_key: ws_path.to_string(),
-            request: ApiRequest::GetMessages {
-                session_id: session_id.to_string(),
-            },
-        });
-        self.repaint(cx);
-    }
-
-    /// Loads an attached harness's chat through the adapter that owns it.
-    ///
-    /// The adapter is the only reader: an attached service has no net instance
-    /// to send `GetMessages` to, so the history call runs here against the
-    /// store's own adapter and the typed result goes back through the same
-    /// `MessagesLoaded` handler every other backend uses.
-    pub(super) fn open_attached_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let harness = self.session_harness(session_id);
-        if !crate::harness::attached(&harness) {
-            return;
-        }
-        if !self.attached.contains_key(&harness) {
-            self.ensure_attached(&harness, cx);
-            if !self.attached.contains_key(&harness) {
-                if !self
-                    .pending_attached_opens
-                    .iter()
-                    .any(|(waiting, session)| waiting == &harness && session == session_id)
-                {
-                    self.pending_attached_opens
-                        .push((harness.clone(), session_id.to_string()));
-                }
-                self.repaint(cx);
-                return;
-            }
-        }
-        let history = {
-            let Some(adapter) = self.attached.get_mut(&harness) else {
-                return;
-            };
-            adapter
-                .transcript(&crate::harness::SessionId::new(session_id))
-                .map(crate::harness::bridge::stored_messages)
-        };
-        match history {
-            Ok(messages) => self.on_net_event(
-                UiEvent::MessagesLoaded {
-                    ws_key: harness.as_str().to_string(),
-                    session_id: session_id.to_string(),
-                    result: Ok(messages),
-                },
-                cx,
-            ),
-            Err(err) => {
-                tracing::warn!("could not load {harness} chat {session_id}: {err}");
-                self.announce(&format!("Could not load chat: {err}"), true, cx);
-            }
-        }
-        self.repaint(cx);
+        self.runtime_open_session(session_id, cx);
     }
 }

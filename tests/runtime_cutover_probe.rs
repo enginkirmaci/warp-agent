@@ -558,40 +558,310 @@ fn runtime_store_prompts_streams_asks_settings_and_reopens(cx: &mut TestAppConte
     reopened.update(cx, |store, _| store.shutdown());
 }
 
+/// The source with comments and string/char literals removed, so a guard can
+/// search for real tokens without being fooled by comments or the guard's own
+/// needle strings.
+fn code_only(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push('\n');
+            continue;
+        }
+        if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            let mut depth = 1;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // raw strings r"..." / r#"..."# / br#"..."#
+        let raw_at = if bytes[i] == b'r' {
+            Some(i)
+        } else if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r) = raw_at {
+            let mut k = r + 1;
+            let mut hashes = 0;
+            while k < bytes.len() && bytes[k] == b'#' {
+                hashes += 1;
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'"' {
+                k += 1;
+                loop {
+                    if k >= bytes.len() {
+                        break;
+                    }
+                    if bytes[k] == b'"' {
+                        let mut h = 0;
+                        let mut m = k + 1;
+                        while m < bytes.len() && h < hashes && bytes[m] == b'#' {
+                            h += 1;
+                            m += 1;
+                        }
+                        if h == hashes {
+                            k = m;
+                            break;
+                        }
+                    }
+                    if bytes[k] == b'\n' {
+                        out.push('\n');
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                let mut k = i + 2;
+                while k < bytes.len() && bytes[k] != b'\'' {
+                    k += 1;
+                }
+                if k < bytes.len() {
+                    i = k + 1;
+                    continue;
+                }
+            } else if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn rust_files_under(dir: &std::path::Path, files: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("read source tree") {
+        let path = entry.expect("source entry").path();
+        if path.is_dir() {
+            rust_files_under(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+}
+
 #[test]
-fn runtime_mode_source_guards_no_legacy_spawn_or_local_state_reads() {
+fn source_guards_no_legacy_embedded_runtime_door_or_net_path() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut app_src = Vec::new();
+    rust_files_under(&manifest.join("src"), &mut app_src);
+    let mut app_tests = Vec::new();
+    rust_files_under(&manifest.join("tests"), &mut app_tests);
+
+    assert!(
+        !manifest.join("src/store/ipc.rs").exists(),
+        "the legacy store/door IPC module is deleted"
+    );
+    assert!(
+        !manifest.join("src/store/harness_events.rs").exists(),
+        "the legacy typed harness-event ingestion module is deleted"
+    );
+    assert!(
+        !manifest.join("src/store/mod.rs").exists()
+            || !std::fs::read_to_string(manifest.join("src/store/mod.rs"))
+                .unwrap()
+                .contains("mod harness_events"),
+        "the store declares no harness_events module"
+    );
+    assert!(
+        !manifest.join("tests/door_support").exists(),
+        "the old GUI door fixture is retired"
+    );
+    assert!(
+        !manifest.join("crates/warp-agent-core/src/ipc.rs").exists(),
+        "the legacy in-process GUI door is deleted from the core"
+    );
+
+    let app_forbidden = [
+        "NetCommand",
+        "NetSender",
+        "spawn_net_thread",
+        "spawn_for_probe",
+        "Store::for_probe",
+        "for_probe_with_net",
+        "on_net_event",
+        "handle_ipc",
+        "IpcCommand",
+        "crate::ipc",
+        "warp_agent::ipc",
+        "FIRST_RUN_ID",
+        "ApiRequest",
+        ".net.send",
+        "runtime_mode",
+        "probe_enable_worktree_prepare",
+        "probe_worktree_prepare",
+        "probe_mark_server_running",
+        "probe_set_stream_status",
+        "probe_ipc_runs",
+        "probe_session_for_run",
+        "probe_workspace_for_session",
+        "load_models_cache",
+        "save_models_cache",
+        "AttachOutcome",
+        "attached_status",
+        "ensure_attached",
+    ];
+    for file in &app_src {
+        let text = std::fs::read_to_string(file).expect("read app source");
+        let code = code_only(&text);
+        for needle in app_forbidden {
+            assert!(
+                !code.contains(needle),
+                "{} still references legacy production token {needle:?}",
+                file.display()
+            );
+        }
+    }
+
+    let test_forbidden = [
+        "Store::for_probe",
+        "for_probe_with_net",
+        "spawn_for_probe",
+        "NetCommand",
+        "NetSender",
+        "spawn_net_thread",
+        "warp_agent::ipc",
+        "crate::ipc",
+        "handle_ipc",
+        "on_net_event",
+        "probe_enable_worktree_prepare",
+        "probe_worktree_prepare",
+        "probe_mark_server_running",
+        "probe_set_stream_status",
+    ];
+    for file in &app_tests {
+        let text = std::fs::read_to_string(file).expect("read probe source");
+        let code = code_only(&text);
+        for needle in test_forbidden {
+            assert!(
+                !code.contains(needle),
+                "{} still drives legacy test seam {needle:?}",
+                file.display()
+            );
+        }
+    }
+
+    let mut core_src = Vec::new();
+    rust_files_under(&manifest.join("crates/warp-agent-core/src"), &mut core_src);
+    let core_forbidden = [
+        "NetCommand",
+        "NetSender",
+        "spawn_net_thread",
+        "spawn_for_probe",
+        "pub mod ipc",
+        "crate::ipc",
+        "IpcCommand",
+        "FIRST_RUN_ID",
+        "net_loop",
+        "net_main",
+        "ApiRequest",
+        "DoorModel",
+        "handle_conn",
+    ];
+    for file in &core_src {
+        let text = std::fs::read_to_string(file).expect("read core source");
+        let code = code_only(&text);
+        for needle in core_forbidden {
+            assert!(
+                !code.contains(needle),
+                "{} still references legacy core token {needle:?}",
+                file.display()
+            );
+        }
+    }
+
+    // Positive guards: the one runtime seam, the GUI-owned worktree worker,
+    // the runtime harness state, and the Flow independence probes.
     let runtime = std::fs::read_to_string(manifest.join("src/store/runtime.rs")).unwrap();
-    let store = std::fs::read_to_string(manifest.join("src/store/mod.rs"))
-        .unwrap()
-        .replace("\r\n", "\n");
+    let store = std::fs::read_to_string(manifest.join("src/store/mod.rs")).unwrap();
     assert!(
-        !runtime.contains("Self::new(cx"),
-        "new_runtime must not call legacy Store::new"
-    );
-    assert!(
-        runtime.contains("Self::build(cx, crate::oc::NetSender(net_tx), flow_sender, true)"),
-        "runtime mode builds from defaults without legacy init"
-    );
-    assert!(
-        store.contains("let settings = if runtime_mode {\n            AppSettings::default()\n        } else {\n            AppSettings::load()"),
-        "runtime mode skips AppSettings::load"
-    );
-    assert!(
-        store.contains("let cached_models = if runtime_mode {\n            Vec::new()\n        } else {\n            crate::settings::load_models_cache()"),
-        "runtime mode skips load_models_cache"
-    );
-    assert!(
-        store.contains("if self.runtime_mode {\n            // The CLI runtime owns every harness process/start"),
-        "ensure_attached is gated in runtime mode"
-    );
-    assert!(
-        store.contains("// Runtime owns models/harness startup; a refresh is a protocol-4"),
-        "model refresh is routed through the runtime"
+        runtime.contains("let entity = Self::build(cx, flow_sender);"),
+        "new_runtime builds the one runtime store"
     );
     assert!(
         runtime.contains(".subscribe(\"gui\""),
-        "runtime Store subscribes before subscribing to stream pushes"
+        "runtime Store subscribes before stream pushes"
+    );
+    assert!(
+        store.contains("let settings = AppSettings::default();"),
+        "the store reads no settings.json"
+    );
+    assert!(
+        runtime.contains("crate::harness::workspace_scoped"),
+        "workspace-scoped harness calls keep their scope"
+    );
+    assert!(
+        runtime.contains("RuntimeCall::Commands")
+            && runtime.contains("RuntimeCall::McpNames")
+            && runtime.contains("RuntimeCall::HarnessStart"),
+        "catalog/control gaps route through protocol 4"
+    );
+    let worker = std::fs::read_to_string(manifest.join("src/store/worktree_worker.rs")).unwrap();
+    assert!(
+        worker.contains("warpui_kit_worktree::create")
+            && worker.contains("warpui_kit_worktree::attach"),
+        "worktree create/attach run on the GUI-owned worker"
+    );
+    let worktree_probe = std::fs::read_to_string(manifest.join("tests/worktree_probe.rs")).unwrap();
+    assert!(
+        worktree_probe.contains("warpui_kit_worktree::create")
+            && worktree_probe.contains("make_repo")
+            && worktree_probe.contains("wait_repository"),
+        "the worktree probe exercises the real worker against real repositories"
+    );
+    let flow_probe = std::fs::read_to_string(manifest.join("tests/flow_runtime_probe.rs")).unwrap();
+    assert!(
+        flow_probe.contains("spawning_the_agent_client_runtime_does_not_start_a_flow_client")
+            && flow_probe.contains("dropping_the_flow_runtime_stops_its_client"),
+        "the Flow probe proves its independent runtime"
+    );
+    let flow_sheet = std::fs::read_to_string(manifest.join("tests/flow_sheet_probe.rs")).unwrap();
+    assert!(
+        flow_sheet.contains("FlowSender") && flow_sheet.contains("flow_support::"),
+        "the Flow sheet probe drives the GUI's own Flow client against warp-flow's door"
     );
 }
 
@@ -687,7 +957,6 @@ fn cold_start_saved_ui_intentions_runtime_v2_and_theme_snapshot(cx: &mut TestApp
         store.new_chat(cx);
         store.select_workspace(&project_text, cx);
         store.refresh_catalog(HarnessId::new("opencode-v2"), cx);
-        store.ensure_attached(&HarnessId::new("opencode-v2"), cx);
     });
     assert!(store.read_with(cx, |store, _| !store.open_tiles.is_empty()));
     pump(cx, &store, &events_rx, |_| {
@@ -765,7 +1034,7 @@ fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut Test
     });
     store.update(cx, |store, cx| store.delete_session("s-a", cx));
     pump(cx, &store, &events_rx, |store| {
-        store.probe_workspace_for_session("s-a").is_none()
+        store.workspace_for_session("s-a").is_none()
     });
     assert_eq!(door.request_count("delete"), 0, "delete is a harness call");
     assert!(door.requests().iter().any(|frame| frame["cmd"] == "harness"
@@ -787,7 +1056,7 @@ fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut Test
             .is_some_and(|error| error.contains("delete refused"))
     });
     assert!(store.read_with(cx, |store, _| {
-        store.probe_workspace_for_session("s-b").is_some()
+        store.workspace_for_session("s-b").is_some()
     }));
     // Live status push removes the absent workspace/mixed chat; an open s-b tile
     // is detached and external sessions stay hidden.
@@ -809,9 +1078,9 @@ fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut Test
                 .workspaces
                 .iter()
                 .any(|workspace| workspace.folder_path() == mixed.to_string_lossy())
-                && store.probe_workspace_for_session("s-b").is_none()
-                && store.probe_workspace_for_session("s-ext").is_none()
-                && store.probe_workspace_for_session("s-new").as_deref() == Some("/tmp/only")
+                && store.workspace_for_session("s-b").is_none()
+                && store.workspace_for_session("s-ext").is_none()
+                && store.workspace_for_session("s-new").as_deref() == Some("/tmp/only")
                 && !store
                     .open_tiles
                     .iter()
@@ -1212,7 +1481,7 @@ fn runtime_origin_provenance_keeps_presentation_and_inflight_work(cx: &mut TestA
             .any(|workspace| workspace.folder_path() == runtime_work_text)
     });
     assert!(store.read_with(cx, |store, _| {
-        store.probe_workspace_for_session("s-old").is_none()
+        store.workspace_for_session("s-old").is_none()
             && !store
                 .open_tiles
                 .iter()

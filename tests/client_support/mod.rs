@@ -53,6 +53,7 @@ struct State {
     filter_subscriptions: bool,
     status_workspaces: Option<Value>,
     harness_errors: HashMap<String, String>,
+    harness_responses: HashMap<String, Value>,
     transcript_messages: Vec<Value>,
     settings_override: Option<Value>,
     persist_settings: bool,
@@ -101,6 +102,7 @@ impl FakeDoor {
             filter_subscriptions: false,
             status_workspaces: None,
             harness_errors: HashMap::new(),
+            harness_responses: HashMap::new(),
             transcript_messages: Vec::new(),
             settings_override: None,
             persist_settings: false,
@@ -179,6 +181,13 @@ impl FakeDoor {
         lock(&self.state)
             .harness_errors
             .insert(method.to_string(), error.to_string());
+    }
+
+    /// Make one harness method answer this exact payload.
+    pub fn set_harness_response(&self, method: &str, response: Value) {
+        lock(&self.state)
+            .harness_responses
+            .insert(method.to_string(), response);
     }
 
     /// Use a custom `status.workspaces` snapshot.
@@ -922,6 +931,9 @@ fn handle_request(
             let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
             if let Some(error) = lock(shared).harness_errors.get(method).cloned() {
                 return send_answer(tx, id, Err(error));
+            }
+            if let Some(response) = lock(shared).harness_responses.get(method).cloned() {
+                return send_answer(tx, id, Ok(response));
             }
             match method {
                 "transcript" => {

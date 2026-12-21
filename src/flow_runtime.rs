@@ -1,10 +1,10 @@
 //! The GUI's own background runtime for warp-flow's door client.
 //!
-//! `crate::flow` speaks warp-flow's door and nothing else; the agent net thread
-//! in `crate::oc` must not own or depend on warp-flow. This module is the seam:
+//! `crate::flow` speaks warp-flow's door and nothing else; the agent runtime
+//! client must not own or depend on warp-flow. This module is the seam:
 //! a dedicated OS thread with its own tokio runtime runs the Flow client, owns
 //! its command lane, and reports every [`FlowEvent`] on the app's own Flow
-//! event lane (a second `warpui_kit_core::pump` beside the agent `UiEvent`
+//! event lane (a second `warpui_kit_core::pump` beside the agent runtime event
 //! pump). The app starts it in `run()` and stops it through `Store::shutdown`;
 //! the Flow sheet and the door protocol are unchanged.
 
@@ -114,7 +114,7 @@ mod tests {
     fn store_shutdown_stops_its_attached_flow_runtime(cx: &mut gpui::TestAppContext) {
         let _lock = crate::store::test_support::lock_home();
         let _home = crate::store::test_support::HomeGuard::new();
-        let store = cx.update(crate::store::Store::for_probe);
+        let store = crate::store::test_support::test_store(cx);
         let (events_tx, events_rx) = async_channel::unbounded::<FlowEvent>();
         let missing = std::env::temp_dir().join(format!(
             "warp-agent-flow-runtime-shutdown-{}",

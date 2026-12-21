@@ -3,13 +3,11 @@ use super::*;
 impl Store {
     // ---- stream events (HandleEvent port) ----
     //
-    // The raw frame is the store's one event vocabulary, but no adapter writes
-    // it directly any more: `store/harness_events.rs` translates each typed
-    // `HarnessEvent` into the opencode-shaped JSON this match reads, then calls
-    // back in through [`Store::on_net_event`]. Each arm below names the typed
-    // event that produces it, so a dead arm is visible rather than plausible.
-    // The one exception is `server.connected`, which the net thread sends as a
-    // raw frame because it is the store's "attached" note, not harness data.
+    // The raw frame is the store's one event vocabulary. The runtime adapter
+    // translates each protocol-4 `harness-event` push into this opencode-shaped
+    // JSON and calls back in through [`Store::handle_stream_event`]. Each arm
+    // below names the harness fact that produces it, so a dead arm is visible
+    // rather than plausible.
 
     pub(super) fn handle_stream_event(
         &mut self,
@@ -116,8 +114,8 @@ impl Store {
             }
             // HarnessEvent::PermissionAsked (v1 and attached/v2 agree on the
             // `permission`/`patterns` shape the card reads)
-            "permission.asked" => self.on_permission_asked(data, false, cx),
-            "permission.v2.asked" => self.on_permission_asked(data, true, cx),
+            "permission.asked" => self.on_permission_asked(data, false, false, cx),
+            "permission.v2.asked" => self.on_permission_asked(data, true, false, cx),
             // HarnessEvent::QuestionAsked. A reply/dismissal arrives as
             // HarnessEvent::QuestionResolved, which resolves the card directly;
             // no `question.replied` frame is left to match here.
@@ -145,11 +143,6 @@ impl Store {
                                 self.tile_note_remove(&tile_key, super::notes::STEP_NOTE, cx);
                             }
                         }
-                        // the run turned busy after its cancel arrived: the
-                        // abort is only legal now
-                        if busy {
-                            self.ipc_honor_pending_cancels(sid, cx);
-                        }
                     }
                 }
             }
@@ -165,7 +158,6 @@ impl Store {
                     // turn the run is waiting for, so only a session that
                     // actually ran — or one that already has text — may answer
                     // it below.
-                    let turn_ran = self.running_by_session.contains(sid);
                     self.set_running(Some(sid), false);
                     self.set_subagent_running(sid, false);
                     // the turn is over: the status note must not outlive it
@@ -183,68 +175,8 @@ impl Store {
                     let background = self
                         .tile_for_session(sid)
                         .is_some_and(|tile| tile.background);
-                    // refresh the chat list of the workspace the chat belongs to
-                    if background {
-                        // retired below, with its session deleted server-side
-                    } else if self.session_is_shared(sid) {
-                        let shared = self.shared_key();
-                        self.touch_server_activity(&shared);
-                        self.refresh_shared_lists();
-                        // the first completed turn is when the shared
-                        // server's agent-scoped command catalog is ready
-                        self.net.send(NetCommand::Request {
-                            ws_key: shared,
-                            request: ApiRequest::ListAgentCommands {
-                                session_id: Some(sid.to_string()),
-                            },
-                        });
-                    } else if let Some(idle_path) = self.workspace_by_session.get(sid).cloned() {
-                        self.touch_server_activity(&idle_path);
-                        if self.selected_workspace.as_deref() == Some(idle_path.as_str()) {
-                            self.net.send(NetCommand::Request {
-                                ws_key: idle_path.clone(),
-                                request: ApiRequest::ListSessions,
-                            });
-                        } else if self.runtimes.contains_key(&idle_path) {
-                            self.net.send(NetCommand::Request {
-                                ws_key: idle_path,
-                                request: ApiRequest::ListSessions,
-                            });
-                        }
-                    }
+                    let _ = background;
                     let sid = sid.to_string();
-                    // a door run just finished: answer it with the last
-                    // assistant message
-                    let done: Vec<u64> = self
-                        .ipc_runs
-                        .iter()
-                        .filter(|(_, run)| run.session_id.as_deref() == Some(sid.as_str()))
-                        .map(|(run, _)| *run)
-                        .collect();
-                    for run in done {
-                        // the answer is read before the run leaves the map: an
-                        // add-time idle settles nothing and leaves the run for
-                        // the turn's own idle
-                        let text = {
-                            let Some(entry) = self.ipc_runs.get(&run) else {
-                                continue;
-                            };
-                            self.ipc_run_answer_text(&sid, &entry.tile_key)
-                        };
-                        if !turn_ran && text.is_empty() {
-                            continue;
-                        }
-                        // the latch exists only for a run that may still be
-                        // cancelled: a settled run must not leave one behind,
-                        // or the map grows with every completed door run
-                        self.ipc_forget_cancelled_run(run);
-                        if let Some(entry) = self.ipc_runs.remove(&run) {
-                            let _ = entry.reply.send(Ok(serde_json::json!({"text": text})));
-                            if entry.background {
-                                self.retire_background_run(&sid, cx);
-                            }
-                        }
-                    }
                     if self.retry_due_by_session.remove(&sid) {
                         // the turn died retryable: re-send the stored prompt
                         // after a pause; the queue drains on the retry's idle
@@ -292,40 +224,12 @@ impl Store {
                     } else {
                         None
                     };
-                    // door runs on this chat: a retry keeps them waiting, a
-                    // dead turn answers with the error
-                    let watched: Vec<u64> = self
-                        .ipc_runs
-                        .iter()
-                        .filter(|(_, run)| run.session_id.as_deref() == Some(sid))
-                        .map(|(run, _)| *run)
-                        .collect();
                     // a background chat posts nothing visible: its notes
                     // would land on the user's own tiles once the hidden
-                    // tile retires, and the run's log already tells the door
+                    // tile retires
                     let background = self
                         .tile_for_session(sid)
                         .is_some_and(|tile| tile.background);
-                    for run in watched {
-                        match attempt {
-                            Some(attempt) => {
-                                self.ipc_run_log(run, &format!("connection lost — retrying (attempt {attempt}/{MAX_AUTO_RETRY})"));
-                            }
-                            None => {
-                                // a failed run is settled too: drop its cancel
-                                // latch with it
-                                self.ipc_forget_cancelled_run(run);
-                                if let Some(entry) = self.ipc_runs.remove(&run) {
-                                    let _ = entry.reply.send(Err(message.clone()));
-                                    if entry.background
-                                        && let Some(sid) = &entry.session_id
-                                    {
-                                        self.retire_background_run(sid, cx);
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if !background {
                         match attempt {
                             Some(attempt) => self.post_note_for_session(

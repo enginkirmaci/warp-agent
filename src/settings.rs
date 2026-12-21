@@ -9,7 +9,7 @@
 
 pub use warp_agent_core::settings::{
     AppSettings, ChatLayout, DEFAULT_EXECUTABLE, DEFAULT_SIDEBAR_CHATS_PER_WORKSPACE, HarnessEntry,
-    NotificationSettings, load_models_cache, save_models_cache,
+    NotificationSettings,
 };
 
 use crate::harness::HarnessId;
@@ -56,10 +56,6 @@ pub struct UiState {
     /// Session id → harness wire id. A chat keeps the backend it was created
     /// with across restarts, so reopening routes to the right server.
     pub harness_by_session: KeyMap<HarnessId>,
-    /// Chat ids the user deleted. dsh archives are per-process, so an archived
-    /// chat still rides `session/list` after the app restarts; these ids keep
-    /// it out of every list instead of letting it reappear.
-    pub deleted_sessions: Vec<String>,
     /// The composer's ↑ prompt history, oldest first — the newest prompt is the
     /// last element, which is what the composer's recall reads. One global
     /// list for every chat and workspace. Written on every send (not at quit,

@@ -372,20 +372,12 @@ pub(super) struct PromptPayload {
     pub(super) model: Option<String>,
     pub(super) variant: Option<String>,
     pub(super) agent: Option<String>,
-    pub(super) command: Option<(String, String)>,
     /// automatic resends already spent on this prompt
     pub(super) attempts: u32,
 }
 
 /// Automatic resends allowed per prompt before the error note stands as-is.
 pub(super) const MAX_AUTO_RETRY: u32 = 3;
-
-/// Automatic restarts allowed when a workspace's serve process crashes,
-/// before the app gives up and leaves the workspace stopped.
-pub(super) const MAX_CRASH_RESTARTS: u32 = 3;
-/// A server that stayed up this long earns a fresh crash ladder — otherwise
-/// a spawn-that-then-crashes cycle would reset its count on every start.
-pub(super) const CRASH_RESTART_RESET_AFTER: Duration = Duration::from_secs(600);
 
 /// Pause before auto-retry attempt n; the server already spent its own
 /// backoff ladder (tens of seconds) before the error reached us.

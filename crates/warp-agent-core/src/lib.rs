@@ -3,15 +3,8 @@
 //! This crate is the migration home for the UI-free cluster: paths, logging,
 //! `AppSettings` and the model cache, the compiled-in harness adapters and
 //! their host, the opencode/dsh transports, the headless runtime service and
-//! the legacy in-process net thread and door.
-//!
-//! # Compatibility section
-//!
-//! [`oc::spawn_net_thread`] and the [`ipc`] door are the legacy in-process
-//! owner. The desktop app still runs them in its own process through these
-//! re-exports until the headless runtime takes over and T22 removes the old
-//! owner. Nothing new should depend on them: they live here so the UI-free
-//! cluster has one home and one implementation while the migration runs.
+//! the headless runtime service and its protocol-4 door. There is no
+//! in-process net thread or legacy GUI door: the CLI host owns every harness.
 
 mod util;
 pub use util::{decode_base64, variant_rank};
@@ -22,7 +15,6 @@ pub mod door;
 pub mod dsh;
 pub mod harness;
 pub mod host;
-pub mod ipc;
 pub mod logging;
 pub mod oc;
 pub mod paths;

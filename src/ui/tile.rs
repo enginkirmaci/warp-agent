@@ -4680,6 +4680,7 @@ impl TileView {
                 tip(
                     div()
                         .id("pill-agent")
+                        .debug_selector(|| "pill-agent".into())
                         .flex_shrink_0()
                         .role(Role::ComboBox)
                         .aria_label("Agent")

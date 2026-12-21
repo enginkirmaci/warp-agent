@@ -30,14 +30,6 @@ impl Store {
             self.settings.default_variant_highest,
         );
         tile.rev = Some(cx.new(|_| ()));
-        // switching a draft to dsh warms the shared server so the picker can
-        // list its catalog by the time it opens
-        if crate::harness::shared_server(&harness) {
-            self.ensure_shared_server(cx);
-        }
-        if crate::harness::attached(&harness) {
-            self.ensure_attached(&harness, cx);
-        }
         self.open_tiles.push(tile);
         // the composer's worktree toggle is offered only where it can work
         self.probe_selected_repository();
@@ -84,12 +76,9 @@ impl Store {
             changed = true;
         }
         if changed {
-            if crate::harness::shared_server(&to) {
-                self.ensure_shared_server(cx);
-            }
-            if crate::harness::attached(&to) {
-                self.ensure_attached(&to, cx);
-            }
+            // the picked harness's catalog and agent presets come from the
+            // runtime, so a switch re-reads them through protocol 4
+            self.refresh_catalog(to, cx);
             self.repaint(cx);
         }
     }
@@ -118,10 +107,6 @@ impl Store {
             };
             self.focus_tile(&key, cx);
         }
-        // a new chat is an explicit intent to talk: connect the server if it isn't up
-        if !self.runtimes.contains_key(&ws_path) {
-            self.start_workspace(&ws_path, cx);
-        }
         self.repaint(cx);
     }
 
@@ -142,14 +127,8 @@ impl Store {
             tile.selected_model = None;
             tile.selected_variant = None;
         }
-        // switching a draft to dsh warms the shared server so the model
-        // picker can list its catalog by the time the pill opens
-        if crate::harness::shared_server(&harness) {
-            self.ensure_shared_server(cx);
-        }
-        if crate::harness::attached(&harness) {
-            self.ensure_attached(&harness, cx);
-        }
+        // the runtime owns every harness: a switch asks it for nothing here;
+        // the catalog refresh control and attach snapshot supply the pickers
         let _ = cx;
     }
 
@@ -292,370 +271,9 @@ impl Store {
         if text.is_empty() && attachment_count == 0 {
             return;
         }
-        if self.runtime_mode {
-            self.send_runtime_from_tile(tile_key, cx);
-            return;
-        }
-        if let Some(harness) = self.tile_by_key(tile_key).map(|tile| tile.harness.clone())
-            && !self.harness_enabled(&harness)
-        {
-            self.tile_note(
-                tile_key,
-                &format!(
-                    "{} is disabled. Enable it in Settings to send.",
-                    harness.option_label()
-                ),
-                true,
-                cx,
-            );
-            self.repaint(cx);
-            return;
-        }
-        if self
-            .tile_by_key(tile_key)
-            .is_some_and(|tile| crate::harness::attached(&tile.harness))
-        {
-            self.send_attached_from_tile(tile_key, cx);
-            return;
-        }
-        if let Some(key) = self.tile_net_key_or(tile_key) {
-            self.touch_server_activity(&key);
-        }
-        if self.worktree_guard(tile_key, cx) {
-            return;
-        }
-        if self.worktree_prepare(tile_key, cx) {
-            return;
-        }
-        // a leading `/name` stays as typed; send_core routes it to the
-        // server's /command endpoint, which does the template expansion
-        // an existing chat talks to its own workspace's server; a draft to the selected one
-        let Some(tile) = self.tile_by_key(tile_key) else {
-            return;
-        };
-        let existing_session = tile.session_id.clone();
-        let is_shared_draft =
-            existing_session.is_none() && crate::harness::shared_server(&tile.harness);
-        // an untouched opencode draft has nothing to summarize; do not create
-        // a session just to tell the user that. A custom server `compact`
-        // keeps the normal create-then-/command path.
-        let server_compact = self
-            .tile_commands(tile_key)
-            .iter()
-            .any(|command| command.name == "compact" && command.source != "local");
-        if existing_session.is_none()
-            && crate::harness::workspace_scoped(&tile.harness)
-            && !server_compact
-            && text
-                .strip_prefix('/')
-                .and_then(|rest| rest.split_whitespace().next())
-                == Some("compact")
-        {
-            if let Some(tile) = self.tile_by_key_mut(tile_key) {
-                tile.input.clear();
-                tile.history_index = 0;
-            }
-            self.tile_note(
-                tile_key,
-                "Nothing to compact yet — send a message first.",
-                true,
-                cx,
-            );
-            self.repaint(cx);
-            return;
-        }
-        // a draft talks to the selected workspace's server — except a
-        // background run's draft, which belongs to the workspace its door run
-        // named; the run's registration answers that lookup
-        let draft_ws = self.draft_workspace(tile_key);
-        if let Some(session_id) = &existing_session {
-            if !self.has_runtime(session_id) {
-                // the server idled out: restart it and flow the send when
-                // ServerStarted lands, instead of dead-ending the composer
-                let Some(net_key) = self.net_key_for_session(session_id) else {
-                    return;
-                };
-                let attachments = self
-                    .tile_by_key_mut(tile_key)
-                    .map(|tile| std::mem::take(&mut tile.attachments))
-                    .unwrap_or_default();
-                if let Some(tile) = self.tile_by_key_mut(tile_key) {
-                    tile.input.clear();
-                    tile.history_index = 0;
-                }
-                self.record_prompt(&text);
-                self.pending_session_sends.push((
-                    net_key.clone(),
-                    session_id.clone(),
-                    text,
-                    attachments,
-                ));
-                self.start_server_for_key(&net_key, cx);
-                self.repaint(cx);
-                return;
-            }
-        } else if is_shared_draft {
-            // a shared-server draft needs that server, not the workspace's
-            let shared = self.shared_key();
-            if !self.runtimes.contains_key(&shared) {
-                let folder = draft_ws.clone().unwrap_or_default();
-                let attachments =
-                    std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
-                self.pending_shared_drafts.push((
-                    tile_key.to_string(),
-                    text.clone(),
-                    attachments,
-                    folder,
-                ));
-                let Some(tile) = self.tile_by_key_mut(tile_key) else {
-                    return;
-                };
-                tile.input.clear();
-                tile.history_index = 0;
-                self.record_prompt(&text);
-                self.ensure_shared_server(cx);
-                self.repaint(cx);
-                return;
-            }
-        } else if draft_ws
-            .as_ref()
-            .is_none_or(|ws| !self.runtimes.contains_key(ws))
-        {
-            // no server for the draft's workspace yet: the prompt stays in
-            // the tile until ServerStarted's parked-run pickup sends it
-            return;
-        }
-
-        let attachments: Vec<AttachmentItem> =
-            std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
-        let tile = self.tile_by_key_mut(tile_key).unwrap();
-        let text_to_record = text.clone();
-        tile.input.clear();
-        tile.history_index = 0;
-        self.record_prompt(&text_to_record);
-
-        let Some(tile) = self.tile_by_key(tile_key) else {
-            return;
-        };
-        let is_busy = tile.is_busy(self);
-        let session_id = tile.session_id.clone();
-        if let Some(sid) = &session_id {
-            // the composer text is going out; a saved draft would resurrect it
-            self.ui.drafts.remove(sid);
-        }
-
-        if is_busy {
-            // park the message on this chat; it is sent when that chat goes idle
-            let entry = QueueEntry {
-                session_id: session_id.clone().unwrap(),
-                text: text.clone(),
-                attachments,
-                key: self.next_key,
-            };
-            self.next_key += 1;
-            let key = entry.key;
-            self.queue.push(entry);
-            if let Some(tile) = self.tile_by_key_mut(tile_key) {
-                tile.queue_rows.push(key);
-            }
-            self.repaint(cx);
-            return;
-        }
-
-        if session_id.is_none() {
-            // create the session first; the send continues when the reply lands
-            let ws_key = draft_ws.expect("the draft's server was checked above");
-            let harness = self
-                .tile_by_key(tile_key)
-                .map(|tile| tile.harness.clone())
-                .unwrap_or_default();
-            self.pending_sends
-                .push((tile_key.to_string(), text, attachments));
-            if crate::harness::shared_server(&harness) {
-                self.pending_create_harness
-                    .push_back((ws_key.clone(), harness));
-                let shared = self.shared_key();
-                self.net.send(NetCommand::Request {
-                    ws_key: shared,
-                    request: ApiRequest::CreateSessionIn {
-                        folder: ws_key,
-                        title: DRAFT_TITLE.into(),
-                    },
-                });
-            } else if crate::harness::workspace_scoped(&harness) {
-                self.pending_create_harness
-                    .push_back((ws_key.clone(), harness));
-                self.net.send(NetCommand::Request {
-                    ws_key,
-                    request: ApiRequest::CreateSession {
-                        title: DRAFT_TITLE.into(),
-                    },
-                });
-            } else {
-                // the attached adapter creates its own session when the prompt
-                // is dispatched; drain the placeholder so nothing parks
-                self.pending_sends.pop();
-            }
-            return;
-        }
-        self.send_core(&session_id.unwrap(), text, attachments, cx);
+        self.send_runtime_from_tile(tile_key, cx);
     }
 
-    /// The attached-harness send path: the adapter owns the session and its
-    /// event stream, so this only creates the session when needed, appends the
-    /// optimistic user turn and hands the prompt to the adapter.
-    fn send_attached_from_tile(&mut self, tile_key: &str, cx: &mut Context<Self>) {
-        let Some(harness) = self.tile_by_key(tile_key).map(|tile| tile.harness.clone()) else {
-            return;
-        };
-        let label = crate::harness::label(&harness);
-        let Some(tile) = self.tile_by_key(tile_key) else {
-            return;
-        };
-        let text = tile.input.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        self.ensure_attached(&harness, cx);
-        // The attach may be in flight: `start` blocks on the service, so the
-        // adapter lands on a background executor rather than here. The prompt
-        // stays in the tile (attachments included) and the outcome's handler
-        // resumes it — dropping the send would lose what the person typed.
-        if self.is_attaching(&harness) && !self.attached.contains_key(&harness) {
-            if !self
-                .pending_attached_sends
-                .iter()
-                .any(|(key, waiting)| key == tile_key && waiting == &harness)
-            {
-                self.pending_attached_sends
-                    .push((tile_key.to_string(), harness.clone()));
-            }
-            self.tile_note(tile_key, &format!("Connecting to {label}…"), false, cx);
-            self.repaint(cx);
-            return;
-        }
-        if !self.attached.contains_key(&harness) {
-            let detail = self
-                .attached_status
-                .get(&harness)
-                .cloned()
-                .unwrap_or_else(|| "not attached".into());
-            self.tile_note(
-                tile_key,
-                &format!("{label} is unavailable: {detail}"),
-                true,
-                cx,
-            );
-            self.repaint(cx);
-            return;
-        }
-        let attachments = std::mem::take(&mut self.tile_by_key_mut(tile_key).unwrap().attachments);
-        if !attachments.is_empty() {
-            self.tile_note(
-                tile_key,
-                &format!("{label} file attachments are not wired yet; sending the text only."),
-                false,
-                cx,
-            );
-        }
-        let tile = self.tile_by_key(tile_key).unwrap();
-        let choice = attached_choice(tile);
-        let directory = self
-            .draft_workspace(tile_key)
-            .or_else(|| self.tile_ws_key(tile_key))
-            .map(std::path::PathBuf::from);
-        let existing = tile.session_id.clone();
-        let session_id = match existing {
-            Some(session) => session,
-            None => {
-                let Some(adapter) = self.attached.get_mut(&harness) else {
-                    return;
-                };
-                let created = adapter.create_session(crate::harness::NewSession {
-                    title: Some(DRAFT_TITLE.into()),
-                    parent: None,
-                    directory,
-                    choice,
-                });
-                let Ok(summary) = created else {
-                    let detail = created.unwrap_err().to_string();
-                    self.set_attached_status(&harness, detail.clone());
-                    self.tile_note(
-                        tile_key,
-                        &format!("{label} could not create a session: {detail}"),
-                        true,
-                        cx,
-                    );
-                    self.repaint(cx);
-                    return;
-                };
-                let session = summary.id.as_str().to_string();
-                self.tile_by_session
-                    .insert(session.clone(), tile_key.to_string());
-                if let Some(directory) = summary.directory.clone() {
-                    self.workspace_by_session
-                        .insert(session.clone(), directory.to_string_lossy().into_owned());
-                }
-                self.title_by_session
-                    .insert(session.clone(), summary.title.clone());
-                self.ui
-                    .harness_by_session
-                    .insert(session.clone(), harness.clone());
-                if let Some(tile) = self.tile_by_key_mut(tile_key) {
-                    tile.session_id = Some(session.clone());
-                    tile.input.clear();
-                    tile.history_index = 0;
-                }
-                session
-            }
-        };
-        let key = self.next_key;
-        self.next_key += 1;
-        if let Some(tile) = self.tile_by_key_mut(tile_key) {
-            tile.items.push(Arc::new(ChatItem::UserMessage {
-                key,
-                text: text.clone(),
-                created_ms: 0,
-            }));
-            tile.input.clear();
-            tile.history_index = 0;
-        }
-        self.record_prompt(&text);
-        let Some(adapter) = self.attached.get_mut(&harness) else {
-            return;
-        };
-        let result = adapter.send_prompt(
-            &crate::harness::SessionId::new(session_id.clone()),
-            crate::harness::Prompt {
-                text,
-                choice: crate::harness::ModelChoice::default(),
-                background: false,
-                attachments: Vec::new(),
-                command: None,
-            },
-        );
-        match result {
-            Ok(()) => {
-                self.set_running(Some(&session_id), true);
-                self.turn_start_by_session
-                    .insert(session_id, Instant::now());
-            }
-            Err(err) => {
-                let detail = err.to_string();
-                self.set_attached_status(&harness, detail.clone());
-                self.tile_note(
-                    tile_key,
-                    &format!("{label} refused the prompt: {detail}"),
-                    true,
-                    cx,
-                );
-            }
-        }
-        self.repaint(cx);
-    }
-
-    /// The worktree exists: install it as a workspace, start its server, and
-    /// leave the send parked — the `ServerStarted` pickup resumes it.
     pub(super) fn on_worktree_created(
         &mut self,
         tile_key: String,
@@ -673,23 +291,10 @@ impl Store {
             state.branch = branch.clone();
         }
         self.tile_note(&tile_key, &format!("Worktree ready: {branch}"), false, cx);
-        let harness = self
-            .tile_by_key(&tile_key)
-            .map(|tile| tile.harness.clone())
-            .unwrap_or_default();
-        if crate::harness::workspace_scoped(&harness) {
-            // a workspace server belongs to its folder: start the worktree's
-            // and let `ServerStarted` resume the parked send
-            self.start_workspace(&folder, cx);
-        } else if crate::harness::shared_server(&harness) {
-            // the shared server takes the folder per session, so the send can
-            // flow now (or park on the shared server's own start)
-            self.ensure_shared_server(cx);
-            self.send_from_tile(&tile_key, cx);
-        } else {
-            self.ensure_attached(&harness, cx);
-            self.send_from_tile(&tile_key, cx);
-        }
+        // The runtime owns the harness and accepts the worktree folder as the
+        // prompt's workspace, so the parked send resumes as soon as the
+        // checkout exists; nothing has to start a GUI-side server first.
+        self.send_from_tile(&tile_key, cx);
         self.save_state();
         self.repaint(cx);
     }
@@ -786,178 +391,17 @@ impl Store {
             state.pending_send = true;
         }
         self.tile_note(tile_key, &format!("Creating worktree {branch}…"), false, cx);
-        self.net.send(NetCommand::CreateWorktree {
-            tile_key: tile_key.to_string(),
-            repo,
-            branch,
-        });
+        let _ = self
+            .worktree_tx
+            .try_send(worktree_worker::WorktreeCommand::Create {
+                tile_key: tile_key.to_string(),
+                repo,
+                branch,
+            });
         self.repaint(cx);
         true
     }
 
-    pub(super) fn send_core(
-        &mut self,
-        session_id: &str,
-        text: String,
-        attachments: Vec<AttachmentItem>,
-        cx: &mut Context<Self>,
-    ) {
-        let tile_key = self.tile_by_session.get(session_id).cloned();
-        let tile = tile_key.as_deref().and_then(|key| self.tile_by_key(key));
-        let model = tile
-            .and_then(|t| t.selected_model.clone())
-            .filter(|m| m != DEFAULT_MODEL_ENTRY);
-        let variant = tile
-            .and_then(|t| t.selected_variant.clone())
-            .filter(|v| v != DEFAULT_VARIANT_ENTRY);
-        let agent = tile
-            .and_then(|t| t.selected_agent.clone())
-            .filter(|a| a != DEFAULT_AGENT_ENTRY);
-        // dsh commands are a separate RPC (`commands/execute`), not a model
-        // message: a listed command skips the send path entirely. `compact`
-        // is accepted even before the catalog arrives so the first `/compact`
-        // never falls through to the model.
-        let harness = self.session_harness(session_id);
-        let ws_key = self.net_key_for_session(session_id);
-        let slash_name = text
-            .strip_prefix('/')
-            .and_then(|rest| rest.split_whitespace().next())
-            .unwrap_or("");
-        let slash_args = text
-            .strip_prefix('/')
-            .and_then(|rest| rest.split_once(char::is_whitespace))
-            .map(|(_, args)| args.trim())
-            .unwrap_or("");
-        // opencode's compact is app-owned (the server has no such command);
-        // it goes to summarize, never to /session/{id}/command. A custom
-        // server command or skill with that name keeps the /command route.
-        let server_compact = ws_key
-            .as_ref()
-            .and_then(|key| self.commands.get(key))
-            .is_some_and(|commands| {
-                commands
-                    .iter()
-                    .any(|command| command.name == "compact" && command.source != "local")
-            });
-        if crate::harness::workspace_scoped(&harness) && slash_name == "compact" && !server_compact
-        {
-            self.compact_opencode_session(session_id, slash_args, cx);
-            return;
-        }
-        let matched = ws_key
-            .as_ref()
-            .and_then(|key| self.commands.get(key))
-            .and_then(|commands| parse_slash_command(&text, commands));
-        let is_listed_command = matched.as_ref().is_some_and(|(name, _)| {
-            ws_key
-                .as_ref()
-                .and_then(|key| self.commands.get(key))
-                .is_some_and(|commands| {
-                    commands
-                        .iter()
-                        .any(|c| c.name == *name && c.source == "command")
-                })
-        });
-        if crate::harness::shared_server(&harness) && (is_listed_command || slash_name == "compact")
-        {
-            self.execute_harness_command(session_id, text, cx);
-            return;
-        }
-        // a leading `/name args` matching a server command/skill goes to the
-        // /command route: the server expands the template and honors the
-        // command's own agent/model config (subtask skills included). dsh
-        // commands are keyed under the shared server, and its send path
-        // ignores the distinction (dsh expands slash text itself).
-        let command = matched;
-        self.dispatch_send(
-            session_id,
-            PromptPayload {
-                text,
-                attachments,
-                model,
-                variant,
-                agent,
-                command,
-                attempts: 0,
-            },
-            cx,
-        );
-    }
-
-    /// Puts a prompt on the wire: optimistic transcript items, running state,
-    /// auto title, then the net command. The auto-retry path replays a stored
-    /// [`PromptPayload`] through here unchanged.
-    fn dispatch_send(&mut self, session_id: &str, payload: PromptPayload, cx: &mut Context<Self>) {
-        let Some(ws_key) = self.net_key_for_session(session_id) else {
-            return;
-        };
-        let tile_key = self.tile_by_session.get(session_id).cloned();
-        // verbatim copy for the auto-retry path (attachment bytes are Arc'd)
-        self.last_prompt_by_session
-            .insert(session_id.to_string(), payload.clone());
-        let sent_at = Instant::now();
-        if let Some(tile_key) = &tile_key {
-            let mut items: Vec<Arc<ChatItem>> = Vec::new();
-            if !payload.text.is_empty() {
-                items.push(Arc::new(ChatItem::UserMessage {
-                    key: self.next_key,
-                    text: payload.text.clone(),
-                    created_ms: 0, // rendered with no time label, like "now"
-                }));
-                self.next_key += 1;
-            }
-            for attachment in &payload.attachments {
-                if attachment.is_image() {
-                    items.push(Arc::new(ChatItem::Image {
-                        key: format!("local{}", self.next_key),
-                        file_name: attachment.file_name.clone(),
-                        png: Arc::clone(&attachment.data),
-                        created_ms: 0,
-                    }));
-                } else {
-                    items.push(Arc::new(ChatItem::SystemNote {
-                        key: self.next_key,
-                        text: format!("Attachment: {}", attachment.file_name),
-                        is_error: false,
-                    }));
-                }
-                self.next_key += 1;
-            }
-            if let Some(tile) = self.tile_by_key_mut(tile_key) {
-                tile.items.extend(items);
-            }
-        }
-        self.set_running(Some(session_id), true);
-        self.turn_start_by_session
-            .insert(session_id.to_string(), sent_at);
-        let title_seed = if !payload.text.is_empty() {
-            payload.text.clone()
-        } else {
-            payload
-                .attachments
-                .first()
-                .map(|a| a.file_name.clone())
-                .unwrap_or_else(|| DRAFT_TITLE.into())
-        };
-        self.auto_title(session_id, &title_seed);
-        self.net.send(NetCommand::SendMessage {
-            ws_key,
-            session_id: session_id.to_string(),
-            text: payload.text,
-            model: payload.model,
-            variant: payload.variant,
-            agent: payload.agent,
-            attachments: payload
-                .attachments
-                .into_iter()
-                .map(|a| (a.file_name, a.mime, a.data))
-                .collect(),
-            command: payload.command,
-        });
-        self.repaint(cx);
-    }
-
-    /// Steer: jump the queue and interrupt the running turn so this prompt runs next.
     pub fn steer_queued(&mut self, queue_key: usize, cx: &mut Context<Self>) {
         let Some(index) = self.queue.iter().position(|e| e.key == queue_key) else {
             return;
@@ -972,7 +416,18 @@ impl Store {
             if let Some(tile) = self.tile_by_key_mut(&tile_key) {
                 tile.queue_rows.retain(|k| *k != queue_key);
             }
-            self.send_core(&entry.session_id, entry.text, entry.attachments, cx);
+            let choice = self
+                .tile_by_key(&tile_key)
+                .map(attached_choice)
+                .unwrap_or_default();
+            self.runtime_dispatch_prompt(
+                &tile_key,
+                Some(entry.session_id.clone()),
+                entry.text,
+                entry.attachments,
+                choice,
+                cx,
+            );
             return;
         }
         // put it in front; the running turn's idle then sends this one first
@@ -1042,7 +497,21 @@ impl Store {
         {
             tile.queue_rows.retain(|k| *k != entry.key);
         }
-        self.send_core(session_id, entry.text, entry.attachments, cx);
+        let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {
+            return;
+        };
+        let choice = self
+            .tile_by_key(&tile_key)
+            .map(attached_choice)
+            .unwrap_or_default();
+        self.runtime_dispatch_prompt(
+            &tile_key,
+            Some(session_id.to_string()),
+            entry.text,
+            entry.attachments,
+            choice,
+            cx,
+        );
     }
 
     /// Marks a session for an automatic resend when its next idle lands.
@@ -1079,7 +548,7 @@ impl Store {
         let Some(payload) = self.last_prompt_by_session.get(session_id).cloned() else {
             return;
         };
-        self.dispatch_send(session_id, payload, cx);
+        self.runtime_retry_session(session_id, &payload, cx);
     }
 
     pub fn abort_tile(&mut self, tile_key: &str, cx: &mut Context<Self>) {
@@ -1089,73 +558,14 @@ impl Store {
         let Some(session_id) = tile.session_id.clone() else {
             return;
         };
-        if self.runtime_mode {
-            let _ = self.runtime_cancel_session(&session_id, cx);
-            return;
-        }
-        if !self.is_busy(&session_id) || !self.has_runtime(&session_id) {
-            return;
-        }
-        let ws_key = self.net_key_for_session(&session_id).unwrap();
-        self.net.send(NetCommand::Request {
-            ws_key,
-            request: ApiRequest::Abort {
-                session_id: session_id.clone(),
-            },
-        });
-        let _ = cx;
+        let _ = self.runtime_cancel_session(&session_id, cx);
     }
 
     pub fn stop_running(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if self.runtime_mode {
-            self.runtime_cancel_session(session_id, cx);
-            return;
-        }
-        let Some(ws_key) = self.net_key_for_session(session_id) else {
-            return;
-        };
         self.retry_due_by_session.remove(session_id);
-        // a subagent's run is its own activation: the adapter routes it
-        // through the child's own endpoint, keyed by the lineage's net key
-        self.net.send(NetCommand::Request {
-            ws_key,
-            request: ApiRequest::Abort {
-                session_id: session_id.to_string(),
-            },
-        });
-        self.repaint(cx);
+        self.runtime_cancel_session(session_id, cx);
     }
 
-    fn auto_title(&mut self, session_id: &str, text: &str) {
-        let Some(tile) = self.tile_for_session(session_id) else {
-            return;
-        };
-        if !tile.auto_title_pending {
-            return;
-        }
-        if let Some(tile) = self.tile_for_session_mut(session_id) {
-            tile.auto_title_pending = false;
-        }
-        let title = derive_title(text);
-        let Some(ws_key) = self.net_key_for_session(session_id) else {
-            return;
-        };
-        self.net.send(NetCommand::Request {
-            ws_key,
-            request: ApiRequest::RenameSession {
-                session_id: session_id.to_string(),
-                title,
-            },
-        });
-    }
-
-    // ---- prompt history ----
-
-    /// Records one sent prompt in the ↑ history. The list is one global,
-    /// oldest-first queue: a repeat moves to the end (so the newest entry is
-    /// always the last) and the cap drops the oldest. `ui.prompt_history` is
-    /// the persisted mirror, written here — not at quit — so a crash keeps the
-    /// prompt that was just sent.
     pub(super) fn record_prompt(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
@@ -1277,18 +687,6 @@ impl Store {
         let Some(session_id) = tile.session_id.clone() else {
             return;
         };
-        let Some(ws_key) = self.net_key_for_session(&session_id) else {
-            return;
-        };
-        if !self.runtimes.contains_key(&ws_key) {
-            self.tile_note(
-                tile_key,
-                "This chat's workspace server is stopped — start it to fork.",
-                true,
-                cx,
-            );
-            return;
-        }
         let stop_text = tile.peek_sent_prompt_key(stop_key);
         if stop_text.trim().is_empty() {
             return;
@@ -1299,21 +697,32 @@ impl Store {
             .effective_workspace_path(&session_id)
             .unwrap_or_default();
         let harness = self.session_harness(&session_id);
-        self.pending_create_harness
-            .push_back((folder.clone(), harness.clone()));
-        let request = if crate::harness::shared_server(&harness) {
-            ApiRequest::CreateForkSessionIn {
-                folder,
-                title,
-                context,
+        if !folder.is_empty()
+            && !self
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == folder)
+        {
+            self.install_workspace(&folder, cx);
+        }
+        // A fork is a transcript-seeded draft: the runtime creates the new
+        // session when the person sends it, so the GUI never mints a session
+        // behind the runtime's ownership.
+        let key = {
+            let new_tile = self.create_tile(cx);
+            let key = new_tile.key.clone();
+            if let Some(tile) = self.tile_by_key_mut(&key) {
+                tile.harness = harness;
+                tile.title = title;
+                tile.input = context;
+                tile.auto_title_pending = false;
             }
-        } else if crate::harness::workspace_scoped(&harness) {
-            ApiRequest::CreateForkSession { title, context }
-        } else {
-            return;
+            key
         };
-        self.net.send(NetCommand::Request { ws_key, request });
-        let _ = cx;
+        self.focus_tile(&key, cx);
+        self.persist_tiles();
+        self.save_state();
+        self.repaint(cx);
     }
 
     /// Shift+Tab in the composer: next entry in the agent list, wrapping;

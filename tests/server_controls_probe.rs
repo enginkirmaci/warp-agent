@@ -235,12 +235,12 @@ fn server_settings_arm_draws_a_row_for_every_registry_harness(cx: &mut TestAppCo
             "the attached harness's server row draws for {label}"
         );
         assert!(
-            store.read_with(cx, |store, _| store.attached_status(id).is_none()),
-            "a harness that never attached has no status, so the row reads stopped"
+            store.read_with(cx, |store, _| store.harness_server(id).state == "stopped"),
+            "a harness the runtime has not started reads stopped"
         );
         assert!(
-            store.read_with(cx, |store, _| store.attached(id).is_none()),
-            "the arm draws Start, not Stop, for a harness with no adapter"
+            store.read_with(cx, |store, _| !store.harness_server(id).live),
+            "the arm draws Start, not Stop, for a harness the runtime has not started"
         );
     }
 

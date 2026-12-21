@@ -3,22 +3,53 @@
 //! creates the worktree before it creates a session.
 //!
 //! The git call itself lives in `warpui-kit-worktree` and is tested there
-//! against real repositories; here the net thread's answer and the creation
-//! result arrive as the same events it sends in the app, so the probe covers
-//! the state machine and not a fake git.
-//!
-//! T24b handoff: the runtime send path has no GUI-owned worktree worker yet
-//! (repository probes, create/attach and resume). The store is the production
-//! runtime store; only these worktree UI events are injected directly through
-//! `Store::on_net_event`, and `probe_enable_worktree_prepare` stands in for the
-//! missing prepare step until that worker replaces it.
+//! against real repositories; here the real GUI-owned worktree worker runs it
+//! against real git repositories and reports on the store's runtime outcome
+//! lane, exactly as the app does. No event is injected through a legacy lane.
 
 mod client_support;
 use client_support::runtime::HomeGuard;
 
 use gpui::{TestAppContext, px};
-use std::path::PathBuf;
-use warp_agent::store::{ChatItem, SessionItem, Store, UiEvent, WorktreeView};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use warp_agent::store::{ChatItem, SessionItem, Store, WorktreeView};
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A real repository. Without a commit the kit refuses to branch, which is the
+/// failure the creation probe needs.
+fn make_repo(path: &Path, commit: bool) {
+    std::fs::create_dir_all(path).expect("repository folder");
+    git(path, &["init", "-q"]);
+    if commit {
+        git(path, &["config", "user.email", "probe@example.invalid"]);
+        git(path, &["config", "user.name", "Probe"]);
+        std::fs::write(path.join("README.md"), "probe\n").expect("commit file");
+        git(path, &["add", "README.md"]);
+        git(path, &["commit", "-qm", "init"]);
+    }
+}
+
+fn init_theme(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+}
 
 fn notes(store: &Store, key: &str) -> Vec<(String, bool)> {
     store
@@ -37,26 +68,46 @@ fn notes(store: &Store, key: &str) -> Vec<(String, bool)> {
         .unwrap_or_default()
 }
 
-fn setup(cx: &mut TestAppContext, name: &str) -> (HomeGuard, PathBuf, gpui::Entity<Store>) {
-    let home = HomeGuard::new(name);
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let fonts = warp_agent::theme::active_tokens();
-        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+fn wait_repository(
+    home: &HomeGuard,
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<Store>,
+    folder: &str,
+) {
+    home.wait_until(cx, store, "the repository probe answers", |store| {
+        store.is_repository_folder(folder)
     });
+}
+
+fn setup_repo(
+    cx: &mut TestAppContext,
+    name: &str,
+    commit: bool,
+) -> (HomeGuard, PathBuf, gpui::Entity<Store>) {
+    let home = HomeGuard::new(name);
+    init_theme(cx);
     let workspace = home.home.join("workspace");
-    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    make_repo(&workspace, commit);
     let store = home.attach(cx);
-    store.update(cx, |store, _cx| store.probe_enable_worktree_prepare());
     let folder = workspace.to_string_lossy().to_string();
     store.update(cx, |store, cx| store.add_workspace(&folder, cx));
+    wait_repository(&home, cx, &store, &folder);
     (home, workspace, store)
+}
+
+fn setup(cx: &mut TestAppContext, name: &str) -> (HomeGuard, PathBuf, gpui::Entity<Store>) {
+    setup_repo(cx, name, true)
 }
 
 #[gpui_kit::gpui::test]
 fn the_toggle_is_offered_only_where_the_workspace_is_a_repository(cx: &mut TestAppContext) {
-    let (home, workspace, store) = setup(cx, "worktree-toggle");
+    let home = HomeGuard::new("worktree-toggle");
+    init_theme(cx);
+    let workspace = home.home.join("workspace");
+    make_repo(&workspace, true);
     let folder = workspace.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    store.update(cx, |store, cx| store.add_workspace(&folder, cx));
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         store.focused_tile.clone().expect("a focused draft")
@@ -66,16 +117,7 @@ fn the_toggle_is_offered_only_where_the_workspace_is_a_repository(cx: &mut TestA
     let view: WorktreeView = store.read_with(cx, |store, _| store.worktree_view(&key));
     assert!(!view.visible);
 
-    store.update(cx, |store, cx| {
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
-    });
+    wait_repository(&home, cx, &store, &folder);
     let view = store.read_with(cx, |store, _| store.worktree_view(&key));
     assert!(view.visible, "a repository workspace offers the toggle");
 
@@ -85,15 +127,10 @@ fn the_toggle_is_offered_only_where_the_workspace_is_a_repository(cx: &mut TestA
     let plain_folder = plain.to_string_lossy().to_string();
     store.update(cx, |store, cx| {
         store.add_workspace(&plain_folder, cx);
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: plain_folder.clone(),
-                repository: None,
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         store.new_chat(cx);
+    });
+    home.wait_until(cx, &store, "the plain folder's probe answers", |store| {
+        store.repository_known(&plain_folder) && !store.is_repository_folder(&plain_folder)
     });
     let plain_key = store.read_with(cx, |store, _| {
         store.focused_tile.clone().expect("a focused draft")
@@ -109,14 +146,6 @@ fn the_first_send_names_the_branch_after_the_prompt(cx: &mut TestAppContext) {
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Fix the login retry".into();
         }
@@ -145,6 +174,7 @@ fn the_first_send_names_the_branch_after_the_prompt(cx: &mut TestAppContext) {
     let view = store.read_with(cx, |store, _| store.worktree_view(&key));
     assert_eq!(view.branch, "agent/fix-the-login-retry");
     assert!(view.creating, "the first send creates the worktree");
+    let _ = folder;
 }
 
 #[gpui_kit::gpui::test]
@@ -154,14 +184,6 @@ fn the_first_send_creates_the_worktree_before_the_session(cx: &mut TestAppContex
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Fix the login retry".into();
         }
@@ -201,42 +223,36 @@ fn the_first_send_creates_the_worktree_before_the_session(cx: &mut TestAppContex
     store.update(cx, |store, cx| store.send_from_tile(&key, cx));
     let system_notes = store.read_with(cx, |store, _| notes(store, &key));
     assert_eq!(system_notes.len(), 1, "no second creation note");
+    let _ = folder;
 }
 
 #[gpui_kit::gpui::test]
 fn a_created_worktree_becomes_the_chats_workspace(cx: &mut TestAppContext) {
-    let (_home, workspace, store) = setup(cx, "worktree-created");
+    let (home, workspace, store) = setup(cx, "worktree-created");
     let folder = workspace.to_string_lossy().to_string();
     let worktree_folder = workspace
         .join(".worktrees")
         .join("agent-fix-the-login-retry");
-    std::fs::create_dir_all(&worktree_folder).expect("worktree folder");
-    let worktree_folder = worktree_folder.to_string_lossy().to_string();
+    let expected = worktree_folder.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Fix the login retry".into();
         }
         store.toggle_worktree(&key, cx);
         store.send_from_tile(&key, cx);
-        store.on_net_event(
-            UiEvent::WorktreeCreated {
-                tile_key: key.clone(),
-                folder: worktree_folder.clone(),
-                branch: "agent/fix-the-login-retry".into(),
-            },
-            cx,
-        );
         key
+    });
+
+    // the GUI-owned worker really creates the checkout and its outcome lands
+    // on the store's outcome lane
+    home.wait_until(cx, &store, "the worktree exists", |store| {
+        store
+            .tile_by_key(&key)
+            .and_then(|tile| tile.worktree.as_ref())
+            .and_then(|worktree| worktree.folder.clone())
+            .is_some()
     });
 
     let (tile_folder, creating, installed) = store.read_with(cx, |store, _| {
@@ -248,46 +264,39 @@ fn a_created_worktree_becomes_the_chats_workspace(cx: &mut TestAppContext) {
             store
                 .workspaces
                 .iter()
-                .any(|workspace| workspace.folder_path() == worktree_folder),
+                .any(|workspace| workspace.folder_path() == expected),
         )
     });
-    assert_eq!(tile_folder.as_deref(), Some(worktree_folder.as_str()));
+    assert_eq!(tile_folder.as_deref(), Some(expected.as_str()));
     assert!(!creating);
     assert!(installed, "the worktree is installed as a workspace");
 
     let view = store.read_with(cx, |store, _| store.worktree_view(&key));
     assert!(view.enabled, "the chat still shows where it runs");
     assert_eq!(view.branch, "agent/fix-the-login-retry");
+    let _ = folder;
 }
 
 #[gpui_kit::gpui::test]
 fn a_failed_creation_keeps_the_send_in_the_composer(cx: &mut TestAppContext) {
-    let (_home, workspace, store) = setup(cx, "worktree-failed");
+    // a repository with no commit yet: the kit refuses to branch from nothing
+    let (home, workspace, store) = setup_repo(cx, "worktree-failed", false);
     let folder = workspace.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Fix the login retry".into();
         }
         store.toggle_worktree(&key, cx);
         store.send_from_tile(&key, cx);
-        store.on_net_event(
-            UiEvent::WorktreeFailed {
-                tile_key: key.clone(),
-                error: "fatal: a branch named 'agent/fix-the-login-retry' already exists".into(),
-            },
-            cx,
-        );
         key
+    });
+
+    home.wait_until(cx, &store, "the failed creation is reported", |store| {
+        notes(store, &key)
+            .iter()
+            .any(|(text, is_error)| *is_error && text.contains("Could not create the worktree"))
     });
 
     let (creating, pending_send, input) = store.read_with(cx, |store, _| {
@@ -298,14 +307,7 @@ fn a_failed_creation_keeps_the_send_in_the_composer(cx: &mut TestAppContext) {
     assert!(!creating, "the toggle is usable again");
     assert!(!pending_send, "nothing is parked waiting for a server");
     assert_eq!(input, "Fix the login retry");
-
-    let system_notes = store.read_with(cx, |store, _| notes(store, &key));
-    assert!(
-        system_notes
-            .iter()
-            .any(|(text, is_error)| *is_error && text.contains("Could not create the worktree")),
-        "the failure is reported: {system_notes:?}"
-    );
+    let _ = folder;
 }
 
 #[gpui_kit::gpui::test]
@@ -315,19 +317,12 @@ fn the_composer_renders_with_the_worktree_toggle(cx: &mut TestAppContext) {
     store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: folder.clone(),
-                repository: Some(folder.clone()),
-                worktrees: Vec::new(),
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Fix the login retry".into();
         }
         store.toggle_worktree(&key, cx);
     });
+    let _ = folder;
 
     // the real window: the toggle and the branch field live in the composer,
     // so a render that reaches them is the check
@@ -381,11 +376,21 @@ fn the_composer_renders_with_the_worktree_toggle(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_worktree_lists_its_chats_under_its_repository(cx: &mut TestAppContext) {
-    let (home, workspace, store) = setup(cx, "worktree-nest");
-    let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-one");
-    std::fs::create_dir_all(&worktree).expect("worktree folder");
-    let worktree = worktree.to_string_lossy().to_string();
+    let home = HomeGuard::new("worktree-nest");
+    init_theme(cx);
+    let repo = home.home.join("workspace");
+    make_repo(&repo, true);
+    let created = warpui_kit_worktree::create(&repo, "agent/one").expect("worktree");
+    let worktree = created.path.to_string_lossy().to_string();
+    let repo = repo.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    store.update(cx, |store, cx| store.add_workspace(&repo, cx));
+    home.wait_until(cx, &store, "the repository lists its worktree", |store| {
+        store
+            .worktrees_of(&repo)
+            .iter()
+            .any(|entry| entry.folder == worktree)
+    });
 
     store.update(cx, |store, cx| {
         store.add_workspace(&worktree, cx);
@@ -406,14 +411,6 @@ fn a_worktree_lists_its_chats_under_its_repository(cx: &mut TestAppContext) {
                 draft_title: String::new(),
             });
         }
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/one".into())],
-            },
-            cx,
-        );
     });
 
     let (window, cx) =
@@ -496,29 +493,27 @@ fn a_worktree_lists_its_chats_under_its_repository(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn a_worktree_chat_installs_its_missing_repository(cx: &mut TestAppContext) {
     let home = HomeGuard::new("worktree-parent");
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        let fonts = warp_agent::theme::active_tokens();
-        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
-    });
+    init_theme(cx);
     let repo = home.home.join("repo");
-    let worktree = repo.join(".worktrees").join("agent-one");
-    std::fs::create_dir_all(&worktree).expect("worktree folder");
+    make_repo(&repo, true);
+    let created = warpui_kit_worktree::create(&repo, "agent/one").expect("worktree");
+    let worktree = created.path.to_string_lossy().to_string();
     let repo = repo.to_string_lossy().to_string();
-    let worktree = worktree.to_string_lossy().to_string();
     let store = home.attach(cx);
     store.update(cx, |store, cx| {
-        store.probe_enable_worktree_prepare();
         store.add_workspace(&worktree, cx);
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/one".into())],
-            },
-            cx,
-        );
     });
+    home.wait_until(
+        cx,
+        &store,
+        "the worktree's probe installs its repository",
+        |store| {
+            store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == repo)
+        },
+    );
 
     let workspaces: Vec<String> = store.read_with(cx, |store, _| {
         store
@@ -536,21 +531,23 @@ fn a_worktree_chat_installs_its_missing_repository(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_worktree_offers_no_second_worktree(cx: &mut TestAppContext) {
-    let (home, workspace, store) = setup(cx, "worktree-no-second");
+    let home = HomeGuard::new("worktree-no-second");
+    init_theme(cx);
+    let workspace = home.home.join("workspace");
+    make_repo(&workspace, true);
+    let created = warpui_kit_worktree::create(&workspace, "agent/one").expect("worktree");
+    let worktree = created.path.to_string_lossy().to_string();
     let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-one");
-    std::fs::create_dir_all(&worktree).expect("worktree folder");
-    let worktree = worktree.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    store.update(cx, |store, cx| store.add_workspace(&repo, cx));
+    home.wait_until(cx, &store, "the repository lists its worktree", |store| {
+        store
+            .worktrees_of(&repo)
+            .iter()
+            .any(|entry| entry.folder == worktree)
+    });
 
     let key = store.update(cx, |store, cx| {
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/one".into())],
-            },
-            cx,
-        );
         store.add_workspace(&worktree, cx);
         store.new_chat(cx);
         store.focused_tile.clone().expect("a focused draft")
@@ -569,21 +566,23 @@ fn a_worktree_offers_no_second_worktree(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_sidebar_new_chat_button_reaches_a_worktree(cx: &mut TestAppContext) {
-    let (home, workspace, store) = setup(cx, "worktree-new-chat");
+    let home = HomeGuard::new("worktree-new-chat");
+    init_theme(cx);
+    let workspace = home.home.join("workspace");
+    make_repo(&workspace, true);
+    let created = warpui_kit_worktree::create(&workspace, "agent/one").expect("worktree");
+    let worktree = created.path.to_string_lossy().to_string();
     let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-one");
-    std::fs::create_dir_all(&worktree).expect("worktree folder");
-    let worktree = worktree.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    store.update(cx, |store, cx| store.add_workspace(&repo, cx));
+    home.wait_until(cx, &store, "the repository lists its worktree", |store| {
+        store
+            .worktrees_of(&repo)
+            .iter()
+            .any(|entry| entry.folder == worktree)
+    });
 
     store.update(cx, |store, cx| {
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/one".into())],
-            },
-            cx,
-        );
         // nobody opened the checkout: the button opens it and drafts there
         store.new_chat_in_folder(&worktree, cx);
     });
@@ -613,26 +612,23 @@ fn the_sidebar_new_chat_button_reaches_a_worktree(cx: &mut TestAppContext) {
 /// copies the worktree's full path.
 #[gpui_kit::gpui::test]
 fn a_worktree_chat_names_its_repo_and_branch_in_the_head(cx: &mut TestAppContext) {
-    let (home, workspace, store) = setup(cx, "worktree-head");
-    let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-one");
-    std::fs::create_dir_all(&worktree).expect("worktree folder");
-    let worktree = worktree.to_string_lossy().to_string();
+    let home = HomeGuard::new("worktree-head");
+    init_theme(cx);
+    let workspace = home.home.join("workspace");
+    make_repo(&workspace, true);
+    let created = warpui_kit_worktree::create(&workspace, "agent/one").expect("worktree");
+    let worktree = created.path.to_string_lossy().to_string();
+    let store = home.attach(cx);
 
     store.update(cx, |store, cx| {
         // the door opens the checkout as a workspace before any session exists
         store.new_chat_in_folder(&worktree, cx);
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: worktree.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/one".into())],
-            },
-            cx,
-        );
     });
     let key = store.read_with(cx, |store, _| {
         store.focused_tile.clone().expect("a focused draft")
+    });
+    home.wait_until(cx, &store, "the worktree identity lands", |store| {
+        store.tile_worktree_identity(&key).is_some()
     });
     let identity = store
         .read_with(cx, |store, _| store.tile_worktree_identity(&key))
@@ -720,7 +716,6 @@ fn a_worktree_chat_names_its_repo_and_branch_in_the_head(cx: &mut TestAppContext
 #[gpui_kit::gpui::test]
 fn a_composer_worktree_names_its_draft_branch_before_the_probe(cx: &mut TestAppContext) {
     let (home, workspace, store) = setup(cx, "worktree-head-draft-branch");
-    std::fs::create_dir_all(workspace.join(".git")).expect("repository marker");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-one");
     std::fs::create_dir_all(&worktree).expect("worktree folder");
@@ -759,39 +754,28 @@ fn a_composer_worktree_names_its_draft_branch_before_the_probe(cx: &mut TestAppC
 
 #[gpui_kit::gpui::test]
 fn a_missing_worktree_blocks_the_send_and_offers_a_restore(cx: &mut TestAppContext) {
-    let (_home, workspace, store) = setup(cx, "worktree-missing");
-    // the restore finds the repository by walking up to a `.git`
-    std::fs::create_dir_all(workspace.join(".git")).expect("git marker");
-    let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-gone");
-    std::fs::create_dir_all(&worktree).expect("checkout");
-    let worktree = worktree.to_string_lossy().to_string();
-
+    let (home, workspace, store) = setup(cx, "worktree-missing");
+    let worktree = workspace
+        .join(".worktrees")
+        .join("agent-keep-this-chat-going");
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/gone".into())],
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "Keep this chat going".into();
         }
         store.toggle_worktree(&key, cx);
         store.send_from_tile(&key, cx);
-        store.on_net_event(
-            UiEvent::WorktreeCreated {
-                tile_key: key.clone(),
-                folder: worktree.clone(),
-                branch: "agent/gone".into(),
-            },
-            cx,
-        );
         key
+    });
+    let expected = worktree.to_string_lossy().to_string();
+    home.wait_until(cx, &store, "the worktree exists", |store| {
+        store
+            .tile_by_key(&key)
+            .and_then(|tile| tile.worktree.as_ref())
+            .and_then(|worktree| worktree.folder.clone())
+            .as_deref()
+            == Some(expected.as_str())
     });
 
     // the checkout disappears underneath the chat
@@ -834,53 +818,52 @@ fn a_missing_worktree_blocks_the_send_and_offers_a_restore(cx: &mut TestAppConte
             .any(|(text, _)| text.contains("Restoring the worktree")),
         "{notes_while_restoring:?}"
     );
-    store.update(cx, |store, cx| {
-        store.on_net_event(
-            UiEvent::WorktreeAttached {
-                tile_key: key.clone(),
-                folder: worktree.clone(),
-                branch: "agent/gone".into(),
-                error: None,
-            },
-            cx,
-        );
+    home.wait_until(cx, &store, "the worktree is attached again", |store| {
+        !store.worktree_view(&key).missing
+            && store
+                .tile_by_key(&key)
+                .and_then(|tile| tile.worktree.as_ref())
+                .and_then(|worktree| worktree.folder.clone())
+                .as_deref()
+                == Some(expected.as_str())
     });
-    let view = store.read_with(cx, |store, _| store.worktree_view(&key));
-    assert!(!view.missing, "the chat runs again after the restore");
+    assert!(worktree.is_dir(), "the worker re-attached the checkout");
 }
 
 #[gpui_kit::gpui::test]
 fn the_guard_clears_when_the_folder_comes_back(cx: &mut TestAppContext) {
-    let (_home, workspace, store) = setup(cx, "worktree-back");
-    let repo = workspace.to_string_lossy().to_string();
-    let worktree = workspace.join(".worktrees").join("agent-back");
-    std::fs::create_dir_all(&worktree).expect("checkout");
-    let worktree = worktree.to_string_lossy().to_string();
+    let (home, workspace, store) = setup(cx, "worktree-back");
+    let worktree = workspace
+        .join(".worktrees")
+        .join("agent-fix-the-login-retry");
+    let expected = worktree.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/back".into())],
-            },
-            cx,
-        );
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.input = "Fix the login retry".into();
+        }
         store.toggle_worktree(&key, cx);
         store.send_from_tile(&key, cx);
-        store.on_net_event(
-            UiEvent::WorktreeCreated {
-                tile_key: key.clone(),
-                folder: worktree.clone(),
-                branch: "agent/back".into(),
-            },
-            cx,
-        );
         key
     });
+    home.wait_until(cx, &store, "the worktree exists", |store| {
+        store
+            .tile_by_key(&key)
+            .and_then(|tile| tile.worktree.as_ref())
+            .and_then(|worktree| worktree.folder.clone())
+            .is_some()
+    });
+    let folder = store.read_with(cx, |store, _| {
+        store
+            .tile_by_key(&key)
+            .and_then(|tile| tile.worktree.as_ref())
+            .and_then(|worktree| worktree.folder.clone())
+            .expect("a worktree folder")
+    });
+    assert_eq!(folder, expected);
 
-    std::fs::remove_dir_all(&worktree).expect("delete");
+    std::fs::remove_dir_all(&folder).expect("delete");
     store.update(cx, |store, cx| {
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "one".into();
@@ -890,7 +873,7 @@ fn the_guard_clears_when_the_folder_comes_back(cx: &mut TestAppContext) {
     assert!(store.read_with(cx, |store, _| store.worktree_view(&key).missing));
 
     // someone restores the folder by hand: the next send clears the alarm
-    std::fs::create_dir_all(&worktree).expect("restore");
+    std::fs::create_dir_all(&folder).expect("restore");
     store.update(cx, |store, cx| store.send_from_tile(&key, cx));
     let view = store.read_with(cx, |store, _| store.worktree_view(&key));
     assert!(!view.missing, "a present checkout clears the guard");
@@ -898,22 +881,14 @@ fn the_guard_clears_when_the_folder_comes_back(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_composer_offers_restore_for_a_missing_checkout(cx: &mut TestAppContext) {
-    let (_home, workspace, store) = setup(cx, "worktree-restore-ui");
-    let repo = workspace.to_string_lossy().to_string();
+    let (home, workspace, store) = setup(cx, "worktree-restore-ui");
+    // the restore finds the repository by walking up to a `.git`
     let worktree = workspace.join(".worktrees").join("agent-ui");
     std::fs::create_dir_all(&worktree).expect("checkout");
     let worktree = worktree.to_string_lossy().to_string();
     store.update(cx, |store, cx| {
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
-        store.on_net_event(
-            UiEvent::RepositoryProbed {
-                folder: repo.clone(),
-                repository: Some(repo.clone()),
-                worktrees: vec![(worktree.clone(), "agent/ui".into())],
-            },
-            cx,
-        );
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "ui".into();
             // a chat that already ran in that checkout
@@ -937,4 +912,5 @@ fn the_composer_offers_restore_for_a_missing_checkout(cx: &mut TestAppContext) {
         cx.debug_bounds("worktree-restore").is_some(),
         "the missing checkout offers the restore"
     );
+    let _ = home;
 }

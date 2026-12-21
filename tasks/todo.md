@@ -1554,6 +1554,8 @@ land dual runtime owners).
 
 ## T23 — GUI reconnect/recovery, recovered sessions and UI-only commands
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Add runtime loss/reconnect handling and the attached-GUI
 command server: reconcile after CLI crash/restart without duplicate prompts,
 surface recovered runtime-owned chats and pending asks (hidden background runs
@@ -1562,24 +1564,73 @@ stay hidden), respect intentional host shutdown, and serve
 plus focus/second-instance behavior.
 
 **Acceptance criteria:**
-- [ ] Unexpected CLI loss triggers bounded reconnect/ensure and a full
+- [x] Unexpected CLI loss triggers bounded reconnect/ensure and a full
       snapshot/re-subscribe reconciliation; no prompt is resent; recovered
       results/chats and pending asks appear once; graceful host shutdown is
       observed and not immediately undone.
-- [ ] UI-only forwarded commands are performed by the attached GUI with the
+- [x] UI-only forwarded commands are performed by the attached GUI with the
       same workspace/chat/prefill/model/focus semantics; mid-call GUI disconnect
       yields named error; no GUI means `gui-required:`; second launch focuses/
       forwards folders.
-- [ ] External Flow sessions are never shown as chats or auto-prompted; close
+- [x] External Flow sessions are never shown as chats or auto-prompted; close
       window still detaches only; tests use fake CLI/door and existing UI
       assertions.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent` (new reconnect/recovery/GUI-command
-      probes)
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent` — 52 green groups;
+      `runtime_cutover_probe` 15/15, `startup_cutover_probe` 6/6,
+      `client_adapter_probe` 15/15, existing UI/Flow/door probes green.
+- [x] `cargo test --locked -p warp-agent-core` — 14 groups; standalone
+      manifest same 14 groups.
+- [x] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
+      — clean; `cargo fmt --all --check` clean; `cargo build --locked --bins`
+      passed; standalone tree no GPUI/Flow; version `0.1.138` consistent.
+
+**Evidence and notes (2026-12-21):**
+- Runtime reconnect/recovery (`src/store/runtime.rs`, `src/store/mod.rs`,
+  `src/startup.rs`): unexpected loss triggers bounded ensure (max 3/outage,
+  production shared kit helper via injectable seam) and adapter reconnect;
+  graceful `Shutdown` sets intentional flag and never ensures/reconnects.
+  On attach/reattach one serialized worker runs settings→status→subscribe→
+  models→asks→runs with reconciliation buffering both Push and Ask events in
+  wire order and replaying after the snapshot bundle; snapshots apply even if
+  subscribe fails; status/external ownership applied before event/run
+  filtering. Subscribe-before-slow-fetch; no prompt resend.
+- Initial attach and relaunch reconcile runs; runtime restore of saved
+  `open_sessions` works in runtime mode with running/no-terminal/absent runs
+  and waiting asks; newest-first run mapping keeps active latest run per
+  session; cancel targets durable run id after reconnect; recovery marks
+  only terminal/observed runs seen, dedupes recovered notes/in-flight detail
+  fetches, falls back to summary error, queues closed-visible notes until
+  open, surfaces recovered result/interrupted reason once; hidden background/
+  external Flow filtered; pending asks snapshot diffs absent asks while
+  buffered new/resolved asks replay correctly; opening-session guard clears
+  on transcript failure; no debug output.
+- Runtime UI-only commands: `gui-call open-workspace/new-chat` perform
+  workspace/General selection/focus, prefill, auto_send, harness/model/variant
+  in runtime mode (no legacy runtime gate), validate disabled harnesses with
+  named error and no tile/send/focus, create General folder only in the CLI
+  host (off UI thread), reply gui-reply; mid-call disconnect/gui-required/
+  gui-disconnected remain door-owned and tested. Second launch requires
+  explicit `gui-already-attached`, forwards focus/folders, retries normal
+  startup if its control attach succeeds (race probe). Close still detaches
+  only; Flow sheet independent.
+- Core: `host::serve_at` creates General workspace directory off UI thread.
+- Tests: runtime_cutover 15 (relaunch restore/recovered results, reconnect
+  resubscribe/reconcile/asks/Flow hidden/graceful shutdown, active-then-
+  terminal recovery, snapshot-window run completion and ask race, fresh
+  General send, disabled harness gui-call, transcript retry, status pruning,
+  reopen metadata, etc.), startup_cutover 6 (folder forwarding + race), fake
+  door newest-first runs/asks/delays. Independent review `t23-review` failed
+  across rounds on first-attach runs/restore, run mapping order, recovery
+  dedupe/queueing, stale asks, request ordering, second-launch race, disabled
+  harness, General ownership, then active-run seen suppression, opening guard
+  leak, subscribe ordering/loss and ask buffering; all fixed with probes and
+  re-reviewed PASS.
+- Non-blocking handoffs: cross-launch persisted recovered notes not added;
+  post-Attached delayed-detach retry; run-detail fallback not fault-injected;
+  real-CLI General dir probe; parked withdrawn card draw path; T24 legacy
+  cleanup remains.
 
 **Dependencies:** T22, T13, T10/T11.  
 **Files likely touched:** `src/lib.rs`, `src/client.rs`, store reconciliation/

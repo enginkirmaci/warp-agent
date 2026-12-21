@@ -198,7 +198,7 @@ implementation tasks.
 - [x] T21 — GUI protocol-4 client adapter layer
 - [x] T22 — GUI cutover: attach, remove embedded runtime/door, chat/streaming/
       settings/asks through the runtime
-- [ ] T23 — GUI reconnect/recovery, recovered sessions and UI-only commands
+- [x] T23 — GUI reconnect/recovery, recovered sessions and UI-only commands
 - [ ] T24 — GUI probe migration and legacy cleanup
 
 ### Checkpoint: GUI cutover

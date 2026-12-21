@@ -6,59 +6,14 @@
 //! the probe drives the drawn row the way a mouse does and reads the selection
 //! back out of the store.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{
     ChatItem, QuestionEntry, QuestionItem, QuestionOptionItem, SessionItem, Store,
 };
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -140,9 +95,6 @@ fn selected(store: &gpui::Entity<Store>, cx: &mut VisualTestContext, qi: usize) 
 
 #[gpui_kit::gpui::test]
 fn a_question_option_answers_a_mouse_press(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("question-click");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -152,7 +104,7 @@ fn a_question_option_answers_a_mouse_press(cx: &mut TestAppContext) {
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         if let Some(ws) = store
@@ -220,9 +172,6 @@ fn a_question_option_answers_a_mouse_press(cx: &mut TestAppContext) {
 /// choice question is dead.
 #[gpui_kit::gpui::test]
 fn the_custom_answer_field_takes_the_caret(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("question-custom-focus");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -232,7 +181,7 @@ fn the_custom_answer_field_takes_the_caret(cx: &mut TestAppContext) {
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let items = vec![form("probe-chat")];

@@ -18,64 +18,14 @@
 //! idle ones. A probe that read the sort's key list would not prove the window
 //! draws it, so this one reads the cards' painted y positions.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, ChatLayout, ChatState, PermissionItem, Store};
+use warp_agent::store::{ChatItem, ChatLayout, ChatState, PermissionItem};
 use warp_agent::ui::window::{
     STRIP_STATUS_RAIL, STRIP_TIERS, StripRow, WarpWindow, sort_strip_rows,
 };
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -112,7 +62,7 @@ fn window_with<'a>(
         text: "One message, so the transcript has a row to lay out.".into(),
         created_ms: 1,
     }];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         store.settings.chat_layout = layout;
@@ -185,7 +135,6 @@ fn permission(id: &str, session_id: &str) -> ChatItem {
 /// painted boxes, so a view that ignored the count rule fails here.
 #[gpui::test]
 fn nine_chats_stay_a_grid_at_every_width_the_window_draws(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-grid-narrow");
     let (window, keys, cx) = window_with(cx, &home, 9, ChatLayout::Grid);
 
@@ -225,7 +174,6 @@ fn nine_chats_stay_a_grid_at_every_width_the_window_draws(cx: &mut TestAppContex
 /// A grid of two chats is one row of two, and the pair fills the grid.
 #[gpui::test]
 fn two_chats_share_one_row(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-grid-two");
     let (window, keys, cx) = window_with(cx, &home, 2, ChatLayout::Grid);
 
@@ -248,7 +196,6 @@ fn two_chats_share_one_row(cx: &mut TestAppContext) {
 /// what a stacked layout would not do.
 #[gpui::test]
 fn focus_layout_keeps_the_strip_beside_the_chat(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-focus-strip");
     let (window, keys, cx) = window_with(cx, &home, 3, ChatLayout::FocusStrip);
 
@@ -320,7 +267,6 @@ fn strip_tier_is_card(width: f32) -> bool {
 /// and takes room from the chat — the strip never had width of its own.
 #[gpui::test]
 fn focus_layout_draws_no_strip_with_one_chat(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-focus-solo");
     let (window, keys, cx) = window_with(cx, &home, 1, ChatLayout::FocusStrip);
 
@@ -376,7 +322,6 @@ fn focus_layout_draws_no_strip_with_one_chat(cx: &mut TestAppContext) {
 /// none reopened.
 #[gpui::test]
 fn switching_the_layout_moves_the_same_chats(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-switch");
     let (window, keys, cx) = window_with(cx, &home, 4, ChatLayout::Grid);
 
@@ -446,7 +391,6 @@ fn switching_the_layout_moves_the_same_chats(cx: &mut TestAppContext) {
 /// exactly what this probe reads back from the painted cards.
 #[gpui::test]
 fn the_strip_leads_with_the_chat_that_needs_a_person(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-strip-order");
     let (window, _, cx) = window_with(cx, &home, 0, ChatLayout::FocusStrip);
 
@@ -589,7 +533,6 @@ fn the_strip_leads_with_the_chat_that_needs_a_person(cx: &mut TestAppContext) {
 /// assertion, so this reads the frames.
 #[gpui::test]
 fn the_title_bar_button_cycles_the_stage(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("layout-titlebar");
     let (window, _keys, cx) = window_with(cx, &home, 3, ChatLayout::Grid);
     assert!(
@@ -636,7 +579,6 @@ fn the_title_bar_button_cycles_the_stage(cx: &mut TestAppContext) {
 /// chord, so the stage moves without a pointer.
 #[gpui::test]
 fn the_layout_chord_cycles_the_stage(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("layout-chord");
     let (window, _keys, cx) = window_with(cx, &home, 2, ChatLayout::Grid);
     let root = window.read_with(cx, |window, _| window.root_focus_handle());
@@ -674,7 +616,6 @@ fn the_layout_chord_cycles_the_stage(cx: &mut TestAppContext) {
 /// here.
 #[gpui::test]
 fn a_running_strip_chat_turns_and_an_idle_one_holds_still(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-strip-motion");
     let (window, _keys, cx) = window_with(cx, &home, 1, ChatLayout::FocusStrip);
 
@@ -724,7 +665,6 @@ fn a_running_strip_chat_turns_and_an_idle_one_holds_still(cx: &mut TestAppContex
 /// were swapped, which is why a wide strip drew the smallest card.
 #[gpui::test]
 fn the_status_rail_centres_its_badges(cx: &mut TestAppContext) {
-    let _lock = lock();
     let home = HomeGuard::new("stage-strip-rail");
     let (_window, keys, cx) = window_with(cx, &home, 2, ChatLayout::FocusStrip);
 

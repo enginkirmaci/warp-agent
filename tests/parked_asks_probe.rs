@@ -10,62 +10,14 @@
 //! total is private to the window; the a11y dump of the chip is read as a
 //! diagnostic where the headless platform builds a tree at all.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::TestAppContext;
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{
     ChatItem, PermissionItem, QuestionEntry, QuestionItem, SessionItem, Store,
 };
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-parked-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
@@ -152,9 +104,6 @@ fn seed_chat(
 
 #[gpui::test]
 fn a_parked_permission_keeps_a_closed_chat_on_needs_attention(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("closed-permission");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -165,7 +114,7 @@ fn a_parked_permission_keeps_a_closed_chat_on_needs_attention(cx: &mut TestAppCo
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let key = cx.update(|cx| {
         store.update(cx, |store, cx| {
             let key = seed_chat(
@@ -245,9 +194,6 @@ fn a_parked_permission_keeps_a_closed_chat_on_needs_attention(cx: &mut TestAppCo
 
 #[gpui::test]
 fn a_parked_question_counts_the_same_as_a_permission(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("closed-question");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -258,7 +204,7 @@ fn a_parked_question_counts_the_same_as_a_permission(cx: &mut TestAppContext) {
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let key = cx.update(|cx| {
         store.update(cx, |store, cx| {
             seed_chat(
@@ -301,18 +247,22 @@ fn a_parked_question_counts_the_same_as_a_permission(cx: &mut TestAppContext) {
     // the harness settles a parked ask through the reply event, which resolves
     // the parked copy as well as a drawn one (a tile-only scan would leave the
     // closed chat waiting forever)
-    cx.update(|_window, cx| {
-        store.update(cx, |store, cx| {
-            store.on_net_event(
-                warp_agent::store::UiEvent::QuestionReplied {
-                    request_id: "question-parked".into(),
-                    summary: "answered".into(),
-                    result: Ok(()),
-                },
-                cx,
-            );
-        });
-    });
+    home.door.push_attached(serde_json::json!({
+        "event": "ask",
+        "action": "resolved",
+        "resolution": {
+            "id": "question-parked",
+            "kind": "question",
+            "outcome": {"kind": "question", "summary": "answered"},
+            "auto_answered": false
+        }
+    }));
+    home.wait_until(
+        cx,
+        &store,
+        "the resolved ask clears the parked question",
+        |store| !store.session_waiting("asking-chat"),
+    );
     draw(cx);
     assert!(
         !store.read_with(cx, |store, _| store.session_waiting("asking-chat")),
@@ -327,9 +277,6 @@ fn a_parked_question_counts_the_same_as_a_permission(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_note_with_no_tile_becomes_a_banner_that_is_taken_once(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("banner");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -340,7 +287,7 @@ fn a_note_with_no_tile_becomes_a_banner_that_is_taken_once(cx: &mut TestAppConte
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     cx.update(|cx| {
         store.update(cx, |store, cx| store.add_workspace(&folder, cx));
     });

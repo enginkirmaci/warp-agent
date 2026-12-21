@@ -6,59 +6,19 @@
 //! against real repositories; here the net thread's answer and the creation
 //! result arrive as the same events it sends in the app, so the probe covers
 //! the state machine and not a fake git.
+//!
+//! T24b handoff: the runtime send path has no GUI-owned worktree worker yet
+//! (repository probes, create/attach and resume). The store is the production
+//! runtime store; only these worktree UI events are injected directly through
+//! `Store::on_net_event`, and `probe_enable_worktree_prepare` stands in for the
+//! missing prepare step until that worker replaces it.
+
+mod client_support;
+use client_support::runtime::HomeGuard;
 
 use gpui::{TestAppContext, px};
-use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{ChatItem, SessionItem, Store, UiEvent, WorktreeView};
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`; the scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn notes(store: &Store, key: &str) -> Vec<(String, bool)> {
     store
@@ -86,7 +46,8 @@ fn setup(cx: &mut TestAppContext, name: &str) -> (HomeGuard, PathBuf, gpui::Enti
     });
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
+    store.update(cx, |store, _cx| store.probe_enable_worktree_prepare());
     let folder = workspace.to_string_lossy().to_string();
     store.update(cx, |store, cx| store.add_workspace(&folder, cx));
     (home, workspace, store)
@@ -94,9 +55,6 @@ fn setup(cx: &mut TestAppContext, name: &str) -> (HomeGuard, PathBuf, gpui::Enti
 
 #[gpui_kit::gpui::test]
 fn the_toggle_is_offered_only_where_the_workspace_is_a_repository(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-toggle");
     let folder = workspace.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
@@ -146,9 +104,6 @@ fn the_toggle_is_offered_only_where_the_workspace_is_a_repository(cx: &mut TestA
 
 #[gpui_kit::gpui::test]
 fn the_first_send_names_the_branch_after_the_prompt(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-branch");
     let folder = workspace.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
@@ -194,9 +149,6 @@ fn the_first_send_names_the_branch_after_the_prompt(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_first_send_creates_the_worktree_before_the_session(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-send");
     let folder = workspace.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
@@ -253,9 +205,6 @@ fn the_first_send_creates_the_worktree_before_the_session(cx: &mut TestAppContex
 
 #[gpui_kit::gpui::test]
 fn a_created_worktree_becomes_the_chats_workspace(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-created");
     let folder = workspace.to_string_lossy().to_string();
     let worktree_folder = workspace
@@ -313,9 +262,6 @@ fn a_created_worktree_becomes_the_chats_workspace(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_failed_creation_keeps_the_send_in_the_composer(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-failed");
     let folder = workspace.to_string_lossy().to_string();
     let key = store.update(cx, |store, cx| {
@@ -364,9 +310,6 @@ fn a_failed_creation_keeps_the_send_in_the_composer(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_composer_renders_with_the_worktree_toggle(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-render");
     let folder = workspace.to_string_lossy().to_string();
     store.update(cx, |store, cx| {
@@ -438,9 +381,6 @@ fn the_composer_renders_with_the_worktree_toggle(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_worktree_lists_its_chats_under_its_repository(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-nest");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-one");
@@ -555,9 +495,6 @@ fn a_worktree_lists_its_chats_under_its_repository(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_worktree_chat_installs_its_missing_repository(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("worktree-parent");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -569,8 +506,9 @@ fn a_worktree_chat_installs_its_missing_repository(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&worktree).expect("worktree folder");
     let repo = repo.to_string_lossy().to_string();
     let worktree = worktree.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
+        store.probe_enable_worktree_prepare();
         store.add_workspace(&worktree, cx);
         store.on_net_event(
             UiEvent::RepositoryProbed {
@@ -598,9 +536,6 @@ fn a_worktree_chat_installs_its_missing_repository(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_worktree_offers_no_second_worktree(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-no-second");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-one");
@@ -634,9 +569,6 @@ fn a_worktree_offers_no_second_worktree(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_sidebar_new_chat_button_reaches_a_worktree(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-new-chat");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-one");
@@ -681,9 +613,6 @@ fn the_sidebar_new_chat_button_reaches_a_worktree(cx: &mut TestAppContext) {
 /// copies the worktree's full path.
 #[gpui_kit::gpui::test]
 fn a_worktree_chat_names_its_repo_and_branch_in_the_head(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-head");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-one");
@@ -790,9 +719,6 @@ fn a_worktree_chat_names_its_repo_and_branch_in_the_head(cx: &mut TestAppContext
 /// probe answers, so the head has a name to show in that gap too.
 #[gpui_kit::gpui::test]
 fn a_composer_worktree_names_its_draft_branch_before_the_probe(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (home, workspace, store) = setup(cx, "worktree-head-draft-branch");
     std::fs::create_dir_all(workspace.join(".git")).expect("repository marker");
     let repo = workspace.to_string_lossy().to_string();
@@ -833,9 +759,6 @@ fn a_composer_worktree_names_its_draft_branch_before_the_probe(cx: &mut TestAppC
 
 #[gpui_kit::gpui::test]
 fn a_missing_worktree_blocks_the_send_and_offers_a_restore(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-missing");
     // the restore finds the repository by walking up to a `.git`
     std::fs::create_dir_all(workspace.join(".git")).expect("git marker");
@@ -928,9 +851,6 @@ fn a_missing_worktree_blocks_the_send_and_offers_a_restore(cx: &mut TestAppConte
 
 #[gpui_kit::gpui::test]
 fn the_guard_clears_when_the_folder_comes_back(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-back");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-back");
@@ -978,9 +898,6 @@ fn the_guard_clears_when_the_folder_comes_back(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_composer_offers_restore_for_a_missing_checkout(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_home, workspace, store) = setup(cx, "worktree-restore-ui");
     let repo = workspace.to_string_lossy().to_string();
     let worktree = workspace.join(".worktrees").join("agent-ui");

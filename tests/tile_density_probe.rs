@@ -11,58 +11,13 @@
 //! send button's bottom fell seven pixels outside the tile's own box. No width
 //! ladder could see it: that pane is 380 px wide, which is merely `Tight`.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, ChatLayout, QueueEntry, SessionItem, Store};
+use warp_agent::store::{ChatItem, ChatLayout, QueueEntry, SessionItem};
 use warp_agent::ui::tile::{TileDensity, TileRoom};
 use warp_agent::ui::window::{WarpWindow, tile_drawn_height};
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -110,7 +65,7 @@ fn mount<'a>(
             created_ms: 2,
         },
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         store.settings.chat_layout = ChatLayout::Grid;
@@ -191,9 +146,6 @@ fn drawn_room(cx: &mut VisualTestContext) -> TileRoom {
 #[gpui_kit::gpui::test]
 fn the_height_ladder_steps_down_with_the_pane(cx: &mut TestAppContext) {
     let _ = cx;
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("room-ladder");
 
     // A tall pane keeps the whole head; a short one folds the workspace line
@@ -237,9 +189,6 @@ fn the_height_ladder_steps_down_with_the_pane(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn the_height_ladder_is_the_panes_own_box(cx: &mut TestAppContext) {
     let _ = cx;
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Twelve chats in the widest track count the grid ever draws: three rows,
     // so the pane is a third of the stage. That is the box the defect shipped
@@ -283,9 +232,6 @@ fn the_height_ladder_is_the_panes_own_box(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_short_grid_keeps_the_send_button_inside_its_tile(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("density-short-grid");
     // Twenty-four chats: six rows of a 1034 px stage, so each pane is 172 px —
     // the box the defect shipped in, where a 52 px head and a 116 px composer
@@ -355,9 +301,6 @@ fn a_short_grid_keeps_the_send_button_inside_its_tile(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_tall_grid_keeps_the_whole_head_and_composer(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("density-tall-grid");
     // Two chats: one row, so each pane is the stage's whole height.
     let (_window, _keys, cx) = mount(cx, &home, 2, 0);
@@ -381,9 +324,6 @@ fn a_tall_grid_keeps_the_whole_head_and_composer(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_thin_pane_gives_the_queue_no_room_at_all(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("density-queue-share");
 
     // The share is the room's, and a thin pane has none to give: a queue strip

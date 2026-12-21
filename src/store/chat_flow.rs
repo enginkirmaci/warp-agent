@@ -752,7 +752,7 @@ impl Store {
     /// A draft with the worktree toggle on creates its worktree before it can
     /// create a session; the send stays parked in the composer and resumes
     /// when that worktree's server is up. Returns true when it took the send.
-    fn worktree_prepare(&mut self, tile_key: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn worktree_prepare(&mut self, tile_key: &str, cx: &mut Context<Self>) -> bool {
         let Some(tile) = self.tile_by_key(tile_key) else {
             return false;
         };

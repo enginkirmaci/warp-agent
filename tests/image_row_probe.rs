@@ -7,56 +7,12 @@
 //! other two press the picture and read the overlay the window mounts — and
 //! that Escape and the backdrop take it down again.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, TestAppContext, VisualTestContext, px};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, Store};
+use warp_agent::store::ChatItem;
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -88,7 +44,7 @@ fn window_with_image<'a>(
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let items = vec![ChatItem::Image {
@@ -117,9 +73,6 @@ fn inside(inner: Bounds<gpui::Pixels>, outer: Bounds<gpui::Pixels>) -> bool {
 
 #[gpui_kit::gpui::test]
 fn an_image_stays_inside_its_card(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // wide, tall, tiny and huge: the band is the column's width and at most
     // the picture's own height or 240, whatever the intrinsic size.
     for (iw, ih, win) in [
@@ -163,9 +116,6 @@ fn an_image_stays_inside_its_card(cx: &mut TestAppContext) {
 /// press on the backdrop) closes it.
 #[gpui_kit::gpui::test]
 fn a_press_opens_the_picture_at_full_size(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("image-preview");
     let (_window, cx) = window_with_image(cx, &home, 1600, 900);
 
@@ -201,9 +151,6 @@ fn a_press_opens_the_picture_at_full_size(cx: &mut TestAppContext) {
 /// A press on the backdrop (outside the picture) closes the full view too.
 #[gpui_kit::gpui::test]
 fn the_backdrop_closes_the_full_view(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("image-preview-backdrop");
     let (_window, cx) = window_with_image(cx, &home, 1600, 900);
     let thumb = cx

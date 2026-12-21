@@ -7,65 +7,14 @@
 //! lived only in a chat title — and the list went empty, though the row was
 //! there all along.
 
-use gpui::TestAppContext;
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{SessionItem, Store};
-use warp_agent::ui::window::WarpWindow;
+mod client_support;
+use client_support::runtime::HomeGuard;
 
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// The chats the All list draws per workspace before anything is typed; the
-/// probe's fixture is longer than this on purpose, so a match past the cap
-/// exists.
 const CAP: usize = 20;
 
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
+use gpui::TestAppContext;
+use warp_agent::store::{SessionItem, Store};
+use warp_agent::ui::window::WarpWindow;
 
 fn draw(cx: &mut gpui::VisualTestContext) {
     cx.run_until_parked();
@@ -143,9 +92,6 @@ fn suite_chat_rows(rows: &[String]) -> Vec<&str> {
 
 #[gpui::test]
 fn the_filter_reaches_a_chat_title_past_the_cap(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("sidebar-filter");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -165,7 +111,7 @@ fn the_filter_reaches_a_chat_title_past_the_cap(cx: &mut TestAppContext) {
     let other_folder = other.to_string_lossy().to_string();
     let lonely_folder = lonely.to_string_lossy().to_string();
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&suite_folder, cx);
         store.add_workspace(&other_folder, cx);

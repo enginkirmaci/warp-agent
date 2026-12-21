@@ -1,57 +1,13 @@
 //! The question card's text is a read-only markdown surface; its custom
 //! answer field keeps the keyboard while a selection exists in that text.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, QuestionEntry, QuestionItem, Store};
+use warp_agent::store::{ChatItem, QuestionEntry, QuestionItem};
 use warp_agent::ui::window::WarpWindow;
 use warpui_kit_markdown::read_only_selection_text;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -60,9 +16,6 @@ fn draw(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn a_question_selection_survives_typing_in_the_custom_answer(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("question-text");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -72,7 +25,7 @@ fn a_question_selection_survives_typing_in_the_custom_answer(cx: &mut TestAppCon
 
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let folder = workspace.to_string_lossy().to_string();
     let question = "Which color is your favorite?";
     let key = store.update(cx, |store, cx| {

@@ -444,6 +444,10 @@ pub struct Store {
     /// T22 runtime-client mode: production uses the protocol-4 adapter and a
     /// dummy net lane; legacy probes keep the old lane until T24 migrates them.
     runtime_mode: bool,
+    /// T24 probe seam: a scenario probing the worktree UI state machine on the
+    /// runtime store asks the legacy prepare step to run until T24b gives the
+    /// GUI a runtime-safe worktree worker.
+    probe_worktree_prepare: bool,
     client: Option<crate::client::ClientSender>,
     client_runtime: Option<crate::client::ClientRuntime>,
     runtime_tx: async_channel::Sender<RuntimeOutcome>,
@@ -716,6 +720,9 @@ enum RuntimeOutcome {
     Models {
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
+    Agents {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
     AskReply {
         kind: &'static str,
         id: String,
@@ -933,6 +940,7 @@ impl Store {
             next_tile_key: 1,
             net,
             runtime_mode,
+            probe_worktree_prepare: false,
             client: None,
             client_runtime: None,
             runtime_tx: runtime_tx_init,
@@ -3806,6 +3814,13 @@ impl Store {
     /// dsh is one shared server: warm it when the workspace already holds dsh
     /// chats, refresh the folder's dsh list whenever it is up.
     pub fn connect_expanded_workspace(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            // Runtime sessions come from the protocol-4 snapshots; expanding a
+            // workspace re-reads them instead of starting an embedded server.
+            self.touch_server_activity(path);
+            self.request_runtime_snapshots(cx);
+            return;
+        }
         self.touch_server_activity(path);
         let running = self
             .workspaces

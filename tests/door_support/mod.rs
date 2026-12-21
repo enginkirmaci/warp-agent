@@ -7,6 +7,10 @@
 //! drains the store's `NetCommand`s and answers them with the two `UiEvent`s a
 //! real backend produces (a created session, then the turn idling), so a
 //! `run-prompt` reaches real bookkeeping and answers rather than parking.
+//!
+//! T24b handoff: this fixture (and `door_probe` over it) still drives the
+//! legacy in-process door and `Store::for_probe_with_net`; it is the single
+//! remaining legacy probe seam, retired with the embedded door in T24b.
 
 #![allow(dead_code)]
 

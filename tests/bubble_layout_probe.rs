@@ -4,59 +4,12 @@
 //! box instead of the editor's own centered column. The probe renders the real
 //! window and reads its laid-out bounds.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{TestAppContext, VisualTestContext, px};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, SessionItem, Store};
+use warp_agent::store::{ChatItem, SessionItem};
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -72,9 +25,6 @@ fn assert_near(actual: f32, expected: f32, what: &str) {
 
 #[gpui_kit::gpui::test]
 fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("bubble-layout");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -84,7 +34,7 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
 
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let folder = workspace.to_string_lossy().to_string();
     let items = vec![
         ChatItem::UserMessage {
@@ -218,9 +168,6 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
 /// palette and as nothing at all in a light one.
 #[gpui_kit::gpui::test]
 fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("bubble-subagent-fill");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -230,7 +177,7 @@ fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
 
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let folder = workspace.to_string_lossy().to_string();
     let items = vec![
         ChatItem::UserMessage {
@@ -310,9 +257,6 @@ fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
 /// lifetime — a second window needs a second context.
 #[gpui_kit::gpui::test]
 fn a_persons_reply_keeps_the_panel_fill(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("bubble-person-fill");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -321,7 +265,7 @@ fn a_persons_reply_keeps_the_panel_fill(cx: &mut TestAppContext) {
     });
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let folder = workspace.to_string_lossy().to_string();
     let items = vec![
         ChatItem::UserMessage {

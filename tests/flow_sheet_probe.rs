@@ -7,67 +7,20 @@
 //! The wire itself is `flow_client_probe`; this probe proves the surface, the
 //! store and the client agree, through the library boundary the app ships.
 
+mod client_support;
 mod flow_support;
+use client_support::runtime::HomeGuard;
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use warp_agent::flow::{self, FlowEvent, Timing};
+use warp_agent::flow::{self, FlowEvent, FlowSender, Timing};
 use warp_agent::store::Store;
 use warp_agent::ui::window::WarpWindow;
 
 use flow_support::{FakeDoor, board_run, host_run, question, repos_with_run};
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// `WARP_AGENT_FLOW=1` for the length of one scenario; the window reads it
 /// once in `WarpWindow::new`.
@@ -95,8 +48,8 @@ impl Drop for FlowEnv {
 }
 
 /// The client, its runtime and the fake door one scenario uses. The command
-/// channel is the store's own (`Store::for_probe_with_flow`), so a click in
-/// the real view reaches the real client.
+/// channel is the runtime store's own, so a click in the real view reaches
+/// the real Flow client.
 struct FlowProbe {
     door: FakeDoor,
     _runtime: tokio::runtime::Runtime,
@@ -257,16 +210,14 @@ fn click_at(cx: &mut VisualTestContext, selector: &'static str) {
 
 #[gpui::test]
 fn the_flow_sheet_shows_what_waits_and_what_moves(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("flow-sheet");
     init_kit(cx);
     let door = FakeDoor::start(&home.home.join("flow-door"));
     let seed = seed(&door, &home.home);
     let _env = FlowEnv::on();
 
-    let (store, flow_rx) = cx.update(Store::for_probe_with_flow);
+    let (flow_tx, flow_rx) = async_channel::unbounded();
+    let store = home.attach_with_flow(cx, FlowSender(flow_tx));
     let probe = FlowProbe::new(door, flow_rx);
     // Let the board land before the first frame, so the sheet opens on real
     // content rather than on the looking line.
@@ -406,15 +357,13 @@ fn the_flow_sheet_shows_what_waits_and_what_moves(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_absent_door_is_one_line_and_its_retry_reconnects(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("flow-absent");
     init_kit(cx);
     let door_dir = home.home.join("flow-door");
     let _env = FlowEnv::on();
 
-    let (store, flow_rx) = cx.update(Store::for_probe_with_flow);
+    let (flow_tx, flow_rx) = async_channel::unbounded();
+    let store = home.attach_with_flow(cx, FlowSender(flow_tx));
     // No door yet: the client keeps looking and the sheet says so.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

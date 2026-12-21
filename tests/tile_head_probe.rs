@@ -13,57 +13,12 @@
 //! missing workspace line or a dots row that lost its tail seat fails here
 //! rather than only in a screenshot.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{ChatItem, PermissionItem, SessionItem, Store};
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -73,7 +28,7 @@ fn draw(cx: &mut VisualTestContext) {
 /// A seeded chat in `<home>/warp-station`: the workspace row exists in the
 /// tree, so the head has a display name to read. `running` starts a turn.
 /// The store is the one the caller opens the window with — a second
-/// `Store::for_probe` would be a different store with no tile in it.
+/// a second store would be a different store with no tile in it.
 fn seed(
     cx: &mut TestAppContext,
     store: &gpui::Entity<Store>,
@@ -123,9 +78,6 @@ fn seed(
 
 #[gpui_kit::gpui::test]
 fn the_head_carries_the_workspace_under_the_title(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-workspace");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -133,7 +85,7 @@ fn the_head_carries_the_workspace_under_the_title(cx: &mut TestAppContext) {
         warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
     });
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let key = seed(cx, &store, &home, false);
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
@@ -176,9 +128,6 @@ fn the_head_carries_the_workspace_under_the_title(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_busy_chat_beats_at_the_tail_and_the_head_keeps_its_word(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-dots");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -186,7 +135,7 @@ fn a_busy_chat_beats_at_the_tail_and_the_head_keeps_its_word(cx: &mut TestAppCon
         warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
     });
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let _key = seed(cx, &store, &home, true);
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
@@ -242,9 +191,6 @@ fn a_busy_chat_beats_at_the_tail_and_the_head_keeps_its_word(cx: &mut TestAppCon
 /// person with a card they cannot dismiss by stopping.
 #[gpui_kit::gpui::test]
 fn a_chat_blocked_on_a_person_draws_no_beat_and_keeps_its_stop(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-waiting");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -273,7 +219,7 @@ fn a_chat_blocked_on_a_person_draws_no_beat_and_keeps_its_stop(cx: &mut TestAppC
             auto_countdown: None,
         }),
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(&folder, "probe-chat", "Probe chat", items, true, cx);
@@ -311,9 +257,6 @@ fn a_chat_blocked_on_a_person_draws_no_beat_and_keeps_its_stop(cx: &mut TestAppC
 /// flyout button, so before this there was no way to jump to it at all.
 #[gpui_kit::gpui::test]
 fn a_chat_waiting_on_two_cards_counts_them_and_jumps_to_one(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-waiting-count");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -362,7 +305,7 @@ fn a_chat_waiting_on_two_cards_counts_them_and_jumps_to_one(cx: &mut TestAppCont
         was_auto_answered: false,
         auto_countdown: None,
     }));
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(&folder, "probe-chat", "Probe chat", items, true, cx);
@@ -431,9 +374,6 @@ fn a_chat_waiting_on_two_cards_counts_them_and_jumps_to_one(cx: &mut TestAppCont
 /// age ticking against it would say the opposite of what is happening.
 #[gpui_kit::gpui::test]
 fn a_settled_chat_says_how_long_ago_it_moved(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-age");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -461,7 +401,7 @@ fn a_settled_chat_says_how_long_ago_it_moved(cx: &mut TestAppContext) {
             created_ms: two_hours_ago + 1,
         },
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(
@@ -493,9 +433,6 @@ fn a_settled_chat_says_how_long_ago_it_moved(cx: &mut TestAppContext) {
 /// running chat needs a window of its own.
 #[gpui_kit::gpui::test]
 fn a_running_chat_carries_no_age_mark(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-age-running");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -520,7 +457,7 @@ fn a_running_chat_carries_no_age_mark(cx: &mut TestAppContext) {
             created_ms: now - 999,
         },
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(&folder, "probe-chat", "Probe chat", items, true, cx);
@@ -541,9 +478,6 @@ fn a_running_chat_carries_no_age_mark(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn an_idle_chat_draws_no_beat(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-head-idle");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -551,7 +485,7 @@ fn an_idle_chat_draws_no_beat(cx: &mut TestAppContext) {
         warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
     });
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let _key = seed(cx, &store, &home, false);
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);

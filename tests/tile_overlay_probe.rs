@@ -14,60 +14,14 @@
 //! - **open, it is bounded**: the strip never takes more than its share of the
 //!   tile, so a transcript is still on screen under it.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{
-    ChatItem, PermissionItem, QueueEntry, RunningAgentItem, SessionItem, Store, ToolDetails,
-    ToolItem,
+    ChatItem, PermissionItem, QueueEntry, RunningAgentItem, SessionItem, ToolDetails, ToolItem,
 };
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -117,7 +71,7 @@ fn mount<'a>(
             created_ms: 2,
         },
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         if let Some(ws) = store
@@ -181,9 +135,6 @@ fn mount<'a>(
 
 #[gpui_kit::gpui::test]
 fn a_queue_is_one_line_until_it_is_opened(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("queue-collapsed");
     let (_window, _keys, cx) = mount(cx, &home, 2, 3);
 
@@ -215,9 +166,6 @@ fn a_queue_is_one_line_until_it_is_opened(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn an_open_queue_leaves_its_tile_a_transcript(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("queue-open-share");
     // Twelve chats: a 2x6 grid, so the tile is the short one this pins.
     let (window, keys, cx) = mount(cx, &home, 12, 4);
@@ -248,9 +196,6 @@ fn an_open_queue_leaves_its_tile_a_transcript(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_flyout_fits_inside_its_tile(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("flyout-fits");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -273,7 +218,7 @@ fn the_flyout_fits_inside_its_tile(cx: &mut TestAppContext) {
             ToolDetails::default(),
         )),
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let keys = (0..12)
@@ -364,9 +309,6 @@ fn the_flyout_fits_inside_its_tile(cx: &mut TestAppContext) {
 /// while it is open, so the ask above it keeps the column every other row keeps.
 #[gpui_kit::gpui::test]
 fn a_permission_patch_can_take_the_whole_tile(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("permission-diff-wide");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -395,7 +337,7 @@ fn a_permission_patch_can_take_the_whole_tile(cx: &mut TestAppContext) {
             auto_countdown: None,
         }),
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(&folder, "probe-chat-0", "Probe chat 0", items, false, cx);

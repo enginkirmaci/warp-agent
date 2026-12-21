@@ -6,61 +6,14 @@
 //! probe pins the single control and the two requests it sends: a re-read of
 //! the model catalog and of the agent presets for the selected harness.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::time::Duration;
 use warp_agent::harness::HarnessId;
-use warp_agent::oc::{ApiRequest, NetCommand};
-use warp_agent::store::Store;
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// `WARP_AGENT_PAGE=settings-chat` for one scenario: the window reads it once
 /// in `WarpWindow::new`, which is how the capture hooks raise a page.
@@ -109,20 +62,17 @@ fn bounds_of(cx: &mut VisualTestContext, selector: &str) -> Option<Bounds<Pixels
 
 #[gpui::test]
 fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _home = HomeGuard::new("settings-catalog-refresh");
+    let home = HomeGuard::new("settings-catalog-refresh");
     init_theme(cx);
     let page = ChatDefaultsPageEnv::on();
-    let (store, net) = cx.update(Store::for_probe_with_net);
+    let store = home.attach(cx);
     let dsh = HarnessId::new("dsh");
     store.update(cx, |store, _| {
         store.settings.default_harness = dsh.clone();
-        // the harness catalog is live, so a refresh asks it directly instead
-        // of starting a server whose start would send the same two requests
-        store.probe_mark_server_running("dsh");
     });
+    // Hold the answer open so the in-flight spinner is observable.
+    home.door
+        .delay_command("models", Duration::from_millis(250));
     let store_for_window = store.clone();
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store_for_window, cx));
     draw(cx);
@@ -159,33 +109,33 @@ fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestA
     // presets; the old Agent button asked the workspace harness instead.
     let bounds = bounds_of(cx, "settings-refresh-catalog").expect("the refresh control is drawn");
     cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-    let commands: Vec<NetCommand> = std::iter::from_fn(|| net.try_recv().ok()).collect();
-    assert!(
-        commands.iter().any(|command| matches!(
-            command,
-            NetCommand::Request {
-                ws_key,
-                request: ApiRequest::ListModels,
-            } if ws_key == "dsh"
-        )),
-        "the refresh asks the selected harness for its models: {} command(s)",
-        commands.len()
-    );
-    assert!(
-        commands.iter().any(|command| matches!(
-            command,
-            NetCommand::Request {
-                ws_key,
-                request: ApiRequest::ListAgents,
-            } if ws_key == "dsh"
-        )),
-        "the refresh also re-reads the selected harness's agent presets: {} command(s)",
-        commands.len()
-    );
     assert!(
         store.read_with(cx, |store, _| store.models_refreshing.as_ref()
             == Some(&dsh)),
         "the one control spins while the catalog is in flight"
+    );
+    home.wait_until(
+        cx,
+        &store,
+        "the selected harness catalog and agent presets refresh through the runtime",
+        |store| {
+            store.models_refreshing.is_none() && store.agents.iter().any(|agent| agent == "build")
+        },
+    );
+    let requests = home.door.requests();
+    assert!(
+        requests.iter().any(|frame| {
+            frame["cmd"] == "models" && frame["harness"] == "dsh" && frame["refresh"] == true
+        }),
+        "the refresh asks the selected harness for its models through the runtime: {requests:?}"
+    );
+    assert!(
+        requests.iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "agents"
+                && frame["params"]["harness"] == "dsh"
+        }),
+        "the refresh also re-reads the selected harness's agent presets: {requests:?}"
     );
     let _ = window;
 }

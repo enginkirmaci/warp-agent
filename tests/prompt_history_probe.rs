@@ -9,59 +9,12 @@
 //! - a `ui.json` written before the field existed still loads;
 //! - a hand-edited 150-entry file loads as the newest 100.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::TestAppContext;
-use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::Store;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// `~/.warp/agent/ui.json` under the guard's scratch home — the exact path the
 /// store loads and saves.
@@ -103,9 +56,6 @@ fn init(cx: &mut TestAppContext) {
 /// a draft whose server is down parks the send instead of recording it.
 fn send(store: &gpui::Entity<Store>, cx: &mut TestAppContext, prompt: &str) {
     store.update(cx, |store, cx| {
-        if let Some(workspace) = store.selected_workspace.clone() {
-            store.probe_mark_server_running(&workspace);
-        }
         store.new_chat(cx);
         let key = store.focused_tile.clone().expect("a focused draft");
         if let Some(tile) = store.tile_by_key_mut(&key) {
@@ -126,9 +76,6 @@ fn history_strings(value: &serde_json::Value) -> Vec<String> {
 
 #[gpui_kit::gpui::test]
 fn a_restart_keeps_the_prompt_history_and_the_rest_of_ui_json(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("prompt-history-restart");
     init(cx);
     let folder = workspace_folder(&home);
@@ -136,7 +83,7 @@ fn a_restart_keeps_the_prompt_history_and_the_rest_of_ui_json(cx: &mut TestAppCo
     // a pin and a star first: the same document must still carry them after
     // the history's own writes
     {
-        let store = cx.update(Store::for_probe);
+        let store = home.attach(cx);
         store.update(cx, |store, cx| {
             store.add_workspace(&folder, cx);
             store.toggle_workspace_favorite(&folder, cx);
@@ -144,7 +91,7 @@ fn a_restart_keeps_the_prompt_history_and_the_rest_of_ui_json(cx: &mut TestAppCo
         });
     }
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     assert_eq!(
         store.read_with(cx, |store, _| store.prompt_history_count()),
         0
@@ -190,7 +137,7 @@ fn a_restart_keeps_the_prompt_history_and_the_rest_of_ui_json(cx: &mut TestAppCo
 
     // drop the store, then build a new one under the same HOME
     drop(store);
-    let reopened = cx.update(Store::for_probe);
+    let reopened = home.attach(cx);
     assert_eq!(
         reopened.read_with(cx, |store, _| store.prompt_history_count()),
         3,
@@ -222,9 +169,6 @@ fn a_restart_keeps_the_prompt_history_and_the_rest_of_ui_json(cx: &mut TestAppCo
 
 #[gpui_kit::gpui::test]
 fn a_file_written_before_the_field_still_loads(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("prompt-history-legacy");
     let folder = workspace_folder(&home);
     init(cx);
@@ -242,7 +186,7 @@ fn a_file_written_before_the_field_still_loads(cx: &mut TestAppContext) {
         }),
     );
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     assert_eq!(
         store.read_with(cx, |store, _| store.prompt_history_count()),
         0,
@@ -267,9 +211,6 @@ fn a_file_written_before_the_field_still_loads(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_hand_edited_long_history_loads_as_the_newest_hundred(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("prompt-history-cap");
     let folder = workspace_folder(&home);
     init(cx);
@@ -285,7 +226,7 @@ fn a_hand_edited_long_history_loads_as_the_newest_hundred(cx: &mut TestAppContex
         }),
     );
 
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     assert_eq!(
         store.read_with(cx, |store, _| store.prompt_history_count()),
         100,

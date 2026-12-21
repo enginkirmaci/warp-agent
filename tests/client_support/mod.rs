@@ -21,6 +21,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use warpui_kit_platform::door;
 
+pub mod runtime;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -31,6 +33,7 @@ struct Conn {
 }
 
 struct State {
+    dir: PathBuf,
     token: String,
     reject_auth: bool,
     ping_version: u64,
@@ -52,6 +55,7 @@ struct State {
     harness_errors: HashMap<String, String>,
     transcript_messages: Vec<Value>,
     settings_override: Option<Value>,
+    persist_settings: bool,
     runs_override: Option<Vec<Value>>,
     asks_override: Option<Value>,
     runs: HashMap<String, Value>,
@@ -77,6 +81,7 @@ impl FakeDoor {
         publish_endpoint(dir, port, &token);
         listener.set_nonblocking(true).expect("nonblocking");
         let state = Arc::new(Mutex::new(State {
+            dir: dir.to_path_buf(),
             token,
             reject_auth: false,
             ping_version: 4,
@@ -98,6 +103,7 @@ impl FakeDoor {
             harness_errors: HashMap::new(),
             transcript_messages: Vec::new(),
             settings_override: None,
+            persist_settings: false,
             runs_override: None,
             asks_override: None,
             runs: HashMap::new(),
@@ -214,6 +220,14 @@ impl FakeDoor {
     /// Use a full custom runtime settings snapshot.
     pub fn set_settings(&self, settings: Value) {
         lock(&self.state).settings_override = Some(settings);
+    }
+
+    /// Persist accepted `settings-set` snapshots to `settings.json` in the
+    /// endpoint directory, as the real CLI runtime does. Off by default so the
+    /// client-adapter probes can still prove the GUI itself writes no settings
+    /// file; the runtime probe harness turns it on for settings UI probes.
+    pub fn persist_settings(&self, persist: bool) {
+        lock(&self.state).persist_settings = persist;
     }
 
     /// Honor subscriptions for harness/run pushes exactly like the real door.
@@ -711,13 +725,61 @@ fn handle_request(
         }
         "settings-set" => {
             let settings = frame.get("settings").cloned().unwrap_or(Value::Null);
-            Ok(json!({"settings": settings}))
+            let persist = lock(shared).persist_settings;
+            if !persist {
+                lock(shared).settings_override = Some(settings.clone());
+                Ok(json!({"settings": settings}))
+            } else {
+                let parsed: warp_agent_core::settings::AppSettings =
+                    match serde_json::from_value(settings.clone()) {
+                        Ok(parsed) => parsed,
+                        Err(error) => {
+                            return send_answer(tx, id, Err(format!("invalid: settings: {error}")));
+                        }
+                    };
+                let mut value = serde_json::to_value(&parsed).unwrap_or_else(|_| settings.clone());
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        warpui_kit_platform::config::VERSION_KEY.into(),
+                        json!(warpui_kit_platform::config::CURRENT_VERSION),
+                    );
+                }
+                let path = lock(shared).dir.join("settings.json");
+                if let Err(error) =
+                    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap_or_default())
+                {
+                    return send_answer(
+                        tx,
+                        id,
+                        Err(format!("invalid: settings could not be saved: {error}")),
+                    );
+                }
+                lock(shared).settings_override = Some(value.clone());
+                Ok(json!({"settings": value}))
+            }
         }
-        "models" => Ok(json!({
-            "models": ["model-a"],
-            "catalog": [{"key": "model-a", "harness": "opencode", "variants": ["low"], "context_limit": 1000}],
-            "harnesses": [{"id": "opencode", "label": "OpenCode"}]
-        })),
+        "models" => {
+            let harness = frame
+                .get("harness")
+                .and_then(Value::as_str)
+                .unwrap_or("opencode");
+            if harness == "dsh" {
+                Ok(json!({
+                    "models": ["model-d"],
+                    "catalog": [{"key": "model-d", "harness": "dsh", "variants": ["low"], "context_limit": 2000}],
+                    "harnesses": [
+                        {"id": "opencode", "label": "OpenCode"},
+                        {"id": "dsh", "label": "DeepSeek Harness"}
+                    ]
+                }))
+            } else {
+                Ok(json!({
+                    "models": ["model-a"],
+                    "catalog": [{"key": "model-a", "harness": "opencode", "variants": ["low"], "context_limit": 1000}],
+                    "harnesses": [{"id": "opencode", "label": "OpenCode"}]
+                }))
+            }
+        }
         "runs" => {
             let state = lock(shared);
             let runs: Vec<Value> = if let Some(runs) = state.runs_override.clone() {
@@ -895,6 +957,9 @@ fn handle_request(
                 "metadata" => Ok(json!({"harnesses": [{
                     "id": "opencode", "label": "OpenCode", "enabled": true,
                     "available": true, "state": "stopped"
+                }]})),
+                "agents" => Ok(json!({"agents": [{
+                    "name": "build", "mode": "primary", "hidden": false
                 }]})),
                 "permissions" => Ok(json!({"permissions": [{
                     "id": "perm-1",

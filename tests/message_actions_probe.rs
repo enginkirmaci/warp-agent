@@ -13,60 +13,15 @@
 //!   the composer, and the menu and the icons cannot drift apart because they
 //!   call one body.
 
-use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, SessionItem, Store};
-use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
+mod client_support;
+use client_support::runtime::HomeGuard;
 
 const PROMPT_TEXT: &str = "Add the bump gate script and prove it runs.";
 const REPLY_TEXT: &str = "Step complete. Report below.";
 
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
+use gpui::{Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext};
+use warp_agent::store::{ChatItem, SessionItem, Store};
+use warp_agent::ui::window::WarpWindow;
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -88,7 +43,7 @@ fn mount(cx: &mut TestAppContext, home: &HomeGuard) -> (gpui::Entity<Store>, Str
     let workspace = home.home.join("warp-station");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let key = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         if let Some(ws) = store
@@ -130,9 +85,6 @@ fn mount(cx: &mut TestAppContext, home: &HomeGuard) -> (gpui::Entity<Store>, Str
 
 #[gpui_kit::gpui::test]
 fn a_prompt_offers_its_four_actions_on_the_meta_line(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("msg-actions");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -216,9 +168,6 @@ fn a_prompt_offers_its_four_actions_on_the_meta_line(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn the_action_icons_stay_hidden_until_the_message_is_hovered(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("msg-actions-hover");
     cx.update(|cx| {
         gpui_kit::init(cx);

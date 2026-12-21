@@ -21,58 +21,13 @@
 //! - **Narrow** spends the *head's* chrome: the state keeps its glyph and its
 //!   accessible name, and gives up the word beside it.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, ChatLayout, PermissionItem, Store};
+use warp_agent::store::{ChatItem, ChatLayout, PermissionItem};
 use warp_agent::ui::tile::TileDensity;
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -147,7 +102,7 @@ fn mount<'a>(
             auto_countdown: None,
         }),
     ];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         store.settings.chat_layout = ChatLayout::Grid;
@@ -177,9 +132,6 @@ fn mount<'a>(
 
 #[gpui_kit::gpui::test]
 fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("width-ladder");
 
     // Each step once: a 981 px window hands a one-chat grid the whole stage
@@ -292,9 +244,6 @@ fn each_width_step_takes_its_own_chrome_down(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_narrow_pane_still_names_the_chat(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("width-narrow-title");
 
     // The reason the ladder exists: at 234 px the head spent its width on a
@@ -328,9 +277,6 @@ fn a_narrow_pane_still_names_the_chat(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("width-offer");
 
     // Allow and Deny are the two answers the card exists to collect; Always is
@@ -363,9 +309,6 @@ fn a_narrow_offer_asks_for_the_two_answers_it_must(cx: &mut TestAppContext) {
 /// anyway, and its `spark` glyph keeps saying so.
 #[gpui_kit::gpui::test]
 fn a_narrow_composer_names_the_model_and_the_effort(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("pills-narrow");
 
     for width in [481f32, 391.] {
@@ -411,9 +354,6 @@ fn a_narrow_composer_names_the_model_and_the_effort(cx: &mut TestAppContext) {
 /// outline when not — and the first thing a narrow pane had to drop anyway.
 #[gpui_kit::gpui::test]
 fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("pills-no-allow-word");
 
     // Even a full pane: this is not the width ladder's call, it is the
@@ -441,9 +381,6 @@ fn the_auto_allow_shield_carries_no_word(cx: &mut TestAppContext) {
 /// flex; the effort keeps its whole word.
 #[gpui_kit::gpui::test]
 fn a_two_chat_row_truncates_the_model_before_the_effort(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("width-two-chat-row");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -458,7 +395,7 @@ fn a_two_chat_row_truncates_the_model_before_the_effort(cx: &mut TestAppContext)
         text: "A chat in a two-track grid.".into(),
         created_ms: 1,
     }];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         store.settings.chat_layout = ChatLayout::Grid;

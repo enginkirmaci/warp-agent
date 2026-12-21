@@ -8,70 +8,13 @@
 //! changed. This probe clicks the drawn switches and reads the settings file,
 //! because "it looked pressed" is exactly what the defect managed.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::Store;
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-
-    fn settings_file(&self) -> PathBuf {
-        self.home.join(".warp").join("agent").join("settings.json")
-    }
-
-    fn saved(&self) -> serde_json::Value {
-        let text =
-            std::fs::read_to_string(self.settings_file()).expect("settings.json was written");
-        serde_json::from_str(&text).expect("settings.json parses")
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// `WARP_AGENT_PAGE=settings-permissions` for one scenario: the window reads it
 /// once in `WarpWindow::new`, which is how the capture hooks raise a page.
@@ -103,6 +46,30 @@ fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| drop(window.draw(cx)));
 }
 
+fn saved(home: &HomeGuard) -> serde_json::Value {
+    let path = home.settings_path();
+    let text = std::fs::read_to_string(&path).expect("settings.json was written");
+    serde_json::from_str(&text).expect("settings.json parses")
+}
+
+/// The runtime save is async: wait until the fake CLI runtime has persisted the
+/// key the click asked to save.
+fn wait_saved(
+    home: &HomeGuard,
+    cx: &mut VisualTestContext,
+    store: &gpui::Entity<Store>,
+    key: &str,
+    expected: serde_json::Value,
+) {
+    let key = key.to_string();
+    home.wait_until(cx, store, "the settings save lands on disk", move |_| {
+        std::fs::read_to_string(home.settings_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .is_some_and(|value| value[&key] == expected)
+    });
+}
+
 fn init_theme(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -127,13 +94,10 @@ fn click(cx: &mut VisualTestContext, selector: &str) {
 
 #[gpui::test]
 fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("settings-permissions-switches");
     init_theme(cx);
     let page = PermissionsPageEnv::on();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let store_for_window = store.clone();
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store_for_window, cx));
     draw(cx);
@@ -155,6 +119,13 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
     // Clicking the drawn switch off must reach the owner and the file, not
     // just the page's snapshot.
     click(cx, "switch-Auto-allow tool permissions");
+    wait_saved(
+        &home,
+        cx,
+        &store,
+        "auto_allow_always",
+        serde_json::json!(false),
+    );
     assert!(
         !store.read_with(cx, |store, _| store
             .settings
@@ -163,7 +134,7 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
         "the click writes the live auto-allow switch"
     );
     assert_eq!(
-        home.saved()["auto_allow_always"],
+        saved(&home)["auto_allow_always"],
         serde_json::json!(false),
         "the off click lands in settings.json"
     );
@@ -174,6 +145,13 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
 
     // Back on, then "Allow immediately" on: the second switch owns its own key.
     click(cx, "switch-Auto-allow tool permissions");
+    wait_saved(
+        &home,
+        cx,
+        &store,
+        "auto_allow_always",
+        serde_json::json!(true),
+    );
     assert!(
         store.read_with(cx, |store, _| store
             .settings
@@ -182,17 +160,24 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
         "the on click writes the live auto-allow switch"
     );
     assert_eq!(
-        home.saved()["auto_allow_always"],
+        saved(&home)["auto_allow_always"],
         serde_json::json!(true),
         "the on click lands in settings.json"
     );
     click(cx, "switch-Allow immediately");
+    wait_saved(
+        &home,
+        cx,
+        &store,
+        "auto_allow_instant",
+        serde_json::json!(true),
+    );
     assert!(
         store.read_with(cx, |store, _| store.settings.auto_allow_instant),
         "the instant click writes the live switch"
     );
     assert_eq!(
-        home.saved()["auto_allow_instant"],
+        saved(&home)["auto_allow_instant"],
         serde_json::json!(true),
         "the instant click lands in settings.json"
     );
@@ -202,13 +187,10 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_permission_number_field_lands_on_disk(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("settings-permissions-field");
     init_theme(cx);
     let page = PermissionsPageEnv::on();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let store_for_window = store.clone();
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store_for_window, cx));
     draw(cx);
@@ -241,13 +223,20 @@ fn a_permission_number_field_lands_on_disk(cx: &mut TestAppContext) {
     // The page has no Save: leaving it flushes the pending debounced commit,
     // which is the path a person's keystroke takes to the file.
     click(cx, "rail-chats");
+    wait_saved(
+        &home,
+        cx,
+        &store,
+        "auto_allow_default_min_seconds",
+        serde_json::json!(7),
+    );
     assert_eq!(
         store.read_with(cx, |store, _| store.settings.auto_allow_default_min_seconds),
         7,
         "the typed value reaches the live settings"
     );
     assert_eq!(
-        home.saved()["auto_allow_default_min_seconds"],
+        saved(&home)["auto_allow_default_min_seconds"],
         serde_json::json!(7),
         "the typed value lands in settings.json"
     );

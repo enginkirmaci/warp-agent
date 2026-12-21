@@ -16,74 +16,20 @@
 //! stage's own width, and `TileDensity`'s thresholds scale with the text size,
 //! so the comparisons here are scale-free.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::TestAppContext;
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{ChatLayout, Store};
 use warp_agent::ui::tile::TileDensity;
 use warp_agent::ui::window::{
     GRID_GAP, STRIP_TIERS, focus_pane_width, strip_tier, strip_width_for, tile_track_width,
 };
 
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// A store holding `tiles` visible chats, seeded the way the store's own tests
 /// do it (no workspace is needed just to count tiles).
-fn store_with(cx: &mut TestAppContext, tiles: usize) -> gpui::Entity<Store> {
-    let store = cx.update(Store::for_probe);
+fn store_with(cx: &mut TestAppContext, home: &HomeGuard, tiles: usize) -> gpui::Entity<Store> {
+    let store = home.attach(cx);
     cx.update(|cx| {
         store.update(cx, |store, cx| {
             for i in 0..tiles {
@@ -102,8 +48,8 @@ fn store_with(cx: &mut TestAppContext, tiles: usize) -> gpui::Entity<Store> {
 }
 
 /// The rule at one tile count.
-fn columns(cx: &mut TestAppContext, tiles: usize) -> usize {
-    let store = store_with(cx, tiles);
+fn columns(cx: &mut TestAppContext, home: &HomeGuard, tiles: usize) -> usize {
+    let store = store_with(cx, home, tiles);
     store.read_with(cx, |store, _| store.tile_columns())
 }
 
@@ -111,7 +57,6 @@ fn columns(cx: &mut TestAppContext, tiles: usize) -> usize {
 /// and four tracks at the counts the design names.
 #[gpui_kit::gpui::test]
 fn grid_columns_follow_the_chat_count(cx: &mut TestAppContext) {
-    let _lock = lock();
     let _home = HomeGuard::new("grid-count");
 
     let cases = [
@@ -128,7 +73,7 @@ fn grid_columns_follow_the_chat_count(cx: &mut TestAppContext) {
     ];
     for (tiles, expected) in cases {
         assert_eq!(
-            columns(cx, tiles),
+            columns(cx, &_home, tiles),
             expected,
             "{tiles} chats take {expected} tracks"
         );
@@ -144,13 +89,12 @@ fn grid_columns_follow_the_chat_count(cx: &mut TestAppContext) {
 /// once the view multiplies by a scale.
 #[gpui_kit::gpui::test]
 fn grid_columns_never_collapse_with_the_window(cx: &mut TestAppContext) {
-    let _lock = lock();
     let _home = HomeGuard::new("grid-width-invariance");
 
     for tiles in [2usize, 5, 9, 12] {
         let mut seen = None;
         for width in (320..=2600).step_by(40).map(|w| w as f32) {
-            let columns = columns(cx, tiles);
+            let columns = columns(cx, &_home, tiles);
             if let Some(previous) = seen {
                 assert_eq!(
                     columns, previous,
@@ -177,7 +121,6 @@ fn grid_columns_never_collapse_with_the_window(cx: &mut TestAppContext) {
 /// chats were two tracks either way) the case still holds its ground.
 #[gpui_kit::gpui::test]
 fn grid_columns_hold_at_the_widths_that_used_to_stack(cx: &mut TestAppContext) {
-    let _lock = lock();
     let _home = HomeGuard::new("grid-stacking");
 
     // (chats, the width the old rule collapsed at, the old answer)
@@ -188,7 +131,7 @@ fn grid_columns_hold_at_the_widths_that_used_to_stack(cx: &mut TestAppContext) {
         (5, 700., 1),
     ];
     for (tiles, width, old) in cases {
-        let columns = columns(cx, tiles);
+        let columns = columns(cx, &_home, tiles);
         let expected = match tiles {
             0..=1 => 1,
             2..=4 => 2,
@@ -217,14 +160,17 @@ fn grid_columns_hold_at_the_widths_that_used_to_stack(cx: &mut TestAppContext) {
 /// buy a track.
 #[gpui_kit::gpui::test]
 fn grid_columns_count_only_visible_chats(cx: &mut TestAppContext) {
-    let _lock = lock();
     let _home = HomeGuard::new("grid-visible");
 
-    assert_eq!(columns(cx, 0), 1, "no chats answer one track");
-    assert_eq!(columns(cx, 1), 1, "a lone chat keeps the whole stage");
+    assert_eq!(columns(cx, &_home, 0), 1, "no chats answer one track");
+    assert_eq!(
+        columns(cx, &_home, 1),
+        1,
+        "a lone chat keeps the whole stage"
+    );
 
     // a background tile is not drawn, so it is not a track's worth of chat
-    let store = store_with(cx, 1);
+    let store = store_with(cx, &_home, 1);
     cx.update(|cx| {
         store.update(cx, |store, cx| {
             store.seed_probe_tile(
@@ -254,7 +200,6 @@ fn grid_columns_count_only_visible_chats(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn tile_density_steps_down_with_the_track(cx: &mut TestAppContext) {
     let _ = cx;
-    let _lock = lock();
     let _home = HomeGuard::new("density-ladder");
 
     assert_eq!(TileDensity::for_width(900., 1.0), TileDensity::Full);
@@ -286,7 +231,6 @@ fn tile_density_steps_down_with_the_track(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn focus_strip_narrows_in_tiers_and_keeps_the_stage(cx: &mut TestAppContext) {
     let _ = cx;
-    let _lock = lock();
     let _home = HomeGuard::new("focus-strip");
 
     // each tier is reached at its break and left above it
@@ -327,7 +271,6 @@ fn focus_strip_narrows_in_tiers_and_keeps_the_stage(cx: &mut TestAppContext) {
 #[gpui_kit::gpui::test]
 fn chat_layout_defaults_to_the_grid_and_round_trips(cx: &mut TestAppContext) {
     let _ = cx;
-    let _lock = lock();
     let _home = HomeGuard::new("layout-setting");
 
     assert_eq!(ChatLayout::default(), ChatLayout::Grid);
@@ -351,7 +294,7 @@ fn chat_layout_defaults_to_the_grid_and_round_trips(cx: &mut TestAppContext) {
     );
 
     // the setting is what the store answers, so the view never keeps a copy
-    let store = store_with(cx, 2);
+    let store = store_with(cx, &_home, 2);
     for layout in ChatLayout::ALL {
         cx.update(|cx| {
             store.update(cx, |store, _| store.settings.chat_layout = layout);
@@ -367,10 +310,9 @@ fn chat_layout_defaults_to_the_grid_and_round_trips(cx: &mut TestAppContext) {
 /// closing chats falls back rather than pointing at a chat that is gone.
 #[gpui_kit::gpui::test]
 fn focus_layout_targets_an_open_chat(cx: &mut TestAppContext) {
-    let _lock = lock();
     let _home = HomeGuard::new("focus-target");
 
-    let store = store_with(cx, 0);
+    let store = store_with(cx, &_home, 0);
     store.read_with(cx, |store, _| {
         assert_eq!(
             store.focus_layout_tile_key(),
@@ -379,7 +321,8 @@ fn focus_layout_targets_an_open_chat(cx: &mut TestAppContext) {
         );
     });
 
-    let store = store_with(cx, 3);
+    drop(store);
+    let store = store_with(cx, &_home, 3);
     let keys: Vec<String> = store.read_with(cx, |store, _| {
         store.open_tiles.iter().map(|t| t.key.clone()).collect()
     });

@@ -142,6 +142,14 @@ impl Store {
                     Err(error) => RuntimeOutcome::Models { result: Err(error) },
                 };
                 let _ = tx.send_blocking(outcome);
+                // The Chat defaults refresh control re-reads both catalogs:
+                // model/variant rows and the selected harness's agent presets.
+                // The protocol exposes the presets through the harness
+                // namespace; keep them paired with the same refresh.
+                let result = sender
+                    .harness_call("agents", json!({"harness": harness_name}))
+                    .recv_blocking();
+                let _ = tx.send_blocking(RuntimeOutcome::Agents { result });
             });
     }
 
@@ -153,7 +161,7 @@ impl Store {
     /// status first (external ownership known before filtering), subscribe
     /// before slow models/asks/runs fetches, runs last. Live Push/Ask events
     /// are buffered until the whole bundle is applied, then replayed in order.
-    fn request_runtime_snapshots(&mut self, _cx: &mut Context<Self>) {
+    pub(super) fn request_runtime_snapshots(&mut self, _cx: &mut Context<Self>) {
         let Some(sender) = self.client.clone() else {
             self.runtime_reconciling = false;
             return;
@@ -210,6 +218,21 @@ impl Store {
         while let Ok(outcome) = self.runtime_rx.try_recv() {
             self.on_runtime_outcome(outcome, cx);
         }
+    }
+
+    /// Test seam: the initial snapshot bundle has been applied (or failed and
+    /// been surfaced), so a probe can seed its own state deterministically.
+    #[doc(hidden)]
+    pub fn probe_runtime_settled(&self) -> bool {
+        !self.runtime_reconciling
+    }
+
+    /// Test seam: let the runtime send path exercise the legacy worktree
+    /// prepare step for a probe that pins the worktree UI state machine until
+    /// T24b gives the GUI a runtime-safe worktree worker.
+    #[doc(hidden)]
+    pub fn probe_enable_worktree_prepare(&mut self) {
+        self.probe_worktree_prepare = true;
     }
 
     pub(super) fn runtime_fail(&mut self, detail: impl Into<String>, cx: &mut Context<Self>) {
@@ -309,6 +332,32 @@ impl Store {
             RuntimeOutcome::Models { result } => match result {
                 Ok(value) => self.runtime_apply_models(&value, cx),
                 Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
+            },
+            RuntimeOutcome::Agents { result } => match result {
+                Ok(value) => {
+                    let agents: Vec<crate::oc::AgentInfo> = value
+                        .get("agents")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|agent| {
+                            Some(crate::oc::AgentInfo {
+                                name: agent.get("name")?.as_str()?.to_string(),
+                                mode: agent
+                                    .get("mode")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("primary")
+                                    .to_string(),
+                                hidden: agent
+                                    .get("hidden")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        })
+                        .collect();
+                    self.on_net_event(UiEvent::AgentsLoaded { result: Ok(agents) }, cx);
+                }
+                Err(error) => self.runtime_fail(format!("agents failed: {error}"), cx),
             },
             RuntimeOutcome::AskReply {
                 kind,
@@ -1866,6 +1915,9 @@ impl Store {
             return;
         }
         if self.worktree_guard(tile_key, cx) {
+            return;
+        }
+        if self.probe_worktree_prepare && self.worktree_prepare(tile_key, cx) {
             return;
         }
         let existing_session = self

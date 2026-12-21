@@ -16,59 +16,11 @@
 //! the publish path stubbed: a probe must never open a daemon's history or a
 //! speaker.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::TestAppContext;
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::notices::{AlertKind, Notices, NotificationSettings};
-use warp_agent::store::Store;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// The settings the family gate reads, all on and unfocused-only: the shipped
 /// default.
@@ -89,9 +41,6 @@ fn pushed(notices: &mut Notices, kind: AlertKind, focused: Option<bool>) -> (boo
 fn a_window_on_screen_says_it_itself_so_the_desktop_and_the_bell_stay_quiet(
     _cx: &mut TestAppContext,
 ) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-focused");
     let mut notices = Notices::default();
     let (desktop, sound) = pushed(&mut notices, AlertKind::TurnFinished, Some(true));
@@ -102,9 +51,6 @@ fn a_window_on_screen_says_it_itself_so_the_desktop_and_the_bell_stay_quiet(
 
 #[gpui::test]
 fn away_from_the_window_the_same_event_reaches_the_desktop_and_the_chime(_cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-unfocused");
     let mut notices = Notices::default();
     let (desktop, sound) = pushed(&mut notices, AlertKind::NeedsYou, Some(false));
@@ -114,11 +60,8 @@ fn away_from_the_window_the_same_event_reaches_the_desktop_and_the_chime(_cx: &m
 
 #[gpui::test]
 fn before_the_first_focus_poll_the_state_reads_as_focused(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-unpolled");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     assert_eq!(
         store.read_with(cx, |store, _| store.window_focused_for_probe()),
         None,
@@ -134,11 +77,8 @@ fn before_the_first_focus_poll_the_state_reads_as_focused(cx: &mut TestAppContex
 
 #[gpui::test]
 fn the_focus_poll_is_what_turns_the_desktop_copy_on(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-focus-poll");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     // a probe drives the state instead of a compositor, which is what the tick
     // writes from `window.is_window_active()`
     store.update(cx, |store, _| {
@@ -157,11 +97,8 @@ fn the_focus_poll_is_what_turns_the_desktop_copy_on(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_stopped_turn_is_not_news(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-stopped");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     store.update(cx, |store, _| {
         store.set_window_focused_for_probe(Some(false))
     });
@@ -180,11 +117,8 @@ fn a_stopped_turn_is_not_news(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_finished_turn_raises_one_toast(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-finished");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     store.update(cx, |store, _| {
         store.set_window_focused_for_probe(Some(true))
     });
@@ -201,11 +135,8 @@ fn a_finished_turn_raises_one_toast(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_ask_the_auto_allow_countdown_owns_says_nothing(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-auto-allow");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     store.update(cx, |store, _| {
         store.set_window_focused_for_probe(Some(false))
     });
@@ -224,11 +155,8 @@ fn an_ask_the_auto_allow_countdown_owns_says_nothing(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_unanswered_ask_names_the_chat_and_rings(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-needs-you");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     store.update(cx, |store, _| {
         store.set_window_focused_for_probe(Some(false))
     });
@@ -251,11 +179,8 @@ fn an_unanswered_ask_names_the_chat_and_rings(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_toast_expires_on_the_tick_and_the_stack_caps_itself(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-tick");
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     store.update(cx, |store, _| {
         store.set_window_focused_for_probe(Some(true))
     });
@@ -305,12 +230,9 @@ fn init_theme(cx: &mut TestAppContext) {
 /// store made is not yet a card a person can see or dismiss.
 #[gpui::test]
 fn the_toast_stack_draws_in_the_corner_and_its_close_button_clears_it(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _home = HomeGuard::new("alerts-drawn");
     init_theme(cx);
-    let store = cx.update(Store::for_probe);
+    let store = _home.attach(cx);
     let store_for_window = store.clone();
     let (_window, cx) =
         cx.add_window_view(|_, cx| warp_agent::ui::window::WarpWindow::new(store_for_window, cx));

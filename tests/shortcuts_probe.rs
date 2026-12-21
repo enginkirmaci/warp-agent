@@ -5,60 +5,13 @@
 //! debug selectors (`shortcut-sheet-card`, `shortcut-sheet-close`) and the
 //! window's probe handles, never a second copy of the content.
 
+mod client_support;
+use client_support::runtime::HomeGuard;
+
 use gpui::{FocusHandle, Modifiers, TestAppContext, VisualTestContext, point};
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
 use warp_agent::store::{SessionItem, Store};
 use warp_agent::ui::window::WarpWindow;
-
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`. Tests in one binary share the process environment, so the
-/// scenarios take turns behind `HOME_LOCK`.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
 
 /// `WARP_AGENT_SHORTCUTS=1` for the length of one scenario; the window reads
 /// it once in `WarpWindow::new`.
@@ -115,11 +68,11 @@ fn click_at(cx: &mut VisualTestContext, selector: &'static str) {
 
 /// A store with one workspace and one chat, so the sidebar and titlebar draw
 /// their normal shapes around the card.
-fn seeded_store(cx: &mut TestAppContext, home: &std::path::Path) -> gpui::Entity<Store> {
-    let workspace = home.join("workspace");
+fn seeded_store(cx: &mut TestAppContext, home: &HomeGuard) -> gpui::Entity<Store> {
+    let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         if let Some(workspace) = store
@@ -145,9 +98,6 @@ fn seeded_store(cx: &mut TestAppContext, home: &std::path::Path) -> gpui::Entity
 
 #[gpui::test]
 fn the_env_hook_opens_a_focused_sheet_and_every_close_returns_the_root(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("shortcuts-env");
     let _env = ShortcutsEnv::on();
     cx.update(|cx| {
@@ -155,7 +105,7 @@ fn the_env_hook_opens_a_focused_sheet_and_every_close_returns_the_root(cx: &mut 
         let fonts = warp_agent::theme::active_tokens();
         warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
     });
-    let store = seeded_store(cx, &home.home);
+    let store = seeded_store(cx, &home);
 
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
@@ -236,16 +186,13 @@ fn the_env_hook_opens_a_focused_sheet_and_every_close_returns_the_root(cx: &mut 
 
 #[gpui::test]
 fn the_sheet_is_modal_over_lists_and_skips_fields(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("shortcuts-modal");
     cx.update(|cx| {
         gpui_kit::init(cx);
         let fonts = warp_agent::theme::active_tokens();
         warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
     });
-    let store = seeded_store(cx, &home.home);
+    let store = seeded_store(cx, &home);
 
     let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);

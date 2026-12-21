@@ -8,16 +8,9 @@
 //! back to the old 12-gutter card grid fails here instead of only in a
 //! screenshot.
 
-use gpui::{TestAppContext, VisualTestContext};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Mutex;
-use warp_agent::store::{ChatItem, Store};
-use warp_agent::ui::window::WarpWindow;
+mod client_support;
+use client_support::runtime::HomeGuard;
 
-static HOME_LOCK: Mutex<()> = Mutex::new(());
-
-/// A tile's painted box in window pixels.
 #[derive(Clone, Copy, Debug)]
 struct TileBox {
     x: f32,
@@ -26,50 +19,9 @@ struct TileBox {
     h: f32,
 }
 
-/// A scratch home so `Store::new` neither reads nor writes the developer's
-/// `~/.warp/agent`; the scenarios in one binary share the process environment.
-struct HomeGuard {
-    home: PathBuf,
-    old_home: Option<OsString>,
-    old_profile: Option<OsString>,
-}
-
-impl HomeGuard {
-    fn new(name: &str) -> Self {
-        let home =
-            std::env::temp_dir().join(format!("warp-agent-probe-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).expect("scratch home");
-        let old_home = std::env::var_os("HOME");
-        let old_profile = std::env::var_os("USERPROFILE");
-        // edition 2024 marks the process environment as unsafe to mutate
-        unsafe {
-            std::env::set_var("HOME", &home);
-            std::env::set_var("USERPROFILE", &home);
-        }
-        Self {
-            home,
-            old_home,
-            old_profile,
-        }
-    }
-}
-
-impl Drop for HomeGuard {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.old_home {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-            match &self.old_profile {
-                Some(value) => std::env::set_var("USERPROFILE", value),
-                None => std::env::remove_var("USERPROFILE"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
-}
+use gpui::{TestAppContext, VisualTestContext};
+use warp_agent::store::ChatItem;
+use warp_agent::ui::window::WarpWindow;
 
 fn draw(cx: &mut VisualTestContext) {
     cx.run_until_parked();
@@ -97,7 +49,7 @@ fn tile_bounds(
         text: "One message, so the transcript has a row to lay out.".into(),
         created_ms: 0,
     }];
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         vec![
@@ -137,9 +89,6 @@ fn tile_bounds(
 /// no gutter, on equal tracks.
 #[gpui::test]
 fn tiles_are_flush_square_and_share_one_seam(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-grid-flush");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -220,9 +169,6 @@ fn tiles_are_flush_square_and_share_one_seam(cx: &mut TestAppContext) {
 /// neighbour where it was).
 #[gpui::test]
 fn the_focus_ring_closes_on_all_four_sides(cx: &mut TestAppContext) {
-    let _lock = HOME_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let home = HomeGuard::new("tile-focus-ring");
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -233,7 +179,7 @@ fn the_focus_ring_closes_on_all_four_sides(cx: &mut TestAppContext) {
     let workspace = home.home.join("workspace");
     std::fs::create_dir_all(&workspace).expect("workspace folder");
     let folder = workspace.to_string_lossy().to_string();
-    let store = cx.update(Store::for_probe);
+    let store = home.attach(cx);
     let key = store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         let key = store.seed_probe_tile(&folder, "probe-one", "Probe one", Vec::new(), false, cx);

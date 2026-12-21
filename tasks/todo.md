@@ -1089,6 +1089,8 @@ these actions; surface `gui-required:`/`gui-disconnected:`; never launch a GUI.
 
 ## T17 — warp-flow client autostart, protocol 4 and error taxonomy
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Update `warp-flow-core`'s agent door client and run dispatch:
 require protocol 4, use the shared ensure helper only for actual run dispatch
 (host driver and `warp-flow-cli`), keep catalog/passive reads passive, classify
@@ -1096,22 +1098,58 @@ pre-session startup/auth failures as `DoorUnavailable`, and preserve Flow's
 session creation/send_prompt ownership path.
 
 **Acceptance criteria:**
-- [ ] Flow run dispatch starts a fake headless CLI on demand and never launches
+- [x] Flow run dispatch starts a fake headless CLI on demand and never launches
       a GUI; render/catalog paths do not spawn; missing CLI/spawn failure/v3
       owner/timeout become named `DoorUnavailable` and no session is created.
-- [ ] Endpoint/token rotation is retried while starting; post-session transport
+- [x] Endpoint/token rotation is retried while starting; post-session transport
       loss remains Flow's existing failed-attempt path; protocol 4 is required
       and v3 rejected.
-- [ ] `harness create`/`send_prompt` behavior is unchanged; Flow never calls
+- [x] `harness create`/`send_prompt` behavior is unchanged; Flow never calls
       run-prompt/open-workspace/new-chat; tests prove its session remains
       external/client-owned.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-flow-core --test door_probe`
-- [ ] `cargo test --locked -p warp-flow-core`
-- [ ] `cargo clippy --locked --all-targets -p warp-flow-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
-- [ ] `cargo run --locked --bin warp-flow-cli -- run <issue-dir> --dry-run`
+- [x] `cargo test --locked -p warp-flow-core --test door_probe` — 30 passed.
+- [x] `cargo test --locked -p warp-flow-core` — 345 lib + 13 bump + 4 chain +
+      30 door + 19 merge + 48 review + 9 run + 12 template passed.
+- [x] `cargo test --locked -p warp-flow` — full app suite passed, including
+      `client_autostart_probe` (3/3).
+- [x] `cargo clippy --locked --all-targets -p warp-flow-core -p warp-flow -- -D warnings`
+      — clean.
+- [x] `cargo fmt --all --check` — clean.
+- [x] `cargo run --locked --bin warp-flow-cli -- run <issue-dir> --dry-run` —
+      passed on tracked `.scratch/audit-fixes` in a temporary clean worktree
+      (exit 0, "dry run: nothing was run"); `.scratch/bump-gate` was closed.
+
+**Evidence and notes (2026-12-21):**
+- `DoorClient::connect`/`local` now authenticate, ping, and require protocol 4
+  plus app `warp-agent`; v3/unknown/foreign/missing-version owners fail with
+  named `DoorUnavailable` and update/restart guidance. Pre-session auth/
+  handshake failures are DoorUnavailable; post-session transport loss stays
+  Flow's failed-attempt/Harness path.
+- Added passive `local_in`/`local_endpoint_in`/`read_catalog_in`/
+  `DoorHarnessFactory::local_in` seams and run-only `ensure_started*` APIs
+  delegating to the T02 kit agent helper (shared registry-only companion
+  resolution, detached spawn, protocol-4 probe, single-flight). Flow retries
+  auth/token rotation while starting within the bounded deadline. Host driver
+  and real `warp-flow-cli run` use ensure; dry-run, catalog, UI and gate-only
+  paths remain passive. Wiring updated in `src/host.rs`/CLI; lazy per-step
+  ensure in the factory.
+- Home resolution mirrors kit platform precedence (`USERPROFILE` first on
+  Windows, `HOME` elsewhere; empty skipped) so client, registry and spawned
+  host use the same agent dir; cross-platform helper test added.
+- Ownership path unchanged: Flow still uses `harness create`/`send_prompt`;
+  runtime/source guards forbid run-prompt/open-workspace/new-chat/run/runs/
+  cancel/adoption; fake-door records prove it. Tests cover v4 accept, v3/
+  unknown/missing-app/ping-refused rejection, missing/spawn/timeout/auth
+  failures -> DoorUnavailable with no session, token rotation retry, post-
+  session failure, catalog/dry-run passivity, fake CLI once/no GUI, host+CLI
+  autostart probes. Test HOME mutation serialized via HOME_LOCK.
+- Independent review `t17-review` failed on Windows HOME/USERPROFILE
+  precedence mismatch and unsafe parallel HOME mutation; both fixed and
+  re-reviewed PASS. Coordination item (not T17 code): warp-flow pins
+  kits-v0.2.203 / lock source while local path overrides carry protocol 4;
+  kit tag/pin publication must align with T22/T25/CI.
 
 **Dependencies:** T12, T14, T02.  
 **Files likely touched:** `crates/warp-flow-core/src/door.rs`,

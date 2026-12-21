@@ -175,7 +175,7 @@ implementation tasks.
       continue)
 
 ### Phase 3 — Sibling headless clients
-- [ ] T17 — warp-flow client autostart, protocol 4 and error taxonomy
+- [x] T17 — warp-flow client autostart, protocol 4 and error taxonomy
 - [ ] T18 — warp-flow UI copy, docs and ownership/gate probes
 - [ ] T19 — Warp Station headless AI client path
 - [ ] T20 — Warp Station UI actions, fixtures, copy and docs

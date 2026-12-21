@@ -1161,25 +1161,53 @@ session creation/send_prompt ownership path.
 
 ## T18 — warp-flow UI copy, docs and ownership/gate probes
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Update warp-flow's user/CLI copy and docs to the headless
 runtime/auto-start world; verify Flow's workflow gates, waiting states and
 retry budgets are unchanged; keep the titlebar Open Warp Agent action and its
 independent server door untouched.
 
 **Acceptance criteria:**
-- [ ] Waiting/error/catalog copy no longer requires a running Warp Agent GUI
+- [x] Waiting/error/catalog copy no longer requires a running Warp Agent GUI
       and names the headless CLI/update path; README/AGENTS/ADR-0011/app.toml
       reflect protocol 4, companion autostart and the Flow-owned session rule.
-- [ ] Flow's gate/question/approval/pause/retry tests remain unchanged and
+- [x] Flow's gate/question/approval/pause/retry tests remain unchanged and
       green; no new auto-approval or auto-allow is applied to Flow workflow
       gates; catalog reads remain passive.
-- [ ] Titlebar GUI link and warp-flow's own protocol-1 server are unchanged.
+- [x] Titlebar GUI link and warp-flow's own protocol-1 server are unchanged.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-flow`
-- [ ] `cargo test --locked -p warp-flow-core`
-- [ ] `cargo clippy --locked --all-targets -p warp-flow -p warp-flow-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-flow` — all passed (222 lib, 12 CLI unit,
+      all probes; door 16, run 15, workflow 27, client_autostart 3).
+- [x] `cargo test --locked -p warp-flow-core` — 345 lib + 13 bump + 4 chain +
+      30 door + 19 merge + 48 review + 9 run + 12 template passed.
+- [x] `cargo clippy --locked --all-targets -p warp-flow -p warp-flow-core -- -D warnings`
+      — clean.
+- [x] `cargo fmt --all --check` — clean.
+
+**Evidence and notes (2026-12-21):**
+- UI copy: door-wait reason and warning now say the headless Warp Agent
+  runtime is unavailable; Resume starts the registered `warp-agent-cli` on
+  demand and names `warp-agent-cli start` for a stopped runtime / update-
+  reinstall for a missing or old companion. Catalog-empty copy names the
+  headless runtime, `warp-agent-cli start`, and update/reinstall; read remains
+  passive. Catalog note gained an accessible id/status/aria label.
+- README/AGENTS/app.toml/ADR-0011 updated for protocol 4, CLI-owned headless
+  host, companion autostart (run dispatch only), passive catalog/watchers,
+  pre/post-session error taxonomy, Flow-owned external `harness create`/
+  `send_prompt` sessions (no run-prompt/open-workspace/new-chat/adoption), and
+  GUI only as a person-facing titlebar/About launcher. No run or client path
+  launches the GUI.
+- Flow's workflow gates/questions/approvals/pause/retry and retry budgets were
+  not changed; no auto-approval/auto-allow; titlebar `Open Warp Agent` and
+  Flow's protocol-1 server files untouched (source guard added). Tests updated
+  only for copy/accessibility/passivity guards; old GUI-requiring strings are
+  absent.
+- Independent review `t18-review` failed only on a false absolute "only Flow
+  path that launches the GUI" doc claim (About's generic Open button also
+  launches the GUI); AGENTS/README wording scoped to run/client paths and the
+  minor Resume copy clarified; rechecked with run_probe/fmt. No behavior drift.
 
 **Dependencies:** T17.  
 **Files likely touched:** `src/ui/actions.rs`, `src/ui/run.rs`,

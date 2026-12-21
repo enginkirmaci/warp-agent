@@ -6,10 +6,15 @@ only the app-specific facts. The user-facing description is in
 
 ## Shape
 
-A library (`warp_agent`) plus a thin binary: `src/lib.rs` owns the module list
-and `run()`, `src/main.rs` only carries the Windows console attribute and calls
-`warp_agent::run()`. The boundary exists so a probe can open the real
-`WarpWindow`.
+A library (`warp_agent`) plus a thin GUI binary: `src/lib.rs` owns the module
+list and `run()`, `src/main.rs` only carries the Windows console attribute and
+calls `warp_agent::run()`. The boundary exists so a probe can open the real
+`WarpWindow`. A second console binary, `src/bin/warp-agent-cli.rs`, imports only
+`warp_agent_core` and the suite platform crates; it never imports this library
+or the UI framework. Its host/client/doctor logic lives in the core
+(`host.rs`, `client.rs`, `doctor.rs`), with the CLI contract in
+[`docs/cli.md`](docs/cli.md). Keep `default-run = "warp-agent"` and
+`gui_bin = "warp-agent"` in `app.toml`.
 
 The app's files live at the current suite layout only: `~/.warp/agent` for
 settings, UI state, the model cache, the General workspace and the door
@@ -27,6 +32,20 @@ and leaves the file untouched, with no importer.
 3. `Store::new`, `bootstrap::init` (the retheme closure re-derives
    `store.fonts` and `store.accent`), then the composer key bindings, the
    launch folders, the net-event pump and the countdown loop.
+
+## Headless host and CLI
+
+`serve` is the only command that initializes logging and owns a runtime. It
+takes the cross-platform file lock `~/.warp/agent/instance.lock`, treats a live
+protocol-4 endpoint as idempotent success, and refuses an old/unknown owner
+without stealing it. `start` spawns `serve` detached only when no listener
+answers; `stop` never auto-starts and never kills an old owner; `doctor` is
+standalone, read-only and creates no file or log. The CLI prints the family
+version line before touching paths, and its help/version/usage paths create no
+files. Tests set `WARP_AGENT_DISABLE_REAP=1` on spawned hosts so the process
+table sweep never touches the developer machine (adoption still runs).
+`warp_agent_core::client::DoorClient` is the shared blocking protocol-4 client
+for the CLI and later headless commands.
 
 ## The door (owned here)
 

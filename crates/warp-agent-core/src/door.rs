@@ -214,16 +214,48 @@ impl DoorServer {
         Self::start_with_options(runtime, endpoint_dir, DoorOptions { ui_timeout }).await
     }
 
+    /// Start only after the caller admits this publication. `admit` receives
+    /// the newly bound loopback port and runs immediately before the endpoint
+    /// files are written (after the listener is bound and a token generated);
+    /// an `Err` refuses the publication and writes nothing, leaving a foreign
+    /// owner untouched. The host uses this for the final admission re-probe at
+    /// publish time; knowing the bound port lets it distinguish stale endpoint
+    /// files naming a port this host now owns from a live foreign owner.
+    pub async fn start_admitted<F>(
+        runtime: RuntimeService,
+        endpoint_dir: impl Into<PathBuf>,
+        admit: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(u16) -> Result<(), String>,
+    {
+        Self::start_with_options_admitted(runtime, endpoint_dir, DoorOptions::default(), admit)
+            .await
+    }
+
     pub async fn start_with_options(
         runtime: RuntimeService,
         endpoint_dir: impl Into<PathBuf>,
         options: DoorOptions,
     ) -> anyhow::Result<Self> {
+        Self::start_with_options_admitted(runtime, endpoint_dir, options, |_| Ok(())).await
+    }
+
+    async fn start_with_options_admitted<F>(
+        runtime: RuntimeService,
+        endpoint_dir: impl Into<PathBuf>,
+        options: DoorOptions,
+        admit: F,
+    ) -> anyhow::Result<Self>
+    where
+        F: FnOnce(u16) -> Result<(), String>,
+    {
         let endpoint_dir = endpoint_dir.into();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let token = door::random_token();
         std::fs::create_dir_all(&endpoint_dir)?;
+        admit(port).map_err(anyhow::Error::msg)?;
         publish_endpoint(&endpoint_dir, &token, port)?;
         let (shutdown_tx, _) = watch::channel(false);
         let (closing_tx, _) = watch::channel(false);
@@ -1957,6 +1989,7 @@ async fn build_status(shared: &DoorShared) -> Result<Value, String> {
         "workspaces": workspaces,
         "harnesses": harnesses,
         "gui_attached": gui_attached(shared),
+        "pid": std::process::id(),
         "runs": runs_summary.clone(),
         // Additive alias for clients that prefer the explicit summary name;
         // `runs` stays the compact counts object (never a prompt/transcript).

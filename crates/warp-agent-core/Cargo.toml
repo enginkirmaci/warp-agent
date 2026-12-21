@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent-core"
-version = "0.1.125"
+version = "0.1.126"
 edition = "2024"
 description = "Headless Warp Agent runtime core — harness transports, settings and the legacy in-process owner; no UI dependencies"
 license = "GPL-3.0"
@@ -24,7 +24,7 @@ serde_json = "1"
 # the pure hunk re-diff behind harness/shared.rs's filediffs (warpui-kit-diff
 # itself links the UI stack and so cannot sit in the headless core graph)
 similar = { version = "2", default-features = false, features = ["text"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync", "signal"] }
 # dsh web client: plain ws:// on loopback, no TLS features needed
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tracing = "0.1"

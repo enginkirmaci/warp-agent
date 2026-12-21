@@ -27,9 +27,27 @@ pub use service::{
     RuntimeServiceConfig, ServiceError,
 };
 pub use sessions::{SessionEvent, SessionIndex, SessionOwnership, SessionRecord};
-pub use settings::{RuntimeDefaults, RuntimePaths};
+pub use settings::{RuntimeDefaults, RuntimePaths, validate_settings_value};
 pub use state::{
     JournalFaults, MAX_IDEMPOTENCY_KEY_LEN, RuntimeDiagnostic, RuntimeDiagnosticKind,
     WorkspaceRecord, normalize_workspace_path,
 };
 pub use turns::RunPromptRequest;
+
+/// Read-only runtime document inspection for the CLI doctor. Never writes,
+/// repairs, starts harnesses or imports a corrupt document.
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeInspection {
+    pub diagnostics: Vec<RuntimeDiagnostic>,
+    pub managed_children: usize,
+}
+
+/// Read runtime.json and run files through the same read-only loader the host
+/// uses, returning diagnostics plus the count of recorded managed children.
+pub fn inspect_runtime_state(paths: &RuntimePaths) -> RuntimeInspection {
+    let loaded = state::load_journal(paths);
+    RuntimeInspection {
+        diagnostics: loaded.diagnostics,
+        managed_children: loaded.state.children.len(),
+    }
+}

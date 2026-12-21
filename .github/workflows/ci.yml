@@ -20,3 +20,7 @@ concurrency:
 jobs:
   test:
     uses: enginkirmaci/warp-suite/.github/workflows/app-ci.yml@main
+    with:
+      core_crate: warp-agent-core
+      build_bins: true
+      windows: true

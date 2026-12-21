@@ -1,14 +1,16 @@
 [package]
 name = "warp-agent"
-version = "0.1.125"
+version = "0.1.126"
 edition = "2024"
 description = "WarpAgent — a tile-grid chat client for opencode serve, rebuilt on GPUI"
 license = "GPL-3.0"
 repository = "https://github.com/enginkirmaci/warp-agent"
 publish = false
+default-run = "warp-agent"
 
-# Library plus a thin binary: the lib boundary lets headless probes open the
-# real window; src/main.rs only carries the console attribute and calls run().
+# Library plus two binaries: the default-run GUI binary (src/main.rs carries
+# the console attribute and calls run()) and the console companion
+# src/bin/warp-agent-cli.rs, which links only the headless core.
 
 [dependencies]
 # the UI-free runtime core: harnesses, transports, settings and the legacy

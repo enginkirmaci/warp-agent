@@ -93,6 +93,14 @@ fn default_settings() -> AppSettings {
     AppSettings::default()
 }
 
+/// Validate a JSON settings value as a complete current snapshot. Used by the
+/// read-only doctor to report parse/schema/value errors without writing.
+pub fn validate_settings_value(value: &serde_json::Value) -> Result<AppSettings, String> {
+    let candidate: AppSettings =
+        serde_json::from_value(value.clone()).map_err(|error| format!("settings: {error}"))?;
+    normalize_settings(candidate).map_err(|message| format!("settings: {message}"))
+}
+
 /// Normalize harness rows/defaults and validate the value ranges the runtime
 /// relies on. Mutates only the caller's candidate; persistence happens only
 /// after this returns `Ok`.

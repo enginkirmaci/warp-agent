@@ -2,6 +2,7 @@
 [app]
 package = "warp-agent"
 display_name = "Warp Agent"
+gui_bin = "warp-agent"
 icon_prefix = "warpagent"
 scalable_svg = "packaging/linux/icons/warpagent.svg"
 notes = """

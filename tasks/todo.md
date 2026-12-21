@@ -865,6 +865,8 @@ GUI-attach tests.
 
 ## T14 — CLI binary, service lifecycle, packaging and CI
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Add the `warp-agent-cli` console binary and its core version
 helper; implement `serve`, `start`, `stop`, `doctor`, help/version,
 single-owner auto-start, signals/logging, endpoint ownership and failure
@@ -872,27 +874,70 @@ reporting. Ship it as a second bin with explicit `gui_bin`, CI inputs for the
 core crate/all bins/Windows, and no installer schema change.
 
 **Acceptance criteria:**
-- [ ] `warp-agent-cli --help`/`--version` answer before state/logging and create
+- [x] `warp-agent-cli --help`/`--version` answer before state/logging and create
       no files; bare/unknown/usage errors exit 2; stdout/stderr and JSON rules
       hold for lifecycle commands.
-- [ ] `serve` runs one headless host, rejects an old v3 owner without stealing,
+- [x] `serve` runs one headless host, rejects an old v3 owner without stealing,
       handles signals/`shutdown` cleanly, stops children and unpublishes;
       `start` is idempotent/single-flight; `stop` never auto-starts; `doctor`
       is read-only and reports named failures; all commands are headless and
       never launch the GUI.
-- [ ] Cargo builds both bins; `app.toml` has explicit `gui_bin = "warp-agent"`;
+- [x] Cargo builds both bins; `app.toml` has explicit `gui_bin = "warp-agent"`;
       CI passes `core_crate: warp-agent-core`, `build_bins: true`,
       `windows: true`; the CLI stub/real binary has no GPUI dependency.
 
 **Verification:**
-- [ ] `cargo build --locked --bins`
-- [ ] `cargo test --locked -p warp-agent --test cli_probe` (new lifecycle/help/
+- [x] `cargo build --locked --bins` — passed.
+- [x] `cargo test --locked -p warp-agent --test cli_probe` (new lifecycle/help/
       version/serve/start/stop/doctor probes with scratch homes; `status` is
-      covered in T15)
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
-- [ ] `cargo fmt --all --check`
-- [ ] CI YAML inputs reviewed in `.github/workflows/ci.yml`
+      covered in T15) — 15 passed.
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 185 unit +
+      7 adoption + 8 cli_core + 4 core + 8 door_gui + 21 door_wire + 27
+      recovery + 30 journal + 26 permissions + 30 prompt + 19 service + 20
+      settings passed; `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; app full suite passed; standalone
+      tree has no GPUI/Flow; version `0.1.125 is consistent`; Windows core/bin
+      checks reported clean.
+- [x] CI YAML inputs reviewed in `.github/workflows/ci.yml`.
+
+**Evidence and notes (2026-12-21):**
+- New core `client.rs` (blocking protocol-4 client with auth/ping/request/
+  pushes/timeouts, ready/old/auth/absent classification, wide-version guard),
+  `host.rs` (cross-platform OS file locks `instance.lock`/`start.lock`,
+  signal watchers installed before runtime/recovery, admission re-probe +
+  port-aware `DoorServer::start_admitted` publish callback, adoption+reaper+
+  recover, door shutdown/signals, cleanup on failed door start), and
+  `doctor.rs` (nine stable read-only check ids for settings/runtime/runs/
+  permissions/endpoint v4/harness executables/orphans/data+log dirs; no file/
+  log creation). `version_line()` added; door status gained additive `pid`.
+- New `src/bin/warp-agent-cli.rs` imports only core/kit/serde/std; commands
+  `serve`, `start [--json]`, `stop [--json]`, `doctor [--json]`, help/version
+  before paths/logging, strict exit 0/1/2; `start` spawns self `serve`
+  detached (null stdio, Unix process group, Windows CREATE_NO_WINDOW), uses
+  `start.lock` single-flight and typed JSON; `stop` never auto-starts/kills;
+  `serve` treats live v4 endpoint as idempotent success and refuses old/
+  unknown owners with the documented message. `WARP_AGENT_DISABLE_REAP=1` is
+  a test-only guard for the process-table sweep; adoption still runs.
+- Packaging: Cargo `default-run = "warp-agent"`, `app.toml` `gui_bin`, CI
+  inputs `core_crate: warp-agent-core`, `build_bins: true`, `windows: true`;
+  tokio `signal` feature enabled (existing dep); docs/cli.md + ADR-0014 +
+  README/AGENTS updated for the CLI-owned host (T25 will finalize docs/
+  cross-app contract).
+- Tests: new `tests/cli_probe.rs` (15 process tests: help/version/no files,
+  usage/no files, start JSON/idempotence/concurrent one-host, stop absent,
+  stale endpoint, old-v3 refusal/during-startup race, signal during recovery,
+  foreground serve shutdown/signals, doctor clean/read-only/invalid settings/
+  state/runs/permissions/missing harness/v3/unusable dirs, packaging/source/
+  CI guard) and core `cli_core_probe.rs` (8: version, lock/start flight, client
+  v4/pushes/old-v3/timeout, door ready/absent, same-port stale admission).
+- Independent review `t14-review` failed on admission race during recovery,
+  late signal installation/startup child leak, ADR contradiction, then same-
+  port stale-endpoint false-owner detection; all fixed with failing probes and
+  re-reviewed PASS. Caveats: Windows signal/detached-spawn runtime behavior
+  compiled but not executed on Linux; transitional legacy GUI v4 endpoint
+  handling belongs to T22/T25; T15/T16 command surfaces remain.
 
 **Dependencies:** T12 (and T04/T10 host/runtime).  
 **Files likely touched:** `src/bin/warp-agent-cli.rs` (+ small CLI modules),

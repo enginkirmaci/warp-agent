@@ -16,9 +16,12 @@
 mod util;
 pub use util::{decode_base64, variant_rank};
 
+pub mod client;
+pub mod doctor;
 pub mod door;
 pub mod dsh;
 pub mod harness;
+pub mod host;
 pub mod ipc;
 pub mod logging;
 pub mod oc;
@@ -48,6 +51,16 @@ pub fn build_facts() -> BuildFacts {
         channel: env!("WARP_SUITE_CHANNEL"),
         released: env!("WARP_SUITE_RELEASED"),
     }
+}
+
+/// The family support line printed by `warp-agent-cli --version`:
+/// `Warp Agent <version> (<commit>) · <channel>`.
+pub fn version_line() -> String {
+    let facts = build_facts();
+    format!(
+        "Warp Agent {} ({}) · {}",
+        facts.version, facts.commit, facts.channel
+    )
 }
 
 #[cfg(test)]

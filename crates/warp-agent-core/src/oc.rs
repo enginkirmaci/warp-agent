@@ -809,6 +809,38 @@ pub fn reap_stale_children() {
     reap_stale_children_except(&[]);
 }
 
+/// Read-only report of exact-shape managed children orphaned to init under
+/// this user. The doctor uses this to name potential leftovers; it never
+/// signals or reaps anything. Empty when `/proc` is unavailable.
+#[cfg(unix)]
+pub fn report_stale_children() -> Vec<(u32, HarnessId)> {
+    // SAFETY: getuid reads this process's real user id.
+    let current_uid = unsafe { libc::getuid() };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if let Some(child) = stale_child_at_under_parent(pid, current_uid, 1) {
+            stale.push((pid, HarnessId::new(child.harness())));
+        }
+    }
+    stale.sort_by_key(|(pid, _)| *pid);
+    stale
+}
+
+/// Read-only orphan report is empty where `/proc` is unavailable.
+#[cfg(not(unix))]
+pub fn report_stale_children() -> Vec<(u32, HarnessId)> {
+    Vec::new()
+}
+
 /// Reap orphaned managed children except the identities already adopted by
 /// the caller. A protected identity is skipped only when the live process
 /// still exactly matches it; a dead/reused pid is not protected. This is the

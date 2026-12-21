@@ -23,6 +23,15 @@ cargo run --release  # release build (LTO, stripped)
 The first build fetches GPUI from the zed git repository and takes a while. It
 needs the usual Wayland/Vulkan development packages.
 
+The console companion `warp-agent-cli` runs the headless host and diagnostics
+without the UI. See [docs/cli.md](docs/cli.md):
+
+```sh
+cargo run --locked --bin warp-agent-cli -- start --json
+cargo run --locked --bin warp-agent-cli -- doctor --json
+cargo run --locked --bin warp-agent-cli -- stop
+```
+
 Warp Agent needs a harness to talk to: `opencode` on your `PATH`, or `dsh` for
 DeepSeek Harness chats. The app works fully standalone; its door is the
 warp-agent door, with Warp Station as its client.
@@ -62,6 +71,8 @@ warp-agent door, with Warp Station as its client.
 | `~/.warp/agent/ui.json` | the window and layout state |
 | `~/.warp/agent/cache/models.json` | the model catalog cache |
 | `~/.warp/agent/ipc.port`, `ipc.token` | the loopback door endpoint |
+| `~/.warp/agent/instance.lock` | the single-host OS lock (pid/version diagnostic) |
+| `~/.warp/agent/start.lock` | transient start-flight lock (one CLI starter spawns the host) |
 | `~/.warp/logs/` | the suite's shared rolling logs |
 
 Settings, UI state and the model cache are versioned JSON at the current

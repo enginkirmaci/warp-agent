@@ -12,12 +12,20 @@ UI library, and it never launches the GUI. Both binaries are built from the
 warp-agent-cli serve                    run the headless host in the foreground
 warp-agent-cli start [--json]           ensure one background host
 warp-agent-cli stop [--json]            stop the running host gracefully
+warp-agent-cli run --prompt TEXT [--workspace PATH|general] [--session SESSION]
+                  [--harness ID] [--model M] [--variant V]
+                  [--background] [--no-wait] [--json]
 warp-agent-cli status [--json]          read-only host snapshot
 warp-agent-cli models [--harness ID] [--refresh] [--json]
 warp-agent-cli runs [--limit N] [--json] | runs show <RUN> [--json]
-warp-agent-cli workspace list [--json]
+warp-agent-cli cancel <RUN> [--json]    cancel a durable run (passive)
+warp-agent-cli workspace list [--json] | workspace open <PATH> [--json]
 warp-agent-cli chat list [--harness ID] [--json] | chat show <SESSION> [--json]
+warp-agent-cli chat new --workspace PATH|general [--prefill TEXT] [--auto-send]
+                       [--harness ID] [--model M] [--variant V] [--json]
 warp-agent-cli harness list [--json] | harness health <ID> [--json]
+warp-agent-cli harness start <ID> [--json] | harness stop <ID> [--json]
+warp-agent-cli harness call <METHOD> [--params JSON] [--json]
 warp-agent-cli doctor [--json]          read-only diagnostics
 warp-agent-cli help | --help | -h
 warp-agent-cli --version | -V
@@ -75,6 +83,41 @@ reported with its real pid and `"started": false`. `stop --json` prints:
 ```json
 {"status": "stopped", "endpoint": "127.0.0.1:12345", "port": 12345}
 ```
+
+## Action commands and auto-start policy
+
+Aside from the explicit `start` command and foreground `serve`, only `run`,
+`workspace open`, `chat new` and `harness start` auto-start or ensure the host
+(through the shared `ensure_host_started` helper, which spawns
+`warp-agent-cli serve` detached and waits for protocol 4). Read/query commands,
+`cancel`, `harness stop` and `harness call` never auto-start; when no host is
+running they print `Warp Agent is not running (run \`warp-agent-cli start\`)`
+and exit 1. `stop` is passive and reports its own not-running error; `doctor`
+is standalone, read-only and works without a host. Every command parses
+arguments strictly before connecting or creating state; usage errors exit 2
+and create no files. The CLI never launches a GUI:
+`workspace open` and `chat new` require an attached Warp Agent window and
+otherwise surface the door's `gui-required:` error (exit 1).
+
+| Command | Auto-start | Output / behavior |
+| --- | --- | --- |
+| `run --prompt TEXT [--workspace PATH\|general] [--session SESSION] [--harness ID] [--model M] [--variant V] [--background] [--no-wait] [--json]` | yes | Submits a runtime-owned `run-prompt` through the door with a generated idempotency key. `--workspace general` is forwarded as `general`; `--session` follows up without needing `--workspace` (external Flow sessions are refused by the door as `invalid:`, exit 1); `--background` is forwarded and hides the chat from GUI chat lists. `--no-wait` prints `{run, state}` and exits 0 after acceptance. Default waits for a terminal snapshot: completed prints the final assistant text (human) or the snapshot JSON and exits 0; failed/cancelled/interrupted print the snapshot JSON (with `--json`) and state/error on stderr, exiting 1. Human completed output is just the assistant text; the prompt is never echoed. |
+| `cancel <RUN> [--json]` | no | Door `cancel` by durable id. Pending cancels are polled boundedly (60 s); exit 0 only when the run is/ends `cancelled`. Unknown ids, already-terminal non-cancelled states, refusals and timeouts exit 1. JSON is `{run, state, cancelled, error?}`; human prints the same fields and state/error errors on stderr. |
+| `workspace open <PATH> [--json]` | yes | Door `open-workspace` proxied to the attached GUI; the GUI's result payload is printed as the JSON document (human output prints its fields). Without a GUI: `gui-required:` exit 1. |
+| `chat new --workspace PATH\|general [--prefill TEXT] [--auto-send] [--harness ID] [--model M] [--variant V] [--json]` | yes | Door `new-chat` proxied to the attached GUI with the supplied fields (`workspace`, optional `prefill`/`harness`/`model`/`variant`, `auto_send: true` when `--auto-send`). Prints the GUI result payload (human fields); `gui-required:` exit 1 when unattached. |
+| `harness start <ID> [--json]` | yes | Door `harness` method `start`; JSON `{harness, action: "start", ok, ...}` and human fields. |
+| `harness stop <ID> [--json]` | no | Door `harness` method `stop`; same report shape with `action: "stop"`; passive. |
+| `harness call <METHOD> [--params JSON] [--json]` | no | Low-level door `harness` namespace call. `--params` must be a valid JSON object (local usage exit 2 otherwise); omitted means `{}`. `--json` prints the method payload verbatim, human prints its fields. Unknown/refused methods exit 1 with the door prefix. |
+
+`run` while waiting uses the durable run id/idempotency key. If the connection
+drops after submission or mid-wait, the CLI reconnects passively (bounded to a
+10 s reconnect window), requeries the durable run, and only if the host no
+longer knows that run resubmits the original request with the same idempotency
+key; it never starts a second turn. A waiting run has a finite 300 s deadline
+with a named `timeout:` error. `cancel` has a finite 60 s wait for a pending
+cancellation. Neither wait auto-starts a host on reconnect. `--no-wait` and
+`--background` still ensure the host first. `harness call`/`stop` and `cancel`
+never call the ensure helper (verified by source guard and fake-door probes).
 
 ## Read/query commands
 

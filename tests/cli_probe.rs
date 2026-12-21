@@ -10,8 +10,8 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -2567,4 +2567,1233 @@ fn t15_read_commands_report_auth_refusal_and_timeout_without_autostart() {
     assert!(!env.agent_dir().join("start.lock").exists());
     assert!(!env.logs_dir().exists());
     assert_eq!(snapshot(&env.home), before, "timeout wrote nothing");
+}
+
+const FAKE_ACTION_CLOSE: &str = "__fake-action-close__";
+type FakeActionHandler = Arc<dyn Fn(usize, &Value) -> Result<Value, String> + Send + Sync>;
+
+/// Protocol-4 fake door for action-command probes. It serves connections
+/// sequentially so tests can drop one mid-operation and accept the CLI's
+/// reconnect; a handler may return `FAKE_ACTION_CLOSE` to close without an
+/// answer.
+struct FakeActionDoor {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeActionDoor {
+    fn start(env: &CliEnv, handler: FakeActionHandler) -> Self {
+        let endpoint = env.agent_dir();
+        fs::create_dir_all(&endpoint).expect("endpoint dir");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("fake action listener");
+        let port = listener.local_addr().expect("fake action addr").port();
+        fs::write(endpoint.join("ipc.port"), format!("{port}\n")).expect("port file");
+        fs::write(endpoint.join("ipc.token"), "fake-action-token\n").expect("token file");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut connection = 0usize;
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ =
+                            handle_fake_action_connection(stream, connection, Arc::clone(&handler));
+                        connection += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for FakeActionDoor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn handle_fake_action_connection(
+    stream: std::net::TcpStream,
+    connection: usize,
+    handler: FakeActionHandler,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(());
+    }
+    writeln!(writer, "{}", json!({"ok": true}))?;
+    writer.flush()?;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(frame) => frame,
+            Err(_) => return Ok(()),
+        };
+        let id = frame.get("id").cloned().unwrap_or(json!(1));
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("ping") => {
+                writeln!(
+                    writer,
+                    "{}",
+                    json!({"id": id, "ok": true, "version": 4, "app": "warp-agent"})
+                )?;
+                writer.flush()?;
+            }
+            Some("shutdown") => {
+                writeln!(
+                    writer,
+                    "{}",
+                    json!({"id": id, "ok": true, "shutting_down": true})
+                )?;
+                writer.flush()?;
+            }
+            _ => match handler(connection, &frame) {
+                Ok(payload) => {
+                    let mut answer = json!({"id": id, "ok": true});
+                    if let Some(object) = payload.as_object() {
+                        for (key, value) in object {
+                            if key != "id" && key != "ok" {
+                                answer[key] = value.clone();
+                            }
+                        }
+                    }
+                    writeln!(writer, "{}", answer)?;
+                    writer.flush()?;
+                }
+                Err(error) if error == FAKE_ACTION_CLOSE => return Ok(()),
+                Err(error) => {
+                    writeln!(writer, "{}", json!({"id": id, "ok": false, "error": error}))?;
+                    writer.flush()?;
+                }
+            },
+        }
+    }
+}
+
+fn action_snapshot(run: &str, state: &str, result: Option<&str>, error: Option<&str>) -> Value {
+    json!({
+        "run": run,
+        "state": state,
+        "owner": "runtime",
+        "harness": "opencode",
+        "workspace": "/tmp/action-workspace",
+        "model": null,
+        "variant": null,
+        "session": "session-1",
+        "background": false,
+        "created_at": 10,
+        "updated_at": 20,
+        "result": result,
+        "error": error,
+        "recovery_attempts": 0,
+        "cancel_requested": false,
+        "accepted": true,
+        "sent": true,
+        "last_progress": null
+    })
+}
+
+#[test]
+fn t16_run_no_wait_background_and_followup_forward_request_fields() {
+    let env = CliEnv::new("t16-run-nowait");
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let handler: FakeActionHandler = Arc::new(move |_connection, frame: &Value| {
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("status") => Ok(json!({})),
+            Some("run-prompt") => {
+                seen_handler.lock().expect("seen").push(frame.clone());
+                let prompt = frame["prompt"].as_str().unwrap_or("");
+                let run = match prompt {
+                    "human" => "run-human",
+                    "follow" => "run-follow",
+                    _ => "run-first",
+                };
+                Ok(json!({"run": run, "state": "queued"}))
+            }
+            other => Err(format!("unsupported: {other:?}")),
+        }
+    });
+    let _door = FakeActionDoor::start(&env, handler);
+
+    let output = env.run(&[
+        "run",
+        "--prompt",
+        "hello world",
+        "--workspace",
+        "general",
+        "--harness",
+        "opencode",
+        "--model",
+        "m",
+        "--variant",
+        "high",
+        "--background",
+        "--no-wait",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+    let document: Value = serde_json::from_str(stdout(&output).trim()).expect("run json");
+    assert_eq!(document["run"], "run-first");
+    assert_eq!(document["state"], "queued");
+    assert!(
+        !stdout(&output).contains("hello world"),
+        "prompt is not echoed"
+    );
+    let frames = seen.lock().expect("seen").clone();
+    let first = frames
+        .iter()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("run-prompt");
+    assert_eq!(first["prompt"], "hello world");
+    assert_eq!(first["workspace"], "general");
+    assert_eq!(first["harness"], "opencode");
+    assert_eq!(first["model"], "m");
+    assert_eq!(first["variant"], "high");
+    assert_eq!(first["background"], true);
+    assert!(first.get("session").is_none());
+    let first_key = first["idempotency"]
+        .as_str()
+        .expect("idempotency key")
+        .to_string();
+    assert!(!first_key.is_empty());
+
+    let follow = env.run(&[
+        "run",
+        "--prompt",
+        "follow",
+        "--session",
+        "sess-1",
+        "--no-wait",
+        "--json",
+    ]);
+    assert!(follow.status.success(), "{}", stderr(&follow));
+    let follow_doc: Value = serde_json::from_str(stdout(&follow).trim()).expect("follow json");
+    assert_eq!(follow_doc["run"], "run-follow");
+    let frames = seen.lock().expect("seen").clone();
+    let follow_frame = frames
+        .iter()
+        .rev()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("follow run-prompt");
+    assert_eq!(follow_frame["prompt"], "follow");
+    assert_eq!(follow_frame["session"], "sess-1");
+    assert!(follow_frame.get("workspace").is_none());
+    assert!(follow_frame.get("harness").is_none());
+    assert_ne!(follow_frame["idempotency"], first_key);
+
+    let human = env.run(&["run", "--prompt", "human", "--no-wait"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    let human_text = stdout(&human);
+    assert!(human_text.contains("run: run-human"), "{human_text}");
+    assert!(human_text.contains("state: queued"), "{human_text}");
+    assert!(stderr(&human).is_empty());
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.agent_dir().join("start.lock").exists());
+}
+
+#[test]
+fn t16_run_wait_reports_completed_json_and_human_and_terminal_failures() {
+    let env = CliEnv::new("t16-run-wait");
+    let handler: FakeActionHandler = Arc::new(move |_connection, frame: &Value| {
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("status") => Ok(json!({})),
+            Some("run-prompt") => {
+                let prompt = frame["prompt"].as_str().unwrap_or("");
+                let run = match prompt {
+                    "complete secret" => "run-complete",
+                    "failed" => "run-failed",
+                    "cancelled" => "run-cancelled",
+                    "interrupted" => "run-interrupted",
+                    other => panic!("unexpected prompt {other}"),
+                };
+                Ok(json!({"run": run, "state": "running"}))
+            }
+            Some("run") => {
+                let run = frame["run"].as_str().unwrap_or("");
+                match run {
+                    "run-complete" => Ok(action_snapshot(
+                        run,
+                        "completed",
+                        Some("FINAL_ANSWER"),
+                        None,
+                    )),
+                    "run-failed" => Ok(action_snapshot(run, "failed", None, Some("BOOM"))),
+                    "run-cancelled" => Ok(action_snapshot(run, "cancelled", None, Some("STOPPED"))),
+                    "run-interrupted" => {
+                        Ok(action_snapshot(run, "interrupted", None, Some("CLI_LOST")))
+                    }
+                    other => Err(format!("not-found: run {other}")),
+                }
+            }
+            other => Err(format!("unsupported: {other:?}")),
+        }
+    });
+    let _door = FakeActionDoor::start(&env, handler);
+
+    let human = env.run(&["run", "--prompt", "complete secret"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert_eq!(stdout(&human).trim(), "FINAL_ANSWER");
+    assert!(stderr(&human).is_empty());
+    assert!(!stdout(&human).contains("complete secret"));
+
+    let json = env.run(&["run", "--prompt", "complete secret", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    let snapshot: Value = serde_json::from_str(stdout(&json).trim()).expect("snapshot json");
+    assert_eq!(snapshot["run"], "run-complete");
+    assert_eq!(snapshot["state"], "completed");
+    assert_eq!(snapshot["result"], "FINAL_ANSWER");
+    assert!(snapshot.get("prompt").is_none());
+    assert!(!stdout(&json).contains("complete secret"));
+    assert!(stderr(&json).is_empty());
+
+    let failed_human = env.run(&["run", "--prompt", "failed"]);
+    assert_eq!(failed_human.status.code(), Some(1));
+    assert!(
+        stdout(&failed_human).is_empty(),
+        "{}",
+        stdout(&failed_human)
+    );
+    assert!(
+        stderr(&failed_human).contains("failed"),
+        "{}",
+        stderr(&failed_human)
+    );
+    assert!(
+        stderr(&failed_human).contains("BOOM"),
+        "{}",
+        stderr(&failed_human)
+    );
+
+    let failed_json = env.run(&["run", "--prompt", "failed", "--json"]);
+    assert_eq!(failed_json.status.code(), Some(1));
+    let failed_snapshot: Value =
+        serde_json::from_str(stdout(&failed_json).trim()).expect("failed snapshot json");
+    assert_eq!(failed_snapshot["state"], "failed");
+    assert_eq!(failed_snapshot["error"], "BOOM");
+    assert!(
+        stderr(&failed_json).contains("BOOM"),
+        "{}",
+        stderr(&failed_json)
+    );
+
+    let cancelled = env.run(&["run", "--prompt", "cancelled", "--json"]);
+    assert_eq!(cancelled.status.code(), Some(1));
+    let cancelled_snapshot: Value =
+        serde_json::from_str(stdout(&cancelled).trim()).expect("cancelled snapshot json");
+    assert_eq!(cancelled_snapshot["state"], "cancelled");
+    assert!(
+        stderr(&cancelled).contains("STOPPED"),
+        "{}",
+        stderr(&cancelled)
+    );
+
+    let interrupted = env.run(&["run", "--prompt", "interrupted"]);
+    assert_eq!(interrupted.status.code(), Some(1));
+    assert!(stdout(&interrupted).is_empty());
+    assert!(
+        stderr(&interrupted).contains("interrupted"),
+        "{}",
+        stderr(&interrupted)
+    );
+    assert!(
+        stderr(&interrupted).contains("CLI_LOST"),
+        "{}",
+        stderr(&interrupted)
+    );
+}
+
+fn reconnect_handler(
+    state: Arc<Mutex<(usize, Vec<String>, bool)>>,
+) -> impl Fn(usize, &Value) -> Result<Value, String> + Send + Sync {
+    move |_connection, frame: &Value| match frame.get("cmd").and_then(Value::as_str) {
+        Some("status") => Ok(json!({})),
+        Some("run-prompt") => {
+            let mut locked = state.lock().expect("state");
+            locked.1.push(
+                frame["idempotency"]
+                    .as_str()
+                    .unwrap_or("missing")
+                    .to_string(),
+            );
+            locked.0 += 1;
+            if locked.0 == 1 && frame["prompt"] == "drop-submit" {
+                return Err(FAKE_ACTION_CLOSE.to_string());
+            }
+            Ok(json!({"run": "run-reconnect", "state": "running"}))
+        }
+        Some("run") => {
+            let mut locked = state.lock().expect("state");
+            if !locked.2 {
+                locked.2 = true;
+                return Err(FAKE_ACTION_CLOSE.to_string());
+            }
+            Ok(action_snapshot(
+                "run-reconnect",
+                "completed",
+                Some("RECONNECTED_RESULT"),
+                None,
+            ))
+        }
+        other => Err(format!("unsupported: {other:?}")),
+    }
+}
+
+#[test]
+fn t16_run_reconnect_requery_and_submit_retry_are_idempotent() {
+    // Mid-wait drop: reconnect and requery the durable run; no second turn.
+    let env = CliEnv::new("t16-run-reconnect-query");
+    let state = Arc::new(Mutex::new((0usize, Vec::new(), false)));
+    let handler_state = Arc::clone(&state);
+    let handler: FakeActionHandler = Arc::new(reconnect_handler(handler_state));
+    let _door = FakeActionDoor::start(&env, handler);
+    let output = env.run(&["run", "--prompt", "drop-query", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let snapshot: Value = serde_json::from_str(stdout(&output).trim()).expect("reconnect json");
+    assert_eq!(snapshot["state"], "completed");
+    assert_eq!(snapshot["result"], "RECONNECTED_RESULT");
+    let locked = state.lock().expect("state");
+    assert_eq!(locked.0, 1, "requery must not submit a second turn");
+    assert_eq!(locked.1.len(), 1);
+
+    // Drop the submit before its answer: resubmit with the same idempotency key.
+    let env = CliEnv::new("t16-run-reconnect-submit");
+    let state = Arc::new(Mutex::new((0usize, Vec::new(), true)));
+    let handler_state = Arc::clone(&state);
+    let handler: FakeActionHandler = Arc::new(reconnect_handler(handler_state));
+    let _door = FakeActionDoor::start(&env, handler);
+    let output = env.run(&["run", "--prompt", "drop-submit", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let snapshot: Value = serde_json::from_str(stdout(&output).trim()).expect("retry json");
+    assert_eq!(snapshot["state"], "completed");
+    assert_eq!(snapshot["result"], "RECONNECTED_RESULT");
+    let locked = state.lock().expect("state");
+    assert_eq!(locked.0, 2, "the dropped submit is retried once");
+    assert_eq!(locked.1.len(), 2);
+    assert_eq!(locked.1[0], locked.1[1], "same idempotency key");
+    assert!(!locked.1[0].is_empty());
+}
+
+#[test]
+fn t16_cancel_is_passive_waits_for_terminal_and_reports_states() {
+    let env = CliEnv::new("t16-cancel");
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let handler: FakeActionHandler = Arc::new(move |_connection, frame: &Value| {
+        seen_handler.lock().expect("seen").push(frame.clone());
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("status") => Ok(json!({})),
+            Some("cancel") => {
+                let run = frame["run"].as_str().unwrap_or("");
+                match run {
+                    "run-pending" => Ok(json!({
+                        "run": "run-pending", "cancelled": true, "state": "running"
+                    })),
+                    "run-done" => Ok(json!({
+                        "run": "run-done", "cancelled": false, "state": "completed"
+                    })),
+                    other => Err(format!("not-found: run {other}")),
+                }
+            }
+            Some("run") => {
+                let run = frame["run"].as_str().unwrap_or("");
+                if run == "run-pending" {
+                    Ok(action_snapshot(run, "cancelled", None, Some("STOPPED")))
+                } else {
+                    Err(format!("not-found: run {run}"))
+                }
+            }
+            other => Err(format!("unsupported: {other:?}")),
+        }
+    });
+    let _door = FakeActionDoor::start(&env, handler);
+
+    let pending = env.run(&["cancel", "run-pending", "--json"]);
+    assert!(pending.status.success(), "{}", stderr(&pending));
+    assert!(stderr(&pending).is_empty());
+    let report: Value = serde_json::from_str(stdout(&pending).trim()).expect("cancel json");
+    assert_eq!(report["run"], "run-pending");
+    assert_eq!(report["state"], "cancelled");
+    assert_eq!(report["cancelled"], true);
+    assert_eq!(report["error"], "STOPPED");
+    let frames = seen.lock().expect("seen").clone();
+    assert!(
+        frames.iter().any(|frame| frame["cmd"] == "run"),
+        "waited for terminal"
+    );
+    assert!(
+        !frames.iter().any(|frame| frame["cmd"] == "status"),
+        "cancel was passive"
+    );
+
+    let human = env.run(&["cancel", "run-pending"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("state: cancelled"),
+        "{}",
+        stdout(&human)
+    );
+    assert!(
+        stdout(&human).contains("cancelled: true"),
+        "{}",
+        stdout(&human)
+    );
+
+    let done = env.run(&["cancel", "run-done", "--json"]);
+    assert_eq!(done.status.code(), Some(1));
+    let done_report: Value = serde_json::from_str(stdout(&done).trim()).expect("done cancel json");
+    assert_eq!(done_report["run"], "run-done");
+    assert_eq!(done_report["state"], "completed");
+    assert_eq!(done_report["cancelled"], false);
+    assert!(stderr(&done).contains("completed"), "{}", stderr(&done));
+
+    let unknown = env.run(&["cancel", "run-unknown", "--json"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stdout(&unknown).is_empty(), "{}", stdout(&unknown));
+    assert!(
+        stderr(&unknown).contains("not-found: run run-unknown"),
+        "{}",
+        stderr(&unknown)
+    );
+
+    // Absent host: cancel is passive and never creates files.
+    let absent = CliEnv::new("t16-cancel-absent");
+    let output = absent.run(&["cancel", "run-x", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert_eq!(
+        stderr(&output).trim(),
+        "Warp Agent is not running (run `warp-agent-cli start`)"
+    );
+    assert!(absent.home.read_dir().expect("home").next().is_none());
+}
+
+#[test]
+fn t16_workspace_open_and_chat_new_autostart_then_require_gui() {
+    let env = CliEnv::new("t16-workspace-autostart");
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&env, &fake);
+    let workspace = env.root.join("open-me");
+    fs::create_dir_all(&workspace).expect("workspace");
+    let output = env.run(&["workspace", "open", &workspace.to_string_lossy(), "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert!(
+        stderr(&output).contains("gui-required:"),
+        "named GUI error: {}",
+        stderr(&output)
+    );
+    assert!(matches!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::Ready { .. }
+    ));
+    assert!(env.agent_dir().join("instance.lock").exists());
+    assert!(env.logs_dir().exists());
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+
+    let chat_env = CliEnv::new("t16-chat-autostart");
+    let fake = chat_env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&chat_env, &fake);
+    let output = chat_env.run(&[
+        "chat",
+        "new",
+        "--workspace",
+        "general",
+        "--prefill",
+        "hello",
+        "--auto-send",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).is_empty());
+    assert!(
+        stderr(&output).contains("gui-required:"),
+        "named GUI error: {}",
+        stderr(&output)
+    );
+    assert!(chat_env.agent_dir().join("instance.lock").exists());
+    assert!(client::probe_in(&chat_env.agent_dir(), Duration::from_secs(2)).is_ready());
+    let stopped = chat_env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[test]
+fn t16_workspace_open_and_chat_new_forward_fields_and_print_gui_result() {
+    let env = CliEnv::new("t16-gui-proxy-fields");
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let handler: FakeActionHandler = Arc::new(move |_connection, frame: &Value| {
+        seen_handler.lock().expect("seen").push(frame.clone());
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("status") => Ok(json!({})),
+            Some("open-workspace") => Ok(json!({"workspace": frame["path"]})),
+            Some("new-chat") => Ok(json!({
+                "tile": "tile-7",
+                "session": "chat-7",
+                "workspace": frame["workspace"]
+            })),
+            other => Err(format!("unsupported: {other:?}")),
+        }
+    });
+    let _door = FakeActionDoor::start(&env, handler);
+
+    let open = env.run(&["workspace", "open", "/tmp/opened", "--json"]);
+    assert!(open.status.success(), "{}", stderr(&open));
+    let open_doc: Value = serde_json::from_str(stdout(&open).trim()).expect("open json");
+    assert_eq!(open_doc["workspace"], "/tmp/opened");
+    assert!(open_doc.get("id").is_none() && open_doc.get("ok").is_none());
+
+    let chat = env.run(&[
+        "chat",
+        "new",
+        "--workspace",
+        "general",
+        "--prefill",
+        "hello world",
+        "--auto-send",
+        "--harness",
+        "opencode",
+        "--model",
+        "m",
+        "--variant",
+        "high",
+        "--json",
+    ]);
+    assert!(chat.status.success(), "{}", stderr(&chat));
+    let chat_doc: Value = serde_json::from_str(stdout(&chat).trim()).expect("chat json");
+    assert_eq!(chat_doc["tile"], "tile-7");
+    assert_eq!(chat_doc["session"], "chat-7");
+    let frames = seen.lock().expect("seen").clone();
+    let open_frame = frames
+        .iter()
+        .find(|frame| frame["cmd"] == "open-workspace")
+        .expect("open-workspace");
+    assert_eq!(open_frame["path"], "/tmp/opened");
+    let new_frame = frames
+        .iter()
+        .find(|frame| frame["cmd"] == "new-chat")
+        .expect("new-chat");
+    assert_eq!(new_frame["workspace"], "general");
+    assert_eq!(new_frame["prefill"], "hello world");
+    assert_eq!(new_frame["auto_send"], true);
+    assert_eq!(new_frame["harness"], "opencode");
+    assert_eq!(new_frame["model"], "m");
+    assert_eq!(new_frame["variant"], "high");
+
+    let human = env.run(&["chat", "new", "--workspace", "general"]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(
+        stdout(&human).contains("tile: tile-7"),
+        "{}",
+        stdout(&human)
+    );
+    assert!(stderr(&human).is_empty());
+}
+
+#[test]
+fn t16_harness_call_forwards_params_validates_and_stays_passive() {
+    let env = CliEnv::new("t16-harness-call");
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_handler = Arc::clone(&seen);
+    let handler: FakeActionHandler = Arc::new(move |_connection, frame: &Value| {
+        seen_handler.lock().expect("seen").push(frame.clone());
+        match frame.get("cmd").and_then(Value::as_str) {
+            Some("status") => Ok(json!({})),
+            Some("harness") => {
+                let method = frame["method"].as_str().unwrap_or("");
+                match method {
+                    "metadata" => Ok(json!({"harnesses": []})),
+                    "permissions" => {
+                        if frame["params"]["harness"] == "opencode"
+                            && frame["params"]["session"] == "s1"
+                        {
+                            Ok(json!({"permissions": [{"id": "p1"}]}))
+                        } else {
+                            Err("invalid: params not forwarded".into())
+                        }
+                    }
+                    "stop" => Ok(json!({"ok": true})),
+                    "bogus" => Err("unsupported: harness method bogus".into()),
+                    other => Err(format!("unsupported: harness method {other}")),
+                }
+            }
+            other => Err(format!("unsupported: {other:?}")),
+        }
+    });
+    let _door = FakeActionDoor::start(&env, handler);
+
+    let metadata = env.run(&["harness", "call", "metadata", "--json"]);
+    assert!(metadata.status.success(), "{}", stderr(&metadata));
+    let metadata_doc: Value = serde_json::from_str(stdout(&metadata).trim()).expect("metadata");
+    assert_eq!(metadata_doc["harnesses"], json!([]));
+    assert!(metadata_doc.get("id").is_none() && metadata_doc.get("ok").is_none());
+
+    let permissions = env.run(&[
+        "harness",
+        "call",
+        "permissions",
+        "--params",
+        "{\"harness\":\"opencode\",\"session\":\"s1\"}",
+        "--json",
+    ]);
+    assert!(permissions.status.success(), "{}", stderr(&permissions));
+    let permissions_doc: Value =
+        serde_json::from_str(stdout(&permissions).trim()).expect("permissions");
+    assert_eq!(permissions_doc["permissions"][0]["id"], "p1");
+
+    let human = env.run(&[
+        "harness",
+        "call",
+        "permissions",
+        "--params",
+        "{\"harness\":\"opencode\",\"session\":\"s1\"}",
+    ]);
+    assert!(human.status.success(), "{}", stderr(&human));
+    assert!(stdout(&human).contains("p1"), "{}", stdout(&human));
+
+    let bogus = env.run(&["harness", "call", "bogus", "--json"]);
+    assert_eq!(bogus.status.code(), Some(1));
+    assert!(stdout(&bogus).is_empty());
+    assert!(
+        stderr(&bogus).contains("unsupported: harness method bogus"),
+        "{}",
+        stderr(&bogus)
+    );
+
+    let stop = env.run(&["harness", "stop", "opencode", "--json"]);
+    assert!(stop.status.success(), "{}", stderr(&stop));
+    let stop_doc: Value = serde_json::from_str(stdout(&stop).trim()).expect("harness stop json");
+    assert_eq!(stop_doc["harness"], "opencode");
+    assert_eq!(stop_doc["action"], "stop");
+    assert_eq!(stop_doc["ok"], true);
+    let frames = seen.lock().expect("seen").clone();
+    let call_frames: Vec<&Value> = frames.iter().filter(|f| f["cmd"] == "harness").collect();
+    let params_frame = call_frames
+        .iter()
+        .find(|frame| frame["method"] == "permissions")
+        .expect("permissions request");
+    assert_eq!(params_frame["params"]["harness"], "opencode");
+    assert_eq!(params_frame["params"]["session"], "s1");
+    let stop_frame = call_frames
+        .iter()
+        .find(|frame| frame["method"] == "stop")
+        .expect("stop request");
+    assert_eq!(stop_frame["params"]["harness"], "opencode");
+    assert!(
+        !frames.iter().any(|frame| frame["cmd"] == "status"),
+        "harness call/stop must not auto-start or ensure the host"
+    );
+}
+
+#[test]
+fn t16_passive_actions_never_autostart_or_create_files() {
+    let env = CliEnv::new("t16-passive-actions");
+    for args in [
+        vec!["cancel", "run-x", "--json"],
+        vec!["harness", "stop", "opencode", "--json"],
+        vec!["harness", "call", "metadata", "--json"],
+        vec![
+            "harness",
+            "call",
+            "health",
+            "--params",
+            "{\"harness\":\"opencode\"}",
+            "--json",
+        ],
+        vec!["status", "--json"],
+    ] {
+        let output = env.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?}");
+        assert_eq!(
+            stderr(&output).trim(),
+            "Warp Agent is not running (run `warp-agent-cli start`)",
+            "{args:?}"
+        );
+        assert!(
+            env.home.read_dir().expect("home").next().is_none(),
+            "passive {args:?} touched state"
+        );
+    }
+    assert!(!env.agent_dir().join("start.lock").exists());
+    assert!(!env.agent_dir().join("instance.lock").exists());
+    assert!(!env.logs_dir().exists());
+}
+
+#[test]
+fn t16_action_usage_errors_exit_two_and_help_creates_no_state() {
+    let env = CliEnv::new("t16-action-usage");
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["run"],
+        vec!["run", "--prompt"],
+        vec!["run", "--prompt", ""],
+        vec!["run", "--prompt", "   "],
+        vec!["run", "--prompt", "a", "--prompt", "b"],
+        vec!["run", "--prompt", "a", "--workspace"],
+        vec!["run", "--prompt", "a", "--workspace", ""],
+        vec!["run", "--prompt", "a", "--session", ""],
+        vec!["run", "--prompt", "a", "--harness", ""],
+        vec!["run", "--prompt", "a", "--model", ""],
+        vec!["run", "--prompt", "a", "--variant", ""],
+        vec!["run", "--prompt", "a", "--background", "--background"],
+        vec!["run", "--prompt", "a", "--no-wait", "--no-wait"],
+        vec!["run", "--prompt", "a", "--json", "--json"],
+        vec!["run", "--prompt", "a", "extra"],
+        vec!["run", "--prompt", "a", "--bogus"],
+        vec!["cancel"],
+        vec!["cancel", ""],
+        vec!["cancel", "   "],
+        vec!["cancel", "run-1", "run-2"],
+        vec!["cancel", "run-1", "--json", "--json"],
+        vec!["cancel", "run-1", "--bogus"],
+        vec!["cancel", "--json"],
+        vec!["workspace", "open"],
+        vec!["workspace", "open", ""],
+        vec!["workspace", "open", "   "],
+        vec!["workspace", "open", "/tmp/x", "extra"],
+        vec!["workspace", "open", "/tmp/x", "--json", "--json"],
+        vec!["workspace", "open", "/tmp/x", "--bogus"],
+        vec!["chat", "new"],
+        vec!["chat", "new", "--workspace"],
+        vec!["chat", "new", "--workspace", ""],
+        vec!["chat", "new", "--workspace", "   "],
+        vec![
+            "chat",
+            "new",
+            "--workspace",
+            "general",
+            "--workspace",
+            "general",
+        ],
+        vec!["chat", "new", "--workspace", "general", "--prefill"],
+        vec!["chat", "new", "--workspace", "general", "--prefill", ""],
+        vec!["chat", "new", "--workspace", "general", "--harness", ""],
+        vec!["chat", "new", "--workspace", "general", "--model"],
+        vec!["chat", "new", "--workspace", "general", "--variant", ""],
+        vec![
+            "chat",
+            "new",
+            "--workspace",
+            "general",
+            "--auto-send",
+            "--auto-send",
+        ],
+        vec!["chat", "new", "--workspace", "general", "extra"],
+        vec!["chat", "new", "--workspace", "general", "--bogus"],
+        vec!["harness", "start"],
+        vec!["harness", "start", ""],
+        vec!["harness", "start", "   "],
+        vec!["harness", "start", "opencode", "extra"],
+        vec!["harness", "start", "opencode", "--json", "--json"],
+        vec!["harness", "start", "opencode", "--bogus"],
+        vec!["harness", "stop"],
+        vec!["harness", "stop", ""],
+        vec!["harness", "stop", "opencode", "extra"],
+        vec!["harness", "stop", "opencode", "--bogus"],
+        vec!["harness", "call"],
+        vec!["harness", "call", ""],
+        vec!["harness", "call", "metadata", "--params"],
+        vec!["harness", "call", "metadata", "--params", ""],
+        vec!["harness", "call", "metadata", "--params", "{"],
+        vec!["harness", "call", "metadata", "--params", "[]"],
+        vec!["harness", "call", "metadata", "--params", "null"],
+        vec!["harness", "call", "metadata", "--params", "1"],
+        vec!["harness", "call", "metadata", "--params", "\"x\""],
+        vec![
+            "harness", "call", "metadata", "--params", "{}", "--params", "{}",
+        ],
+        vec!["harness", "call", "metadata", "extra"],
+        vec!["harness", "call", "metadata", "--json", "--json"],
+        vec!["harness", "call", "metadata", "--bogus"],
+        vec!["harness", "call", "metadata", "--params", "{}", "extra"],
+    ];
+    for args in cases {
+        let output = env.run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: stdout={} stderr={}",
+            stdout(&output),
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?} leaked stdout");
+        assert!(!stderr(&output).is_empty(), "{args:?} missing usage/error");
+        assert!(
+            env.home.read_dir().expect("home").next().is_none(),
+            "usage error {args:?} touched state"
+        );
+    }
+    for args in [
+        vec!["run", "--help"],
+        vec!["cancel", "--help"],
+        vec!["workspace", "--help"],
+        vec!["workspace", "open", "--help"],
+        vec!["chat", "--help"],
+        vec!["chat", "new", "--help"],
+        vec!["harness", "--help"],
+        vec!["harness", "start", "--help"],
+        vec!["harness", "stop", "--help"],
+        vec!["harness", "call", "--help"],
+    ] {
+        let output = env.run(&args);
+        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
+        assert!(stdout(&output).contains("Usage:"), "{args:?}");
+        assert!(stderr(&output).is_empty(), "{args:?}");
+        assert!(
+            env.home.read_dir().expect("home").next().is_none(),
+            "help {args:?} touched state"
+        );
+    }
+}
+
+#[test]
+fn t16_run_autostarts_the_host_before_a_harness_refusal() {
+    let env = CliEnv::new("t16-run-autostart");
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&env, &fake);
+    assert!(!env.home.read_dir().expect("home").next().is_none());
+    let output = env.run(&["run", "--prompt", "hello", "--harness", "ghost", "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).is_empty(),
+        "named harness refusal expected"
+    );
+    assert!(matches!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::Ready { .. }
+    ));
+    assert!(env.agent_dir().join("instance.lock").exists());
+    assert!(env.logs_dir().exists());
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[cfg(unix)]
+#[test]
+fn t16_harness_start_autostarts_host_and_stop_is_passive() {
+    let env = CliEnv::new("t16-harness-start");
+    let marker = env.root.join("fake-opencode-started");
+    let model_file = env.root.join("fake-model");
+    fs::write(&model_file, "fake/model-initial").expect("model control");
+    let fake = write_fake_opencode(&env, &model_file, &marker);
+    write_clean_settings(&env, &fake);
+    fs::create_dir_all(env.agent_dir().join("general")).expect("general workspace");
+    let enabled = builtin_harness_ids()[0].clone();
+
+    let started = env.run(&["harness", "start", &enabled, "--json"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+    let report: Value = serde_json::from_str(stdout(&started).trim()).expect("harness start json");
+    assert_eq!(report["harness"], enabled);
+    assert_eq!(report["action"], "start");
+    assert_eq!(report["ok"], true);
+    assert!(marker.exists(), "harness start started the fake backend");
+    assert!(matches!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::Ready { .. }
+    ));
+    assert!(env.agent_dir().join("instance.lock").exists());
+
+    let stopped = env.run(&["harness", "stop", &enabled, "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let stop_report: Value =
+        serde_json::from_str(stdout(&stopped).trim()).expect("harness stop json");
+    assert_eq!(stop_report["harness"], enabled);
+    assert_eq!(stop_report["action"], "stop");
+    assert_eq!(stop_report["ok"], true);
+    assert!(
+        matches!(
+            client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+            EndpointProbe::Ready { .. }
+        ),
+        "harness stop never stops the host"
+    );
+
+    let host_stopped = env.run(&["stop", "--json"]);
+    assert!(host_stopped.status.success(), "{}", stderr(&host_stopped));
+}
+
+fn spawn_fake_gui(
+    env: &CliEnv,
+    result: Value,
+) -> (std::sync::mpsc::Receiver<()>, JoinHandle<Value>) {
+    let port: u16 = fs::read_to_string(env.agent_dir().join("ipc.port"))
+        .expect("port file")
+        .trim()
+        .parse()
+        .expect("port");
+    let token = fs::read_to_string(env.agent_dir().join("ipc.token"))
+        .expect("token file")
+        .trim()
+        .to_string();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("fake gui connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("gui read timeout");
+        let mut writer = stream.try_clone().expect("gui clone");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        writeln!(writer, "{}", json!({"auth": token})).expect("auth write");
+        writer.flush().expect("auth flush");
+        reader.read_line(&mut line).expect("welcome read");
+        let welcome: Value = serde_json::from_str(line.trim()).expect("welcome json");
+        assert_eq!(welcome["ok"], true, "welcome: {welcome}");
+        writeln!(writer, "{}", json!({"id": 1, "cmd": "gui-attach"})).expect("attach write");
+        writer.flush().expect("attach flush");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).expect("attach answer read");
+            let frame: Value = serde_json::from_str(line.trim()).expect("frame json");
+            if frame.get("id").and_then(Value::as_u64) == Some(1) {
+                assert_eq!(frame["ok"], true, "gui-attach failed: {frame}");
+                break;
+            }
+        }
+        ready_tx.send(()).expect("ready signal");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).expect("gui frame read");
+            let frame: Value = serde_json::from_str(line.trim()).expect("gui frame json");
+            if frame.get("event").and_then(Value::as_str) != Some("gui-call") {
+                continue;
+            }
+            let correlation = frame["correlation"].as_str().expect("correlation");
+            writeln!(
+                writer,
+                "{}",
+                json!({
+                    "id": 2,
+                    "cmd": "gui-reply",
+                    "correlation": correlation,
+                    "result": result
+                })
+            )
+            .expect("gui reply write");
+            writer.flush().expect("gui reply flush");
+            loop {
+                line.clear();
+                reader.read_line(&mut line).expect("reply ack read");
+                let ack: Value = serde_json::from_str(line.trim()).expect("ack json");
+                if ack.get("id").and_then(Value::as_u64) == Some(2) {
+                    assert_eq!(ack["ok"], true, "gui-reply failed: {ack}");
+                    break;
+                }
+            }
+            return frame;
+        }
+    });
+    (ready_rx, handle)
+}
+
+#[test]
+fn t16_workspace_open_and_chat_new_proxy_through_real_host_fake_gui() {
+    let env = CliEnv::new("t16-real-gui-proxy");
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&env, &fake);
+    let started = env.run(&["start", "--json"]);
+    assert!(started.status.success(), "{}", stderr(&started));
+
+    let (ready, handle) = spawn_fake_gui(&env, json!({"workspace": "/tmp/gui-opened"}));
+    ready
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fake gui attached");
+    let opened = env.run(&["workspace", "open", "/tmp/gui-opened", "--json"]);
+    assert!(opened.status.success(), "{}", stderr(&opened));
+    let opened_doc: Value = serde_json::from_str(stdout(&opened).trim()).expect("opened json");
+    assert_eq!(opened_doc["workspace"], "/tmp/gui-opened");
+    let open_call = handle.join().expect("fake gui thread");
+    assert_eq!(open_call["cmd"], "open-workspace");
+    assert_eq!(open_call["path"], "/tmp/gui-opened");
+    assert_eq!(open_call["params"]["path"], "/tmp/gui-opened");
+
+    // Wait for the door to notice the closed fake GUI before attaching again.
+    let detach_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = env.run(&["status", "--json"]);
+        let doc: Value = serde_json::from_str(stdout(&status).trim()).expect("status json");
+        if doc["gui_attached"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < detach_deadline,
+            "fake GUI disconnect did not detach: {doc}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let (ready, handle) =
+        spawn_fake_gui(&env, json!({"tile": "tile-real", "session": "chat-real"}));
+    ready
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fake gui attached again");
+    let created = env.run(&[
+        "chat",
+        "new",
+        "--workspace",
+        "general",
+        "--prefill",
+        "hello",
+        "--auto-send",
+        "--harness",
+        "opencode",
+        "--model",
+        "m",
+        "--variant",
+        "high",
+        "--json",
+    ]);
+    assert!(created.status.success(), "{}", stderr(&created));
+    let created_doc: Value = serde_json::from_str(stdout(&created).trim()).expect("created json");
+    assert_eq!(created_doc["tile"], "tile-real");
+    let new_call = handle.join().expect("fake gui thread");
+    assert_eq!(new_call["cmd"], "new-chat");
+    assert_eq!(new_call["params"]["workspace"], "general");
+    assert_eq!(new_call["params"]["prefill"], "hello");
+    assert_eq!(new_call["params"]["auto_send"], true);
+    assert_eq!(new_call["params"]["harness"], "opencode");
+    assert_eq!(new_call["params"]["model"], "m");
+    assert_eq!(new_call["params"]["variant"], "high");
+
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+}
+
+#[test]
+fn t16_actions_source_guard_keeps_autostart_and_gui_out_of_read_module() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actions = fs::read_to_string(manifest_dir.join("src/bin/warp-agent-cli/actions.rs"))
+        .expect("actions source");
+    let actions_lower = actions.to_ascii_lowercase();
+    assert!(
+        !actions_lower.contains("gpui"),
+        "actions must not mention the UI framework"
+    );
+    assert!(
+        !actions.contains("warp_agent::"),
+        "actions must not import the app library"
+    );
+    assert!(actions.contains("warp_agent_core"));
+    assert!(
+        actions.contains("ensure_host_started"),
+        "actions own the auto-start policy"
+    );
+    let read_source = fs::read_to_string(manifest_dir.join("src/bin/warp-agent-cli/read.rs"))
+        .expect("read source");
+    assert!(
+        !read_source.contains("ensure_host_started"),
+        "read implementations must not auto-start the host"
+    );
+    let main_source =
+        fs::read_to_string(manifest_dir.join("src/bin/warp-agent-cli.rs")).expect("cli source");
+    assert_eq!(
+        main_source.matches("fn ensure_host_started").count(),
+        1,
+        "one shared ensure helper"
+    );
+    assert!(
+        !main_source.contains("warp_agent::") && !main_source.to_ascii_lowercase().contains("gpui")
+    );
+}
+
+#[test]
+fn t16_run_followup_refuses_an_external_session_as_invalid() {
+    let env = CliEnv::new("t16-run-external");
+    let fake = env.root.join("bin").join("fake-harness");
+    write_fake_executable(&fake);
+    write_clean_settings(&env, &fake);
+    let enabled = builtin_harness_ids()[0].clone();
+    let agent = env.agent_dir();
+    let workspace_dir = env.root.join("external-workspace");
+    fs::create_dir_all(&workspace_dir).expect("workspace");
+    let workspace = fs::canonicalize(&workspace_dir)
+        .expect("canonical")
+        .to_string_lossy()
+        .into_owned();
+    let runtime = json!({
+        "schema_version": 1,
+        "workspaces": [{"path": workspace, "created_ms": 1, "updated_ms": 1}],
+        "sessions": [
+            {"id": "sess-external", "harness": enabled, "workspace": workspace,
+             "title": "External Flow chat", "running": false, "ownership": "external",
+             "created_ms": 10, "updated_ms": 20}
+        ],
+        "runs": []
+    });
+    fs::write(
+        agent.join("runtime.json"),
+        serde_json::to_string_pretty(&runtime).expect("runtime json"),
+    )
+    .expect("runtime");
+
+    let output = env.run(&[
+        "run",
+        "--prompt",
+        "continue flow chat",
+        "--session",
+        "sess-external",
+        "--no-wait",
+        "--json",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout={} stderr={}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("invalid:"),
+        "external follow-up must be invalid: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).to_ascii_lowercase().contains("external"),
+        "external session refusal is named: {}",
+        stderr(&output)
+    );
+    assert!(matches!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::Ready { .. }
+    ));
+    let stopped = env.run(&["stop", "--json"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
 }

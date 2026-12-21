@@ -19,6 +19,8 @@ use warp_agent_core::doctor;
 use warp_agent_core::host::{self, StartFlight, read_lock_info_in};
 use warp_agent_core::paths::AppPaths;
 
+#[path = "warp-agent-cli/actions.rs"]
+mod actions;
 #[path = "warp-agent-cli/read.rs"]
 mod read;
 
@@ -38,28 +40,49 @@ Commands:
   status [--json]          read-only host snapshot (requires a host; never starts one)
   models [--harness ID] [--refresh] [--json]
                            model catalogs through the running host
+  run --prompt TEXT [--workspace PATH|general] [--session SESSION]
+      [--harness ID] [--model M] [--variant V] [--background] [--no-wait] [--json]
+                           submit a runtime-owned prompt turn (auto-starts host)
   runs [--limit N] [--json]
                            list durable runs newest-first (default 20; 0 = all)
   runs show <RUN> [--json] show one durable run snapshot (result included)
+  cancel <RUN> [--json]    cancel a durable run (passive; waits when pending)
   workspace list [--json]  runtime workspaces from the host status
+  workspace open <PATH> [--json]
+                           ask an attached GUI to open a workspace (auto-starts host)
   chat list [--harness ID] [--json]
                            runtime-owned chats (external/hidden excluded)
   chat show <SESSION> [--json]
                            session metadata + bounded transcript (explicit)
+  chat new --workspace PATH|general [--prefill TEXT] [--auto-send]
+           [--harness ID] [--model M] [--variant V] [--json]
+                           ask an attached GUI to open a new chat (auto-starts host)
   harness list [--json]    enabled harnesses with availability/capabilities
   harness health <ID> [--json]
                            metadata + health for one enabled harness
+  harness start <ID> [--json]
+                           start/attach a harness (auto-starts host)
+  harness stop <ID> [--json]
+                           stop/detach a harness (passive)
+  harness call <METHOD> [--params JSON] [--json]
+                           low-level harness namespace call (passive)
   doctor [--json]          read-only diagnostics; creates and modifies nothing
   help                     show this help
   --version, -V            print the family support line
 
-Read commands connect passively and never auto-start a host: when absent they
-print `Warp Agent is not running (run `warp-agent-cli start`)` on stderr and
-exit 1. `start --json` prints one object with endpoint, protocol, pid and
-status. `stop --json` prints one object with status and the stopped endpoint.
-`doctor --json` prints one JSON array of checks (id, level/status, message,
-hint). Every finite read `--json` prints exactly one JSON document on stdout;
-errors go to stderr. Exit codes: 0 success, 1 command/state error, 2 usage.
+Aside from the explicit `start` command and foreground `serve`, only these
+actions auto-start/ensure the host: `run`, `workspace open`, `chat new` and
+`harness start`. Read/query commands, `cancel`, `harness stop` and `harness
+call` never auto-start; when no host is running they print `Warp Agent is not
+running (run `warp-agent-cli start`)` on stderr and exit 1. `stop` is passive
+and reports its own not-running error; `doctor` is standalone and read-only.
+`workspace open` and `chat new` require an attached GUI and otherwise report
+`gui-required:` exit 1; the CLI never launches the GUI. `start --json` prints
+one object with endpoint, protocol, pid and status. `stop --json` prints one
+object with status and the stopped endpoint. `doctor --json` prints one JSON
+array of checks (id, level/status, message, hint). Every finite `--json`
+command prints exactly one JSON document on stdout; errors go to stderr. Exit
+codes: 0 success, 1 command/state error, 2 usage.
 ";
 
 const SERVE_USAGE: &str = "Usage: warp-agent-cli serve\n\nRun the headless host in the foreground until the door shuts down or an OS termination signal arrives. A live protocol-4 host makes this an idempotent exit 0; an old/unknown owner is refused and never replaced.\n";
@@ -95,6 +118,8 @@ fn main() -> ExitCode {
         "serve" => serve_command(&rest),
         "start" => start_command(&rest),
         "stop" => stop_command(&rest),
+        "run" => actions::run_command(&rest),
+        "cancel" => actions::cancel_command(&rest),
         "status" => read::status_command(&rest),
         "models" => read::models_command(&rest),
         "runs" => read::runs_command(&rest),
@@ -247,7 +272,7 @@ struct StopJson {
     port: u16,
 }
 
-struct StartedHost {
+pub(crate) struct StartedHost {
     endpoint: String,
     port: u16,
     agent_dir: String,
@@ -255,7 +280,7 @@ struct StartedHost {
     started: bool,
 }
 
-fn ensure_host_started() -> Result<StartedHost, String> {
+pub(crate) fn ensure_host_started() -> Result<StartedHost, String> {
     let agent_dir = AppPaths::config_dir();
     let started_at = Instant::now();
     let deadline = started_at + START_DEADLINE;

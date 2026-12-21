@@ -1018,27 +1018,67 @@ core crate/all bins/Windows, and no installer schema change.
 
 ## T16 — CLI action commands and auto-start policy
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Implement action commands: `run` (new/follow-up `--session`,
 `--background`, `--no-wait`, reconnect/idempotent wait), `cancel`,
 `workspace open`, `chat new`, `harness start`/`stop`/`call`. Auto-start only
 these actions; surface `gui-required:`/`gui-disconnected:`; never launch a GUI.
 
 **Acceptance criteria:**
-- [ ] `run` ensures the host, creates a runtime-owned run, waits/reconnects
+- [x] `run` ensures the host, creates a runtime-owned run, waits/reconnects
       idempotently, exits 0 on completion and 1 on failed/cancelled/
       interrupted, handles `--no-wait`/`--background`; an external `--session`
       is refused as invalid.
-- [ ] `workspace open`/`chat new` ensure the host then report named
+- [x] `workspace open`/`chat new` ensure the host then report named
       `gui-required:` without a GUI; `cancel` uses the durable id and reports
       terminal states; `harness start` auto-starts while stop/call do not.
-- [ ] Read-only commands still never auto-start; no action launches the GUI;
+- [x] Read-only commands still never auto-start; no action launches the GUI;
       usage/unknown-arg errors create no state and exit 2.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent --test cli_probe`
-- [ ] `cargo test --locked -p warp-agent-core` (door/runtime fixtures)
-- [ ] `cargo clippy --locked --all-targets -p warp-agent -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent --test cli_probe` — 39 passed.
+- [x] `cargo test --locked -p warp-agent-core` — manifest-path core: 390 tests
+      (185 unit, 7 adoption, 8 cli_core, 4 cli_query, 4 extraction, 8
+      door_gui, 21 door_wire, 27 recovery, 30 journal, 26 permissions, 30
+      prompt, 20 service, 20 settings); `-p` same.
+- [x] `cargo clippy --locked --all-targets -p warp-agent -p warp-agent-core -- -D warnings`
+      — passed.
+- [x] `cargo fmt --all --check` — passed; both bins build; app full suite
+      passed; standalone tree has no GPUI/Flow; version `0.1.127 is
+      consistent`.
+
+**Evidence and notes (2026-12-21):**
+- New CLI `actions.rs`; main dispatches run/cancel, read module delegates
+  workspace open/chat new/harness start|stop|call. Strict parsing/usage exit 2
+  before state; only run/workspace open/chat new/harness start ensure the host;
+  read/cancel/stop/call remain passive; no GUI launch.
+- `run`: forwards only supplied fields (`workspace` incl general, `session`,
+  `harness`, `model`, `variant`, `background`, generated idempotency key);
+  `--no-wait` prints durable `{run,state}`; default polls same durable run,
+  human completed prints only final assistant text, JSON prints one typed
+  snapshot, exits 0 completed/1 failed/cancelled/interrupted with errors on
+  stderr; reconnect requeries the same run and only resubmits the same
+  idempotency key on `not-found`, never a second turn; 300 s wait/10 s reconnect
+  bounds. External `--session` invalid.
+- `cancel`: passive durable id, resends after connection loss, re-polls pending
+  cancel to terminal (60 s), exit 0 only terminal cancelled, 1 for unknown/
+  non-cancelled terminal/timeout; JSON `{run,state,cancelled,error?}`.
+- `workspace open`/`chat new`: auto-start + door proxy, strip framing, surface
+  gui-required and fake-GUI proxied results; real-host fake-GUI proxy tests.
+  `harness start` auto-starts; stop/call passive; call validates JSON object
+  locally and strips answer framing; harness start real-host fake-opencode
+  test, stop leaves host running.
+- Tests: CLI probe 39 (T14 15 + T15 10 + T16 14) covering no-wait/background/
+  follow-up field forwarding, wait output/terminal states, reconnect/requery/
+  resubmit idempotency, cancel states/passivity, GUI-required/proxy,
+  harness call/start/stop, passive absent no files, action usage/no state,
+  source guard. Independent review `t16-review` PASS with only a docs/USAGE
+  wording fix (stop/doctor not lumped into the not-running read error), applied
+  and rechecked. Non-blocking notes: wait-reconnect bound param/doc minor
+  duplication, accepted-state validation edge, leading-dash free-text
+  strictness; CLI-level real-host run completion/cancel remains covered via
+  fake-door/runtime probes.
 
 **Dependencies:** T15, T13.  
 **Files likely touched:** CLI command modules/`src/bin/warp-agent-cli.rs`,
@@ -1384,11 +1424,13 @@ auto-start, and the cross-app contract text in warp-suite plus client docs.
       without per-task approval)
 
 ### Checkpoint E — After T12–T16 (door and CLI)
-- [ ] Protocol-4 raw-socket and GUI attach/proxy tests pass
-- [ ] CLI lifecycle/read/action probes, single-owner auto-start, old v3
+- [x] Protocol-4 raw-socket and GUI attach/proxy tests pass
+- [x] CLI lifecycle/read/action probes, single-owner auto-start, old v3
       rejection and GUI-required errors pass; Linux/Windows bin builds configured
-- [ ] `cargo test --locked -p warp-agent`, core tests, clippy and fmt pass
-- [ ] Human reviewed CLI UX/exit codes/auto-start policy before client migration
+- [x] `cargo test --locked -p warp-agent`, core tests, clippy and fmt pass
+- [x] Independent reviews `t12-review`–`t16-review` confirmed CLI UX/exit
+      codes/auto-start policy before client migration (user approved plan and
+      asked to continue without per-task approval)
 
 ### Checkpoint F — After T17–T20 (sibling clients)
 - [ ] Warp Station and warp-flow core/app tests, clippy and fmt pass

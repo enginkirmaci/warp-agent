@@ -1,9 +1,12 @@
-//! Read/query commands for `warp-agent-cli`.
+//! Read/query commands for `warp-agent-cli` (and dispatch to the action
+//! subcommands `workspace open`, `chat new`, `harness start/stop/call`).
 //!
-//! All commands here open one authenticated protocol-4 connection to an
-//! already-running host. They never start a host, create a lock/log/data file,
-//! or launch a UI themselves; the connected host owns all state. Two explicit
-//! queries can make the host do more work:
+//! The read implementations here open one authenticated protocol-4 connection
+//! to an already-running host. They never start a host, create a lock/log/data
+//! file, or launch a UI themselves; the connected host owns all state. The
+//! action subcommands are delegated to the sibling `actions` module, which
+//! owns the auto-start policy. Two explicit read queries can make the host do
+//! more work:
 //! - `models` may start the harness and rewrite the host model cache on a
 //!   cache miss, an empty catalog, or `--refresh`;
 //! - `chat show` may start that session's harness through the harness
@@ -26,9 +29,9 @@ use warp_agent_core::query::{
 
 use super::{PROGRAM, command_help, parse_json_flag};
 
-const READ_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const NOT_RUNNING: &str = "Warp Agent is not running (run `warp-agent-cli start`)";
+pub(crate) const READ_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const NOT_RUNNING: &str = "Warp Agent is not running (run `warp-agent-cli start`)";
 
 const STATUS_USAGE: &str = "Usage: warp-agent-cli status [--json]\n\nRead-only host snapshot: protocol, endpoint, pid, GUI attachment, workspaces/sessions, enabled harnesses and runtime run summary. Never starts a host.\n";
 
@@ -36,23 +39,23 @@ const MODELS_USAGE: &str = "Usage: warp-agent-cli models [--harness ID] [--refre
 
 const RUNS_USAGE: &str = "Usage: warp-agent-cli runs [--limit N] [--json]\n       warp-agent-cli runs show <RUN> [--json]\n\nList durable runs newest-first (default limit 20; --limit 0 lists all), or show one run snapshot. Summaries never contain prompts or transcripts; `runs show` may include a completed result. Read-only: never starts a host.\n";
 
-const WORKSPACE_USAGE: &str = "Usage: warp-agent-cli workspace list [--json]\n\nList the runtime workspaces from the host status snapshot. Read-only: never starts a host.\n";
+pub(crate) const WORKSPACE_USAGE: &str = "Usage: warp-agent-cli workspace list [--json]\n       warp-agent-cli workspace open <PATH> [--json]\n\nList runtime workspaces from host status (passive), or ask an attached GUI to open a workspace. `workspace open` auto-starts the host, requires an attached GUI (`gui-required:` otherwise) and never launches the GUI.\n";
 
-const CHAT_USAGE: &str = "Usage: warp-agent-cli chat list [--harness ID] [--json]\n       warp-agent-cli chat show <SESSION> [--json]\n\nList runtime-owned chats (external/unmanaged and hidden background sessions are excluded), or show one session's metadata and bounded transcript. Never starts the host or writes host files itself; explicit `chat show` may cause the connected host to start that session's harness through the harness namespace. The transcript is fetched from the door and then bounded to the newest 200 messages. Only explicit `chat show` prints transcript messages.\n";
+pub(crate) const CHAT_USAGE: &str = "Usage: warp-agent-cli chat list [--harness ID] [--json]\n       warp-agent-cli chat show <SESSION> [--json]\n       warp-agent-cli chat new --workspace PATH|general [--prefill TEXT] [--auto-send] [--harness ID] [--model M] [--variant V] [--json]\n\nList runtime-owned chats (external/unmanaged and hidden background sessions are excluded), show one session's metadata and bounded transcript, or ask an attached GUI to open a new chat. `chat new` auto-starts the host, requires an attached GUI (`gui-required:` otherwise) and never launches the GUI. `chat show` may cause the connected host to start that session's harness; the transcript is fetched from the door and then bounded to the newest 200 messages. Only explicit `chat show` prints transcript messages.\n";
 
-const HARNESS_USAGE: &str = "Usage: warp-agent-cli harness list [--json]\n       warp-agent-cli harness health <ID> [--json]\n\nList enabled harnesses with availability/state/connection/capabilities, or show one enabled harness's metadata and health. Never starts the host; these metadata/health reads do not start a harness either.\n";
+pub(crate) const HARNESS_USAGE: &str = "Usage: warp-agent-cli harness list [--json]\n       warp-agent-cli harness health <ID> [--json]\n       warp-agent-cli harness start <ID> [--json]\n       warp-agent-cli harness stop <ID> [--json]\n       warp-agent-cli harness call <METHOD> [--params JSON] [--json]\n\nList enabled harnesses, show one harness's metadata/health, start/attach a harness (`harness start` auto-starts the host), stop/detach one (passive) or make a low-level harness-namespace call (passive; `--params` must be a JSON object). `harness list`, `health`, `stop` and `call` never start a host; list/health never start a harness either.\n";
 
-fn read_usage(message: &str, usage: &str) -> std::process::ExitCode {
+pub(crate) fn read_usage(message: &str, usage: &str) -> std::process::ExitCode {
     eprintln!("{PROGRAM}: {message}");
     eprint!("{usage}");
     std::process::ExitCode::from(2)
 }
 
-fn duplicate(flag: &str, usage: &str) -> std::process::ExitCode {
+pub(crate) fn duplicate(flag: &str, usage: &str) -> std::process::ExitCode {
     read_usage(&format!("duplicate flag `{flag}`"), usage)
 }
 
-fn flag_value(
+pub(crate) fn flag_value(
     rest: &[String],
     index: &mut usize,
     flag: &str,
@@ -69,7 +72,7 @@ fn flag_value(
     Ok(trimmed.to_string())
 }
 
-fn connect_readonly() -> Result<DoorClient, std::process::ExitCode> {
+pub(crate) fn connect_readonly() -> Result<DoorClient, std::process::ExitCode> {
     match DoorClient::connect_in(&AppPaths::config_dir(), READ_CONNECT_TIMEOUT) {
         Ok(client) => Ok(client),
         Err(DoorClientError::NotRunning) => {
@@ -83,7 +86,7 @@ fn connect_readonly() -> Result<DoorClient, std::process::ExitCode> {
     }
 }
 
-fn request(
+pub(crate) fn request(
     client: &mut DoorClient,
     command: &str,
     params: Value,
@@ -101,7 +104,7 @@ fn request(
     }
 }
 
-fn request_harness(
+pub(crate) fn request_harness(
     client: &mut DoorClient,
     method: &str,
     params: Value,
@@ -113,7 +116,7 @@ fn request_harness(
     )
 }
 
-fn print_json<T: Serialize>(value: &T) -> std::process::ExitCode {
+pub(crate) fn print_json<T: Serialize>(value: &T) -> std::process::ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(text) => {
             println!("{text}");
@@ -126,7 +129,7 @@ fn print_json<T: Serialize>(value: &T) -> std::process::ExitCode {
     }
 }
 
-fn query_error(error: String) -> std::process::ExitCode {
+pub(crate) fn query_error(error: String) -> std::process::ExitCode {
     eprintln!("{PROGRAM}: {error}");
     std::process::ExitCode::FAILURE
 }
@@ -495,8 +498,11 @@ pub fn workspace_command(rest: &[String]) -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let Some(subcommand) = rest.first() else {
-        return read_usage("workspace needs `list`", WORKSPACE_USAGE);
+        return read_usage("workspace needs `list` or `open <PATH>`", WORKSPACE_USAGE);
     };
+    if subcommand == "open" {
+        return super::actions::workspace_open(&rest[1..]);
+    }
     if subcommand != "list" {
         return read_usage(
             &format!("unknown workspace command `{subcommand}`"),
@@ -543,11 +549,15 @@ pub fn chat_command(rest: &[String]) -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let Some(subcommand) = rest.first() else {
-        return read_usage("chat needs `list` or `show <SESSION>`", CHAT_USAGE);
+        return read_usage(
+            "chat needs `list`, `show <SESSION>` or `new --workspace <PATH|general>`",
+            CHAT_USAGE,
+        );
     };
     match subcommand.as_str() {
         "list" => chat_list(&rest[1..]),
         "show" => chat_show(&rest[1..]),
+        "new" => super::actions::chat_new(&rest[1..]),
         other => read_usage(&format!("unknown chat command `{other}`"), CHAT_USAGE),
     }
 }
@@ -769,11 +779,17 @@ pub fn harness_command(rest: &[String]) -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let Some(subcommand) = rest.first() else {
-        return read_usage("harness needs `list` or `health <ID>`", HARNESS_USAGE);
+        return read_usage(
+            "harness needs `list`, `health <ID>`, `start <ID>`, `stop <ID>` or `call <METHOD>`",
+            HARNESS_USAGE,
+        );
     };
     match subcommand.as_str() {
         "list" => harness_list(&rest[1..]),
         "health" => harness_health(&rest[1..]),
+        "start" => super::actions::harness_start(&rest[1..]),
+        "stop" => super::actions::harness_stop(&rest[1..]),
+        "call" => super::actions::harness_call(&rest[1..]),
         other => read_usage(&format!("unknown harness command `{other}`"), HARNESS_USAGE),
     }
 }

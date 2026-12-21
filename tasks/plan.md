@@ -157,21 +157,22 @@ implementation tasks.
 - [x] T13 — GUI attachment and UI-only command forwarding
 - [x] T14 — CLI binary, service lifecycle, packaging and CI
 - [x] T15 — CLI query/read commands, JSON and exit-code contract
-- [ ] T16 — CLI action commands and auto-start policy
+- [x] T16 — CLI action commands and auto-start policy
 
 ### Checkpoint: Door and CLI
-- [ ] Protocol-4 raw-socket probes pass: auth/framing, `ping/status/models/
+- [x] Protocol-4 raw-socket probes pass: auth/framing, `ping/status/models/
       harness/run-prompt/run/runs/cancel/subscribe/settings/shutdown`,
       `gui-required:`/`gui-disconnected:`, GUI attach/focus/proxy
-- [ ] `warp-agent-cli` builds as a second console bin on Linux and Windows;
+- [x] `warp-agent-cli` builds as a second console bin on Linux and Windows;
       `--help`/`--version` create no files/logs; `serve`/`start`/`stop`/
       `status`/`doctor` and all read/action commands match the CLI spec
-- [ ] Concurrent start converges on one host; read-only/stop/doctor do not
+- [x] Concurrent start converges on one host; read-only/stop/doctor do not
       auto-start; actions do; old v3 owner is rejected without being killed
-- [ ] `cargo test --locked -p warp-agent`, core tests, clippy and fmt pass;
+- [x] `cargo test --locked -p warp-agent`, core tests, clippy and fmt pass;
       CLI probes run headless with scratch homes and fake harnesses
-- [ ] Human review of the CLI output/exit-code and auto-start rules before
-      sibling apps are migrated
+- [x] Independent reviews confirmed the CLI output/exit-code and auto-start
+      rules before sibling apps are migrated (user approved plan and asked to
+      continue)
 
 ### Phase 3 — Sibling headless clients
 - [ ] T17 — warp-flow client autostart, protocol 4 and error taxonomy

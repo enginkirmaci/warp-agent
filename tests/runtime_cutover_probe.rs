@@ -590,7 +590,7 @@ fn runtime_mode_source_guards_no_legacy_spawn_or_local_state_reads() {
         "model refresh is routed through the runtime"
     );
     assert!(
-        runtime.contains("sender.subscribe(\"gui\""),
+        runtime.contains(".subscribe(\"gui\""),
         "runtime Store subscribes before subscribing to stream pushes"
     );
 }
@@ -1260,5 +1260,897 @@ fn runtime_origin_provenance_keeps_presentation_and_inflight_work(cx: &mut TestA
         }),
         "in-flight session/tile survives a racing status snapshot"
     );
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn reconnect_resubscribes_reconciles_recovers_asks_and_keeps_flow_hidden(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("reconnect");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [
+            {"id": "s-open", "harness": "opencode", "title": "Open", "ownership": "runtime", "running": false},
+            {"id": "s-wait", "harness": "opencode", "title": "Wait", "ownership": "runtime", "running": false},
+            {"id": "s-closed", "harness": "opencode", "title": "Closed", "ownership": "runtime", "running": false},
+            {"id": "s-flow", "harness": "opencode", "title": "Flow", "ownership": "external", "running": false}
+        ]
+    }]));
+    let ask = json!({
+        "id": "perm-recover", "kind": "permission", "harness": "opencode",
+        "directory": work_text, "session": "s-open", "owner_session": "s-open",
+        "auto_countdown": null,
+        "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+    });
+    door.set_asks(json!({
+        "asks": [ask.clone()],
+        "auto_allow": {"enabled": false, "instant": false,
+            "default_min_seconds": 12, "default_max_seconds": 20,
+            "away_min_seconds": 30, "away_max_seconds": 60,
+            "workday_start_hour": 8, "lunch_start_hour": 12,
+            "lunch_end_hour": 13, "off_hours_start_hour": 18}
+    }));
+    door.set_runs(vec![
+        json!({"run": "run-live", "state": "running", "session": "s-open",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "error": null}),
+        json!({"run": "run-old", "state": "running", "session": "s-open",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "error": null}),
+        json!({"run": "run-done", "state": "completed", "session": "s-open",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": "recovered done", "error": null}),
+        json!({"run": "run-int", "state": "interrupted", "session": "s-wait",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": null, "error": "host went away"}),
+        json!({"run": "run-closed", "state": "completed", "session": "s-closed",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": "closed recovered", "error": null}),
+        json!({"run": "run-bg", "state": "completed", "session": "s-hidden",
+               "workspace": work_text, "harness": "opencode", "background": true,
+               "result": "background secret", "error": null}),
+        json!({"run": "run-flow", "state": "completed", "session": "s-flow",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": "flow result", "error": null}),
+    ]);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    let ensured = std::sync::Arc::new(AtomicUsize::new(0));
+    let ensured_for_store = std::sync::Arc::clone(&ensured);
+    store.update(cx, |store, _| {
+        store.set_runtime_ensure(std::sync::Arc::new(move || {
+            ensured_for_store.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+    });
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work_text)
+    });
+    store.update(cx, |store, cx| {
+        store.select_session("s-open", cx);
+        store.select_session("s-wait", cx);
+    });
+    pump(cx, &store, &events_rx, |store| {
+        ["s-open", "s-wait"].iter().all(|session| {
+            store
+                .open_tiles
+                .iter()
+                .any(|tile| tile.session_id.as_deref() == Some(*session))
+        })
+    });
+    // Pending ask is on screen before the unexpected loss.
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.items.iter().any(
+                |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-recover"),
+            )
+        })
+    });
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.items.iter().any(
+                |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-recover"),
+            )
+        })
+    });
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-stale", "kind": "permission", "harness": "opencode",
+            "directory": work_text, "session": "s-open", "owner_session": "s-open",
+            "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["pwd"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.items.iter().any(
+                |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-stale"),
+            )
+        })
+    });
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-seen", "state": "completed",
+        "session": "s-open", "workspace": work_text, "harness": "opencode",
+        "background": false
+    }));
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-active-done", "state": "running",
+        "session": "s-wait", "workspace": work_text, "harness": "opencode",
+        "background": false
+    }));
+    door.push_gui_call(
+        "gui-seen-barrier",
+        "open-workspace",
+        json!({"path": work_text}),
+    );
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-seen-barrier")
+    });
+    door.add_run(
+        json!({"run": "run-seen", "state": "completed", "session": "s-open",
+                        "workspace": work_text, "harness": "opencode", "background": false,
+                        "result": "seen already", "error": null}),
+    );
+    door.add_run(
+        json!({"run": "run-active-done", "state": "completed", "session": "s-wait",
+                        "workspace": work_text, "harness": "opencode", "background": false,
+                        "result": "active recovered", "error": null}),
+    );
+    let initial_sub = door.request_count("subscribe");
+    let initial_status = door.request_count("status");
+    let prompt_before = door.request_count("run-prompt");
+
+    door.close_connections();
+    pump(cx, &store, &events_rx, |_| {
+        ensured.load(Ordering::SeqCst) >= 1
+            && door.request_count("subscribe") > initial_sub
+            && door.request_count("status") > initial_status
+            && door.request_count("runs") >= 1
+    });
+    assert_eq!(
+        ensured.load(Ordering::SeqCst),
+        1,
+        "unexpected loss ensures once"
+    );
+    assert_eq!(
+        door.request_count("run-prompt"),
+        prompt_before,
+        "no prompt resend"
+    );
+    // Recovered terminal results/reasons appear once in open chats.
+    pump(cx, &store, &events_rx, |store| {
+        [
+            "Recovered result from run run-done",
+            "Recovered run run-int: interrupted",
+            "Recovered result from run run-active-done",
+        ]
+        .iter()
+            .all(|needle| {
+                store.open_tiles.iter().any(|tile| {
+                    tile.items.iter().any(|item| {
+                        matches!(item.as_ref(), ChatItem::SystemNote { text, .. } if text.contains(needle))
+                    })
+                })
+            })
+    });
+    assert!(store.read_with(cx, |store, _| {
+        let count = |needle: &str| {
+            store
+                .open_tiles
+                .iter()
+                .flat_map(|tile| tile.items.iter())
+                .filter(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. } if text.contains(needle))
+                })
+                .count()
+        };
+        count("Recovered result from run run-done") == 1
+            && count("Recovered result from run run-active-done") == 1
+            && count("Recovered run run-int: interrupted") == 1
+            && count("background secret") == 0
+            && count("flow result") == 0
+            && count("seen already") == 0
+            && store.open_tiles.iter().flat_map(|tile| tile.items.iter()).all(|item| {
+                !matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-stale" && p.is_pending())
+            })
+            && !store.open_tiles.iter().any(|tile| {
+                matches!(tile.session_id.as_deref(), Some("s-hidden") | Some("s-flow"))
+            })
+            && !store.workspaces.iter().any(|workspace| {
+                workspace.chats.iter().any(|chat| chat.id == "s-flow")
+            })
+            && store.open_tiles.iter().flat_map(|tile| tile.items.iter()).filter(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-recover")
+            }).count() == 1
+    }));
+    // A repeated reconnect re-reads snapshots but never duplicates recovered
+    // notes (in-flight/seen run ids survive).
+    let subs_before_second = door.request_count("subscribe");
+    let status_before_second = door.request_count("status");
+    door.close_connections();
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("subscribe") > subs_before_second
+            && door.request_count("status") > status_before_second
+    });
+    pump(cx, &store, &events_rx, |_| true);
+    assert!(store.read_with(cx, |store, _| {
+        let count = |needle: &str| {
+            store
+                .open_tiles
+                .iter()
+                .flat_map(|tile| tile.items.iter())
+                .filter(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. } if text.contains(needle))
+                })
+                .count()
+        };
+        count("Recovered result from run run-done") == 1
+            && count("Recovered run run-int: interrupted") == 1
+            && count("seen already") == 0
+    }));
+    // External Flow events are filtered even under a wildcard subscription.
+    door.push_attached(json!({
+        "event": "harness-event", "type": "session-changed", "harness": "opencode",
+        "session": "s-flow", "data": {"title": "Flow title"}
+    }));
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-flow2", "state": "running", "session": "s-flow",
+        "workspace": work_text, "harness": "opencode", "background": false
+    }));
+    // Positive barrier: the gui-call after those frames must be handled, so the
+    // external frames have definitely been drained and filtered.
+    door.push_gui_call("gui-barrier", "open-workspace", json!({"path": work_text}));
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-barrier")
+    });
+    assert!(store.read_with(cx, |store, _| {
+        !store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-flow"))
+            && !store.workspaces.iter().any(|workspace| {
+                workspace
+                    .state
+                    .sessions
+                    .iter()
+                    .any(|session| session == "s-flow")
+            })
+    }));
+    // Restored ask remains answerable once after reconnect.
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-recover", "once", false, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-recover"
+        })
+    });
+    // Cancel after reconnect targets the durable run id mapped from runs.
+    store.update(cx, |store, cx| {
+        store.stop_running("s-open", cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "cancel" && frame["run"] == "run-live")
+    });
+    // Closed-but-visible session queued its recovered note until opened.
+    assert!(!store.read_with(cx, |store, _| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-closed"))
+    }));
+    store.update(cx, |store, cx| store.select_session("s-closed", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-closed")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                        if text.contains("Recovered result from run run-closed"))
+                })
+        })
+    });
+    // Graceful host shutdown is intentional: no ensure/restart and no resubscribe.
+    let ensured_before = ensured.load(Ordering::SeqCst);
+    let subs_before = door.request_count("subscribe");
+    door.push_subscribe_closed("host stopping");
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .last_runtime_error
+            .as_deref()
+            .is_some_and(|error| error.contains("host stopping"))
+    });
+    pump(cx, &store, &events_rx, |_| true);
+    assert_eq!(ensured.load(Ordering::SeqCst), ensured_before);
+    assert_eq!(door.request_count("subscribe"), subs_before);
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn gui_call_new_chat_and_open_workspace_semantics(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("gui-call");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("call-work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "call-work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-1", "harness": "opencode", "title": "Chat",
+                      "ownership": "runtime", "running": false}]
+    }]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work_text)
+    });
+    let run_before = door.request_count("run-prompt");
+    door.push_gui_call(
+        "gui-new",
+        "new-chat",
+        json!({
+            "workspace": work_text, "prefill": "hello from gui",
+            "auto_send": true, "harness": "opencode",
+            "model": "model-a", "variant": "high"
+        }),
+    );
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-new")
+            && door.request_count("run-prompt") > run_before
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-new")
+        .expect("gui-reply");
+    assert_eq!(
+        reply["result"]["workspace"], work_text,
+        "new-chat succeeded"
+    );
+    let prompt = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("gui auto-send");
+    assert_eq!(prompt["prompt"], "hello from gui");
+    assert_eq!(prompt["workspace"], work_text);
+    assert_eq!(prompt["model"], "model-a");
+    assert_eq!(prompt["variant"], "high");
+    assert_eq!(prompt["harness"], "opencode");
+    assert!(store.update(cx, |store, _| store.take_focus_request()));
+
+    // open-workspace "general" creates/selects the presentation General folder.
+    let general = warp_agent_core::paths::AppPaths::general_workspace_path()
+        .to_string_lossy()
+        .to_string();
+    door.push_gui_call("gui-general", "open-workspace", json!({"path": "general"}));
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-general")
+    });
+    let general_reply = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-general")
+        .expect("general reply");
+    assert_eq!(general_reply["result"]["workspace"], general);
+    assert!(
+        !std::path::Path::new(&general).is_dir(),
+        "the GUI never writes the General folder; the runtime host owns it"
+    );
+    assert_eq!(
+        store.read_with(cx, |store, _| store.selected_workspace.clone()),
+        Some(general)
+    );
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn relaunch_restores_saved_open_chats_and_recovered_results(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("relaunch");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    std::fs::create_dir_all(&endpoint).expect("endpoint");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    std::fs::write(
+        endpoint.join("ui.json"),
+        json!({
+            "schema_version": 1,
+            "workspaces": [{
+                "path": work_text,
+                "sessions": ["s-open", "s-closed", "s-wait", "s-absent"],
+                "open_sessions": ["s-open", "s-wait", "s-absent"]
+            }],
+            "active_workspace": work_text
+        })
+        .to_string(),
+    )
+    .unwrap();
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [
+            {"id": "s-open", "harness": "opencode", "title": "Open", "ownership": "runtime", "running": false},
+            {"id": "s-closed", "harness": "opencode", "title": "Closed", "ownership": "runtime", "running": false},
+            {"id": "s-wait", "harness": "opencode", "title": "Wait", "ownership": "runtime", "running": true},
+            {"id": "s-absent", "harness": "opencode", "title": "Absent", "ownership": "runtime", "running": false}
+        ]
+    }]));
+    door.set_runs(vec![
+        json!({"run": "run-wait", "state": "running", "session": "s-wait",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": null, "error": null}),
+        json!({"run": "run-open", "state": "completed", "session": "s-open",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": "relaunch result", "error": null}),
+        json!({"run": "run-int", "state": "interrupted", "session": "s-closed",
+               "workspace": work_text, "harness": "opencode", "background": false,
+               "result": null, "error": "interrupted at relaunch"}),
+    ]);
+    door.set_asks(json!({
+        "asks": [{
+            "id": "perm-wait", "kind": "permission", "harness": "opencode",
+            "directory": work_text, "session": "s-wait", "owner_session": "s-wait",
+            "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }],
+        "auto_allow": {"enabled": false, "instant": false,
+            "default_min_seconds": 12, "default_max_seconds": 20,
+            "away_min_seconds": 30, "away_max_seconds": 60,
+            "workday_start_hour": 8, "lunch_start_hour": 12,
+            "lunch_end_hour": 13, "off_hours_start_hour": 18}
+    }));
+    door.set_transcript(vec![json!({
+        "message": {"id": "m-r", "session": "s-open", "role": "assistant",
+                    "created_ms": 5, "provider": "openai", "model": "model-r",
+                    "tokens": {"input": 2, "output": 1, "reasoning": 0,
+                               "cache_read": 0, "cache_write": 0},
+                    "cost_micros": 1000000},
+        "parts": [{"id": "p-r", "payload": {"kind": "text", "text": "relaunch answer"}}]
+    })]);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work_text)
+    });
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-open")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                        if text.contains("Recovered result from run run-open"))
+                })
+        })
+    });
+    pump(cx, &store, &events_rx, |store| {
+        ["s-open", "s-wait", "s-absent"].iter().all(|id| {
+            store
+                .open_tiles
+                .iter()
+                .any(|tile| tile.session_id.as_deref() == Some(*id))
+        }) && store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-wait")
+                && tile.items.iter().any(
+                    |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-wait"),
+                )
+        })
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            let tile = store
+                .open_tiles
+                .iter()
+                .find(|tile| tile.session_id.as_deref() == Some("s-open"))
+                .expect("restored open tile");
+            tile.selected_model.as_deref() == Some("openai/model-r")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::AssistantText { text, .. }
+                    if text.contains("relaunch answer"))
+                })
+                && !store
+                    .open_tiles
+                    .iter()
+                    .any(|tile| tile.session_id.as_deref() == Some("s-closed"))
+        }),
+        "saved open chat restored with metadata/result; closed chat remains closed"
+    );
+    store.update(cx, |store, cx| store.select_session("s-closed", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-closed")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                        if text.contains("Recovered run run-int: interrupted"))
+                })
+        })
+    });
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn fresh_general_sidebar_send_works_without_gui_creating_the_folder(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("fresh-general");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    let general = warp_agent_core::paths::AppPaths::general_workspace_path()
+        .to_string_lossy()
+        .to_string();
+    pump(cx, &store, &events_rx, |store| {
+        store.selected_workspace.as_deref() == Some(general.as_str())
+    });
+    assert!(!std::path::Path::new(&general).is_dir());
+    store.update(cx, |store, cx| {
+        store.new_chat(cx);
+        let key = store.focused_tile_key().expect("general draft");
+        store.tile_by_key_mut(&key).unwrap().input = "general hello".into();
+        store.send_from_tile(&key, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") >= 1
+    });
+    let prompt = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("general prompt");
+    assert_eq!(prompt["prompt"], "general hello");
+    assert_eq!(prompt["workspace"], general);
+    assert!(
+        !std::path::Path::new(&general).is_dir(),
+        "the GUI never creates the General directory; the runtime host owns it"
+    );
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn gui_call_disabled_harness_is_named_error_without_tile_or_focus(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("gui-disabled");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-1", "harness": "opencode", "title": "Chat",
+                      "ownership": "runtime", "running": false}]
+    }]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work_text)
+    });
+    let tiles_before = store.read_with(cx, |store, _| store.open_tiles.len());
+    door.push_gui_call(
+        "gui-disabled",
+        "new-chat",
+        json!({
+            "workspace": work_text, "prefill": "no send", "auto_send": true,
+            "harness": "opencode-v2", "model": "model-a"
+        }),
+    );
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-disabled")
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-disabled")
+        .expect("gui-reply");
+    assert!(
+        reply["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("disabled")),
+        "disabled harness returns the named error: {reply:?}"
+    );
+    assert_eq!(
+        store.read_with(cx, |store, _| store.open_tiles.len()),
+        tiles_before
+    );
+    assert_eq!(
+        door.request_count("run-prompt"),
+        0,
+        "disabled harness never auto-sends"
+    );
+    assert!(!store.update(cx, |store, _| store.take_focus_request()));
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn transcript_failure_clears_opening_guard_and_allows_retry(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("transcript-retry");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.state.sessions.contains(&"s-1".to_string()))
+    });
+    door.fail_harness("transcript", "denied: transcript failed");
+    store.update(cx, |store, cx| store.select_session("s-1", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .last_runtime_error
+            .as_deref()
+            .is_some_and(|error| error.contains("transcript failed"))
+    });
+    door.clear_harness_failure("transcript");
+    store.update(cx, |store, cx| store.select_session("s-1", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-1"))
+    });
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn terminal_run_replayed_from_snapshot_window_is_surfaced_once(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("snapshot-race");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.delay_command("runs", Duration::from_millis(250));
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-race", "harness": "opencode", "title": "Race",
+                      "ownership": "runtime", "running": true}]
+    }]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    // Wait until the slow runs request is in flight, then complete a run.
+    pump(cx, &store, &events_rx, |_| door.request_count("runs") >= 1);
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-late", "state": "completed",
+        "session": "s-race", "workspace": work_text, "harness": "opencode",
+        "background": false, "result": "late result", "error": null
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.state.sessions.contains(&"s-race".to_string()))
+            && door.request_count("subscribe") >= 1
+    });
+    store.update(cx, |store, cx| store.select_session("s-race", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-race")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                        if text.contains("Recovered result from run run-late: late result"))
+                })
+        })
+    });
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn ask_events_buffered_during_snapshot_window_replay_in_order(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("ask-snapshot-race");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.delay_command("runs", Duration::from_millis(250));
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-race", "harness": "opencode", "title": "Race",
+                      "ownership": "runtime", "running": false}]
+    }]));
+    door.set_asks(json!({
+        "asks": [{
+            "id": "perm-old", "kind": "permission", "harness": "opencode",
+            "directory": work_text, "session": "s-race", "owner_session": "s-race",
+            "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }],
+        "auto_allow": {"enabled": false, "instant": false,
+            "default_min_seconds": 12, "default_max_seconds": 20,
+            "away_min_seconds": 30, "away_max_seconds": 60,
+            "workday_start_hour": 8, "lunch_start_hour": 12,
+            "lunch_end_hour": 13, "off_hours_start_hour": 18}
+    }));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |_| door.request_count("runs") >= 1);
+    // New ask arrives after the asks snapshot was taken; old ask resolves after
+    // it was included. Both events must be buffered and replayed after snapshot.
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-new", "kind": "permission", "harness": "opencode",
+            "directory": work_text, "session": "s-race", "owner_session": "s-race",
+            "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["pwd"]}
+        }
+    }));
+    door.push_attached(json!({
+        "event": "ask", "action": "resolved",
+        "resolution": {
+            "id": "perm-old", "kind": "permission", "harness": "opencode",
+            "session": "s-race", "owner_session": "s-race", "auto_answered": false,
+            "outcome": {"kind": "permission", "decision": "once"},
+            "resolved_by": "runtime"
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.state.sessions.contains(&"s-race".to_string()))
+            && door.request_count("subscribe") >= 1
+    });
+    store.update(cx, |store, cx| store.select_session("s-race", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-race")
+                && tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::Permission(p)
+                        if p.id == "perm-new" && p.is_pending())
+                })
+        })
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.open_tiles.iter().all(|tile| {
+                !tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::Permission(p)
+                        if p.id == "perm-old" && p.is_pending())
+                })
+            })
+        }),
+        "an ask resolved during the snapshot window does not reappear pending"
+    );
+    assert!(
+        !store.read_with(cx, |store, _| store
+            .tile_by_key(
+                store
+                    .open_tiles
+                    .iter()
+                    .find(|tile| tile.session_id.as_deref() == Some("s-race"))
+                    .expect("tile")
+                    .key
+                    .as_str()
+            )
+            .is_some_and(|tile| tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-old")
+            }))),
+        "an ask resolved while parked is removed, not drawn as a stale card"
+    );
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-new", "once", false, cx)
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-new"
+        })
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-new"
+        })
+        .expect("new ask reply");
+    assert_eq!(reply["params"]["session"], "s-race");
     store.update(cx, |store, _| store.shutdown());
 }

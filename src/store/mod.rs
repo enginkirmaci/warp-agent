@@ -459,6 +459,34 @@ pub struct Store {
     /// stay until a runtime snapshot has actually owned them.
     runtime_origin_workspaces: HashSet<String>,
     runtime_origin_sessions: HashSet<String>,
+    /// Sessions the runtime snapshot marked external (Flow); their events are
+    /// filtered out of the GUI chat/run stream while the Flow sheet owns them.
+    runtime_external_sessions: HashSet<String>,
+    /// Unexpected-loss recovery: ensure the headless host (production: shared
+    /// kit companion ensure; probes inject a closure).
+    runtime_ensure: Option<RuntimeEnsure>,
+    runtime_ensuring: bool,
+    runtime_ensure_attempts: u32,
+    /// Graceful host shutdown is intentional and must never be auto-restarted.
+    runtime_intentional_shutdown: bool,
+    /// Recovered terminal runs already surfaced (once per durable run id).
+    runtime_recovered_runs: HashSet<String>,
+    /// Recovered terminal notes waiting for an open chat's transcript tile.
+    runtime_recovered_notes: HashMap<String, Vec<(String, bool)>>,
+    /// Durable run ids whose terminal outcome was already observed/applied
+    /// (terminal run-state or an applied recovery detail). Active runs and
+    /// transcript loads never mark a run seen, so a run active at disconnect
+    /// can still recover when its terminal snapshot arrives.
+    runtime_seen_runs: HashSet<String>,
+    /// Sessions whose runtime transcript request is already in flight.
+    runtime_opening_sessions: HashSet<String>,
+    runtime_attached: bool,
+    /// Snapshot reconciliation gate: live Push and Ask events are buffered in
+    /// wire order until the fresh status/settings/runs snapshots are applied,
+    /// then replayed (never dropped/reordered).
+    runtime_reconciling: bool,
+    runtime_pending_events: Vec<RuntimeBufferedEvent>,
+    runtime_replaying_pushes: bool,
     /// Last runtime settings/ask failure, surfaced by the UI/tests.
     pub last_runtime_error: Option<String>,
     /// The UI's end of the Flow client on the GUI's own background runtime.
@@ -642,6 +670,31 @@ pub struct Store {
     pub file_results: Option<FileSuggest>,
 }
 
+/// A live runtime event buffered while snapshot reconciliation is in flight.
+pub enum RuntimeBufferedEvent {
+    Push(serde_json::Value),
+    Ask {
+        action: String,
+        frame: serde_json::Value,
+    },
+}
+
+/// Ordered protocol-4 snapshots fetched on one worker: status first (so
+/// external ownership is known before filtering), subscribe before the slow
+/// models/asks/runs fetches, and runs last (newest-first). Live Push/Ask
+/// events are buffered by the Store until this bundle is applied.
+pub struct RuntimeSnapshots {
+    pub subscribe: Result<serde_json::Value, crate::client::ClientError>,
+    pub settings: Result<serde_json::Value, crate::client::ClientError>,
+    pub status: Result<serde_json::Value, crate::client::ClientError>,
+    pub models: Result<serde_json::Value, crate::client::ClientError>,
+    pub asks: Result<serde_json::Value, crate::client::ClientError>,
+    pub runs: Result<serde_json::Value, crate::client::ClientError>,
+}
+
+/// Headless-host ensure used after unexpected CLI loss.
+pub type RuntimeEnsure = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 /// One runtime prompt currently mapped from tile -> durable run and session.
 #[derive(Clone, Debug, Default)]
 struct RuntimeRun {
@@ -651,6 +704,7 @@ struct RuntimeRun {
 }
 
 /// One asynchronous protocol-4 result delivered back to the GPUI store.
+#[allow(clippy::large_enum_variant)]
 enum RuntimeOutcome {
     Prompt {
         tile_key: String,
@@ -659,13 +713,7 @@ enum RuntimeOutcome {
     Settings {
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
-    Status {
-        result: Result<serde_json::Value, crate::client::ClientError>,
-    },
     Models {
-        result: Result<serde_json::Value, crate::client::ClientError>,
-    },
-    Asks {
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
     AskReply {
@@ -678,9 +726,6 @@ enum RuntimeOutcome {
         run: String,
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
-    Subscribed {
-        result: Result<serde_json::Value, crate::client::ClientError>,
-    },
     Transcript {
         session_id: String,
         result: Result<serde_json::Value, crate::client::ClientError>,
@@ -688,6 +733,19 @@ enum RuntimeOutcome {
     Deleted {
         session_id: String,
         result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    RunDetail {
+        run: String,
+        session: String,
+        state: String,
+        fallback_error: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Snapshots {
+        result: Result<RuntimeSnapshots, String>,
+    },
+    Ensure {
+        result: Result<(), String>,
     },
 }
 
@@ -886,6 +944,19 @@ impl Store {
             runtime_session_workspace: HashMap::new(),
             runtime_origin_workspaces: HashSet::new(),
             runtime_origin_sessions: HashSet::new(),
+            runtime_external_sessions: HashSet::new(),
+            runtime_ensure: None,
+            runtime_ensuring: false,
+            runtime_ensure_attempts: 0,
+            runtime_intentional_shutdown: false,
+            runtime_recovered_runs: HashSet::new(),
+            runtime_recovered_notes: HashMap::new(),
+            runtime_seen_runs: HashSet::new(),
+            runtime_opening_sessions: HashSet::new(),
+            runtime_attached: false,
+            runtime_reconciling: false,
+            runtime_pending_events: Vec::new(),
+            runtime_replaying_pushes: false,
             last_runtime_error: None,
             flow_tx,
             flow_runtime: None,

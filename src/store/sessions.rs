@@ -762,7 +762,7 @@ impl Store {
             if let Some(ws) = self.workspace_by_path_mut(&path) {
                 ws.set_expanded(true); // restored chats belong in a visible sidebar section
             }
-            if self.runtimes.contains_key(&path) {
+            if self.runtime_mode || self.runtimes.contains_key(&path) {
                 self.restore_open_tiles(&path, wanted, cx);
             } else {
                 self.start_workspace(&path, cx);
@@ -793,6 +793,20 @@ impl Store {
         self.show_restore_prompt = false;
         let mut added = 0;
         for id in wanted {
+            if self.runtime_mode {
+                let known = self
+                    .workspaces
+                    .iter()
+                    .find(|w| w.folder_path() == ws_key)
+                    .map(|w| w.state.sessions.contains(&id))
+                    .unwrap_or(false)
+                    || self.subagent_by_session.contains_key(&id);
+                if known && !self.tile_by_session.contains_key(&id) {
+                    self.runtime_open_session(&id, cx);
+                    added += 1;
+                }
+                continue;
+            }
             let known = self
                 .workspaces
                 .iter()

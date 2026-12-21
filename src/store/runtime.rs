@@ -33,6 +33,14 @@ impl Store {
         let entity = Self::build(cx, crate::oc::NetSender(net_tx), flow_sender, true);
         let tx = entity.read(cx).runtime_tx.clone();
         entity.update(cx, |store, cx| {
+            store.runtime_ensure = Some(std::sync::Arc::new(|| {
+                warpui_kit_platform::agent::ensure_started_within(
+                    &warp_agent_core::paths::AppPaths::config_dir(),
+                    &warpui_kit_platform::registry::file(),
+                    std::time::Duration::from_secs(15),
+                )
+                .map_err(|error| error.to_string())
+            }));
             store.client = Some(sender.clone());
             store.client_runtime = Some(runtime);
             store.bootstrap_runtime(cx);
@@ -89,9 +97,6 @@ impl Store {
                         RuntimeOutcome::Prompt { tile_key, result }
                     }
                     RuntimeOutcomeTag::Settings => RuntimeOutcome::Settings { result },
-                    RuntimeOutcomeTag::Status => RuntimeOutcome::Status { result },
-                    RuntimeOutcomeTag::Models => RuntimeOutcome::Models { result },
-                    RuntimeOutcomeTag::Asks => RuntimeOutcome::Asks { result },
                     RuntimeOutcomeTag::AskReply { kind, id, is_auto } => RuntimeOutcome::AskReply {
                         kind,
                         id,
@@ -101,7 +106,6 @@ impl Store {
                     RuntimeOutcomeTag::Cancelled { run } => {
                         RuntimeOutcome::Cancelled { run, result }
                     }
-                    RuntimeOutcomeTag::Subscribed => RuntimeOutcome::Subscribed { result },
                 };
                 let _ = tx.send_blocking(outcome);
             });
@@ -120,32 +124,6 @@ impl Store {
                 sender.settings()
             }
         });
-    }
-
-    fn request_status(&mut self, cx: &mut Context<Self>) {
-        let Some(sender) = self.client.clone() else {
-            return;
-        };
-        let tx = self.runtime_tx.clone();
-        Self::spawn_reply(cx, sender, tx, RuntimeOutcomeTag::Status, |s| s.status());
-    }
-
-    fn request_models(&mut self, cx: &mut Context<Self>) {
-        let Some(sender) = self.client.clone() else {
-            return;
-        };
-        let tx = self.runtime_tx.clone();
-        Self::spawn_reply(cx, sender, tx, RuntimeOutcomeTag::Models, |s| {
-            s.models(None, false)
-        });
-    }
-
-    fn request_asks(&mut self, cx: &mut Context<Self>) {
-        let Some(sender) = self.client.clone() else {
-            return;
-        };
-        let tx = self.runtime_tx.clone();
-        Self::spawn_reply(cx, sender, tx, RuntimeOutcomeTag::Asks, |s| s.asks());
     }
 
     pub(super) fn runtime_refresh_models(&mut self, harness: HarnessId) {
@@ -168,19 +146,48 @@ impl Store {
     }
 
     fn bootstrap_runtime(&mut self, cx: &mut Context<Self>) {
-        // The door only forwards harness/run pushes to subscribed connections.
-        // Subscribe before asking for snapshots so live streaming/mapping/cancel
-        // sees events from the first prompt onward.
-        if let Some(sender) = self.client.clone() {
-            let tx = self.runtime_tx.clone();
-            Self::spawn_reply(cx, sender, tx, RuntimeOutcomeTag::Subscribed, |sender| {
-                sender.subscribe("gui", crate::client::SubscriptionFilter::default())
+        self.request_runtime_snapshots(cx);
+    }
+
+    /// Fetch status and snapshots on one worker in deterministic order:
+    /// status first (external ownership known before filtering), subscribe
+    /// before slow models/asks/runs fetches, runs last. Live Push/Ask events
+    /// are buffered until the whole bundle is applied, then replayed in order.
+    fn request_runtime_snapshots(&mut self, _cx: &mut Context<Self>) {
+        let Some(sender) = self.client.clone() else {
+            self.runtime_reconciling = false;
+            return;
+        };
+        self.runtime_reconciling = true;
+        let tx = self.runtime_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("runtime-snapshots".into())
+            .spawn(move || {
+                let result: Result<RuntimeSnapshots, String> = {
+                    // Status first so external ownership is known before live
+                    // pushes; subscribe before the slow models/asks/runs fetches
+                    // so a run completing during reconciliation is not lost.
+                    // Live pushes are buffered by the Store until this bundle
+                    // (including runs) is applied and then replayed.
+                    let settings = sender.settings().recv_blocking();
+                    let status = sender.status().recv_blocking();
+                    let subscribe = sender
+                        .subscribe("gui", crate::client::SubscriptionFilter::default())
+                        .recv_blocking();
+                    let models = sender.models(None, false).recv_blocking();
+                    let asks = sender.asks().recv_blocking();
+                    let runs = sender.runs(Some(100)).recv_blocking();
+                    Ok(RuntimeSnapshots {
+                        subscribe,
+                        settings,
+                        status,
+                        models,
+                        asks,
+                        runs,
+                    })
+                };
+                let _ = tx.send_blocking(RuntimeOutcome::Snapshots { result });
             });
-        }
-        self.request_settings(cx, false);
-        self.request_status(cx);
-        self.request_models(cx);
-        self.request_asks(cx);
     }
 
     /// Save all settings through the runtime in runtime mode. Legacy probes
@@ -191,6 +198,11 @@ impl Store {
         } else {
             self.settings.save();
         }
+    }
+
+    /// Test seam: replace the headless-host ensure used on unexpected loss.
+    pub fn set_runtime_ensure(&mut self, ensure: RuntimeEnsure) {
+        self.runtime_ensure = Some(ensure);
     }
 
     /// Drain one-shot runtime request results (also called by the 1 Hz tick).
@@ -204,6 +216,28 @@ impl Store {
         let detail = detail.into();
         self.last_runtime_error = Some(detail.clone());
         self.announce(&format!("Warp Agent runtime: {detail}"), true, cx);
+    }
+
+    fn runtime_apply_settings_result(
+        &mut self,
+        result: Result<Value, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result.and_then(|value| {
+            serde_json::from_value::<crate::settings::AppSettings>(
+                value.get("settings").cloned().unwrap_or(value),
+            )
+            .map_err(|error| ClientError::Protocol(format!("settings snapshot: {error}")))
+        }) {
+            Ok(settings) => {
+                self.settings = settings;
+                self.apply_settings_presentation(cx);
+                self.fonts = theme::active_tokens();
+                self.accent = theme::accent_colors();
+                self.repaint(cx);
+            }
+            Err(error) => self.runtime_fail(format!("settings failed: {error}"), cx),
+        }
     }
 
     fn on_runtime_outcome(&mut self, outcome: RuntimeOutcome, cx: &mut Context<Self>) {
@@ -271,35 +305,10 @@ impl Store {
                     self.runtime_fail(error.to_string(), cx);
                 }
             },
-            RuntimeOutcome::Settings { result } => match result.and_then(|value| {
-                serde_json::from_value::<crate::settings::AppSettings>(
-                    value.get("settings").cloned().unwrap_or(value),
-                )
-                .map_err(|error| ClientError::Protocol(format!("settings snapshot: {error}")))
-            }) {
-                Ok(settings) => {
-                    self.settings = settings;
-                    self.apply_settings_presentation(cx);
-                    // Live presentation follows the runtime snapshot: re-derive
-                    // theme/font tokens and keep the live settings buffers in
-                    // step without writing settings.json.
-                    self.fonts = theme::active_tokens();
-                    self.accent = theme::accent_colors();
-                    self.repaint(cx);
-                }
-                Err(error) => self.runtime_fail(format!("settings failed: {error}"), cx),
-            },
-            RuntimeOutcome::Status { result } => match result {
-                Ok(value) => self.runtime_apply_status(&value, cx),
-                Err(error) => self.runtime_fail(format!("status failed: {error}"), cx),
-            },
+            RuntimeOutcome::Settings { result } => self.runtime_apply_settings_result(result, cx),
             RuntimeOutcome::Models { result } => match result {
                 Ok(value) => self.runtime_apply_models(&value, cx),
                 Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
-            },
-            RuntimeOutcome::Asks { result } => match result {
-                Ok(value) => self.runtime_apply_asks_snapshot(&value, cx),
-                Err(error) => self.runtime_fail(format!("asks failed: {error}"), cx),
             },
             RuntimeOutcome::AskReply {
                 kind,
@@ -318,11 +327,6 @@ impl Store {
                     self.runtime_fail(format!("cancel {run} failed: {error}"), cx);
                 }
             }
-            RuntimeOutcome::Subscribed { result } => {
-                if let Err(error) = result {
-                    self.runtime_fail(format!("subscribe failed: {error}"), cx);
-                }
-            }
             RuntimeOutcome::Transcript { session_id, result } => match result {
                 Ok(value) => {
                     let path = self
@@ -338,16 +342,29 @@ impl Store {
                             healthy: None,
                         });
                     let messages = runtime_history_messages(&value, &session_id);
+                    self.runtime_opening_sessions.remove(&session_id);
+                    let notes = self
+                        .runtime_recovered_notes
+                        .remove(&session_id)
+                        .unwrap_or_default();
                     self.on_net_event(
                         UiEvent::MessagesLoaded {
                             ws_key: path,
-                            session_id,
+                            session_id: session_id.clone(),
                             result: Ok(messages),
                         },
                         cx,
                     );
+                    for (text, failed) in notes {
+                        if let Some(tile_key) = self.tile_by_session.get(&session_id).cloned() {
+                            self.tile_note(&tile_key, &text, failed, cx);
+                        }
+                    }
                 }
-                Err(error) => self.runtime_fail(format!("chat open failed: {error}"), cx),
+                Err(error) => {
+                    self.runtime_opening_sessions.remove(&session_id);
+                    self.runtime_fail(format!("chat open failed: {error}"), cx);
+                }
             },
             RuntimeOutcome::Deleted { session_id, result } => match result {
                 Ok(_) => {
@@ -357,7 +374,263 @@ impl Store {
                 }
                 Err(error) => self.runtime_fail(format!("delete failed: {error}"), cx),
             },
+            RuntimeOutcome::RunDetail {
+                run,
+                session,
+                state,
+                fallback_error,
+                result,
+            } => {
+                self.runtime_recovered_runs.insert(run.clone());
+                let detail = result.unwrap_or_else(|_| {
+                    if fallback_error.is_empty() {
+                        json!({})
+                    } else {
+                        json!({"error": fallback_error})
+                    }
+                });
+                let text = runtime_recovered_note(&run, &state, &detail);
+                let failed = matches!(state.as_str(), "failed" | "interrupted" | "cancelled");
+                self.runtime_recovered_note(&session, &text, failed, cx);
+            }
+            RuntimeOutcome::Snapshots { result } => match result {
+                Ok(snapshots) => {
+                    if let Err(error) = snapshots.subscribe {
+                        self.runtime_fail(format!("subscribe failed: {error}"), cx);
+                    }
+                    self.runtime_apply_settings_result(snapshots.settings, cx);
+                    match snapshots.status {
+                        Ok(value) => self.runtime_apply_status(&value, cx),
+                        Err(error) => self.runtime_fail(format!("status failed: {error}"), cx),
+                    }
+                    match snapshots.models {
+                        Ok(value) => self.runtime_apply_models(&value, cx),
+                        Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
+                    }
+                    match snapshots.asks {
+                        Ok(value) => self.runtime_apply_asks_snapshot(&value, cx),
+                        Err(error) => self.runtime_fail(format!("asks failed: {error}"), cx),
+                    }
+                    match snapshots.runs {
+                        Ok(value) => self.runtime_apply_runs_snapshot(&value, cx),
+                        Err(error) => self.runtime_fail(format!("runs failed: {error}"), cx),
+                    }
+                    self.runtime_reconciling = false;
+                    let pending = std::mem::take(&mut self.runtime_pending_events);
+                    self.runtime_replaying_pushes = true;
+                    for event in pending {
+                        match event {
+                            RuntimeBufferedEvent::Push(frame) => {
+                                self.runtime_on_push(&frame, cx);
+                            }
+                            RuntimeBufferedEvent::Ask { action, frame } => {
+                                self.runtime_on_ask(&action, &frame, cx);
+                            }
+                        }
+                    }
+                    self.runtime_replaying_pushes = false;
+                }
+                Err(error) => {
+                    self.runtime_reconciling = false;
+                    let pending = std::mem::take(&mut self.runtime_pending_events);
+                    self.runtime_replaying_pushes = true;
+                    for event in pending {
+                        match event {
+                            RuntimeBufferedEvent::Push(frame) => {
+                                self.runtime_on_push(&frame, cx);
+                            }
+                            RuntimeBufferedEvent::Ask { action, frame } => {
+                                self.runtime_on_ask(&action, &frame, cx);
+                            }
+                        }
+                    }
+                    self.runtime_replaying_pushes = false;
+                    self.runtime_fail(error, cx);
+                }
+            },
+            RuntimeOutcome::Ensure { result } => {
+                self.runtime_ensuring = false;
+                match result {
+                    Ok(()) => {
+                        if !self.runtime_attached
+                            && !self.runtime_intentional_shutdown
+                            && let Some(sender) = self.client.clone()
+                        {
+                            sender.reconnect();
+                        }
+                    }
+                    Err(error) => {
+                        self.runtime_fail(format!("reconnect ensure failed: {error}"), cx);
+                    }
+                }
+            }
         }
+    }
+
+    /// Fetch the runs snapshot after (re)attach and recover visible terminal
+    /// results / active run mappings without resending prompts. Runs arrive
+    /// newest-first: the first occurrence of a session owns its latest run.
+    fn runtime_apply_runs_snapshot(&mut self, value: &Value, _cx: &mut Context<Self>) {
+        let Some(runs) = value.get("runs").and_then(Value::as_array) else {
+            return;
+        };
+        let mut seen_sessions: HashSet<String> = HashSet::new();
+        for run in runs {
+            if run.get("background").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let Some(id) = run.get("run").and_then(Value::as_str) else {
+                continue;
+            };
+            let session = run
+                .get("session")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !session.is_empty() && self.runtime_external_sessions.contains(&session) {
+                continue;
+            }
+            let state = run
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !session.is_empty() && seen_sessions.insert(session.clone()) {
+                self.runtime_session_runs
+                    .insert(session.clone(), id.to_string());
+                if let Some(tile_key) = self.tile_by_session.get(&session).cloned() {
+                    self.runtime_latest_run_by_tile
+                        .insert(tile_key.clone(), id.to_string());
+                    self.runtime_tile_runs.insert(id.to_string(), tile_key);
+                }
+            }
+            if matches!(
+                state.as_str(),
+                "completed" | "failed" | "interrupted" | "cancelled"
+            ) && !session.is_empty()
+                && !self.runtime_seen_runs.contains(id)
+                && !self.runtime_recovered_runs.contains(id)
+                && self.client.is_some()
+            {
+                let visible = self.tile_by_session.contains_key(&session)
+                    || self.workspace_visible_session(&session);
+                if visible && let Some(sender) = self.client.clone() {
+                    let fallback_error = run
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let run_id = id.to_string();
+                    let session = session.clone();
+                    let state = state.clone();
+                    let tx = self.runtime_tx.clone();
+                    self.runtime_seen_runs.insert(run_id.clone());
+                    self.runtime_recovered_runs.insert(run_id.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("runtime-run-detail".into())
+                        .spawn(move || {
+                            let result = sender.run(&run_id).recv_blocking();
+                            let _ = tx.send_blocking(RuntimeOutcome::RunDetail {
+                                run: run_id,
+                                session,
+                                state,
+                                fallback_error,
+                                result,
+                            });
+                        });
+                }
+            }
+        }
+    }
+
+    fn workspace_visible_session(&self, session: &str) -> bool {
+        self.workspaces.iter().any(|workspace| {
+            workspace.state.sessions.iter().any(|id| id == session)
+                || workspace.state.open_sessions.iter().any(|id| id == session)
+        })
+    }
+
+    fn workspace_open_session(&self, session: &str) -> bool {
+        self.workspaces
+            .iter()
+            .any(|workspace| workspace.state.open_sessions.iter().any(|id| id == session))
+    }
+
+    fn runtime_recovered_note(
+        &mut self,
+        session: &str,
+        text: &str,
+        failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tile_key) = self.tile_by_session.get(session).cloned() {
+            let exists = self.tile_by_key(&tile_key).is_some_and(|tile| {
+                tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text: existing, .. }
+                        if existing == text)
+                })
+            });
+            if !exists {
+                self.tile_note(&tile_key, text, failed, cx);
+            }
+            self.runtime_recovered_notes.remove(session);
+            return;
+        }
+        if self.workspace_visible_session(session) {
+            // Closed but visible chat: keep the recovered note until its tile is
+            // opened; an already-saved open chat is fetched right away.
+            self.runtime_recovered_notes
+                .entry(session.to_string())
+                .or_default()
+                .push((text.to_string(), failed));
+            if self.workspace_open_session(session) {
+                self.runtime_open_session(session, cx);
+            }
+        } else {
+            let _ = self.runtime_recovered_notes.remove(session);
+        }
+    }
+
+    fn runtime_maybe_ensure(&mut self, _cx: &mut Context<Self>) {
+        if self.runtime_intentional_shutdown
+            || self.runtime_ensuring
+            || self.runtime_ensure_attempts >= 3
+        {
+            return;
+        }
+        let Some(ensure) = self.runtime_ensure.clone() else {
+            return;
+        };
+        self.runtime_ensuring = true;
+        self.runtime_ensure_attempts += 1;
+        let tx = self.runtime_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("runtime-ensure".into())
+            .spawn(move || {
+                let result = ensure();
+                let _ = tx.send_blocking(RuntimeOutcome::Ensure { result });
+            });
+    }
+
+    /// After unexpected loss and reattach: request a fresh serialized snapshot
+    /// bundle (status first, subscribe before slow fetches, runs last); the
+    /// adapter does not auto-resubscribe on a new connection.
+    fn runtime_on_push(&mut self, frame: &Value, cx: &mut Context<Self>) {
+        if frame.get("event").and_then(Value::as_str) == Some("run-state") {
+            self.runtime_on_run_state(frame, cx);
+        } else if frame.get("event").and_then(Value::as_str) == Some("harness-event") {
+            self.runtime_apply_harness_frame(frame, cx);
+        } else if frame.get("event").and_then(Value::as_str) == Some("status") {
+            let data = frame.get("data").cloned().unwrap_or_else(|| frame.clone());
+            self.runtime_apply_status(&data, cx);
+        }
+    }
+
+    fn runtime_on_reattached(&mut self, cx: &mut Context<Self>) {
+        self.runtime_intentional_shutdown = false;
+        self.runtime_ensure_attempts = 0;
+        self.runtime_ensuring = false;
+        self.request_runtime_snapshots(cx);
     }
 
     #[allow(clippy::type_complexity)]
@@ -380,6 +653,9 @@ impl Store {
             {
                 // External clients (Flow) are never shown as GUI chats.
                 if session.get("ownership").and_then(Value::as_str) == Some("external") {
+                    if let Some(id) = session.get("id").and_then(Value::as_str) {
+                        self.runtime_external_sessions.insert(id.to_string());
+                    }
                     continue;
                 }
                 let Some(id) = session.get("id").and_then(Value::as_str) else {
@@ -634,6 +910,9 @@ impl Store {
         if changed {
             self.save_state();
         }
+        if self.runtime_mode {
+            self.restore_previous_session(cx);
+        }
         self.repaint(cx);
     }
 
@@ -795,7 +1074,34 @@ impl Store {
         };
         let session = frame.get("session").and_then(Value::as_str);
         let workspace = frame.get("workspace").and_then(Value::as_str);
+        // Hidden background runs and external Flow sessions stay out of the
+        // GUI chat/run stream (their own surfaces own them).
+        if frame.get("background").and_then(Value::as_bool) == Some(true)
+            || session.is_some_and(|session| self.runtime_external_sessions.contains(session))
+        {
+            return;
+        }
         let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
+        if matches!(state, "completed" | "failed" | "interrupted" | "cancelled") {
+            self.runtime_seen_runs.insert(run.to_string());
+            // A terminal frame that raced snapshot reconciliation was buffered
+            // and replayed: surface its result/reason as a recovered note when
+            // no live transcript stream was observed for it.
+            if self.runtime_replaying_pushes
+                && !self.runtime_recovered_runs.contains(run)
+                && let Some(session) = session
+            {
+                let result = frame.get("result").and_then(Value::as_str).unwrap_or("");
+                let error = frame.get("error").and_then(Value::as_str).unwrap_or("");
+                if !result.is_empty() || !error.is_empty() {
+                    self.runtime_recovered_runs.insert(run.to_string());
+                    let detail = json!({"result": result, "error": error});
+                    let text = runtime_recovered_note(run, state, &detail);
+                    let failed = matches!(state, "failed" | "interrupted" | "cancelled");
+                    self.runtime_recovered_note(session, &text, failed, cx);
+                }
+            }
+        }
         let tile_key = self
             .runtime_tile_runs
             .get(run)
@@ -912,6 +1218,14 @@ impl Store {
                     let label = if auto { "auto-allowed" } else { "answered" };
                     self.resolve_permission(id, label.into(), auto);
                 }
+                // A resolved ask that was only parked (chat closed) must not
+                // reappear as a decided card when that chat later opens.
+                for pending in self.pending_by_session.values_mut() {
+                    pending.retain(|card| card.id != id);
+                }
+                for pending in self.pending_questions_by_session.values_mut() {
+                    pending.retain(|card| card.id != id);
+                }
                 self.repaint(cx);
             }
             "reply-failed" => {
@@ -1003,8 +1317,49 @@ impl Store {
             self.settings.auto_allow_always = Some(enabled);
         }
         if let Some(asks) = value.get("asks").and_then(Value::as_array) {
+            let present: HashSet<String> = asks
+                .iter()
+                .filter_map(|ask| ask.get("id").and_then(Value::as_str).map(str::to_string))
+                .collect();
             for ask in asks {
                 self.runtime_upsert_ask(ask, cx);
+            }
+            // Asks resolved/withdrawn while disconnected disappear from the
+            // snapshot: resolve absent local pending cards/parked copies.
+            let mut local: Vec<(String, bool)> = Vec::new();
+            for tile in &self.open_tiles {
+                for item in &tile.items {
+                    match item.as_ref() {
+                        ChatItem::Permission(p) if p.is_pending() && !present.contains(&p.id) => {
+                            local.push((p.id.clone(), true));
+                        }
+                        ChatItem::Question(q) if q.is_pending() && !present.contains(&q.id) => {
+                            local.push((q.id.clone(), false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for pending in self.pending_by_session.values() {
+                for p in pending {
+                    if p.is_pending() && !present.contains(&p.id) {
+                        local.push((p.id.clone(), true));
+                    }
+                }
+            }
+            for pending in self.pending_questions_by_session.values() {
+                for q in pending {
+                    if q.is_pending() && !present.contains(&q.id) {
+                        local.push((q.id.clone(), false));
+                    }
+                }
+            }
+            for (id, permission) in local {
+                if permission {
+                    self.resolve_permission(&id, "withdrawn".into(), false);
+                } else {
+                    self.resolve_question(&id, "withdrawn");
+                }
             }
         }
     }
@@ -1154,6 +1509,9 @@ impl Store {
             .and_then(Value::as_str)
             .unwrap_or("opencode");
         let session = frame.get("session").and_then(Value::as_str);
+        if session.is_some_and(|session| self.runtime_external_sessions.contains(session)) {
+            return;
+        }
         let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
         let ws_key = self.runtime_ws_key(harness, session);
         let event = match kind {
@@ -1284,13 +1642,20 @@ impl Store {
     pub fn on_runtime_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
         match event {
             ClientEvent::State(ClientState::Disconnected { reason }) => {
+                self.runtime_attached = false;
                 self.last_runtime_error = Some(reason.clone());
                 self.announce(
                     &format!("Warp Agent runtime disconnected: {reason}"),
                     true,
                     cx,
                 );
+                self.runtime_maybe_ensure(cx);
             }
+            ClientEvent::State(ClientState::Attached) => {
+                self.runtime_attached = true;
+                self.runtime_on_reattached(cx);
+            }
+            ClientEvent::State(ClientState::Connecting) => {}
             ClientEvent::State(ClientState::OldOwner { version }) => {
                 self.runtime_fail(
                     match version {
@@ -1304,22 +1669,32 @@ impl Store {
             }
             ClientEvent::State(ClientState::AuthRefused) => {
                 self.runtime_fail("the Warp Agent door refused the endpoint token", cx);
+                self.runtime_maybe_ensure(cx);
             }
             ClientEvent::State(ClientState::Shutdown) => {
+                self.runtime_intentional_shutdown = true;
                 self.last_runtime_error = Some("the Warp Agent host shut down".into());
+            }
+            ClientEvent::State(ClientState::Timeout) => {
+                self.runtime_maybe_ensure(cx);
             }
             ClientEvent::State(_) => {}
             ClientEvent::Push { frame, .. } => {
-                if frame.get("event").and_then(Value::as_str) == Some("run-state") {
-                    self.runtime_on_run_state(&frame, cx);
-                } else if frame.get("event").and_then(Value::as_str) == Some("harness-event") {
-                    self.runtime_apply_harness_frame(&frame, cx);
-                } else if frame.get("event").and_then(Value::as_str) == Some("status") {
-                    let data = frame.get("data").cloned().unwrap_or_else(|| frame.clone());
-                    self.runtime_apply_status(&data, cx);
+                if self.runtime_reconciling {
+                    self.runtime_pending_events
+                        .push(RuntimeBufferedEvent::Push(frame));
+                } else {
+                    self.runtime_on_push(&frame, cx);
                 }
             }
-            ClientEvent::Ask { action, frame } => self.runtime_on_ask(&action, &frame, cx),
+            ClientEvent::Ask { action, frame } => {
+                if self.runtime_reconciling {
+                    self.runtime_pending_events
+                        .push(RuntimeBufferedEvent::Ask { action, frame });
+                } else {
+                    self.runtime_on_ask(&action, &frame, cx);
+                }
+            }
             ClientEvent::GuiCall {
                 correlation,
                 command,
@@ -1332,10 +1707,40 @@ impl Store {
             }
             ClientEvent::AttachFailed { error } => self.runtime_fail(error, cx),
             ClientEvent::Shutdown { reason } => {
+                self.runtime_intentional_shutdown = true;
                 self.last_runtime_error =
                     Some(reason.unwrap_or_else(|| "the Warp Agent host shut down".into()));
             }
         }
+    }
+
+    fn runtime_gui_new_chat(
+        &mut self,
+        workspace: &str,
+        prefill: String,
+        auto_send: bool,
+        model: crate::ipc::DoorModel,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if let Some(harness) = &model.harness
+            && !self.harness_enabled(harness)
+        {
+            return Err(format!("harness {} is disabled", harness.label()));
+        }
+        self.open_workspace_at(workspace, cx)?;
+        self.new_chat(cx);
+        let Some(tile_key) = self.focused_tile_key() else {
+            return Err("new-chat did not create a tile".into());
+        };
+        if let Some(harness) = model.harness.clone() {
+            self.set_tile_harness(&tile_key, harness, cx);
+        }
+        self.ipc_seed_tile(&tile_key, prefill, model);
+        if auto_send {
+            self.send_from_tile(&tile_key, cx);
+        }
+        self.repaint(cx);
+        Ok(json!({"tile": tile_key, "workspace": workspace}))
     }
 
     fn runtime_gui_call(
@@ -1345,7 +1750,6 @@ impl Store {
         params: &Value,
         cx: &mut Context<Self>,
     ) {
-        self.focus_requested = true;
         let result: Result<Value, String> = match command {
             "open-workspace" => {
                 let path = params
@@ -1356,7 +1760,19 @@ impl Store {
                 self.open_workspace_at(path, cx)
             }
             "new-chat" => {
-                let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+                let workspace = params
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("general");
+                let prefill = params
+                    .get("prefill")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let auto_send = params
+                    .get("auto_send")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let model = crate::ipc::DoorModel {
                     model: params
                         .get("model")
@@ -1371,33 +1787,13 @@ impl Store {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                 };
-                self.handle_ipc(
-                    crate::ipc::IpcCommand::NewChat {
-                        workspace: params
-                            .get("workspace")
-                            .and_then(Value::as_str)
-                            .unwrap_or("general")
-                            .to_string(),
-                        prefill: params
-                            .get("prefill")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        auto_send: params
-                            .get("auto_send")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
-                        model,
-                        reply: reply_tx,
-                    },
-                    cx,
-                );
-                reply_rx
-                    .try_recv()
-                    .unwrap_or_else(|_| Err("new-chat did not answer".into()))
+                self.runtime_gui_new_chat(workspace, prefill, auto_send, model, cx)
             }
             other => Err(format!("invalid: unsupported gui-call command {other}")),
         };
+        if result.is_ok() {
+            self.focus_requested = true;
+        }
         if let Some(sender) = self.client.clone() {
             let correlation = correlation.to_string();
             let reply = match result {
@@ -1420,8 +1816,12 @@ impl Store {
             self.focus_tile(&tile_key, cx);
             return;
         }
+        if !self.runtime_opening_sessions.insert(session_id.to_string()) {
+            return;
+        }
         let harness = self.session_harness(session_id);
         let Some(sender) = self.client.clone() else {
+            self.runtime_opening_sessions.remove(session_id);
             return;
         };
         let tx = self.runtime_tx.clone();
@@ -1593,9 +1993,6 @@ enum RuntimeOutcomeTag {
         tile_key: String,
     },
     Settings,
-    Status,
-    Models,
-    Asks,
     AskReply {
         kind: &'static str,
         id: String,
@@ -1604,7 +2001,41 @@ enum RuntimeOutcomeTag {
     Cancelled {
         run: String,
     },
-    Subscribed,
+}
+
+fn runtime_recovered_note(run: &str, state: &str, detail: &Value) -> String {
+    let result = detail
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let error = detail
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match state {
+        "completed" if !result.is_empty() => {
+            format!("Recovered result from run {run}: {result}")
+        }
+        "completed" => format!("Recovered run {run}: completed while the window was away."),
+        "interrupted" => {
+            if error.is_empty() {
+                format!("Recovered run {run}: interrupted before it finished.")
+            } else {
+                format!("Recovered run {run}: interrupted ({error}).")
+            }
+        }
+        "cancelled" => format!("Recovered run {run}: cancelled."),
+        "failed" => {
+            if error.is_empty() {
+                format!("Recovered run {run}: failed.")
+            } else {
+                format!("Recovered run {run}: failed ({error}).")
+            }
+        }
+        other => format!("Recovered run {run}: {other}."),
+    }
 }
 
 fn runtime_history_message_info(message: &Value, session_id: &str) -> Value {

@@ -651,7 +651,7 @@ impl Store {
             self.set_tile_harness(&tile_key, harness, cx);
         }
         self.ipc_seed_tile(&tile_key, prefill, model);
-        if auto_send && self.runtimes.contains_key(&path) {
+        if auto_send && (self.runtimes.contains_key(&path) || self.runtime_mode) {
             // a draft send silently drops while the server is still starting;
             // the ServerStarted pickup covers that case for registered runs
             self.send_from_tile(&tile_key, cx);
@@ -659,7 +659,7 @@ impl Store {
         Ok(json!({"tile": tile_key}))
     }
 
-    fn ipc_seed_tile(&mut self, tile_key: &str, prefill: String, model: DoorModel) {
+    pub(super) fn ipc_seed_tile(&mut self, tile_key: &str, prefill: String, model: DoorModel) {
         let Some(selected_model) = model.model.filter(|model| !model.trim().is_empty()) else {
             if let Some(tile) = self.tile_by_key_mut(tile_key)
                 && !prefill.is_empty()

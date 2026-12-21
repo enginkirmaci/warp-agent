@@ -300,3 +300,29 @@ fn visible_startup_error_view_shows_named_error_and_closes(cx: &mut gpui::TestAp
     assert!(cx.simulate_close(), "startup error window closes");
     let _ = window;
 }
+
+#[test]
+fn forward_second_instance_never_forwards_over_an_attached_connection() {
+    let _lock = lock_home();
+    let home = HomeGuard::new("forward-race");
+    let endpoint = home.agent_dir();
+    let folder = home.home.join("race-folder");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let door = client_support::FakeDoor::start(&endpoint);
+    // No GUI attached: the forwarding connection's gui-attach succeeds instead
+    // of being refused with gui-already-attached. It must report Attached and
+    // must not send open-workspace over that now-live GUI connection.
+    let outcome = startup::forward_second_instance(
+        &endpoint,
+        &[folder.to_string_lossy().to_string()],
+        Duration::from_secs(5),
+    )
+    .expect("forward attempt");
+    assert!(matches!(outcome, startup::ForwardOutcome::Attached));
+    assert!(
+        door.requests()
+            .iter()
+            .all(|frame| frame["cmd"] != "open-workspace"),
+        "no folder is forwarded when the connection actually attached"
+    );
+}

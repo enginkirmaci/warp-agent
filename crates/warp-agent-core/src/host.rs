@@ -201,6 +201,14 @@ fn serve_at(agent_dir: &Path, reap: bool) -> anyhow::Result<ServeOutcome> {
         EndpointProbe::NotRunning => {}
     }
 
+    // The runtime host owns the General workspace directory; the GUI only
+    // presents it and never writes outside ui.json.
+    let general = AppPaths::general_workspace_path();
+    if !general.is_dir()
+        && let Err(error) = std::fs::create_dir_all(&general)
+    {
+        anyhow::bail!("create General workspace {}: {error}", general.display());
+    }
     let deadline = Instant::now() + OWNER_WAIT;
     let lock = loop {
         match HostLock::acquire_in(agent_dir)? {

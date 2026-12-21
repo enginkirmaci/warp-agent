@@ -52,6 +52,8 @@ struct State {
     harness_errors: HashMap<String, String>,
     transcript_messages: Vec<Value>,
     settings_override: Option<Value>,
+    runs_override: Option<Vec<Value>>,
+    asks_override: Option<Value>,
     runs: HashMap<String, Value>,
     run_order: Vec<String>,
 }
@@ -96,6 +98,8 @@ impl FakeDoor {
             harness_errors: HashMap::new(),
             transcript_messages: Vec::new(),
             settings_override: None,
+            runs_override: None,
+            asks_override: None,
             runs: HashMap::new(),
             run_order: Vec::new(),
         }));
@@ -179,6 +183,32 @@ impl FakeDoor {
     /// Serve this transcript from the harness `transcript` method.
     pub fn set_transcript(&self, messages: Vec<Value>) {
         lock(&self.state).transcript_messages = messages;
+    }
+
+    /// Use a custom `asks` snapshot (asks pending across a GUI reconnect).
+    pub fn set_asks(&self, asks: Value) {
+        lock(&self.state).asks_override = Some(asks);
+    }
+
+    /// Replace the `runs` snapshot and make each durable run cancelable by
+    /// seeding the fake run table (used by reconnect/cancel probes).
+    pub fn set_runs(&self, runs: Vec<Value>) {
+        let mut state = lock(&self.state);
+        for run in &runs {
+            if let Some(id) = run.get("run").and_then(Value::as_str) {
+                state.runs.insert(id.to_string(), run.clone());
+            }
+        }
+        state.runs_override = Some(runs);
+    }
+
+    /// Append one durable run to the `runs` override (after an initial snapshot).
+    pub fn add_run(&self, run: Value) {
+        let mut state = lock(&self.state);
+        if let Some(id) = run.get("run").and_then(Value::as_str) {
+            state.runs.insert(id.to_string(), run.clone());
+        }
+        state.runs_override.get_or_insert_with(Vec::new).push(run);
     }
 
     /// Use a full custom runtime settings snapshot.
@@ -647,22 +677,28 @@ fn handle_request(
                                  "completed": 0, "failed": 0, "cancelled": 0, "interrupted": 0}
             }))
         }
-        "asks" => Ok(json!({
-            "asks": [],
-            "auto_allow": {
-                "enabled": lock(shared)
-                    .settings_override
-                    .as_ref()
-                    .and_then(|settings| settings.get("auto_allow_always"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                "instant": false,
-                "default_min_seconds": 12, "default_max_seconds": 20,
-                "away_min_seconds": 30, "away_max_seconds": 60,
-                "workday_start_hour": 8, "lunch_start_hour": 12,
-                "lunch_end_hour": 13, "off_hours_start_hour": 18
-            }
-        })),
+        "asks" => {
+            let override_asks = lock(shared).asks_override.clone();
+            let auto_enabled = lock(shared)
+                .settings_override
+                .as_ref()
+                .and_then(|settings| settings.get("auto_allow_always"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Ok(override_asks.unwrap_or_else(|| {
+                json!({
+                    "asks": [],
+                    "auto_allow": {
+                        "enabled": auto_enabled,
+                        "instant": false,
+                        "default_min_seconds": 12, "default_max_seconds": 20,
+                        "away_min_seconds": 30, "away_max_seconds": 60,
+                        "workday_start_hour": 8, "lunch_start_hour": 12,
+                        "lunch_end_hour": 13, "off_hours_start_hour": 18
+                    }
+                })
+            }))
+        }
         "settings" => {
             let mut settings = lock(shared).settings_override.clone().unwrap_or_else(|| {
                 serde_json::to_value(warp_agent_core::settings::AppSettings::default())
@@ -684,39 +720,66 @@ fn handle_request(
         })),
         "runs" => {
             let state = lock(shared);
-            let runs: Vec<Value> = state
-                .run_order
-                .iter()
-                .filter_map(|run| state.runs.get(run))
-                .map(|snapshot| {
-                    json!({
-                        "run": snapshot["run"],
-                        "state": snapshot["state"],
-                        "owner": snapshot["owner"],
-                        "harness": snapshot["harness"],
-                        "workspace": snapshot["workspace"],
-                        "model": snapshot["model"],
-                        "variant": snapshot["variant"],
-                        "session": snapshot["session"],
-                        "background": snapshot["background"],
-                        "created_at": snapshot["created_at"],
-                        "updated_at": snapshot["updated_at"],
-                        "error": snapshot["error"],
-                        "recovery_attempts": snapshot["recovery_attempts"],
-                        "cancel_requested": snapshot["cancel_requested"],
+            let runs: Vec<Value> = if let Some(runs) = state.runs_override.clone() {
+                runs.iter()
+                    .map(|snapshot| {
+                        json!({
+                            "run": snapshot["run"],
+                            "state": snapshot["state"],
+                            "owner": snapshot["owner"],
+                            "harness": snapshot["harness"],
+                            "workspace": snapshot["workspace"],
+                            "session": snapshot["session"],
+                            "background": snapshot["background"],
+                            "created_at": snapshot["created_at"],
+                            "updated_at": snapshot["updated_at"],
+                            "error": snapshot["error"],
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            } else {
+                state
+                    .run_order
+                    .iter()
+                    .filter_map(|run| state.runs.get(run))
+                    .map(|snapshot| {
+                        json!({
+                            "run": snapshot["run"],
+                            "state": snapshot["state"],
+                            "owner": snapshot["owner"],
+                            "harness": snapshot["harness"],
+                            "workspace": snapshot["workspace"],
+                            "model": snapshot["model"],
+                            "variant": snapshot["variant"],
+                            "session": snapshot["session"],
+                            "background": snapshot["background"],
+                            "created_at": snapshot["created_at"],
+                            "updated_at": snapshot["updated_at"],
+                            "error": snapshot["error"],
+                            "recovery_attempts": snapshot["recovery_attempts"],
+                            "cancel_requested": snapshot["cancel_requested"],
+                        })
+                    })
+                    .collect()
+            };
             Ok(json!({"runs": runs}))
         }
         "run" => {
             let run = frame.get("run").and_then(Value::as_str).unwrap_or("");
             let state = lock(shared);
-            state
-                .runs
-                .get(run)
-                .cloned()
-                .ok_or_else(|| format!("not-found: run {run}"))
+            if let Some(detail) = state.runs_override.as_ref().and_then(|runs| {
+                runs.iter()
+                    .find(|entry| entry.get("run").and_then(Value::as_str) == Some(run))
+                    .cloned()
+            }) {
+                Ok(detail)
+            } else {
+                state
+                    .runs
+                    .get(run)
+                    .cloned()
+                    .ok_or_else(|| format!("not-found: run {run}"))
+            }
         }
         "run-prompt" => {
             let mut state = lock(shared);

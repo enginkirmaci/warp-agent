@@ -137,25 +137,42 @@ pub fn prepare_in(
     let ensure_deadline = deadline.max(Duration::from_millis(1));
     agent::ensure_started_within(agent_dir, registry_file, ensure_deadline)?;
 
-    let remaining = deadline.saturating_sub(started.elapsed());
-    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
-    let runtime = ClientRuntime::spawn_with(agent_dir.to_path_buf(), events_tx, Timing::default());
-    let sender = runtime.sender();
-    let until = Instant::now() + remaining.max(Duration::from_millis(1));
-    match wait_for_attach(&events_rx, until, started) {
-        AttachWait::Attached => Ok(StartupOutcome::Attached(AttachedGui {
-            runtime,
-            sender,
-            events: events_rx,
-        })),
-        AttachWait::AlreadyAttached => {
-            drop(runtime);
-            let forwarded = forward_second_instance(agent_dir, folders, deadline)?;
-            Ok(StartupOutcome::SecondInstance { forwarded })
+    loop {
+        if started.elapsed() >= deadline {
+            return Err(StartupError::Timeout {
+                waited: started.elapsed(),
+            });
         }
-        AttachWait::Error(error) => {
-            drop(runtime);
-            Err(error)
+        let remaining = deadline.saturating_sub(started.elapsed());
+        let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+        let runtime =
+            ClientRuntime::spawn_with(agent_dir.to_path_buf(), events_tx, Timing::default());
+        let sender = runtime.sender();
+        let until = Instant::now() + remaining.max(Duration::from_millis(1));
+        match wait_for_attach(&events_rx, until, started) {
+            AttachWait::Attached => {
+                return Ok(StartupOutcome::Attached(AttachedGui {
+                    runtime,
+                    sender,
+                    events: events_rx,
+                }));
+            }
+            AttachWait::AlreadyAttached => {
+                drop(runtime);
+                match forward_second_instance(agent_dir, folders, deadline)? {
+                    ForwardOutcome::Forwarded(forwarded) => {
+                        return Ok(StartupOutcome::SecondInstance { forwarded });
+                    }
+                    // The old GUI detached in the race: our forwarding
+                    // connection attached as the new GUI. Drop it and retry
+                    // normal startup rather than forwarding over it.
+                    ForwardOutcome::Attached => continue,
+                }
+            }
+            AttachWait::Error(error) => {
+                drop(runtime);
+                return Err(error);
+            }
         }
     }
 }
@@ -201,17 +218,33 @@ fn wait_for_attach(events: &Receiver<ClientEvent>, until: Instant, started: Inst
 /// separate door connection (the CLI sends `focus` to the live attachment and
 /// refuses this one), then forward each launch folder as `open-workspace`.
 /// Never attaches, never kills the old owner and never opens a window.
-fn forward_second_instance(
+/// Result of a second-launch forwarding attempt: forwarded only after an
+/// explicit refusal; `Attached` means the old GUI vanished and this connection
+/// owns attachment (startup retries normal attach).
+pub enum ForwardOutcome {
+    Forwarded(usize),
+    Attached,
+}
+
+#[doc(hidden)]
+pub fn forward_second_instance(
     agent_dir: &Path,
     folders: &[String],
     deadline: Duration,
-) -> Result<usize, StartupError> {
+) -> Result<ForwardOutcome, StartupError> {
     let timeout = deadline.max(Duration::from_millis(1));
     let mut client = warp_agent_core::client::DoorClient::connect_in(agent_dir, timeout)
         .map_err(door_client_error)?;
-    // This is expected to be refused with gui-already-attached, which is what
-    // makes the door send the focus push to the live GUI.
-    let _ = client.request("gui-attach", serde_json::json!({}), timeout);
+    // Forwarding is valid only after an explicit gui-already-attached refusal,
+    // which also makes the door send focus to the live GUI. If this connection
+    // actually attached (the old GUI detached in the race), never forward over
+    // it: report Attached so startup retries as the normal GUI.
+    match client.request("gui-attach", serde_json::json!({}), timeout) {
+        Ok(_) => return Ok(ForwardOutcome::Attached),
+        Err(warp_agent_core::client::DoorClientError::Door(error))
+            if error.contains("gui-already-attached") => {}
+        Err(error) => return Err(door_client_error(error)),
+    }
     let mut forwarded = 0;
     for folder in folders {
         let _ = client
@@ -223,7 +256,7 @@ fn forward_second_instance(
             .map_err(door_client_error)?;
         forwarded += 1;
     }
-    Ok(forwarded)
+    Ok(ForwardOutcome::Forwarded(forwarded))
 }
 
 fn door_client_error(error: warp_agent_core::client::DoorClientError) -> StartupError {

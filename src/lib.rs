@@ -19,6 +19,7 @@ pub mod notices;
 mod services;
 mod settings;
 pub mod shortcuts;
+pub mod startup;
 pub mod store;
 pub mod theme;
 pub mod ui;
@@ -29,28 +30,11 @@ use gpui_platform::application;
 use store::Store;
 use ui::window::WarpWindow;
 
-/// Folder args from the launch command, opened once the store exists.
-static LAUNCH_FOLDERS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-
 /// How long a quit waits for the net thread to report its children stopped.
 /// Well under gpui's own `SHUTDOWN_TIMEOUT` (200 ms) so our wait can never be
 /// the reason a quit is cut short; a normal stop answers in milliseconds,
 /// because stopping an adapter only signals its child.
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Supervises the net thread to the end of the process: a panic there is
-/// logged with its message instead of vanishing in a detached thread.
-/// Dropping the `JoinHandle` (the old shape) left it unsupervised.
-fn supervise_net_thread(handle: std::thread::JoinHandle<()>) {
-    std::thread::Builder::new()
-        .name("net-supervisor".into())
-        .spawn(move || {
-            if handle.join().is_err() {
-                tracing::error!("the net thread panicked; a later launch reaps any child it left");
-            }
-        })
-        .ok();
-}
 
 /// Waits on the net thread's stop acknowledgement, bounded so a wedged lane
 /// cannot delay the exit past the platform's own quit budget.
@@ -76,37 +60,38 @@ pub fn run() {
     let _log_guard = logging::initialize();
     services::install_panic_hook();
 
-    // A previous run killed with SIGTERM/SIGKILL leaves its managed
-    // `dsh web` / `opencode serve` children behind as orphans (PPID 1). Stop
-    // them before this run starts its own. Only exact managed argv shapes with
-    // PPID 1 are touched (see `oc::reap_stale_children`); a sweep failure is
-    // logged and never blocks startup.
-    oc::reap_stale_children();
-
-    // single instance: a live door owner takes the launch folders (a bare
-    // liveness probe when there are none) and this launch exits
-    let folders: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-') && std::path::Path::new(arg).is_dir())
-        .collect();
-    if ipc::try_forward(&folders) {
-        return;
-    }
-    let _ = LAUNCH_FOLDERS.set(folders);
+    // T22: the GUI owns no harness, net thread, door listener or child-reaper.
+    // Ensure the registered CLI companion and attach over protocol 4, or exit
+    // as the second instance after focusing the live window/forwarding folders.
+    let folders = startup::launch_folders(std::env::args().skip(1));
+    let gui = match startup::prepare(&folders) {
+        Ok(startup::StartupOutcome::Attached(gui)) => gui,
+        Ok(startup::StartupOutcome::SecondInstance { .. }) => return,
+        Err(error) => {
+            // Named failure, never an embedded/in-process fallback.
+            tracing::error!(error = %error, "Warp Agent startup failed");
+            eprintln!("Warp Agent: {error}");
+            startup::show_startup_error(&error);
+            return;
+        }
+    };
 
     application()
         .with_assets(assets::EmbedAssets::new())
-        .run(|cx: &mut App| {
-            let (net_handle, net_sender, _, event_rx) = oc::spawn_net_thread();
+        .run(move |cx: &mut App| {
+            let startup::AttachedGui {
+                runtime: client_runtime,
+                sender: client_sender,
+                events: client_events_rx,
+            } = gui;
             // warp-flow's door client is the GUI's own background worker (its
-            // own OS thread and tokio runtime), not part of the agent net
-            // thread. Its events have their own lane and pump below, so the
-            // agent `UiEvent` type carries no Flow event at all.
+            // own OS thread and tokio runtime), independent of the agent
+            // runtime. Its events have their own lane and pump below.
             let (flow_events_tx, flow_events_rx) =
                 async_channel::unbounded::<crate::flow::FlowEvent>();
             let flow_runtime = flow_runtime::FlowRuntime::spawn(flow_events_tx);
             let flow_sender = flow_runtime.sender();
-            let store = Store::new(cx, net_sender, flow_sender);
+            let store = Store::new_runtime(cx, client_sender, client_runtime, flow_sender);
             store.update(cx, |s, _| s.attach_flow_runtime(flow_runtime));
 
             // the shared startup: kit init, the shared text size (seeded from
@@ -168,16 +153,16 @@ pub fn run() {
                 gpui::KeyBinding::new("escape", ui::flow::FlowClose, Some("Flow > Input")),
             ]);
 
-            // workspaces named on the launch command open right away
-            if let Some(folders) = LAUNCH_FOLDERS.get() {
-                let folders = folders.clone();
+            // Workspaces named on the first launch command open right away.
+            if !folders.is_empty() {
+                let launch_folders = folders.clone();
                 let launch_store = store.downgrade();
                 cx.spawn(async move |cx| {
                     let Some(store) = launch_store.upgrade() else {
                         return;
                     };
                     store.update(cx, |store, cx| {
-                        for folder in &folders {
+                        for folder in &launch_folders {
                             let _ = store.open_workspace_at(folder, cx);
                         }
                     });
@@ -185,15 +170,15 @@ pub fn run() {
                 .detach();
             }
 
-            // network events → store; the timer-fallback cadence, the burst
-            // cap and the gpui-rev caveat live in the pump
-            warpui_kit_core::pump::spawn(cx, event_rx, {
+            // Protocol-4 runtime events -> store. One ordered lane: state,
+            // run-state/harness events, ask lifecycle, gui-call/focus.
+            warpui_kit_core::pump::spawn(cx, client_events_rx, {
                 let store = store.downgrade();
                 move |cx, event| {
                     let Some(store) = store.upgrade() else {
                         return false;
                     };
-                    store.update(cx, |s, cx| s.on_net_event(event, cx));
+                    store.update(cx, |s, cx| s.on_runtime_event(event, cx));
                     true
                 }
             });
@@ -250,16 +235,9 @@ pub fn run() {
             )
             .detach_and_log_err(cx);
 
-            // a quit that does not go through the window must still stop the
-            // long-lived children: on non-Linux builds nothing kills them with
-            // this process, and another quit path would leave `opencode serve`
-            // / `dsh web` running.
-            //
-            // The future is where the waiting happens, not the closure: gpui
-            // drops the window before it polls quit handlers and gives them
-            // only `SHUTDOWN_TIMEOUT` (200 ms), so the wait is bounded well
-            // under that and can never hold the exit hostage. Store::shutdown
-            // is idempotent, so the window path below may call it again.
+            // A quit detaches only: Store::shutdown stops the local client and
+            // Flow worker; the CLI runtime and its work survive. The bounded
+            // wait shape stays so this code never holds GPUI's exit budget.
             let quit_store = store.downgrade();
             cx.on_app_quit(move |cx| {
                 let waited = quit_store
@@ -272,7 +250,7 @@ pub fn run() {
             })
             .detach();
 
-            // closing the window stops every spawned server, then quits
+            // closing the window detaches the GUI client, then quits
             let shutdown_store = store.downgrade();
             cx.on_window_closed(move |cx, _window_id| {
                 if let Some(store) = shutdown_store.upgrade() {
@@ -281,11 +259,6 @@ pub fn run() {
                 cx.quit();
             })
             .detach();
-
-            // the net thread is supervised, never dropped: a panic there is
-            // logged with its message instead of vanishing inside a detached
-            // thread, and the handle is joined when the app's run loop ends
-            supervise_net_thread(net_handle);
 
             cx.activate(true);
         });

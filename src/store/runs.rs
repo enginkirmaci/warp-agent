@@ -650,6 +650,10 @@ impl Store {
         let Some(path) = self.workspace_by_session.get(session_id).cloned() else {
             return;
         };
+        if self.runtime_mode {
+            self.runtime_open_session(session_id, cx);
+            return;
+        }
         self.open_session_into_grid(&path, session_id, cx);
     }
 
@@ -661,6 +665,10 @@ impl Store {
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.runtime_mode {
+            self.runtime_open_session(session_id, cx);
+            return;
+        }
         if let Some(ws) = self.workspace_by_path_mut(ws_path) {
             ws.set_expanded(true); // the opened chat's row belongs in a visible sidebar section
         }

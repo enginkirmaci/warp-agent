@@ -968,28 +968,29 @@ fn client_adapter_source_guards_keep_legacy_ownership_out_and_legacy_default() {
 
     let lib = fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("lib source");
     assert!(lib.contains("pub mod client;"), "client module is exported");
-    assert!(
-        lib.contains("oc::spawn_net_thread"),
-        "T21 keeps the legacy in-process runtime as the production default"
-    );
-    assert!(
-        lib.contains("Store::new(cx, net_sender, flow_sender)"),
-        "production startup is not cut over in T21"
-    );
+    // T22 cut the app over: production startup ensures/attaches the protocol-4
+    // runtime and builds the store in runtime mode. The old embedded owner and
+    // its fallback must not remain in the production entry point.
     for forbidden in [
-        "client::",
-        "ClientRuntime",
-        "ClientSender",
-        "ClientEvent",
-        "client::spawn",
-        "client::endpoint_dir",
-        "client::Client",
+        "oc::spawn_net_thread",
+        "spawn_net_thread",
+        "ipc::try_forward",
+        "reap_stale_children",
+        "Store::new(cx, net_sender, flow_sender)",
     ] {
         assert!(
             !lib.contains(forbidden),
-            "T21 must not wire the client adapter into production startup: {forbidden}"
+            "T22 production startup must not own the legacy runtime/door: {forbidden}"
         );
     }
+    assert!(
+        lib.contains("startup::prepare"),
+        "production startup ensures/attaches through the shared companion helper"
+    );
+    assert!(
+        lib.contains("Store::new_runtime"),
+        "production startup constructs the Store over the protocol-4 client"
+    );
     let core_protocol =
         fs::read_to_string(manifest_dir.join("crates/warp-agent-core/src/protocol.rs"))
             .expect("core protocol");

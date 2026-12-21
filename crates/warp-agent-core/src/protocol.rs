@@ -21,13 +21,15 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::harness::{
-    ConnectionKind, FormFieldKind, HarnessCapabilities, HarnessEvent, HarnessId, HealthState,
-    MessageRole, PartPayload, SessionId, SessionOrigin, SessionState, ToolState,
+    ConnectionKind, FormFieldKind, FormRequest, HarnessCapabilities, HarnessEvent, HarnessId,
+    HealthState, MessageRole, PartPayload, PermissionDecision, PermissionRequest, SessionId,
+    SessionOrigin, SessionState, ToolState,
 };
 use crate::oc::ModelInfo;
 use crate::runtime::{
-    HarnessAvailability, HarnessMetadata, RunRecord, RunState, SessionOwnership, SessionRecord,
-    normalize_workspace_path,
+    AskEvent, AskFailure, AskOutcome, AskRecord, AskRequest, AskResolution, AskResolvedBy,
+    AutoAllowPolicy, HarnessAvailability, HarnessMetadata, RunRecord, RunState, SessionOwnership,
+    SessionRecord, normalize_workspace_path,
 };
 
 pub const APP: &str = "warp-agent";
@@ -36,6 +38,8 @@ pub const CMD_GUI_REPLY: &str = "gui-reply";
 pub const EVENT_GUI_CALL: &str = "gui-call";
 pub const EVENT_FOCUS: &str = "focus";
 pub const EVENT_STATUS: &str = "status";
+pub const CMD_ASKS: &str = "asks";
+pub const EVENT_ASK: &str = "ask";
 
 /// Build the GUI-only push for one proxied UI command. `correlation` is the
 /// unique opaque correlation id; the original caller request fields are kept
@@ -586,5 +590,299 @@ fn form_field_kind_wire(kind: FormFieldKind) -> &'static str {
         FormFieldKind::Boolean => "boolean",
         FormFieldKind::Multiselect => "multiselect",
         FormFieldKind::External => "external",
+    }
+}
+
+/// Serialize one pending ask for protocol-4 (`asks` command, `status.asks`,
+/// and ask lifecycle pushes). It contains only the ask contract: identifiers,
+/// kind, directory/session owner, the approval/form fields and runtime
+/// auto-allow countdown. No transcript or prompt text is included.
+pub fn ask_record_json(record: &AskRecord) -> Value {
+    let request = match &record.request {
+        AskRequest::Permission(PermissionRequest {
+            action,
+            resources,
+            message,
+            diff,
+            ..
+        }) => json!({
+            "kind": "permission",
+            "action": action,
+            "resources": resources,
+            "message": message,
+            "diff": diff,
+        }),
+        AskRequest::Question(FormRequest { title, fields, .. }) => json!({
+            "kind": "question",
+            "title": title,
+            "fields": fields.iter().map(|field| json!({
+                "id": field.id,
+                "title": field.title,
+                "kind": form_field_kind_wire(field.kind),
+                "required": field.required,
+                "options": field.options,
+            })).collect::<Vec<_>>(),
+        }),
+    };
+    json!({
+        "id": record.id,
+        "kind": record.kind.as_wire(),
+        "harness": record.harness.as_str(),
+        "directory": record.directory.as_ref().map(|path| path.to_string_lossy()),
+        "session": record.session.as_str(),
+        "owner_session": record.owner_session.as_ref().map(SessionId::as_str),
+        "request": request,
+        "auto_countdown": record.auto_countdown,
+        "created_ms": record.created_ms,
+    })
+}
+
+/// Serialize the runtime auto-allow policy that accompanies pending asks.
+pub fn auto_allow_json(policy: &AutoAllowPolicy) -> Value {
+    json!({
+        "enabled": policy.enabled,
+        "instant": policy.instant,
+        "default_min_seconds": policy.default_min_seconds,
+        "default_max_seconds": policy.default_max_seconds,
+        "away_min_seconds": policy.away_min_seconds,
+        "away_max_seconds": policy.away_max_seconds,
+        "workday_start_hour": policy.workday_start_hour,
+        "lunch_start_hour": policy.lunch_start_hour,
+        "lunch_end_hour": policy.lunch_end_hour,
+        "off_hours_start_hour": policy.off_hours_start_hour,
+    })
+}
+
+/// Pending-ask snapshot for the `asks` command and `status.asks`.
+pub fn asks_payload(asks: &[AskRecord], policy: &AutoAllowPolicy) -> Value {
+    json!({
+        "asks": asks.iter().map(ask_record_json).collect::<Vec<_>>(),
+        "auto_allow": auto_allow_json(policy),
+    })
+}
+
+/// One resolved-ask fact; no transcript content, only the decision/answer.
+pub fn ask_resolution_json(resolution: &AskResolution) -> Value {
+    let outcome = match &resolution.outcome {
+        AskOutcome::Permission(decision) => json!({
+            "kind": "permission",
+            "decision": match decision {
+                PermissionDecision::Once => "once",
+                PermissionDecision::Always => "always",
+                PermissionDecision::Reject => "reject",
+            },
+        }),
+        AskOutcome::Question { answer, summary } => json!({
+            "kind": "question",
+            "answer": answer.as_ref().map(|answer| answer.values.clone()),
+            "summary": summary,
+        }),
+        AskOutcome::Withdrawn => json!({"kind": "withdrawn"}),
+    };
+    json!({
+        "id": resolution.id,
+        "kind": resolution.kind.as_wire(),
+        "harness": resolution.harness.as_str(),
+        "directory": resolution.directory.as_ref().map(|path| path.to_string_lossy()),
+        "session": resolution.session.as_str(),
+        "owner_session": resolution.owner_session.as_ref().map(SessionId::as_str),
+        "outcome": outcome,
+        "resolved_by": match resolution.resolved_by {
+            AskResolvedBy::Runtime => "runtime",
+            AskResolvedBy::AutoAllow => "auto_allow",
+            AskResolvedBy::Harness => "harness",
+        },
+        "auto_answered": resolution.auto_answered,
+    })
+}
+
+/// One failed-ask reply fact; the ask stays pending/parked for a retry.
+pub fn ask_failure_json(failure: &AskFailure) -> Value {
+    json!({
+        "ask": ask_record_json(&failure.ask),
+        "auto_attempt": failure.auto_attempt,
+        "error": failure.error,
+    })
+}
+
+/// Build one ask lifecycle push. `event` is always `ask`; `action` is
+/// `asked`/`updated`/`resolved`/`reply-failed`.
+pub fn ask_event_frame(event: &AskEvent) -> Value {
+    match event {
+        AskEvent::Asked(record) => json!({
+            "event": EVENT_ASK,
+            "action": "asked",
+            "ask": ask_record_json(record),
+        }),
+        AskEvent::Updated(record) => json!({
+            "event": EVENT_ASK,
+            "action": "updated",
+            "ask": ask_record_json(record),
+        }),
+        AskEvent::Resolved(resolution) => json!({
+            "event": EVENT_ASK,
+            "action": "resolved",
+            "resolution": ask_resolution_json(resolution),
+        }),
+        AskEvent::ReplyFailed(failure) => json!({
+            "event": EVENT_ASK,
+            "action": "reply-failed",
+            "failure": ask_failure_json(failure),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod ask_protocol_tests {
+    use super::*;
+    use crate::harness::{FormAnswer, FormField, FormFieldKind, FormRequest, PermissionRequest};
+    use crate::runtime::{AskKind, AskOutcome, AskRecord, AskResolution, AskResolvedBy};
+    use std::collections::BTreeMap;
+
+    fn permission_ask() -> AskRecord {
+        AskRecord {
+            id: "perm-1".into(),
+            kind: AskKind::Permission,
+            harness: HarnessId::new("opencode"),
+            directory: Some("/tmp/work".into()),
+            session: SessionId::new("s-1"),
+            owner_session: Some(SessionId::new("root-1")),
+            request: AskRequest::Permission(PermissionRequest {
+                id: "perm-1".into(),
+                session: SessionId::new("s-1"),
+                action: "bash".into(),
+                resources: vec!["ls".into()],
+                message: Some("run ls".into()),
+                diff: None,
+            }),
+            auto_countdown: Some(9),
+            created_ms: 42,
+        }
+    }
+
+    #[test]
+    fn pending_ask_snapshot_and_lifecycle_frames_carry_auto_allow_contract_only() {
+        let record = permission_ask();
+        let policy = AutoAllowPolicy::default();
+        let snapshot = asks_payload(std::slice::from_ref(&record), &policy);
+        assert_eq!(snapshot["asks"][0]["id"], "perm-1");
+        assert_eq!(snapshot["asks"][0]["kind"], "permission");
+        assert_eq!(snapshot["asks"][0]["session"], "s-1");
+        assert_eq!(snapshot["asks"][0]["owner_session"], "root-1");
+        assert_eq!(snapshot["asks"][0]["auto_countdown"], 9);
+        assert_eq!(snapshot["asks"][0]["request"]["action"], "bash");
+        assert!(snapshot["auto_allow"].get("enabled").is_some());
+        // The ask contract carries only the explicit allowed ask fields; no
+        // prompt/transcript bodies or run-private fields leak into it.
+        let text = snapshot.to_string();
+        let ask = snapshot["asks"][0].as_object().expect("ask object");
+        let allowed = [
+            "id",
+            "kind",
+            "harness",
+            "directory",
+            "session",
+            "owner_session",
+            "request",
+            "auto_countdown",
+            "created_ms",
+        ];
+        for key in ask.keys() {
+            assert!(
+                allowed.contains(&key.as_str()),
+                "unexpected ask field {key}"
+            );
+        }
+        assert!(!text.contains("\"prompt\""));
+        assert!(!text.contains("\"result\""));
+        assert!(!text.contains("run_prompt"));
+
+        let asked = ask_event_frame(&AskEvent::Asked(record.clone()));
+        assert_eq!(asked["event"], "ask");
+        assert_eq!(asked["action"], "asked");
+        assert_eq!(asked["ask"]["auto_countdown"], 9);
+
+        let resolution = AskResolution {
+            id: "perm-1".into(),
+            kind: AskKind::Permission,
+            harness: HarnessId::new("opencode"),
+            directory: Some("/tmp/work".into()),
+            session: SessionId::new("s-1"),
+            owner_session: Some(SessionId::new("root-1")),
+            outcome: AskOutcome::Permission(PermissionDecision::Once),
+            resolved_by: AskResolvedBy::AutoAllow,
+            auto_answered: true,
+        };
+        let updated = ask_event_frame(&AskEvent::Updated(AskRecord {
+            auto_countdown: Some(4),
+            ..record.clone()
+        }));
+        assert_eq!(updated["action"], "updated");
+        assert_eq!(updated["ask"]["auto_countdown"], 4);
+        let failed = ask_event_frame(&AskEvent::ReplyFailed(AskFailure {
+            ask: record.clone(),
+            auto_attempt: true,
+            error: "auto reply failed".into(),
+        }));
+        assert_eq!(failed["action"], "reply-failed");
+        assert_eq!(failed["failure"]["ask"]["id"], "perm-1");
+        assert_eq!(failed["failure"]["auto_attempt"], true);
+        assert_eq!(failed["failure"]["error"], "auto reply failed");
+        let resolved = ask_event_frame(&AskEvent::Resolved(resolution));
+        assert_eq!(resolved["action"], "resolved");
+        assert_eq!(resolved["resolution"]["auto_answered"], true);
+        assert_eq!(resolved["resolution"]["resolved_by"], "auto_allow");
+        assert_eq!(resolved["resolution"]["outcome"]["decision"], "once");
+    }
+
+    #[test]
+    fn question_ask_serialization_keeps_form_fields_without_answers() {
+        let request = FormRequest {
+            id: "form-1".into(),
+            session: SessionId::new("s-2"),
+            title: "Proceed?".into(),
+            fields: vec![FormField {
+                id: "target".into(),
+                title: "Target".into(),
+                kind: FormFieldKind::Text,
+                required: true,
+                options: vec![],
+            }],
+        };
+        let record = AskRecord {
+            id: "form-1".into(),
+            kind: AskKind::Question,
+            harness: HarnessId::new("opencode"),
+            directory: None,
+            session: SessionId::new("s-2"),
+            owner_session: None,
+            request: AskRequest::Question(request),
+            auto_countdown: None,
+            created_ms: 1,
+        };
+        let value = ask_record_json(&record);
+        assert_eq!(value["kind"], "question");
+        assert_eq!(value["request"]["title"], "Proceed?");
+        assert_eq!(value["request"]["fields"][0]["id"], "target");
+        assert!(value["auto_countdown"].is_null());
+        let answers: BTreeMap<String, Value> = BTreeMap::new();
+        let answer = FormAnswer { values: answers };
+        let outcome = ask_resolution_json(&AskResolution {
+            id: "form-1".into(),
+            kind: AskKind::Question,
+            harness: HarnessId::new("opencode"),
+            directory: None,
+            session: SessionId::new("s-2"),
+            owner_session: None,
+            outcome: AskOutcome::Question {
+                answer: Some(answer),
+                summary: Some("answered".into()),
+            },
+            resolved_by: AskResolvedBy::Runtime,
+            auto_answered: false,
+        });
+        assert_eq!(outcome["outcome"]["kind"], "question");
+        assert_eq!(outcome["outcome"]["summary"], "answered");
+        assert!(!outcome["auto_answered"].as_bool().unwrap());
     }
 }

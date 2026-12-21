@@ -227,6 +227,13 @@ pub enum ClientEvent {
     Focus {
         reason: Option<String>,
     },
+    /// One runtime ask lifecycle push (`action` = `asked`/`updated`/
+    /// `resolved`/`reply-failed`); `frame` carries the ask/resolution/failure
+    /// contract payload. This is the runtime-owned ask source for the GUI.
+    Ask {
+        action: String,
+        frame: Value,
+    },
     /// `gui-attach` was refused; the adapter is not attached and will not
     /// auto-retry until [`ClientSender::reconnect`].
     AttachFailed {
@@ -249,6 +256,7 @@ pub struct RunPrompt {
     pub harness: Option<String>,
     pub model: Option<String>,
     pub variant: Option<String>,
+    pub agent: Option<String>,
     pub background: bool,
     pub idempotency: Option<String>,
 }
@@ -278,6 +286,9 @@ impl RunPrompt {
         }
         if let Some(variant) = &self.variant {
             params.insert("variant".into(), json!(variant));
+        }
+        if let Some(agent) = &self.agent {
+            params.insert("agent".into(), json!(agent));
         }
         if self.background {
             params.insert("background".into(), json!(true));
@@ -388,6 +399,12 @@ impl ClientSender {
 
     pub fn status(&self) -> ClientReply {
         self.request("status", json!({}))
+    }
+
+    /// Pending asks + runtime auto-allow policy; the GUI draws asks only from
+    /// this/runtime ask pushes and never arms or answers them itself.
+    pub fn asks(&self) -> ClientReply {
+        self.request("asks", json!({}))
     }
 
     pub fn settings(&self) -> ClientReply {
@@ -1185,6 +1202,26 @@ async fn handle_incoming(
                 .and_then(Value::as_str)
                 .map(str::to_string);
             if emit(events, ClientEvent::Focus { reason }).await {
+                None
+            } else {
+                Some(SessionEnd::Stopped)
+            }
+        }
+        "ask" => {
+            let action = value
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if emit(
+                events,
+                ClientEvent::Ask {
+                    action,
+                    frame: value,
+                },
+            )
+            .await
+            {
                 None
             } else {
                 Some(SessionEnd::Stopped)

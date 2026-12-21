@@ -46,6 +46,12 @@ struct State {
     delay: HashMap<String, Duration>,
     delay_detach: Option<Duration>,
     spam_before_ping: Option<Duration>,
+    command_errors: HashMap<String, String>,
+    filter_subscriptions: bool,
+    status_workspaces: Option<Value>,
+    harness_errors: HashMap<String, String>,
+    transcript_messages: Vec<Value>,
+    settings_override: Option<Value>,
     runs: HashMap<String, Value>,
     run_order: Vec<String>,
 }
@@ -84,6 +90,12 @@ impl FakeDoor {
             delay: HashMap::new(),
             delay_detach: None,
             spam_before_ping: None,
+            command_errors: HashMap::new(),
+            filter_subscriptions: false,
+            status_workspaces: None,
+            harness_errors: HashMap::new(),
+            transcript_messages: Vec::new(),
+            settings_override: None,
             runs: HashMap::new(),
             run_order: Vec::new(),
         }));
@@ -138,6 +150,45 @@ impl FakeDoor {
 
     pub fn set_silent_ping(&self, silent: bool) {
         lock(&self.state).silent_ping = silent;
+    }
+
+    /// Make one command answer `ok:false` with this named error.
+    pub fn fail_command(&self, command: &str, error: &str) {
+        lock(&self.state)
+            .command_errors
+            .insert(command.to_string(), error.to_string());
+    }
+
+    /// Clear a harness-method failure injected by [`Self::fail_harness`].
+    pub fn clear_harness_failure(&self, method: &str) {
+        lock(&self.state).harness_errors.remove(method);
+    }
+
+    /// Make one harness method answer `ok:false` with this named error.
+    pub fn fail_harness(&self, method: &str, error: &str) {
+        lock(&self.state)
+            .harness_errors
+            .insert(method.to_string(), error.to_string());
+    }
+
+    /// Use a custom `status.workspaces` snapshot.
+    pub fn set_workspaces(&self, workspaces: Value) {
+        lock(&self.state).status_workspaces = Some(workspaces);
+    }
+
+    /// Serve this transcript from the harness `transcript` method.
+    pub fn set_transcript(&self, messages: Vec<Value>) {
+        lock(&self.state).transcript_messages = messages;
+    }
+
+    /// Use a full custom runtime settings snapshot.
+    pub fn set_settings(&self, settings: Value) {
+        lock(&self.state).settings_override = Some(settings);
+    }
+
+    /// Honor subscriptions for harness/run pushes exactly like the real door.
+    pub fn filter_subscriptions(&self, filter: bool) {
+        lock(&self.state).filter_subscriptions = filter;
     }
 
     pub fn close_on_next(&self, command: &str) {
@@ -220,10 +271,57 @@ impl FakeDoor {
         }
     }
 
-    /// Push one frame only to the attached GUI connection.
+    /// Push one frame only to the attached GUI connection. With
+    /// `filter_subscriptions`, harness/run pushes are dropped unless a
+    /// matching subscribe exists (and carry its id), like the real door.
     pub fn push_attached(&self, frame: Value) {
-        for tx in self.senders(true) {
-            let _ = tx.send(frame.clone());
+        let filtered = {
+            let state = lock(&self.state);
+            if !state.filter_subscriptions {
+                None
+            } else {
+                let event = frame.get("event").and_then(Value::as_str).unwrap_or("");
+                if event != "harness-event" && event != "run-state" && event != "run-progress" {
+                    None
+                } else {
+                    let attached = state.attached;
+                    let mut matched = Vec::new();
+                    if let Some(id) = attached {
+                        for sub in state.subscriptions.get(&id).into_iter().flatten() {
+                            let harness = sub.get("harness").and_then(Value::as_str);
+                            let session = sub.get("session").and_then(Value::as_str);
+                            let run = sub.get("run").and_then(Value::as_str);
+                            if harness.is_some_and(|h| {
+                                frame.get("harness").and_then(Value::as_str) != Some(h)
+                            }) || session.is_some_and(|sess| {
+                                frame.get("session").and_then(Value::as_str) != Some(sess)
+                            }) || run.is_some_and(|r| {
+                                frame.get("run").and_then(Value::as_str) != Some(r)
+                            }) {
+                                continue;
+                            }
+                            let mut out = frame.clone();
+                            if let Some(sub_id) = sub.get("subscription").or_else(|| sub.get("id"))
+                            {
+                                out["subscription"] = sub_id.clone();
+                            }
+                            matched.push(out);
+                        }
+                    }
+                    Some(matched)
+                }
+            }
+        };
+        if let Some(frames) = filtered {
+            for frame in frames {
+                for tx in self.senders(true) {
+                    let _ = tx.send(frame.clone());
+                }
+            }
+        } else {
+            for tx in self.senders(true) {
+                let _ = tx.send(frame.clone());
+            }
         }
     }
 
@@ -365,6 +463,7 @@ fn handle_connection(stream: TcpStream, conn_id: u64, shared: Arc<Mutex<State>>)
                 },
             },
         );
+        state.subscriptions.entry(conn_id).or_default();
     }
     let _ = tx.send(json!({"ok": true}));
     loop {
@@ -480,6 +579,9 @@ fn handle_request(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    if let Some(error) = lock(shared).command_errors.get(&command).cloned() {
+        return send_answer(tx, id, Err(error));
+    }
     let result: Result<Value, String> = match command.as_str() {
         "ping" => {
             let state = lock(shared);
@@ -516,37 +618,61 @@ fn handle_request(
             }
         }
         "status" => {
-            let gui_attached = lock(shared).attached.is_some();
+            let (gui_attached, custom) = {
+                let state = lock(shared);
+                (state.attached.is_some(), state.status_workspaces.clone())
+            };
+            let default_workspaces = json!([{
+                "path": "/tmp/client-work",
+                "name": "client-work",
+                "general": false,
+                "connected": true,
+                "running": false,
+                "sessions": [{
+                    "id": "s-1",
+                    "harness": "opencode",
+                    "title": "Client chat",
+                    "ownership": "runtime",
+                    "running": false
+                }]
+            }]);
+            let workspaces = custom.unwrap_or(default_workspaces);
             Ok(json!({
                 "protocol": 4,
                 "pid": 4242,
                 "gui_attached": gui_attached,
-                "workspaces": [{
-                    "path": "/tmp/client-work",
-                    "name": "client-work",
-                    "general": false,
-                    "connected": true,
-                    "running": false,
-                    "sessions": [{
-                        "id": "s-1",
-                        "harness": "opencode",
-                        "title": "Client chat",
-                        "ownership": "runtime",
-                        "running": false
-                    }]
-                }],
+                "workspaces": workspaces,
                 "harnesses": [{"id": "opencode", "label": "OpenCode", "enabled": true}],
                 "run_summary": {"total": 0, "queued": 0, "running": 0, "waiting": 0,
                                  "completed": 0, "failed": 0, "cancelled": 0, "interrupted": 0}
             }))
         }
-        "settings" => Ok(json!({
-            "settings": {
-                "schema_version": 1,
-                "default_harness": "opencode",
-                "marker": "settings-snapshot"
+        "asks" => Ok(json!({
+            "asks": [],
+            "auto_allow": {
+                "enabled": lock(shared)
+                    .settings_override
+                    .as_ref()
+                    .and_then(|settings| settings.get("auto_allow_always"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                "instant": false,
+                "default_min_seconds": 12, "default_max_seconds": 20,
+                "away_min_seconds": 30, "away_max_seconds": 60,
+                "workday_start_hour": 8, "lunch_start_hour": 12,
+                "lunch_end_hour": 13, "off_hours_start_hour": 18
             }
         })),
+        "settings" => {
+            let mut settings = lock(shared).settings_override.clone().unwrap_or_else(|| {
+                serde_json::to_value(warp_agent_core::settings::AppSettings::default())
+                    .unwrap_or_else(|_| json!({}))
+            });
+            if let Some(object) = settings.as_object_mut() {
+                object.entry("marker").or_insert(json!("settings-snapshot"));
+            }
+            Ok(json!({"settings": settings}))
+        }
         "settings-set" => {
             let settings = frame.get("settings").cloned().unwrap_or(Value::Null);
             Ok(json!({"settings": settings}))
@@ -636,9 +762,12 @@ fn handle_request(
                 .get("subscription")
                 .cloned()
                 .unwrap_or_else(|| json!(id.map(|value| value.to_string()).unwrap_or_default()));
+            let mut entry = frame.clone();
+            entry["subscription"] = subscription.clone();
             let mut state = lock(shared);
             if let Some(list) = state.subscriptions.get_mut(&conn_id) {
-                list.push(subscription.clone());
+                list.retain(|existing| existing.get("subscription") != Some(&subscription));
+                list.push(entry);
             }
             Ok(json!({"subscription": subscription}))
         }
@@ -646,7 +775,7 @@ fn handle_request(
             let subscription = frame.get("subscription").cloned().unwrap_or(Value::Null);
             let mut state = lock(shared);
             if let Some(list) = state.subscriptions.get_mut(&conn_id) {
-                list.retain(|entry| entry != &subscription);
+                list.retain(|entry| entry.get("subscription") != Some(&subscription));
             }
             Ok(json!({"subscription": subscription, "unsubscribed": true}))
         }
@@ -666,7 +795,21 @@ fn handle_request(
         "harness" => {
             let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
             let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
+            if let Some(error) = lock(shared).harness_errors.get(method).cloned() {
+                return send_answer(tx, id, Err(error));
+            }
             match method {
+                "transcript" => {
+                    let messages = lock(shared).transcript_messages.clone();
+                    if messages.is_empty() {
+                        Ok(json!({"messages": [{
+                            "message": {"id": "m-1", "session": "s-1", "role": "assistant"},
+                            "parts": [{"id": "p-1", "payload": {"kind": "text", "text": "canned"}}]
+                        }]}))
+                    } else {
+                        Ok(json!({"messages": messages}))
+                    }
+                }
                 "sessions" => Ok(json!({"sessions": [{
                     "id": "s-1",
                     "session": "s-1",
@@ -703,14 +846,8 @@ fn handle_request(
                     "title": "Proceed?",
                     "fields": []
                 }]})),
-                "transcript" => Ok(json!({"messages": [{
-                    "message": {"id": "m-1", "role": "assistant",
-                                "session": params.get("session").cloned().unwrap_or(json!("s-1"))},
-                    "parts": [{"id": "p-1", "payload": {"kind": "text", "text": "hello"}}]
-                }]})),
-                "reply_permission" | "reply_form" | "send_prompt" | "create" | "start" | "stop" => {
-                    Ok(json!({}))
-                }
+                "reply_permission" | "reply_form" | "send_prompt" | "create" | "start" | "stop"
+                | "delete" => Ok(json!({})),
                 _ => Ok(json!({})),
             }
         }

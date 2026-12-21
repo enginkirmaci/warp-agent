@@ -553,7 +553,12 @@ async fn event_loop(shared: Arc<DoorShared>, events: EventReceiver<RuntimeEvent>
                 }
                 notify_status(&shared);
             }
-            RuntimeEvent::Ask(_) => {}
+            RuntimeEvent::Ask(event) => {
+                let _ = shared
+                    .push_tx
+                    .send(protocol::ask_event_frame(&event).to_string());
+                notify_status(&shared);
+            }
         }
     }
 }
@@ -976,6 +981,7 @@ async fn dispatch_command(
             Ok(json!({"settings": settings}))
         }
         CMD_SETTINGS_SET => settings_set(shared, request).await,
+        protocol::CMD_ASKS => asks_command(shared).await,
         CMD_SHUTDOWN => Ok(json!({"shutting_down": true})),
         CMD_GUI_ATTACH => gui_attach_command(shared, connection_id, connection_alive, lines).await,
         CMD_GUI_REPLY => gui_reply_command(shared, connection_id, request),
@@ -1947,6 +1953,12 @@ fn unsubscribe_command(
     Ok(json!({"subscription": id, "unsubscribed": true}))
 }
 
+async fn asks_command(shared: &Arc<DoorShared>) -> Result<Value, String> {
+    let asks = shared.runtime.pending_asks().await.map_err(door_error)?;
+    let policy = shared.runtime.auto_allow_policy();
+    Ok(protocol::asks_payload(&asks, &policy))
+}
+
 async fn build_status(shared: &DoorShared) -> Result<Value, String> {
     let workspaces = shared.runtime.workspaces().await.map_err(door_error)?;
     let sessions = shared.runtime.list_sessions().await.map_err(door_error)?;
@@ -2020,6 +2032,8 @@ async fn build_status(shared: &DoorShared) -> Result<Value, String> {
         })
         .collect();
     let runs_summary = protocol::run_counts(&runs);
+    let asks = shared.runtime.pending_asks().await.map_err(door_error)?;
+    let auto_allow = shared.runtime.auto_allow_policy();
     Ok(json!({
         "workspaces": workspaces,
         "harnesses": harnesses,
@@ -2029,6 +2043,9 @@ async fn build_status(shared: &DoorShared) -> Result<Value, String> {
         // Additive alias for clients that prefer the explicit summary name;
         // `runs` stays the compact counts object (never a prompt/transcript).
         "run_summary": runs_summary,
+        // Pending ask snapshot + runtime auto-allow policy, for attached GUIs
+        // and cross-app ask clients. Only the ask contract, never transcripts.
+        "asks": protocol::asks_payload(&asks, &auto_allow),
     }))
 }
 

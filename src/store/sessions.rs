@@ -17,6 +17,9 @@ impl Store {
     /// `folder` narrows the refresh to one workspace's section; None seeds
     /// every workspace at once.
     pub fn refresh_attached_session_lists(&mut self, folder: Option<&str>, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            return;
+        }
         let harnesses: Vec<HarnessId> = self
             .attached
             .keys()
@@ -77,6 +80,9 @@ impl Store {
     /// ([`Store::refresh_attached_session_lists`]), so a service that is still
     /// starting loses nothing.
     pub fn warm_attached_harnesses(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            return;
+        }
         let enabled: Vec<HarnessId> = crate::harness::registry()
             .iter()
             .filter(|descriptor| crate::harness::attached(&descriptor.id))
@@ -647,6 +653,30 @@ impl Store {
     pub fn delete_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if self.is_busy(session_id) {
             self.announce("Stop the running turn before deleting this chat.", true, cx);
+            return;
+        }
+        if self.runtime_mode {
+            let harness = self.session_harness(session_id);
+            let Some(sender) = self.client.clone() else {
+                self.runtime_fail("delete requires an attached runtime".to_string(), cx);
+                return;
+            };
+            let tx = self.runtime_tx.clone();
+            let params = serde_json::json!({
+                "harness": harness.as_str(),
+                "session": session_id,
+                "workspace": self.workspace_by_session.get(session_id),
+            });
+            let id = session_id.to_string();
+            let _ = std::thread::Builder::new()
+                .name("runtime-delete".into())
+                .spawn(move || {
+                    let result = sender.harness_call("delete", params).recv_blocking();
+                    let _ = tx.send_blocking(RuntimeOutcome::Deleted {
+                        session_id: id,
+                        result,
+                    });
+                });
             return;
         }
         // Delete absorbs the old Remove row: the chat leaves the sidebar at

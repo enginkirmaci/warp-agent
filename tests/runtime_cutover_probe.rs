@@ -1,0 +1,1264 @@
+//! T22: the production Store path over the protocol-4 client adapter and a
+//! fake CLI door. No legacy net thread, harness child, door listener or
+//! settings/cache writer is involved.
+
+mod client_support;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_channel::Receiver;
+use gpui::TestAppContext;
+use serde_json::{Value, json};
+use warp_agent::client::{ClientEvent, ClientRuntime, ClientState, Timing};
+use warp_agent::flow::FlowSender;
+use warp_agent::harness::HarnessId;
+use warp_agent::store::{ChatItem, Store};
+
+use client_support::FakeDoor;
+
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+struct HomeGuard {
+    home: PathBuf,
+    old_home: Option<OsString>,
+    old_profile: Option<OsString>,
+}
+
+impl HomeGuard {
+    fn new(name: &str) -> Self {
+        let home = std::env::temp_dir().join(format!(
+            "warp-agent-runtime-cutover-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("scratch home");
+        let old_home = std::env::var_os("HOME");
+        let old_profile = std::env::var_os("USERPROFILE");
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("USERPROFILE", &home);
+        }
+        Self {
+            home,
+            old_home,
+            old_profile,
+        }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.old_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.old_profile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn timing() -> Timing {
+    Timing {
+        connect: Duration::from_millis(400),
+        call: Duration::from_millis(1_200),
+        retry: Duration::from_millis(20),
+    }
+}
+
+fn wait_attached(events: &Receiver<ClientEvent>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        while let Ok(event) = events.try_recv() {
+            if matches!(event, ClientEvent::State(ClientState::Attached)) {
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "client attaches");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn pump(
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<Store>,
+    events: &Receiver<ClientEvent>,
+    mut done: impl FnMut(&Store) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        while let Ok(event) = events.try_recv() {
+            store.update(cx, |store, cx| store.on_runtime_event(event, cx));
+        }
+        store.update(cx, |store, cx| store.drain_runtime(cx));
+        cx.run_until_parked();
+        if store.read_with(cx, |store, _| done(store)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "runtime store reached expected state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn flow_sender() -> FlowSender {
+    let (tx, _rx) = async_channel::unbounded();
+    FlowSender(tx)
+}
+
+fn harness_method_count(door: &FakeDoor, method: &str) -> usize {
+    door.requests()
+        .iter()
+        .filter(|frame| frame["cmd"] == "harness" && frame["method"] == method)
+        .count()
+}
+
+#[gpui::test]
+fn runtime_store_prompts_streams_asks_settings_and_reopens(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("prompts");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let endpoint = home.home.join(".warp").join("agent");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work folder");
+    std::fs::write(endpoint.join("settings.json"), "{corrupt-settings").expect("corrupt settings");
+    std::fs::write(endpoint.join("models.json"), "{corrupt-cache").expect("corrupt cache");
+
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == "/tmp/client-work")
+            && store.models.iter().any(|model| model == "model-a")
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.state.sessions.contains(&"s-1".to_string()))
+        }),
+        "runtime status snapshot supplies the workspace/session list"
+    );
+    assert_eq!(
+        door.request_count("subscribe"),
+        1,
+        "runtime Store subscribes at start"
+    );
+
+    // Open a real scratch workspace and a draft tile.
+    store.update(cx, |store, cx| {
+        let _ = store.open_workspace_at(work.to_str().unwrap(), cx);
+    });
+    let tile_key = store.update(cx, |store, cx| {
+        store.new_chat(cx);
+        store.focused_tile_key().expect("new chat tile")
+    });
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(&tile_key).unwrap().input = "hello runtime".into();
+        store.send_from_tile(&tile_key, cx);
+    });
+
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") == 1
+    });
+    let first = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("run-prompt on the wire");
+    assert_eq!(first["prompt"], "hello runtime");
+    assert_eq!(first["workspace"], work.to_str().unwrap());
+    assert_eq!(first["harness"], "opencode");
+    assert!(
+        first.get("idempotency").and_then(Value::as_str).is_some(),
+        "the GUI supplies a durable idempotency key"
+    );
+    assert_eq!(harness_method_count(&door, "send_prompt"), 0);
+    assert_eq!(harness_method_count(&door, "create"), 0);
+    let requests = door.requests();
+    let subscribe_at = requests
+        .iter()
+        .position(|frame| frame["cmd"] == "subscribe")
+        .expect("subscribe request");
+    let run_at = requests
+        .iter()
+        .position(|frame| frame["cmd"] == "run-prompt")
+        .expect("run-prompt request");
+    assert!(subscribe_at < run_at, "subscribe happens before run-prompt");
+    let before_models = door.request_count("models");
+    store.update(cx, |store, cx| {
+        store.refresh_catalog(HarnessId::new("opencode"), cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("models") > before_models
+    });
+    let refresh = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| frame["cmd"] == "models")
+        .expect("models refresh request");
+    assert_eq!(refresh["refresh"], true);
+    assert_eq!(refresh["harness"], "opencode");
+    assert_eq!(harness_method_count(&door, "start"), 0);
+
+    // The run's observed session maps to the tile instead of creating another.
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-1", "state": "running",
+        "owner": "runtime", "harness": "opencode", "session": "s-run",
+        "workspace": work.to_str().unwrap(), "background": false,
+        "accepted": true, "sent": true
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .tile_by_key(&tile_key)
+            .is_some_and(|tile| tile.session_id.as_deref() == Some("s-run"))
+    });
+    assert_eq!(
+        store.read_with(cx, |store, _| store
+            .open_tiles
+            .iter()
+            .filter(|tile| tile.session_id.as_deref() == Some("s-run"))
+            .count()),
+        1,
+        "no duplicate tile/session when the runtime session appears"
+    );
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.workspaces.iter().any(|workspace| {
+                workspace.folder_path() == work.to_str().unwrap()
+                    && workspace.state.sessions.contains(&"s-run".to_string())
+                    && workspace.chats.iter().any(|chat| chat.id == "s-run")
+            })
+        }),
+        "a runtime session created by a send is registered in the sidebar"
+    );
+
+    // A typed harness event flows through the existing stream state machine;
+    // a permission ask shows as a card with the runtime's countdown and the UI
+    // never answers/arms it itself.
+    door.push_attached(json!({
+        "event": "harness-event", "harness": "opencode", "session": "s-run",
+        "type": "session-created", "data": {"title": "Runtime chat"}
+    }));
+    door.push_attached(json!({
+        "event": "harness-event", "harness": "opencode", "session": "s-run",
+        "type": "permission-asked",
+        "data": {"id": "perm-1", "action": "bash", "resources": ["ls"]}
+    }));
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-1", "kind": "permission", "harness": "opencode",
+            "session": "s-run", "auto_countdown": 7,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(permission)
+                    if permission.id == "perm-1" && permission.auto_countdown == Some(7))
+            })
+        })
+    });
+    assert_eq!(
+        harness_method_count(&door, "reply_permission"),
+        0,
+        "runtime ask pushes never auto-answer"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    pump(cx, &store, &events_rx, |_| true);
+    assert_eq!(
+        harness_method_count(&door, "reply_permission"),
+        0,
+        "the UI does not arm/count down or auto-answer a runtime ask"
+    );
+    assert_eq!(
+        store.read_with(cx, |store, _| {
+            store
+                .tile_by_key(&tile_key)
+                .map(|tile| {
+                    tile.items
+                        .iter()
+                        .filter(|item| {
+                            matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-1")
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        }),
+        1,
+        "harness-event + ask asked for one id never duplicate the card"
+    );
+    door.push_attached(json!({
+        "event": "ask", "action": "updated",
+        "ask": {
+            "id": "perm-1", "kind": "permission", "harness": "opencode",
+            "session": "s-run", "auto_countdown": 3,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(
+                    item.as_ref(),
+                    ChatItem::Permission(p) if p.id == "perm-1" && p.auto_countdown == Some(3)
+                )
+            })
+        })
+    });
+
+    // A failed manual reply keeps the card pending and retryable.
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-2", "kind": "permission", "harness": "opencode",
+            "session": "s-run", "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["pwd"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items
+                .iter()
+                .any(|item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-2"))
+        })
+    });
+    door.fail_harness("reply_permission", "denied: test refusal");
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-2", "once", false, cx);
+    });
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .last_runtime_error
+            .as_deref()
+            .is_some_and(|error| error.contains("test refusal"))
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.tile_by_key(&tile_key).is_some_and(|tile| {
+                tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::Permission(p)
+                            if p.id == "perm-2" && p.is_pending() && p.answer.is_none())
+                })
+            })
+        }),
+        "a failed reply leaves the permission card pending/retryable"
+    );
+    door.clear_harness_failure("reply_permission");
+    door.push_attached(json!({
+        "event": "ask", "action": "resolved",
+        "resolution": {
+            "id": "perm-2", "kind": "permission", "harness": "opencode",
+            "session": "s-run", "auto_answered": false,
+            "outcome": {"kind": "withdrawn"}, "resolved_by": "runtime"
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p)
+                    if p.id == "perm-2" && p.answer.as_deref() == Some("withdrawn"))
+            })
+        })
+    });
+
+    // An explicit click replies through the harness namespace.
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-1", "once", false, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-1"
+        })
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-1"
+        })
+        .expect("reply_permission wire frame");
+    assert_eq!(reply["params"]["session"], "s-run");
+    assert_eq!(reply["params"]["request"], "perm-1");
+    assert_eq!(reply["params"]["decision"], "once");
+
+    // Follow-up uses run-prompt with the existing runtime session.
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(&tile_key).unwrap().input = "follow up".into();
+        store.send_from_tile(&tile_key, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") == 2
+    });
+    let follow_up = door
+        .requests()
+        .into_iter()
+        .filter(|frame| frame["cmd"] == "run-prompt")
+        .nth(1)
+        .expect("follow-up run-prompt");
+    assert_eq!(follow_up["prompt"], "follow up");
+    assert_eq!(follow_up["session"], "s-run");
+    assert_eq!(harness_method_count(&door, "send_prompt"), 0);
+
+    // Cancel by durable run id (run-2), not by legacy harness abort.
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-2", "state": "running",
+        "owner": "runtime", "harness": "opencode", "session": "s-run",
+        "workspace": work.to_str().unwrap(), "background": false
+    }));
+    pump(cx, &store, &events_rx, |_| true);
+    pump(cx, &store, &events_rx, |store| store.is_busy("s-run"));
+    store.update(cx, |store, cx| store.stop_running("s-run", cx));
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("cancel") == 1
+    });
+    let cancel = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "cancel")
+        .expect("cancel wire frame");
+    assert_eq!(cancel["run"], "run-2");
+
+    // Settings save goes through settings-set and applies the returned snapshot.
+    store.update(cx, |store, cx| {
+        store.settings.default_model = Some("model-a".into());
+        store.save_settings(cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("settings-set") == 1
+    });
+    let saved = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "settings-set")
+        .expect("settings-set wire frame");
+    assert_eq!(saved["settings"]["default_model"], "model-a");
+    pump(cx, &store, &events_rx, |store| {
+        store.settings.default_model.as_deref() == Some("model-a")
+    });
+
+    // A failed save surfaces instead of pretending to persist.
+    door.fail_command("settings-set", "invalid: test refusal");
+    store.update(cx, |store, cx| {
+        store.settings.default_model = Some("model-b".into());
+        store.save_settings(cx);
+    });
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .last_runtime_error
+            .as_deref()
+            .is_some_and(|error| error.contains("test refusal"))
+    });
+
+    assert_eq!(
+        std::fs::read_to_string(endpoint.join("settings.json")).unwrap(),
+        "{corrupt-settings",
+        "runtime mode does not rewrite/repair local settings"
+    );
+    assert_eq!(
+        std::fs::read_to_string(endpoint.join("models.json")).unwrap(),
+        "{corrupt-cache",
+        "runtime mode does not rewrite the local model cache"
+    );
+
+    // A forwarded GUI-only command opens the workspace and replies with its
+    // correlation; focus from a second launch reaches the window request flag.
+    door.push_gui_call(
+        "gui-call-1",
+        "open-workspace",
+        json!({"path": work.to_str().unwrap()}),
+    );
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("gui-reply") == 1
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "gui-reply")
+        .expect("gui-reply wire frame");
+    assert_eq!(reply["correlation"], "gui-call-1");
+    assert_eq!(reply["result"]["workspace"], work.to_str().unwrap());
+    door.push_focus("gui-already-attached");
+    pump(cx, &store, &events_rx, |_| true);
+    assert!(
+        store.update(cx, |store, _| store.take_focus_request()),
+        "a focus push brings the window forward"
+    );
+
+    // Close detaches only: no host shutdown command; runtime work stays alive.
+    store.update(cx, |store, _| store.shutdown());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while door.attached_connection_count() != 0 {
+        assert!(Instant::now() < deadline, "closing detaches the GUI socket");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        door.requests()
+            .iter()
+            .filter(|frame| frame["cmd"] == "shutdown")
+            .count(),
+        0,
+        "closing the GUI never sends host shutdown"
+    );
+
+    // Reopen: a new store attaches and sees the runtime-owned workspace/chat.
+    let (reopen_tx, reopen_rx) = async_channel::unbounded::<ClientEvent>();
+    let reopened_runtime = ClientRuntime::spawn_with(endpoint.clone(), reopen_tx, timing());
+    wait_attached(&reopen_rx);
+    let reopened_sender = reopened_runtime.sender();
+    let reopened =
+        cx.update(|cx| Store::new_runtime(cx, reopened_sender, reopened_runtime, flow_sender()));
+    pump(cx, &reopened, &reopen_rx, |store| {
+        store.workspaces.iter().any(|workspace| {
+            workspace.folder_path() == "/tmp/client-work"
+                && workspace.state.sessions.contains(&"s-1".to_string())
+        })
+    });
+    assert_eq!(
+        std::fs::read_to_string(endpoint.join("settings.json")).unwrap(),
+        "{corrupt-settings",
+        "the reopened runtime client still writes no settings file"
+    );
+    reopened.update(cx, |store, _| store.shutdown());
+}
+
+#[test]
+fn runtime_mode_source_guards_no_legacy_spawn_or_local_state_reads() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let runtime = std::fs::read_to_string(manifest.join("src/store/runtime.rs")).unwrap();
+    let store = std::fs::read_to_string(manifest.join("src/store/mod.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        !runtime.contains("Self::new(cx"),
+        "new_runtime must not call legacy Store::new"
+    );
+    assert!(
+        runtime.contains("Self::build(cx, crate::oc::NetSender(net_tx), flow_sender, true)"),
+        "runtime mode builds from defaults without legacy init"
+    );
+    assert!(
+        store.contains("let settings = if runtime_mode {\n            AppSettings::default()\n        } else {\n            AppSettings::load()"),
+        "runtime mode skips AppSettings::load"
+    );
+    assert!(
+        store.contains("let cached_models = if runtime_mode {\n            Vec::new()\n        } else {\n            crate::settings::load_models_cache()"),
+        "runtime mode skips load_models_cache"
+    );
+    assert!(
+        store.contains("if self.runtime_mode {\n            // The CLI runtime owns every harness process/start"),
+        "ensure_attached is gated in runtime mode"
+    );
+    assert!(
+        store.contains("// Runtime owns models/harness startup; a refresh is a protocol-4"),
+        "model refresh is routed through the runtime"
+    );
+    assert!(
+        runtime.contains("sender.subscribe(\"gui\""),
+        "runtime Store subscribes before subscribing to stream pushes"
+    );
+}
+
+fn init_runtime_theme(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+}
+
+fn runtime_settings(mutate: impl FnOnce(&mut Value)) -> Value {
+    let mut value = serde_json::to_value(warp_agent_core::settings::AppSettings::default())
+        .expect("default settings");
+    mutate(&mut value);
+    value
+}
+
+#[gpui::test]
+fn cold_start_saved_ui_intentions_runtime_v2_and_theme_snapshot(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("cold-v2");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let project = home.home.join("v2-project");
+    std::fs::create_dir_all(&project).expect("project");
+    let project_text = project.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    // Saved UI intentions name an opencode-v2 chat/open tile. Runtime settings
+    // enable v2 and change motion/tooltips; the default settings would disable
+    // v2, so this proves the pre-settings prune is skipped.
+    std::fs::write(
+        endpoint.join("ui.json"),
+        json!({
+            "schema_version": 1,
+            "workspaces": [{
+                "path": project_text,
+                "sessions": ["s-v2"],
+                "open_sessions": ["s-v2"]
+            }],
+            "active_workspace": project_text,
+            "harness_by_session": {"s-v2": "opencode-v2"}
+        })
+        .to_string(),
+    )
+    .expect("ui.json");
+    door.set_settings(runtime_settings(|settings| {
+        settings["harnesses"]["opencode-v2"]["enabled"] = json!(true);
+        settings["reduce_motion"] = json!(true);
+        settings["show_tooltips"] = json!(false);
+        settings["auto_allow_always"] = json!(false);
+        settings["default_harness"] = json!("opencode-v2");
+    }));
+    door.set_workspaces(json!([{
+        "path": project_text, "name": "v2-project", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{
+            "id": "s-v2", "harness": "opencode-v2", "title": "V2 chat",
+            "ownership": "runtime", "running": false
+        }]
+    }]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store.selected_workspace.as_deref() == Some(project_text.as_str())
+            && store.settings.reduce_motion
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == project_text)
+                && store.ui.harness_by_session.get("s-v2") == Some(&HarnessId::new("opencode-v2"))
+                && !store.tool_tips_visible
+                && !store.auto_allow
+        }),
+        "saved ui intentions survive under runtime settings; snapshot applies flags"
+    );
+    assert!(
+        warpui_kit_core::motion::reduced(),
+        "runtime reduce_motion applied"
+    );
+    // New chat works on normal cold launch, and selecting/enabling/refreshing
+    // v2 never attaches/spawns a legacy adapter or harness child.
+    store.update(cx, |store, cx| {
+        store.new_chat(cx);
+        store.select_workspace(&project_text, cx);
+        store.refresh_catalog(HarnessId::new("opencode-v2"), cx);
+        store.ensure_attached(&HarnessId::new("opencode-v2"), cx);
+    });
+    assert!(store.read_with(cx, |store, _| !store.open_tiles.is_empty()));
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "models"
+                && frame["harness"] == "opencode-v2"
+                && frame["refresh"] == true
+        })
+    });
+    assert_eq!(harness_method_count(&door, "start"), 0);
+    assert_eq!(harness_method_count(&door, "create"), 0);
+    assert_eq!(harness_method_count(&door, "send_prompt"), 0);
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("status-authority");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let mixed = home.home.join("mixed");
+    std::fs::create_dir_all(&mixed).expect("mixed");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([
+        {
+            "path": mixed.to_string_lossy(), "name": "mixed", "general": false,
+            "connected": true, "running": false,
+            "sessions": [
+                {"id": "s-a", "harness": "opencode", "title": "A", "ownership": "runtime", "running": false},
+                {"id": "s-b", "harness": "dsh", "title": "B", "ownership": "runtime", "running": false},
+                {"id": "s-ext", "harness": "opencode", "title": "Flow", "ownership": "external", "running": false}
+            ]
+        }
+    ]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == mixed.to_string_lossy())
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.ui.harness_by_session.get("s-a") == Some(&HarnessId::new("opencode"))
+                && store.ui.harness_by_session.get("s-b") == Some(&HarnessId::new("dsh"))
+                && !store.ui.harness_by_session.contains_key("s-ext")
+                && store
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.folder_path() == mixed.to_string_lossy())
+                    .is_some_and(|workspace| {
+                        workspace.state.sessions == vec!["s-a".to_string(), "s-b".to_string()]
+                    })
+        }),
+        "mixed harness tags, external hidden"
+    );
+    // Open s-a as a tile, delete s-a via runtime; fake delete succeeds.
+    store.update(cx, |store, cx| {
+        let _ = store.open_workspace_at(&mixed.to_string_lossy(), cx);
+    });
+    store.update(cx, |store, cx| store.select_session("s-a", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-a"))
+    });
+    store.update(cx, |store, cx| store.delete_session("s-a", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.probe_workspace_for_session("s-a").is_none()
+    });
+    assert_eq!(door.request_count("delete"), 0, "delete is a harness call");
+    assert!(door.requests().iter().any(|frame| frame["cmd"] == "harness"
+        && frame["method"] == "delete"
+        && frame["params"]["session"] == "s-a"));
+    assert!(store.read_with(cx, |store, _| {
+        !store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-a"))
+    }));
+    // Failed delete keeps the chat and surfaces an error (no false success).
+    door.fail_harness("delete", "denied: delete refused");
+    store.update(cx, |store, cx| store.delete_session("s-b", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .last_runtime_error
+            .as_deref()
+            .is_some_and(|error| error.contains("delete refused"))
+    });
+    assert!(store.read_with(cx, |store, _| {
+        store.probe_workspace_for_session("s-b").is_some()
+    }));
+    // Live status push removes the absent workspace/mixed chat; an open s-b tile
+    // is detached and external sessions stay hidden.
+    door.push_attached(json!({"event": "status", "data": {"workspaces": [{
+        "path": "/tmp/only", "name": "only", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-new", "harness": "opencode", "title": "New",
+                      "ownership": "runtime", "running": false}]
+    }]}}));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == "/tmp/only")
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            !store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == mixed.to_string_lossy())
+                && store.probe_workspace_for_session("s-b").is_none()
+                && store.probe_workspace_for_session("s-ext").is_none()
+                && store.probe_workspace_for_session("s-new").as_deref() == Some("/tmp/only")
+                && !store
+                    .open_tiles
+                    .iter()
+                    .any(|tile| tile.session_id.as_deref() == Some("s-b"))
+        }),
+        "status snapshot prunes absent workspaces and stale tiles"
+    );
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn reopen_restores_metadata_and_subagent_ask_replies_with_real_session(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("reopen-ask");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([{
+        "path": work.to_string_lossy(), "name": "work", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-root", "harness": "opencode", "title": "Root",
+                      "ownership": "runtime", "running": false}]
+    }]));
+    door.set_transcript(vec![json!({
+        "message": {"id": "m-r", "session": "s-root", "role": "assistant",
+                    "created_ms": 5, "provider": "openai", "model": "model-x",
+                    "tokens": {"input": 10, "output": 4, "reasoning": 1,
+                               "cache_read": 2, "cache_write": 3},
+                    "cost_micros": 2500000},
+        "parts": [{"id": "p-r", "payload": {"kind": "text", "text": "restored answer"}}]
+    })]);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work.to_string_lossy())
+    });
+    store.update(cx, |store, cx| store.select_session("s-root", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-root"))
+    });
+    let tile_key = store.update(cx, |store, _| {
+        store
+            .open_tiles
+            .iter()
+            .find(|tile| tile.session_id.as_deref() == Some("s-root"))
+            .expect("tile")
+            .key
+            .clone()
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.tile_by_key(&tile_key).is_some_and(|tile| {
+                tile.selected_model.as_deref() == Some("openai/model-x")
+                    && tile
+                        .items
+                        .iter()
+                        .filter(|item| matches!(item.as_ref(), ChatItem::AssistantText { .. }))
+                        .count()
+                        <= 1
+                    && tile.items.iter().any(|item| {
+                        matches!(item.as_ref(), ChatItem::AssistantText { text, .. }
+                            if text.contains("restored answer"))
+                    })
+            })
+        }),
+        "reopened transcript restores provider/model metadata without duplicate rows"
+    );
+    let run_before = door.request_count("run-prompt");
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(&tile_key).unwrap().input = "follow up after reopen".into();
+        store.send_from_tile(&tile_key, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") > run_before
+    });
+    assert_eq!(
+        door.requests()
+            .into_iter()
+            .rev()
+            .find(|frame| frame["cmd"] == "run-prompt")
+            .expect("follow up")["session"],
+        "s-root"
+    );
+
+    // A subagent ask arrives before any status/selection; the card belongs to
+    // the root chat but the reply goes to the asking (subagent) session.
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-sub", "kind": "permission", "harness": "opencode",
+            "directory": work.to_string_lossy(), "session": "s-sub",
+            "owner_session": "s-root", "auto_countdown": 5,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items
+                .iter()
+                .any(|item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-sub"))
+        })
+    });
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-sub", "once", false, cx)
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-sub"
+        })
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-sub"
+        })
+        .expect("subagent reply");
+    assert_eq!(
+        reply["params"]["session"], "s-sub",
+        "reply uses the asking session"
+    );
+    // Auto-allow ReplyFailed clears the stale countdown and keeps the card parked.
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-auto", "kind": "permission", "harness": "opencode",
+            "directory": work.to_string_lossy(), "session": "s-root",
+            "owner_session": "s-root", "auto_countdown": 4,
+            "request": {"kind": "permission", "action": "bash", "resources": ["pwd"]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p)
+                    if p.id == "perm-auto" && p.auto_countdown == Some(4))
+            })
+        })
+    });
+    door.push_attached(json!({
+        "event": "ask", "action": "reply-failed",
+        "failure": {
+            "ask": {
+                "id": "perm-auto", "kind": "permission", "harness": "opencode",
+                "session": "s-root", "owner_session": "s-root", "auto_countdown": 4,
+                "request": {"kind": "permission", "action": "bash", "resources": ["pwd"]}
+            },
+            "auto_attempt": true, "error": "auto reply failed"
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p)
+                    if p.id == "perm-auto" && p.is_pending() && p.auto_countdown.is_none())
+            })
+        })
+    });
+    // Manual question reply: the runtime ask card takes a custom answer and
+    // sends it through harness reply_form (never auto-answered).
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "form-1", "kind": "question", "harness": "opencode",
+            "directory": work.to_string_lossy(), "session": "s-root",
+            "owner_session": "s-root", "auto_countdown": null,
+            "request": {"kind": "question", "title": "Proceed?",
+                "fields": [{"id": "target", "title": "Target", "kind": "text",
+                            "required": true, "options": []}]}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items
+                .iter()
+                .any(|item| matches!(item.as_ref(), ChatItem::Question(q) if q.id == "form-1"))
+        })
+    });
+    store.update(cx, |store, _| {
+        store.set_question_custom(&tile_key, "form-1", 0, "yes".to_string());
+    });
+    store.update(cx, |store, cx| store.submit_question("form-1", cx));
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_form"
+                && frame["params"]["form"] == "form-1"
+        })
+    });
+    let question_reply = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_form"
+                && frame["params"]["form"] == "form-1"
+        })
+        .expect("reply_form wire frame");
+    assert_eq!(question_reply["params"]["session"], "s-root");
+    assert_eq!(question_reply["params"]["values"]["target"], "yes");
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn ask_before_status_maps_owner_and_directory_and_replies_to_asking_session(
+    cx: &mut TestAppContext,
+) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("ask-before-status");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work-early");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |_| true);
+    // The ask arrives before any status/register has named its owner chat or
+    // directory; owner_session + directory are the only mapping facts.
+    door.push_attached(json!({
+        "event": "ask", "action": "asked",
+        "ask": {
+            "id": "perm-early", "kind": "permission", "harness": "opencode",
+            "directory": work_text, "session": "s-sub-early",
+            "owner_session": "s-root-early", "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }
+    }));
+    // Now the runtime snapshot names the root chat in that directory.
+    door.set_workspaces(json!([{
+        "path": work_text, "name": "work-early", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-root-early", "harness": "opencode",
+                      "title": "Early root", "ownership": "runtime", "running": false}]
+    }]));
+    door.push_attached(json!({"event": "status", "data": {"workspaces": [{
+        "path": work_text, "name": "work-early", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-root-early", "harness": "opencode",
+                      "title": "Early root", "ownership": "runtime", "running": false}]
+    }]}}));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == work_text)
+    });
+    store.update(cx, |store, cx| store.select_session("s-root-early", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store.open_tiles.iter().any(|tile| {
+            tile.session_id.as_deref() == Some("s-root-early")
+                && tile.items.iter().any(
+                    |item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "perm-early"),
+                )
+        })
+    });
+    store.update(cx, |store, cx| {
+        store.respond_permission("perm-early", "once", false, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.requests().iter().any(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-early"
+        })
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|frame| {
+            frame["cmd"] == "harness"
+                && frame["method"] == "reply_permission"
+                && frame["params"]["request"] == "perm-early"
+        })
+        .expect("early ask reply");
+    assert_eq!(reply["params"]["session"], "s-sub-early");
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
+fn runtime_origin_provenance_keeps_presentation_and_inflight_work(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("provenance");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let folder = home.home.join("presentation-folder");
+    std::fs::create_dir_all(&folder).expect("folder");
+    let folder_text = folder.to_string_lossy().to_string();
+    let general = warp_agent_core::paths::AppPaths::general_workspace_path()
+        .to_string_lossy()
+        .to_string();
+    std::fs::create_dir_all(&endpoint).unwrap();
+    std::fs::write(
+        endpoint.join("ui.json"),
+        json!({
+            "schema_version": 1,
+            "workspaces": [{"path": general, "sessions": [], "open_sessions": []}],
+            "active_workspace": general
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(json!([]));
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store.selected_workspace.as_deref() == Some(general.as_str())
+            && store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == general)
+    });
+    // (a) empty runtime workspaces still keeps General selected and new_chat works.
+    assert_eq!(
+        store.read_with(cx, |store, _| store.selected_workspace.clone()),
+        Some(general.clone())
+    );
+    store.update(cx, |store, cx| store.new_chat(cx));
+    assert!(store.read_with(cx, |store, _| !store.open_tiles.is_empty()));
+    // (b) an opened/forwarded presentation folder survives a status push that
+    // does not name it.
+    store.update(cx, |store, cx| {
+        let _ = store.open_workspace_at(&folder_text, cx);
+    });
+    door.push_attached(json!({"event": "status", "data": {"workspaces": []}}));
+    pump(cx, &store, &events_rx, |_| true);
+    assert!(store.read_with(cx, |store, _| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == folder_text)
+    }));
+    // (c) a runtime-origin workspace that disappears from the snapshot is
+    // pruned with its stale session rows/tiles.
+    let runtime_work = home.home.join("runtime-origin");
+    std::fs::create_dir_all(&runtime_work).unwrap();
+    let runtime_work_text = runtime_work.to_string_lossy().to_string();
+    let status = json!({"event": "status", "data": {"workspaces": [{
+        "path": runtime_work_text, "name": "runtime-origin", "general": false,
+        "connected": true, "running": false,
+        "sessions": [{"id": "s-old", "harness": "opencode", "title": "Old",
+                      "ownership": "runtime", "running": false}]
+    }]}});
+    door.push_attached(status);
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == runtime_work_text)
+    });
+    store.update(cx, |store, cx| store.select_session("s-old", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-old"))
+    });
+    door.push_attached(json!({"event": "status", "data": {"workspaces": []}}));
+    pump(cx, &store, &events_rx, |store| {
+        !store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.folder_path() == runtime_work_text)
+    });
+    assert!(store.read_with(cx, |store, _| {
+        store.probe_workspace_for_session("s-old").is_none()
+            && !store
+                .open_tiles
+                .iter()
+                .any(|tile| tile.session_id.as_deref() == Some("s-old"))
+            && store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == folder_text)
+    }));
+    // (d) an in-flight session/tile is not detached by a racing status snapshot
+    // that omits it while the run is still active.
+    store.update(cx, |store, cx| {
+        let _ = store.open_workspace_at(&folder_text, cx);
+        store.new_chat(cx);
+        let key = store.focused_tile_key().expect("tile");
+        store.tile_by_key_mut(&key).unwrap().input = "race".into();
+        store.send_from_tile(&key, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") >= 1
+    });
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-1", "state": "running",
+        "owner": "runtime", "harness": "opencode", "session": "s-live",
+        "workspace": folder_text, "background": false
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-live"))
+    });
+    door.push_attached(json!({"event": "status", "data": {"workspaces": []}}));
+    pump(cx, &store, &events_rx, |_| true);
+    assert!(
+        store.read_with(cx, |store, _| {
+            store
+                .open_tiles
+                .iter()
+                .any(|tile| tile.session_id.as_deref() == Some("s-live"))
+                && store
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace.folder_path() == folder_text)
+        }),
+        "in-flight session/tile survives a racing status snapshot"
+    );
+    store.update(cx, |store, _| store.shutdown());
+}

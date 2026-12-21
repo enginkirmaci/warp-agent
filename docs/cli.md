@@ -222,3 +222,34 @@ the CLI: it reads `ipc.port`/`ipc.token` passively, authenticates, verifies
 frames while skipping (or returning) unsolicited pushes, bounds every wait with
 a timeout, and offers `shutdown`. Protocol-3/unknown owners become
 `OldProtocol`/`AuthRefused` instead of being replaced.
+
+## Door protocol-4 ask contract
+
+The host exposes pending permissions/questions and runtime-owned auto-allow state
+to protocol-4 clients without ever including prompt or transcript bodies:
+
+- `asks` request (no parameters) answers
+  `{"asks": [<ask-record>...], "auto_allow": {<AutoAllowPolicy>}}`.
+- `status` carries the same snapshot under `status.asks` (plus `status.runs`/
+  `run_summary`), and status pushes (`{"event":"status","data":{...}}`) refresh
+  it. Each ask record has `id`, `kind` (`permission`/`question`), `harness`,
+  optional `directory`, `session` (the asking session), optional
+  `owner_session` (the root chat that displays the card), `request` (permission
+  action/resources/message/diff or form title/fields), optional
+  `auto_countdown` (seconds; runtime-owned auto-allow armed only while
+  enabled) and `created_ms`.
+- Ask lifecycle pushes use `event: "ask"` with `action`:
+  `asked`/`updated` carry `ask: <ask-record>` (an updated countdown tick is an
+  `updated`), `resolved` carries `resolution` (`id`, `kind`, `harness`,
+  `session`, `owner_session`, `outcome` including `permission` decision,
+  `question` answer/summary or `withdrawn`, `resolved_by`, and
+  `auto_answered`), and `reply-failed` carries `failure` (`ask`,
+  `auto_attempt`, `error`; the ask remains pending and parked).
+- Replies stay in the harness namespace: `reply_permission
+  {harness,session,request,decision}` and `reply_form
+  {harness,session,form,values}`. `session` is the asking session for a
+  subagent ask even when the card is drawn in the root chat. The GUI never
+  arms a countdown or auto-answers; the runtime ticks auto-allow and emits
+  `updated`/`resolved` facts. Hidden background sessions still expose only
+  their ask lifecycle (`permission-asked`/`question-asked` etc. plus these ask
+  frames) and never transcript content.

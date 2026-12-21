@@ -14,6 +14,11 @@ impl Store {
         };
         let id = id.to_string();
         let session_id = session_id.to_string();
+        // One card per ask id: the harness-event and runtime ask sources both
+        // announce the same pending ask; a duplicate must not stack a second card.
+        if self.find_permission(&id).is_some() {
+            return;
+        }
 
         let kind;
         let mut detail;
@@ -89,7 +94,7 @@ impl Store {
         if !self.is_app_session(&owner) {
             return;
         }
-        if self.auto_allow {
+        if self.auto_allow && !self.runtime_mode {
             if self.settings.auto_allow_instant {
                 // "allow immediately": answer on the next tick instead of
                 // drawing a random wait
@@ -148,6 +153,7 @@ impl Store {
         // a background attach answers on its own lane; the 1 Hz tick is a
         // backstop for the drain task, so a missed wake never strands a boot
         self.drain_attaches(cx);
+        self.drain_runtime(cx);
         // the idle-server sweep piggybacks on the 1 Hz tick at a slower cadence
         if self
             .last_idle_sweep
@@ -271,6 +277,36 @@ impl Store {
             }
         }
         let Some(session_id) = session_id else { return };
+        if self.runtime_mode {
+            // Runtime owns auto-allow: the GUI never auto-answers. A manual
+            // click is forwarded through the harness namespace instead.
+            if is_auto {
+                return;
+            }
+            let harness = self.session_harness(&session_id);
+            let decision = match response {
+                "always" => "always",
+                "reject" => "reject",
+                _ => "once",
+            };
+            let params = serde_json::json!({
+                "harness": harness.as_str(),
+                "session": session_id,
+                "request": permission_id,
+                "decision": decision,
+            });
+            self.runtime_reply_ask(
+                "permission",
+                permission_id,
+                harness.as_str(),
+                &session_id,
+                "reply_permission",
+                params,
+                false,
+                cx,
+            );
+            return;
+        }
         if self.session_is_attached(&session_id) {
             let harness = self.session_harness(&session_id);
             let decision = match response {
@@ -478,6 +514,38 @@ impl Store {
             })
             .collect::<Vec<_>>()
             .join(" · ");
+        if self.runtime_mode {
+            let harness = self.session_harness(&session_id);
+            let mut values = serde_json::Map::new();
+            for (field, answer) in field_ids.iter().zip(answers.iter()) {
+                values.insert(
+                    field.clone(),
+                    if answer.len() == 1 {
+                        serde_json::json!(answer[0])
+                    } else {
+                        serde_json::json!(answer)
+                    },
+                );
+            }
+            let params = serde_json::json!({
+                "harness": harness.as_str(),
+                "session": session_id,
+                "form": question_id,
+                "values": serde_json::Value::Object(values),
+            });
+            self.runtime_reply_ask(
+                "question",
+                question_id,
+                harness.as_str(),
+                &session_id,
+                "reply_form",
+                params,
+                false,
+                cx,
+            );
+            let _ = summary;
+            return;
+        }
         if self.session_is_attached(&session_id) {
             // an attached adapter lives in the store, not the net worker;
             // sending this through NetCommand::Request would be dropped for
@@ -536,6 +604,26 @@ impl Store {
             }
         }
         let Some(session_id) = session_id else { return };
+        if self.runtime_mode {
+            let harness = self.session_harness(&session_id);
+            let params = serde_json::json!({
+                "harness": harness.as_str(),
+                "session": session_id,
+                "form": question_id,
+                "values": {},
+            });
+            self.runtime_reply_ask(
+                "question",
+                question_id,
+                harness.as_str(),
+                &session_id,
+                "reply_form",
+                params,
+                false,
+                cx,
+            );
+            return;
+        }
         let Some(ws_key) = self.net_key_for_session(&session_id) else {
             self.resolve_question(question_id, "server unavailable");
             return;

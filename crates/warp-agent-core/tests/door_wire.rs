@@ -2116,3 +2116,49 @@ fn hidden_background_ask_events_forward_but_transcripts_stay_hidden() {
     );
     env.shutdown();
 }
+
+#[test]
+fn asks_command_status_and_ask_pushes_expose_the_ask_contract() {
+    let env = DoorEnv::start("asks-wire");
+    let mut wire = env.authed();
+    wire.call_ok("subscribe", json!({"subscription": "sub"}));
+    env.send(HarnessEvent::PermissionAsked {
+        request: PermissionRequest {
+            id: "perm-wire".into(),
+            session: SessionId::new("s-1"),
+            action: "bash".into(),
+            resources: vec!["ls".into()],
+            message: Some("run ls".into()),
+            diff: None,
+        },
+    });
+    let asked = wire.read_until_event("ask", |frame| frame["action"] == "asked");
+    assert_eq!(asked["ask"]["id"], "perm-wire");
+    assert_eq!(asked["ask"]["kind"], "permission");
+    assert_eq!(asked["ask"]["session"], "s-1");
+    assert_eq!(asked["ask"]["request"]["action"], "bash");
+    assert!(asked["ask"].get("auto_countdown").is_some());
+    assert!(asked.get("prompt").is_none());
+    assert!(asked.get("result").is_none());
+
+    let asks = wire.call_ok("asks", json!({}));
+    assert_eq!(asks["asks"][0]["id"], "perm-wire");
+    assert!(asks["auto_allow"].get("enabled").is_some());
+    let status = wire.call_ok("status", json!({}));
+    assert_eq!(status["asks"]["asks"][0]["id"], "perm-wire");
+    assert!(status["asks"]["auto_allow"].get("enabled").is_some());
+
+    env.send(HarnessEvent::PermissionReplied {
+        session: Some(SessionId::new("s-1")),
+        request: "perm-wire".into(),
+        decision: PermissionDecision::Once,
+    });
+    let resolved = wire.read_until_event("ask", |frame| frame["action"] == "resolved");
+    assert_eq!(resolved["resolution"]["id"], "perm-wire");
+    assert_eq!(resolved["resolution"]["outcome"]["decision"], "once");
+    assert!(resolved.get("prompt").is_none());
+    assert!(resolved.get("result").is_none());
+
+    let after = wire.call_ok("asks", json!({}));
+    assert!(after["asks"].as_array().is_some_and(|asks| asks.is_empty()));
+}

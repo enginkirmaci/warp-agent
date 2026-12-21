@@ -292,6 +292,10 @@ impl Store {
         if text.is_empty() && attachment_count == 0 {
             return;
         }
+        if self.runtime_mode {
+            self.send_runtime_from_tile(tile_key, cx);
+            return;
+        }
         if let Some(harness) = self.tile_by_key(tile_key).map(|tile| tile.harness.clone())
             && !self.harness_enabled(&harness)
         {
@@ -693,7 +697,7 @@ impl Store {
     /// A chat whose worktree folder disappeared cannot send: the guard marks
     /// the tile, says why once, and the composer offers the restore. Returns
     /// true when it took the send.
-    fn worktree_guard(&mut self, tile_key: &str, cx: &mut Context<Self>) -> bool {
+    pub(super) fn worktree_guard(&mut self, tile_key: &str, cx: &mut Context<Self>) -> bool {
         let Some(tile) = self.tile_by_key(tile_key) else {
             return false;
         };
@@ -1085,6 +1089,10 @@ impl Store {
         let Some(session_id) = tile.session_id.clone() else {
             return;
         };
+        if self.runtime_mode {
+            let _ = self.runtime_cancel_session(&session_id, cx);
+            return;
+        }
         if !self.is_busy(&session_id) || !self.has_runtime(&session_id) {
             return;
         }
@@ -1099,6 +1107,10 @@ impl Store {
     }
 
     pub fn stop_running(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            self.runtime_cancel_session(session_id, cx);
+            return;
+        }
         let Some(ws_key) = self.net_key_for_session(session_id) else {
             return;
         };
@@ -1144,7 +1156,7 @@ impl Store {
     /// always the last) and the cap drops the oldest. `ui.prompt_history` is
     /// the persisted mirror, written here — not at quit — so a crash keeps the
     /// prompt that was just sent.
-    fn record_prompt(&mut self, text: &str) {
+    pub(super) fn record_prompt(&mut self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
@@ -1430,7 +1442,7 @@ fn seed_model_for_harness(
 /// attached service created the session on `"(default build)"` and then
 /// answered `Agent not found`, so a brand-new opencode v2 chat died before a
 /// single token streamed.
-fn attached_choice(tile: &ChatTile) -> crate::harness::ModelChoice {
+pub(super) fn attached_choice(tile: &ChatTile) -> crate::harness::ModelChoice {
     crate::harness::ModelChoice {
         model: tile
             .selected_model

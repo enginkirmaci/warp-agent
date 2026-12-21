@@ -393,7 +393,7 @@ impl Store {
                     // an attached adapter has no runtime keyed here: its own
                     // presence is the "server is up" answer the guard wants
                     let attached = crate::harness::attached(&self.session_harness(&session_id));
-                    if !self.runtimes.contains_key(&ws_key) && !attached {
+                    if !self.runtimes.contains_key(&ws_key) && !attached && !self.runtime_mode {
                         return;
                     }
                     let title = self.title_for(&session_id);

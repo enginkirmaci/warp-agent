@@ -22,6 +22,7 @@ mod notes;
 mod parsing;
 mod permissions;
 mod runs;
+mod runtime;
 mod sessions;
 mod sidebar;
 mod streaming;
@@ -440,6 +441,26 @@ pub struct Store {
 
     // event handling maps (MainViewModel fields)
     net: crate::oc::NetSender,
+    /// T22 runtime-client mode: production uses the protocol-4 adapter and a
+    /// dummy net lane; legacy probes keep the old lane until T24 migrates them.
+    runtime_mode: bool,
+    client: Option<crate::client::ClientSender>,
+    client_runtime: Option<crate::client::ClientRuntime>,
+    runtime_tx: async_channel::Sender<RuntimeOutcome>,
+    runtime_rx: async_channel::Receiver<RuntimeOutcome>,
+    runtime_runs: HashMap<String, RuntimeRun>,
+    runtime_tile_runs: HashMap<String, String>,
+    runtime_latest_run_by_tile: HashMap<String, String>,
+    runtime_session_runs: HashMap<String, String>,
+    runtime_session_workspace: HashMap<String, String>,
+    /// Workspaces/sessions previously named by a runtime status snapshot (or
+    /// runtime run mapping). Only these are pruned when a later snapshot omits
+    /// them; pure GUI presentation workspaces (General/ui.json/open-workspace)
+    /// stay until a runtime snapshot has actually owned them.
+    runtime_origin_workspaces: HashSet<String>,
+    runtime_origin_sessions: HashSet<String>,
+    /// Last runtime settings/ask failure, surfaced by the UI/tests.
+    pub last_runtime_error: Option<String>,
     /// The UI's end of the Flow client on the GUI's own background runtime.
     /// Commands are non-blocking sends; every answer comes back on the Flow
     /// event lane, never through the agent `UiEvent` pump.
@@ -621,6 +642,55 @@ pub struct Store {
     pub file_results: Option<FileSuggest>,
 }
 
+/// One runtime prompt currently mapped from tile -> durable run and session.
+#[derive(Clone, Debug, Default)]
+struct RuntimeRun {
+    tile_key: String,
+    session: Option<String>,
+    workspace: Option<String>,
+}
+
+/// One asynchronous protocol-4 result delivered back to the GPUI store.
+enum RuntimeOutcome {
+    Prompt {
+        tile_key: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Settings {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Status {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Models {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Asks {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    AskReply {
+        kind: &'static str,
+        id: String,
+        is_auto: bool,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Cancelled {
+        run: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Subscribed {
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Transcript {
+        session_id: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+    Deleted {
+        session_id: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
+}
+
 /// The answer one background attach sends back to the store.
 ///
 /// `Harness::start` blocks (opencode v2 shells out and polls up to 12.5 s), so
@@ -691,7 +761,23 @@ impl Store {
         net: crate::oc::NetSender,
         flow_tx: crate::flow::FlowSender,
     ) -> Entity<Self> {
-        let settings = AppSettings::load();
+        Self::build(cx, net, flow_tx, false)
+    }
+
+    fn build(
+        cx: &mut App,
+        net: crate::oc::NetSender,
+        flow_tx: crate::flow::FlowSender,
+        runtime_mode: bool,
+    ) -> Entity<Self> {
+        // Runtime mode starts from defaults: no settings.json/model-cache read
+        // and no legacy startup side effects. The protocol-4 snapshot fills
+        // settings/models immediately after attach.
+        let settings = if runtime_mode {
+            AppSettings::default()
+        } else {
+            AppSettings::load()
+        };
         let mut ui = UiState::load();
         let fonts = theme::active_tokens();
         let auto_allow = settings.auto_allow_always.unwrap_or(true);
@@ -714,9 +800,15 @@ impl Store {
         // many attached harnesses the registry has, and the store removes an
         // id from `attaching` the moment its answer lands
         let (attach_tx, attach_rx) = async_channel::unbounded();
+        let (runtime_tx_init, runtime_rx_init) = async_channel::unbounded();
         let mut variants_by_model = HashMap::new();
         let mut context_limit_by_model = HashMap::new();
-        for model in crate::settings::load_models_cache() {
+        let cached_models = if runtime_mode {
+            Vec::new()
+        } else {
+            crate::settings::load_models_cache()
+        };
+        for model in cached_models {
             let key = model.key.trim().to_string();
             if key.is_empty() || key.starts_with('(') {
                 continue;
@@ -782,6 +874,19 @@ impl Store {
             next_key: 1,
             next_tile_key: 1,
             net,
+            runtime_mode,
+            client: None,
+            client_runtime: None,
+            runtime_tx: runtime_tx_init,
+            runtime_rx: runtime_rx_init,
+            runtime_runs: HashMap::new(),
+            runtime_tile_runs: HashMap::new(),
+            runtime_latest_run_by_tile: HashMap::new(),
+            runtime_session_runs: HashMap::new(),
+            runtime_session_workspace: HashMap::new(),
+            runtime_origin_workspaces: HashSet::new(),
+            runtime_origin_sessions: HashSet::new(),
+            last_runtime_error: None,
             flow_tx,
             flow_runtime: None,
             runtimes: HashMap::new(),
@@ -882,7 +987,9 @@ impl Store {
             let general = store.ui.workspaces.remove(index);
             store.ui.workspaces.insert(0, general);
         }
-        let _ = std::fs::create_dir_all(&general_path);
+        if !runtime_mode {
+            let _ = std::fs::create_dir_all(&general_path);
+        }
 
         // favorites are workspace paths only (chats use pins), so drop
         // everything that is not a known workspace path
@@ -900,13 +1007,19 @@ impl Store {
         // `apply_session_list` that drops vanished chats never runs for it and
         // the row survives every restart forever. A workspace that switched
         // from opencode v1 to dsh kept four such ghost chats in its sidebar.
-        let disabled: Vec<String> = store
-            .ui
-            .harness_by_session
-            .iter()
-            .filter(|(_, harness)| !store.settings.harness_enabled(harness.as_str()))
-            .map(|(session, _)| session.clone())
-            .collect();
+        let disabled: Vec<String> = if runtime_mode {
+            // Runtime settings are authoritative and not loaded yet: never
+            // prune saved ui.json intentions against AppSettings::default.
+            Vec::new()
+        } else {
+            store
+                .ui
+                .harness_by_session
+                .iter()
+                .filter(|(_, harness)| !store.settings.harness_enabled(harness.as_str()))
+                .map(|(session, _)| session.clone())
+                .collect()
+        };
         if !disabled.is_empty() {
             for ws in &mut store.ui.workspaces {
                 ws.sessions.retain(|id| !disabled.contains(id));
@@ -971,21 +1084,25 @@ impl Store {
                     .map(|w| w.folder_path().to_string())
             });
         let entity = cx.new(|_| store);
-        entity.update(cx, |store, cx| {
-            if let Some(path) = selected {
-                store.select_workspace(&path, cx);
-            }
-            // the sidebar nests worktree chats under their repository: ask for
-            // every open workspace's worktree list once, off the UI thread
-            let folders: Vec<String> = store
-                .workspaces
-                .iter()
-                .map(|workspace| workspace.folder_path().to_string())
-                .collect();
-            for folder in folders {
-                store.probe_repository(&folder);
-            }
-        });
+        if !runtime_mode {
+            entity.update(cx, |store, cx| {
+                if let Some(path) = selected {
+                    store.select_workspace(&path, cx);
+                }
+                // the sidebar nests worktree chats under their repository: ask
+                // for every open workspace's worktree list once, off the UI thread
+                let folders: Vec<String> = store
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.folder_path().to_string())
+                    .collect();
+                for folder in folders {
+                    store.probe_repository(&folder);
+                }
+            });
+        } else {
+            let _ = selected;
+        }
         entity
     }
 
@@ -2028,7 +2145,7 @@ impl Store {
             return;
         }
         self.settings.chat_layout = layout;
-        self.settings.save();
+        self.save_settings(cx);
         self.repaint(cx);
     }
 
@@ -2205,6 +2322,9 @@ impl Store {
     /// Starts the registry's shared app-wide server unless it is already up.
     /// Replies arrive as ServerStarted(its id); parked work drains there.
     pub fn ensure_shared_server(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            return;
+        }
         let Some(shared) = crate::harness::shared_server_id() else {
             return;
         };
@@ -2338,6 +2458,11 @@ impl Store {
     /// A call while a boot is already in flight is a no-op ([`Self::attaching`]),
     /// which is what keeps a double click from starting the service twice.
     pub fn ensure_attached(&mut self, id: &HarnessId, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            // The CLI runtime owns every harness process/start; the GUI never
+            // starts an adapter or spawns a child in runtime mode.
+            return;
+        }
         if !self.settings.harness_enabled(id.as_str()) {
             self.set_attached_status(id, format!("{} is disabled", crate::harness::label(id)));
             return;
@@ -2813,7 +2938,7 @@ impl Store {
                 self.settings.default_harness = self.settings.default_harness_id();
             }
         }
-        self.settings.save();
+        self.save_settings(cx);
         self.save_state();
         self.ipc_push_status();
         if enabled && let Some(harness) = HarnessId::from_wire(id) {
@@ -2830,6 +2955,13 @@ impl Store {
     /// path shares the one `dsh web` server; opencode uses the built-in General
     /// workspace, the same place the door's first models request goes.
     pub fn refresh_catalog(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            // Runtime owns models/harness startup; a refresh is a protocol-4
+            // models request, never a legacy ensure_attached/start path.
+            self.models_refreshing = Some(harness.clone());
+            self.runtime_refresh_models(harness);
+            return;
+        }
         // the Chat defaults refresh control spins until the catalog lands
         self.models_refreshing = Some(harness.clone());
         if crate::harness::attached(&harness) {
@@ -2896,6 +3028,9 @@ impl Store {
     /// filters by the workspace folder server-side (the shared harness's
     /// sessions carry their own cwd).
     fn refresh_shared_lists(&mut self) {
+        if self.runtime_mode {
+            return;
+        }
         let shared = self.shared_key();
         if !self.runtimes.contains_key(&shared) {
             return;
@@ -2922,6 +3057,9 @@ impl Store {
     /// Restarts whichever server a net key names — a workspace's managed
     /// process or the shared app-wide singleton.
     fn start_server_for_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            return;
+        }
         if self.is_shared_key(key) {
             self.ensure_shared_server(cx);
         } else {
@@ -3377,6 +3515,9 @@ impl Store {
     }
 
     pub fn start_workspace(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.runtime_mode {
+            return;
+        }
         self.touch_server_activity(path);
         if self.runtimes.contains_key(path) {
             return;
@@ -3413,6 +3554,9 @@ impl Store {
     /// Drops the store-side state of a workspace's runtime; the net-side
     /// entry (process, pump, poll) dies via the StopServer command.
     fn teardown_runtime(&mut self, path: &str) {
+        if self.runtime_mode {
+            return;
+        }
         self.runtimes.remove(path);
         self.crash_restarts.remove(path);
         self.reconnect_notes.remove(path);
@@ -3442,10 +3586,21 @@ impl Store {
     }
 
     pub fn shutdown(&mut self) {
-        // the Flow client runs on the GUI's own background thread; stop it
+        // The Flow client runs on the GUI's own background thread; stop it
         // with the rest of the app's workers (Drop is the same backstop).
         if let Some(mut runtime) = self.flow_runtime.take() {
             runtime.stop();
+        }
+        if self.runtime_mode {
+            // Closing the GUI detaches only: stop our local client (which
+            // closes its socket and never sends host shutdown) and keep the
+            // runtime/CLI and its work alive. Only presentation state is saved.
+            if let Some(mut runtime) = self.client_runtime.take() {
+                runtime.stop();
+            }
+            self.runtimes.clear();
+            self.save_state();
+            return;
         }
         for path in self.runtimes.keys().cloned().collect::<Vec<_>>() {
             self.net.send(NetCommand::StopServer { ws_key: path });
@@ -3516,7 +3671,11 @@ impl Store {
     pub fn shutdown_and_wait(&mut self) -> std::sync::mpsc::Receiver<()> {
         self.shutdown();
         let (ack, waited) = std::sync::mpsc::sync_channel(1);
-        self.net.send(NetCommand::Shutdown { ack });
+        if !self.runtime_mode {
+            self.net.send(NetCommand::Shutdown { ack });
+        } else {
+            let _ = ack.send(());
+        }
         waited
     }
 
@@ -3764,7 +3923,7 @@ impl Store {
     pub fn set_auto_allow(&mut self, allowed: bool, cx: &mut Context<Self>) {
         self.auto_allow = allowed;
         self.settings.auto_allow_always = Some(allowed);
-        self.settings.save();
+        self.save_settings(cx);
         self.repaint(cx);
     }
 
@@ -3773,8 +3932,25 @@ impl Store {
     /// the permission path read, so the toggle and every later save agree.
     pub fn set_auto_allow_instant(&mut self, instant: bool, cx: &mut Context<Self>) {
         self.settings.auto_allow_instant = instant;
-        self.settings.save();
+        self.save_settings(cx);
         self.repaint(cx);
+    }
+
+    /// Apply runtime/persisted settings to live presentation (theme, motion,
+    /// tooltip, fonts) without persisting anything. Each save path still calls
+    /// `save_settings`; this helper is the shared presentation half.
+    pub fn apply_settings_presentation(&mut self, cx: &mut Context<Self>) {
+        self.auto_allow = self.settings.auto_allow_always.unwrap_or(true);
+        self.fonts = theme::active_tokens();
+        self.accent = theme::accent_colors();
+        self.tool_tips_visible = self.settings.show_tooltips;
+        // re-map the kit theme so input selection/ring/primary follow the preset
+        theme::apply_kit_theme(self.accent, &self.fonts, cx);
+        warpui_kit_core::motion::set_reduced(
+            self.settings.reduce_motion || warpui_kit_core::motion::system_prefers_reduced(),
+        );
+        crate::ui::tooltip::sync_settings(cx, self.tool_tips_visible, self.fonts.font_meta);
+        cx.notify();
     }
 
     /// Settings page applied: pushes persisted values back into live state.
@@ -3782,16 +3958,7 @@ impl Store {
         // settings.auto_allow_always owns the switch; the live flag only ever
         // mirrors it, so a settings save cannot re-enable what the composer
         // turned off
-        self.auto_allow = self.settings.auto_allow_always.unwrap_or(true);
-        self.accent = theme::accent_colors();
-        // re-map the kit theme so input selection/ring/primary follow the preset
-        // (Theme::update refreshes every window)
-        theme::apply_kit_theme(self.accent, &self.fonts, cx);
-        self.tool_tips_visible = self.settings.show_tooltips;
-        warpui_kit_core::motion::set_reduced(
-            self.settings.reduce_motion || warpui_kit_core::motion::system_prefers_reduced(),
-        );
-        crate::ui::tooltip::sync_settings(cx, self.tool_tips_visible, self.fonts.font_meta);
+        self.apply_settings_presentation(cx);
         // push the MCP master switch into running servers right away: disable
         // severs every configured server, re-enabling reconnects all but the
         // ones the user individually toggled off (best-effort, ignores 404)
@@ -3811,7 +3978,7 @@ impl Store {
                 });
             }
         }
-        self.settings.save();
+        self.save_settings(cx);
         self.save_state();
         self.repaint(cx);
     }

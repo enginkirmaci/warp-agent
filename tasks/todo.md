@@ -1447,6 +1447,8 @@ types, new test probe/support, core protocol types.
 
 ## T22 — GUI cutover: attach, remove embedded runtime/door, runtime-backed chats/settings/asks
 
+- [x] **Task complete** — all acceptance criteria and verification evidence recorded.
+
 **Description:** Cut the desktop app over to the runtime: ensure/attach the
 CLI at startup, remove the in-process harness/net-thread/door/reaper owner,
 use the client adapter for chat prompts (runtime-owned path), streaming,
@@ -1455,26 +1457,89 @@ launch-folder forwarding; close only detaches. Move the Flow sheet to its
 GUI-owned runtime. This is the central atomic cutover.
 
 **Acceptance criteria:**
-- [ ] Cold start ensures/attaches a fake CLI and opens a working window; the
+- [x] Cold start ensures/attaches a fake CLI and opens a working window; the
       GUI process spawns no harness/child, opens no door listener/endpoint and
       has no embedded runtime fallback; old v3 owner is refused with a clear
       error; no dual owner exists.
-- [ ] Chat send/stream/cancel, models, settings save (all existing save sites),
+- [x] Chat send/stream/cancel, models, settings save (all existing save sites),
       permission/question cards and auto-allow display work through the runtime;
       UI never arms/auto-answers; runtime owns settings and UI writes only
       `ui.json`.
-- [ ] Closing the window leaves CLI/runtime work alive; reopening attaches and
+- [x] Closing the window leaves CLI/runtime work alive; reopening attaches and
       shows runtime-owned chats; single-instance focus/launch folders work;
       the Flow sheet still works via its own door runtime.
-- [ ] Existing business/UI tests updated only at transport seams pass; no
+- [x] Existing business/UI tests updated only at transport seams pass; no
       direct writes to settings/cache/endpoint/runtime files remain in GUI.
 
 **Verification:**
-- [ ] `cargo test --locked -p warp-agent`
-- [ ] `cargo test --locked -p warp-agent-core`
-- [ ] `cargo build --locked --bins`
-- [ ] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
-- [ ] `cargo fmt --all --check`
+- [x] `cargo test --locked -p warp-agent` — 52 green result groups incl.
+      `runtime_cutover_probe` 7/7, `startup_cutover_probe` 5/5,
+      `client_adapter_probe` 15/15 and legacy UI/business probes.
+- [x] `cargo test --locked -p warp-agent-core` — 14 groups incl. new door_wire
+      ask test; standalone manifest same 14 groups.
+- [x] `cargo build --locked --bins` — passed.
+- [x] `cargo clippy --locked --all-targets -p warp-agent-core -p warp-agent -- -D warnings`
+      — clean; `cargo fmt --all --check` clean; standalone tree has no
+      GPUI/Flow; version `0.1.136` consistent.
+
+**Evidence and notes (2026-12-21):**
+- New `src/startup.rs`/cutover in `src/lib.rs`: production `run()` resolves/
+  ensures `warp-agent-cli` through the shared kit helper (registry only),
+  spawns T21 ClientRuntime, waits for attach, opens the window; missing
+  companion/old v3/unknown/auth/timeout show a visible named GPUI startup error
+  window (with close/quit handler) and never fall back to an embedded runtime.
+  Second launch does not open a window: it forwards focus and launch folders as
+  `open-workspace` via the attached GUI's gui-call/gui-reply path. Production
+  startup no longer calls reaper/`try_forward`/`oc::spawn_net_thread` or owns a
+  door/endpoint/harness child.
+- Runtime store (`src/store/runtime.rs`, `Store::build` runtime mode): skips
+  legacy local settings/cache reads and init, subscribes to runtime pushes,
+  requests settings/status/models/asks snapshots, sends runtime-owned
+  `run-prompt` first/follow-up turns with durable run id and idempotency,
+  streams harness events into existing transcript state, maps run sessions to
+  tiles/sidebar without duplicates, cancels by durable run id, opens runtime
+  transcripts, routes all six settings save sites through `settings-set` with
+  surfaced errors, and applies runtime settings (including theme/fonts/
+  reduced motion/tooltip) without saving. UI writes only `ui.json`; runtime
+  mode never writes settings/cache/endpoint/runtime files. Runtime snapshot
+  status is authoritative for runtime-origin workspaces/sessions with
+  provenance so presentation workspaces (General/ui.json/open-workspace/
+  launch folders) survive; stale runtime rows/tiles are pruned without
+  dropping in-flight prompts; mixed harness tags/external filtering/status
+  pushes and runtime delete are handled.
+- Asks/auto-allow: protocol 4 adds `asks` command, `status.asks`, `ask`
+  asked/updated/resolved/reply-failed pushes with records/auto-allow policy
+  (documented in docs/cli.md; door_wire/protocol tests). Runtime owns policy;
+  GUI draws cards/countdowns, never arms/counts/auto-answers; manual replies
+  go through harness `reply_permission`/`reply_form` using the asking session
+  while placing subagent cards in the root; failed/withdrawn/reply-failed
+  states keep cards retryable and countdown cleared; question replies covered.
+- Close detaches only (stops local client/Flow worker, saves `ui.json`, no
+  host shutdown/StopServer/settings.save); runtime work survives; reopening
+  attaches and reloads runtime-owned chats/transcripts. Flow sheet unchanged
+  on its own GUI-owned runtime/door. Existing legacy probes remain green via
+  legacy store seam; T24 will remove legacy transport/features.
+- Tests: runtime_cutover_probe 7 (subscription filtering/order; corrupt
+  settings/cache untouched; runtime prompts/streaming/cancel/settings asks;
+  reopen metadata/follow-up/subagent ask/ReplyFailed/question reply; cold start
+  saved ui intentions/opencode-v2/theme; ask-before-status/owner-directory;
+  status pruning/mixed/external/runtime delete; origin provenance/in-flight
+  guard), startup_cutover_probe 5 (missing companion, v3 refusal, cold start,
+  second-launch focus, actual launch-folder forwarding + visible error view
+  close/quit), door_wire ask wire test, fake-door subscription support.
+  Independent review `t22-review` failed over multiple rounds on subscription,
+  legacy child spawns/local reads, session registration/open, ask dedupe/
+  withdrawn/failed replies, model refresh, startup error surface, status
+  authority, workspace pruning/General loss, subagent reply session and
+  history metadata; all fixed with probes and re-reviewed PASS.
+- Known T23/T24 handoffs (not T22 blockers): reconnect/re-subscribe/
+  reconciliation, recovered run mapping/cancel, gui-call new-chat auto-send
+  semantics, external Flow event filtering under wildcard subscribe, second-
+  launch control race/pending-ask restoration; worktree prepare in runtime
+  send, MCP/repo/agent/command catalogs and legacy Store/net/door cleanup and
+  probe migration. Minor test gaps: door-level ask updated/reply-failed push
+  and hidden-session ask-push suppression tests; `settings` Start-row probe
+  folded into cold-start v2 test.
 
 **Dependencies:** T21, T08 (and T06/T07/T12/T14).  
 **Files likely touched:** `src/lib.rs`, `src/client.rs`, `src/store/mod.rs` and

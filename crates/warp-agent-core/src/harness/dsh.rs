@@ -1255,9 +1255,31 @@ mod tests {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // Accepted sockets may inherit the listener's
+                            // nonblocking mode (and the first read can race
+                            // the client's send on Windows). Read the complete
+                            // request headers blocking instead of answering an
+                            // empty/partial request with the wrong route.
+                            let _ = stream.set_nonblocking(false);
                             let mut buffer = [0u8; 4096];
-                            let read = stream.read(&mut buffer).unwrap_or(0);
-                            let request = String::from_utf8_lossy(&buffer[..read]);
+                            let mut request = String::new();
+                            loop {
+                                match stream.read(&mut buffer) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                                        if request.contains("\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                             let path = request
                                 .lines()
                                 .next()

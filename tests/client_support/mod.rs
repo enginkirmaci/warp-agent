@@ -176,6 +176,11 @@ impl FakeDoor {
         lock(&self.state).harness_errors.remove(method);
     }
 
+    /// Clear a command failure injected by [`Self::fail_command`].
+    pub fn clear_command_failure(&self, command: &str) {
+        lock(&self.state).command_errors.remove(command);
+    }
+
     /// Make one harness method answer `ok:false` with this named error.
     pub fn fail_harness(&self, method: &str, error: &str) {
         lock(&self.state)
@@ -459,6 +464,10 @@ fn accept_loop(listener: TcpListener, running: Arc<AtomicBool>, state: Arc<Mutex
     while running.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // On Windows an accepted socket inherits the listener's
+                // non-blocking mode; the connection worker uses blocking
+                // read_line/write_all, so put the stream back in blocking mode.
+                let _ = stream.set_nonblocking(false);
                 let conn_id = {
                     let mut state = lock(&state);
                     state.next_conn += 1;

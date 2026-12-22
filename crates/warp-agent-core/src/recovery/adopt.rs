@@ -56,6 +56,14 @@ pub fn reap_stale_children_after_adoption(adopted: &[ManagedChildIdentity]) {
     crate::oc::reap_stale_children_except(adopted);
 }
 
+/// Whether a persisted managed-child identity still names the same live
+/// process owned by this user. Kept here so runtime policy can check a dead
+/// child on demand without naming the child-process module directly (the same
+/// adapter-neutral seam as adoption and the reaper handoff above).
+pub fn managed_child_is_current(identity: &ManagedChildIdentity) -> bool {
+    crate::oc::managed_child_identity_is_current(identity)
+}
+
 /// Verify process identity, ownership, harness/directory association and the
 /// endpoint/argv-port relation before an adapter is asked to reattach. The
 /// adapter's `start` then verifies health/auth and performs the attach.

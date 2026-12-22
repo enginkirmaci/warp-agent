@@ -284,6 +284,18 @@ impl ServerProcess {
             .with_context(|| format!("'{executable}' failed to start"))?;
         let pid = child.id();
         tracing::info!("spawned {executable} (pid {pid:?}) in {folder}");
+        // Windows: bind the child (and any descendants it spawns) to a
+        // kill-on-close Job Object. A forced host termination then closes the
+        // job's last handle and the OS terminates the whole tree instead of
+        // leaving orphaned `opencode serve` processes behind. A clean stop
+        // still terminates the child explicitly; adoption/reaping remain the
+        // fallback when the job could not be created or assigned (older
+        // Windows, nested-job restrictions, or a child from another run).
+        #[cfg(windows)]
+        match child.raw_handle() {
+            Some(raw) => windows_process::attach_to_managed_job(raw),
+            None => tracing::warn!("spawned managed child exited before job assignment"),
+        }
 
         // some children print a launch credential on stdout; the wait loop
         // below polls it
@@ -358,7 +370,19 @@ impl ServerProcess {
             tokio::time::sleep(Duration::from_millis(300)).await;
         };
         // Capture after readiness: an npm shim has exec'd its runtime by now,
-        // so argv/exe describe the actual executing process.
+        // so argv/exe describe the actual executing process. On Windows the
+        // child's own process handle is preferred: it pins the exact process
+        // object across the pid-reuse window.
+        #[cfg(windows)]
+        let identity = {
+            let guard = child.lock().expect("child lock");
+            guard.as_ref().and_then(|spawned| {
+                let raw = spawned.raw_handle()?;
+                let pid = pid?;
+                windows_process::capture_from_handle(pid, raw)
+            })
+        };
+        #[cfg(not(windows))]
         let identity = pid.and_then(capture_managed_child_identity);
         let exit_probe = ExitProbe::new(Arc::clone(&child), None);
         Ok(ServerProcess {
@@ -445,25 +469,23 @@ pub(crate) fn capture_managed_child_identity(pid: u32) -> Option<ManagedChildIde
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub(crate) fn capture_managed_child_identity(_pid: u32) -> Option<ManagedChildIdentity> {
     None
 }
 
+#[cfg(windows)]
+#[allow(dead_code)] // spawned children are captured through their own handle; kept for pid-based probes
+pub(crate) fn capture_managed_child_identity(pid: u32) -> Option<ManagedChildIdentity> {
+    windows_process::capture_pid(pid)
+}
+
 /// The harness id and managed port named by an identity's exact argv.
 fn managed_child_command(identity: &ManagedChildIdentity) -> Option<(HarnessId, u16)> {
-    #[cfg(unix)]
-    {
-        let cmdline = identity.argv.join("\0");
-        match managed_child_from_cmdline(&cmdline)? {
-            ManagedChild::DshWeb { port } => Some((HarnessId::new("dsh"), port)),
-            ManagedChild::OpencodeServe { port } => Some((HarnessId::new("opencode"), port)),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = identity;
-        None
+    let argv: Vec<&str> = identity.argv.iter().map(String::as_str).collect();
+    match managed_child_from_argv(&argv)? {
+        ManagedChild::DshWeb { port } => Some((HarnessId::new("dsh"), port)),
+        ManagedChild::OpencodeServe { port } => Some((HarnessId::new("opencode"), port)),
     }
 }
 
@@ -550,13 +572,22 @@ fn verify_managed_child_identity_for_uid(
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub(crate) fn verify_managed_child_identity(
     _identity: &ManagedChildIdentity,
     _expected_harness: &HarnessId,
     _expected_directory: Option<&Path>,
 ) -> Result<(), String> {
     Err("managed-child adoption is unavailable on this platform".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_managed_child_identity(
+    identity: &ManagedChildIdentity,
+    expected_harness: &HarnessId,
+    expected_directory: Option<&Path>,
+) -> Result<(), String> {
+    windows_process::verify(identity, expected_harness, expected_directory)
 }
 
 /// Verify a stored loopback endpoint matches the managed child's argv port.
@@ -577,16 +608,24 @@ pub(crate) fn verify_managed_child_endpoint(
 /// Whether the live process still exactly matches an adopted identity and
 /// belongs to this user. Used by exit probes and before any adopted signal.
 #[cfg(target_os = "linux")]
-fn managed_child_identity_is_current(identity: &ManagedChildIdentity) -> bool {
+pub(crate) fn managed_child_identity_is_current(identity: &ManagedChildIdentity) -> bool {
     let Some(current) = capture_managed_child_identity(identity.pid) else {
         return false;
     };
     current == *identity && current_uid().is_some_and(|uid| process_uid(identity.pid) == Some(uid))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn managed_child_identity_is_current(_identity: &ManagedChildIdentity) -> bool {
+#[cfg(all(not(target_os = "linux"), not(windows)))]
+pub(crate) fn managed_child_identity_is_current(_identity: &ManagedChildIdentity) -> bool {
     false
+}
+
+/// Whether the live process still exactly matches an adopted identity and
+/// belongs to this user. Used by exit probes, the runtime's liveness checks
+/// and before any adopted signal.
+#[cfg(windows)]
+pub(crate) fn managed_child_identity_is_current(identity: &ManagedChildIdentity) -> bool {
+    windows_process::identity_is_current(identity)
 }
 
 /// Re-verify an adopted child and SIGTERM exactly that process. A changed
@@ -629,11 +668,780 @@ pub(crate) fn terminate_verified_managed_child(
     Err("the adopted child did not exit after SIGKILL".into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub(crate) fn terminate_verified_managed_child(
     _identity: &ManagedChildIdentity,
 ) -> Result<(), String> {
     Err("managed-child adoption is unavailable on this platform".into())
+}
+
+#[cfg(windows)]
+pub(crate) fn terminate_verified_managed_child(
+    identity: &ManagedChildIdentity,
+) -> Result<(), String> {
+    windows_process::terminate(identity)
+}
+
+// ---- Windows managed children --------------------------------------------
+
+#[cfg(windows)]
+mod windows_process {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::sync::OnceLock;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::{
+        GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+        TerminateProcess, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    /// `SYNCHRONIZE` is not re-exported by the `Win32_System_Threading` feature
+    /// slice; it is the standard value from winnt.h.
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    /// Query-only opens must also request SYNCHRONIZE: `WaitForSingleObject`
+    /// rejects a handle without it (WAIT_FAILED / access denied), which would
+    /// make every live process look exited. Spawned-child handles already
+    /// carry all access; every pid-based open uses this mask.
+    const PROCESS_QUERY: u32 = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE_ACCESS;
+    const PROCESS_QUERY_AND_TERMINATE: u32 =
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE_ACCESS;
+
+    /// A Win32 handle owned by Rust. Closes exactly once on drop.
+    struct OwnedHandle(HANDLE);
+
+    impl OwnedHandle {
+        fn open_process(pid: u32, access: u32) -> Option<Self> {
+            // SAFETY: OpenProcess is a plain syscall wrapper; a null return is
+            // the documented failure value and is checked here.
+            let handle = unsafe { OpenProcess(access, 0, pid) };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by a Win32 open/create call and
+            // is owned by this wrapper; it is not closed anywhere else.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn process_is_running(handle: HANDLE) -> bool {
+        // A process handle can stay open after exit (the parent still holds
+        // the CreateProcess handle), so querying the pid is not enough: the
+        // kernel object must still be non-signaled. Every handle we open asks
+        // for SYNCHRONIZE; if a caller ever passes one without it, fall back
+        // to the exit code instead of reporting a live process as exited.
+        // SAFETY: WaitForSingleObject with a zero timeout only observes state.
+        let waited = unsafe { WaitForSingleObject(handle, 0) };
+        if waited == WAIT_TIMEOUT {
+            return true;
+        }
+        if waited == WAIT_OBJECT_0 {
+            return false;
+        }
+        // WAIT_FAILED (or any unexpected wait result): GetExitCodeProcess only
+        // needs PROCESS_QUERY_LIMITED_INFORMATION.
+        let mut code: u32 = 0;
+        // SAFETY: code is a valid out-pointer.
+        if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+            return false;
+        }
+        code == STILL_ACTIVE as u32
+    }
+
+    fn filetime_value(time: &FILETIME) -> u64 {
+        ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
+    }
+
+    fn creation_time(handle: HANDLE) -> Option<u64> {
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: all four out-pointers are valid stack FILETIME values.
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        (ok != 0).then(|| filetime_value(&creation))
+    }
+
+    fn image_name(handle: HANDLE) -> Option<String> {
+        let mut buffer = vec![0u16; 32_768];
+        let mut length = buffer.len() as u32;
+        // SAFETY: buffer is valid for `length` UTF-16 units.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut length) };
+        (ok != 0 && length > 0).then(|| String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+
+    /// Read another process's raw command line through
+    /// `NtQueryInformationProcess(ProcessCommandLineInformation)`. The kernel
+    /// returns a `UNICODE_STRING` header inside the caller buffer followed by
+    /// the UTF-16 text, with `Buffer` pointing back into that same buffer.
+    fn command_line(handle: HANDLE) -> Option<String> {
+        let mut needed: u32 = 0;
+        // SAFETY: a null probe buffer with length 0 only asks for the size.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if status >= 0 || needed == 0 {
+            return None;
+        }
+        // `Vec<usize>` gives pointer alignment suitable for UNICODE_STRING.
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buffer: Vec<usize> = vec![0; words.max(1)];
+        let byte_len = (buffer.len() * size_of::<usize>()) as u32;
+        let mut returned: u32 = 0;
+        // SAFETY: buffer is writable for byte_len bytes and aligned.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                buffer.as_mut_ptr() as *mut c_void,
+                byte_len,
+                &mut returned,
+            )
+        };
+        if status < 0 {
+            return None;
+        }
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *mut u16,
+        }
+        // SAFETY: the kernel wrote a UNICODE_STRING at the start of the
+        // aligned buffer and reported success.
+        let unicode = unsafe { &*(buffer.as_ptr() as *const UnicodeString) };
+        let _ = unicode.maximum_length;
+        let length = unicode.length as usize;
+        if length == 0 || !length.is_multiple_of(2) || unicode.buffer.is_null() {
+            return None;
+        }
+        // Never follow a pointer outside our own buffer.
+        let base = buffer.as_ptr() as usize;
+        let end = base + buffer.len() * size_of::<usize>();
+        let start = unicode.buffer as usize;
+        if start < base || start.checked_add(length)? > end {
+            return None;
+        }
+        // SAFETY: the range was just proven inside the live allocation and
+        // UTF-16 units are properly aligned.
+        let units = unsafe { std::slice::from_raw_parts(unicode.buffer, length / 2) };
+        Some(String::from_utf16_lossy(units))
+    }
+
+    /// Split a Windows command line into argv using the OS parser, so quoted
+    /// paths with spaces and backslash escaping follow the same rules the
+    /// child's CRT sees.
+    fn split_command_line(command_line: &str) -> Option<Vec<String>> {
+        let wide: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut argc: i32 = 0;
+        // SAFETY: wide is NUL-terminated and live for the call.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut argc) };
+        if argv.is_null() || argc < 0 {
+            return None;
+        }
+        let parsed = if argc == 0 {
+            Some(Vec::new())
+        } else {
+            // SAFETY: CommandLineToArgvW returned `argc` valid string pointers.
+            let pointers = unsafe { std::slice::from_raw_parts(argv, argc as usize) };
+            let mut parsed = Vec::with_capacity(pointers.len());
+            for &pointer in pointers {
+                if pointer.is_null() {
+                    parsed.clear();
+                    break;
+                }
+                let mut len = 0usize;
+                // SAFETY: each returned string is NUL-terminated.
+                while unsafe { *pointer.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: the scanned prefix is readable.
+                let units = unsafe { std::slice::from_raw_parts(pointer, len) };
+                parsed.push(String::from_utf16_lossy(units));
+            }
+            (!parsed.is_empty()).then_some(parsed)
+        };
+        // SAFETY: CommandLineToArgvW allocates with LocalAlloc; LocalFree is
+        // the documented matching release.
+        unsafe {
+            LocalFree(argv as *mut c_void);
+        }
+        parsed
+    }
+
+    fn token_user_sid(process: HANDLE) -> Option<Vec<u8>> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: token out-pointer is valid; a zero return is checked.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return None;
+        }
+        let token = OwnedHandle(token);
+        let mut needed: u32 = 0;
+        // SAFETY: sizing probe with no output buffer.
+        unsafe {
+            GetTokenInformation(token.raw(), TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buffer: Vec<usize> = vec![0; words.max(1)];
+        let byte_len = (buffer.len() * size_of::<usize>()) as u32;
+        // SAFETY: buffer is aligned and writable for byte_len bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenUser,
+                buffer.as_mut_ptr() as *mut c_void,
+                byte_len,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: the buffer holds a TOKEN_USER on success.
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        let sid = user.User.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        // SAFETY: sid points inside the valid TOKEN_USER buffer.
+        let len = unsafe { GetLengthSid(sid) } as usize;
+        if len == 0 {
+            return None;
+        }
+        let base = buffer.as_ptr() as usize;
+        let end = base + buffer.len() * size_of::<usize>();
+        let start = sid as usize;
+        if start < base || start.checked_add(len)? > end {
+            return None;
+        }
+        // SAFETY: the byte range was just proven inside the allocation.
+        Some(unsafe { std::slice::from_raw_parts(sid as *const u8, len) }.to_vec())
+    }
+
+    fn current_user_sid() -> Option<Vec<u8>> {
+        token_user_sid(unsafe { GetCurrentProcess() })
+    }
+
+    fn owned_by_current_user(process: HANDLE) -> bool {
+        let Some(current) = current_user_sid() else {
+            return false;
+        };
+        token_user_sid(process).is_some_and(|target| target == current)
+    }
+
+    /// Capture the executing identity of a live process through an already
+    /// open handle. The handle pins one process object, so pid reuse cannot
+    /// redirect any of the reads. Returns None unless the process is alive and
+    /// its command line is exactly one of this app's managed launch shapes.
+    pub(super) fn capture_from_handle(pid: u32, handle: HANDLE) -> Option<ManagedChildIdentity> {
+        if !process_is_running(handle) {
+            return None;
+        }
+        let start_time = creation_time(handle)?;
+        let command_line = command_line(handle)?;
+        let argv = split_command_line(&command_line)?;
+        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        managed_child_from_argv(&argv_refs)?;
+        // The executable path is part of the identity when the OS exposes it;
+        // a failure to read it is tolerated rather than dropping a process we
+        // could still shape-match.
+        let executable = image_name(handle);
+        Some(ManagedChildIdentity {
+            pid,
+            start_time,
+            argv,
+            executable,
+            // Windows exposes no supported cross-process cwd query; the
+            // creation time, executable and exact argv (including loopback
+            // port) bind the instance instead.
+            cwd: None,
+        })
+    }
+
+    pub(super) fn capture_pid(pid: u32) -> Option<ManagedChildIdentity> {
+        if pid == 0 {
+            return None;
+        }
+        let process = OwnedHandle::open_process(pid, PROCESS_QUERY)?;
+        capture_from_handle(pid, process.raw())
+    }
+
+    fn identity_matches_on_handle(identity: &ManagedChildIdentity, handle: HANDLE) -> bool {
+        capture_from_handle(identity.pid, handle).is_some_and(|current| current == *identity)
+    }
+
+    pub(super) fn identity_is_current(identity: &ManagedChildIdentity) -> bool {
+        let Some(process) = OwnedHandle::open_process(identity.pid, PROCESS_QUERY) else {
+            return false;
+        };
+        owned_by_current_user(process.raw()) && identity_matches_on_handle(identity, process.raw())
+    }
+
+    pub(super) fn verify(
+        identity: &ManagedChildIdentity,
+        expected_harness: &HarnessId,
+        expected_directory: Option<&Path>,
+    ) -> Result<(), String> {
+        let process = OwnedHandle::open_process(identity.pid, PROCESS_QUERY)
+            .ok_or_else(|| "the stored pid is not a live managed harness child".to_string())?;
+        let current = capture_from_handle(identity.pid, process.raw())
+            .ok_or_else(|| "the stored pid is not a live managed harness child".to_string())?;
+        if current != *identity {
+            let mut fields = Vec::new();
+            if current.pid != identity.pid {
+                fields.push("pid");
+            }
+            if current.start_time != identity.start_time {
+                fields.push("start-time");
+            }
+            if current.argv != identity.argv {
+                fields.push("argv");
+            }
+            if current.executable != identity.executable {
+                fields.push("executable");
+            }
+            if current.cwd != identity.cwd {
+                fields.push("cwd");
+            }
+            return Err(format!(
+                "the live pid no longer matches the stored start-time/argv/executable ({})",
+                fields.join(", ")
+            ));
+        }
+        if !owned_by_current_user(process.raw()) {
+            return Err("the stored pid is not owned by this user".into());
+        }
+        let Some((harness, _)) = managed_child_command(identity) else {
+            return Err("the stored argv is not an exact managed launch shape".into());
+        };
+        if &harness != expected_harness {
+            return Err(format!(
+                "the stored child argv names harness {harness}, not {expected_harness}"
+            ));
+        }
+        if let (Some(expected_directory), Some(cwd)) = (expected_directory, identity.cwd.as_deref())
+        {
+            if Path::new(cwd) != expected_directory {
+                return Err(
+                    "the stored child working directory does not match the workspace".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn terminate(identity: &ManagedChildIdentity) -> Result<(), String> {
+        let process = OwnedHandle::open_process(identity.pid, PROCESS_QUERY_AND_TERMINATE)
+            .ok_or_else(|| {
+                "the adopted child's identity no longer matches; refusing to signal".to_string()
+            })?;
+        if !owned_by_current_user(process.raw())
+            || !identity_matches_on_handle(identity, process.raw())
+        {
+            return Err(
+                "the adopted child's identity no longer matches; refusing to signal".into(),
+            );
+        }
+        // Re-check liveness through the same pinned handle immediately before
+        // terminating. A process that exited in between is already stopped.
+        if !process_is_running(process.raw()) {
+            return Ok(());
+        }
+        // Windows has no cross-process SIGTERM for a detached console server;
+        // TerminateProcess on the verified, pinned handle is the bounded stop.
+        // SAFETY: the handle was verified to name the adopted child and has
+        // PROCESS_TERMINATE access.
+        let ok = unsafe { TerminateProcess(process.raw(), 1) };
+        if ok == 0 {
+            if !process_is_running(process.raw()) {
+                return Ok(());
+            }
+            return Err(format!(
+                "could not terminate the adopted child: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: waiting on a handle we own with a bounded timeout.
+        let wait = unsafe { WaitForSingleObject(process.raw(), 2_000) };
+        if wait == WAIT_OBJECT_0 || !process_is_running(process.raw()) {
+            Ok(())
+        } else {
+            Err("the adopted child did not exit after termination".into())
+        }
+    }
+
+    // ---- kill-on-close job object ----------------------------------------
+
+    static MANAGED_JOB: OnceLock<usize> = OnceLock::new();
+
+    fn managed_job() -> Option<HANDLE> {
+        let stored = *MANAGED_JOB.get_or_init(|| {
+            // SAFETY: null security attributes and an anonymous job name are
+            // both valid; a null return is checked.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                tracing::warn!(
+                    "could not create managed-child job: {}",
+                    std::io::Error::last_os_error()
+                );
+                return 0;
+            }
+            // SAFETY: zeroed JOBOBJECT_EXTENDED_LIMIT_INFORMATION is the
+            // documented initial state before selecting flags.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: limits is valid for its own struct size.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const c_void,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                tracing::warn!(
+                    "could not configure managed-child job: {}",
+                    std::io::Error::last_os_error()
+                );
+                // SAFETY: job is a fresh owned handle.
+                unsafe {
+                    CloseHandle(job);
+                }
+                return 0;
+            }
+            job as usize
+        });
+        (stored != 0).then_some(stored as HANDLE)
+    }
+
+    /// Assign a just-spawned child to the per-process kill-on-close job. The
+    /// job handle itself lives for the whole process lifetime so closing this
+    /// process (including TerminateProcess on the host) kills every member.
+    pub(super) fn attach_to_managed_job(process: HANDLE) {
+        let Some(job) = managed_job() else {
+            return;
+        };
+        // SAFETY: both handles are valid; AssignProcessToJobObject only binds
+        // the process and returns a BOOL.
+        let ok = unsafe { AssignProcessToJobObject(job, process) };
+        if ok == 0 {
+            tracing::warn!(
+                "could not place managed child in kill-on-close job: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    // ---- Windows orphan scan ---------------------------------------------
+
+    struct ProcessEntry {
+        pid: u32,
+        parent_pid: u32,
+        exe_name: String,
+    }
+
+    fn snapshot_processes() -> Vec<ProcessEntry> {
+        // SAFETY: TH32CS_SNAPPROCESS with pid 0 requests a process snapshot;
+        // INVALID_HANDLE_VALUE is the documented failure value.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            tracing::debug!("windows process snapshot failed");
+            return Vec::new();
+        }
+        let snapshot = OwnedHandle(snapshot);
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut processes = Vec::new();
+        // SAFETY: entry is initialized with its own byte size.
+        let mut ok = unsafe { Process32FirstW(snapshot.raw(), &mut entry) };
+        while ok != 0 {
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            processes.push(ProcessEntry {
+                pid: entry.th32ProcessID,
+                parent_pid: entry.th32ParentProcessID,
+                exe_name: String::from_utf16_lossy(&entry.szExeFile[..length]),
+            });
+            // SAFETY: entry remains valid for the next iteration.
+            ok = unsafe { Process32NextW(snapshot.raw(), &mut entry) };
+        }
+        processes
+    }
+
+    /// Cheap pre-filter before opening a process for its command line: only
+    /// an executable that can be one of the app's managed children (the
+    /// harness binary itself, or a JavaScript runtime that may be running an
+    /// npm shim's script) is ever queried further.
+    fn executable_may_be_managed(exe_name: &str) -> bool {
+        let stem = program_stem(exe_name);
+        stem.eq_ignore_ascii_case("opencode")
+            || stem.eq_ignore_ascii_case("dsh")
+            || JS_RUNTIMES
+                .iter()
+                .any(|runtime| stem.eq_ignore_ascii_case(runtime))
+    }
+
+    /// Whether a candidate's parent is still a live process that existed
+    /// before the child was created. Windows never reparents an orphan, so the
+    /// recorded parent pid is either dead, reused by an unrelated newer
+    /// process (creation time after the child), or a real live owner. Only
+    /// the first two are orphans the sweep may stop.
+    fn parent_is_live(processes: &[ProcessEntry], parent_pid: u32, child_start: u64) -> bool {
+        if parent_pid == 0 {
+            return false;
+        }
+        if parent_pid == std::process::id() {
+            return true;
+        }
+        if !processes.iter().any(|entry| entry.pid == parent_pid) {
+            return false;
+        }
+        let Some(parent) = OwnedHandle::open_process(parent_pid, PROCESS_QUERY) else {
+            return false;
+        };
+        let Some(parent_start) = creation_time(parent.raw()) else {
+            return false;
+        };
+        parent_start <= child_start && process_is_running(parent.raw())
+    }
+
+    /// `only` narrows the scan to an explicit pid allowlist. Production passes
+    /// None (the full same-user exact-shape scan); the Windows process tests
+    /// pass only their own fixture pids so `cargo test` can never inspect or
+    /// terminate an unrelated orphaned `opencode`/`dsh` on a developer machine.
+    fn report_orphans_scoped(only: Option<&[u32]>) -> Vec<(u32, HarnessId)> {
+        let processes = snapshot_processes();
+        let current = std::process::id();
+        let mut found = Vec::new();
+        for entry in &processes {
+            if entry.pid == 0 || entry.pid == current || !executable_may_be_managed(&entry.exe_name)
+            {
+                continue;
+            }
+            if only.is_some_and(|only| !only.contains(&entry.pid)) {
+                continue;
+            }
+            let Some(process) = OwnedHandle::open_process(entry.pid, PROCESS_QUERY) else {
+                continue;
+            };
+            let Some(identity) = capture_from_handle(entry.pid, process.raw()) else {
+                continue;
+            };
+            if !owned_by_current_user(process.raw()) {
+                continue;
+            }
+            let Some((harness, _)) = managed_child_command(&identity) else {
+                continue;
+            };
+            if parent_is_live(&processes, entry.parent_pid, identity.start_time) {
+                continue;
+            }
+            found.push((entry.pid, harness));
+        }
+        found.sort_by_key(|(pid, _)| *pid);
+        found
+    }
+
+    pub(super) fn report_orphans() -> Vec<(u32, HarnessId)> {
+        report_orphans_scoped(None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn report_orphans_for_tests(only: &[u32]) -> Vec<(u32, HarnessId)> {
+        report_orphans_scoped(Some(only))
+    }
+
+    fn reap_orphans_scoped(protected: &[ManagedChildIdentity], only: Option<&[u32]>) {
+        let processes = snapshot_processes();
+        let current = std::process::id();
+        let mut stopped = 0usize;
+        for entry in &processes {
+            let pid = entry.pid;
+            if pid == 0 || pid == current || !executable_may_be_managed(&entry.exe_name) {
+                continue;
+            }
+            if only.is_some_and(|only| !only.contains(&pid)) {
+                continue;
+            }
+            if protected
+                .iter()
+                .any(|identity| identity.pid == pid && identity_is_current(identity))
+            {
+                tracing::debug!("kept adopted managed child pid {pid} out of the stale sweep");
+                continue;
+            }
+            // Open with the rights needed to terminate first: the handle pins
+            // the process object for the whole verification + signal, so a
+            // reused pid after the check can never be the one terminated.
+            let Some(process) = OwnedHandle::open_process(pid, PROCESS_QUERY_AND_TERMINATE) else {
+                continue;
+            };
+            let Some(identity) = capture_from_handle(pid, process.raw()) else {
+                continue;
+            };
+            if !owned_by_current_user(process.raw()) {
+                continue;
+            }
+            let Some((harness, port)) = managed_child_command(&identity) else {
+                continue;
+            };
+            if parent_is_live(&processes, entry.parent_pid, identity.start_time) {
+                continue;
+            }
+            if !process_is_running(process.raw()) {
+                continue;
+            }
+            // SAFETY: the pinned handle was verified to be a same-user orphan
+            // with an exact managed shape and has PROCESS_TERMINATE access.
+            let ok = unsafe { TerminateProcess(process.raw(), 1) };
+            if ok == 0 {
+                tracing::warn!(
+                    "could not stop stale {harness} child (pid {pid}): {}",
+                    std::io::Error::last_os_error()
+                );
+                continue;
+            }
+            // SAFETY: bounded wait on an owned handle.
+            let wait = unsafe { WaitForSingleObject(process.raw(), 2_000) };
+            if wait == WAIT_OBJECT_0 || !process_is_running(process.raw()) {
+                stopped += 1;
+                tracing::info!("stopped stale {harness} child (pid {pid}, port {port})");
+            } else {
+                tracing::warn!("stale {harness} child (pid {pid}) did not exit after termination");
+            }
+        }
+        if stopped > 0 {
+            tracing::info!(
+                "stopped {stopped} stale managed harness child(ren) from a previous run"
+            );
+        }
+    }
+
+    pub(super) fn reap_orphans_except(protected: &[ManagedChildIdentity]) {
+        reap_orphans_scoped(protected, None);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reap_orphans_for_tests(protected: &[ManagedChildIdentity], only: &[u32]) {
+        reap_orphans_scoped(protected, Some(only));
+    }
+
+    #[cfg(test)]
+    mod unit_tests {
+        use super::*;
+
+        #[test]
+        fn current_process_is_live_and_owned_by_this_user() {
+            // The pseudo-handle has full access; a real pid-based query handle
+            // must request SYNCHRONIZE so WaitForSingleObject can observe it.
+            // A query-only handle still works through the GetExitCodeProcess
+            // fallback instead of reading a live process as exited.
+            // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
+            let current = unsafe { GetCurrentProcess() };
+            assert!(
+                process_is_running(current),
+                "this process must read as running"
+            );
+            assert!(owned_by_current_user(current));
+            let self_pid = std::process::id();
+            let opened = OwnedHandle::open_process(self_pid, PROCESS_QUERY)
+                .expect("opening this process with query|synchronize");
+            assert!(
+                process_is_running(opened.raw()),
+                "a live process opened with SYNCHRONIZE must read as running"
+            );
+            assert!(owned_by_current_user(opened.raw()));
+            let query_only = OwnedHandle::open_process(self_pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                .expect("opening this process query-only");
+            assert!(
+                process_is_running(query_only.raw()),
+                "the exit-code fallback must still report a live process"
+            );
+            let current_sid = token_user_sid(current).expect("current token SID");
+            let opened_sid = token_user_sid(opened.raw()).expect("opened token SID");
+            assert_eq!(current_sid, opened_sid, "same process, same user SID");
+            assert!(current_sid.len() >= 8, "a SID has a header and authorities");
+
+            // The command-line reader returns this process's own real command
+            // line and the OS argv splitter yields at least the executable.
+            let line = command_line(opened.raw()).expect("own command line is readable");
+            assert!(!line.is_empty());
+            let argv = split_command_line(&line).expect("own command line splits");
+            assert!(!argv.is_empty());
+            assert!(
+                argv[0].to_ascii_lowercase().contains("warp_agent_core"),
+                "argv[0] should be this test executable, got {:?}",
+                argv[0]
+            );
+            // A process whose command line is not an exact managed launch
+            // shape is not captured as a managed child, even though it is live.
+            assert_eq!(
+                capture_from_handle(self_pid, opened.raw()),
+                None,
+                "the test harness itself is not a managed harness shape"
+            );
+        }
+    }
 }
 
 // ---- stale managed children ----------------------------------------------
@@ -643,7 +1451,6 @@ pub(crate) fn terminate_verified_managed_child(
 /// The two shapes are the launch argv the harness descriptors build:
 /// `dsh web --no-open --host 127.0.0.1 --port <n>` and
 /// `opencode serve --hostname 127.0.0.1 --port <n>`.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManagedChild {
     DshWeb { port: u16 },
@@ -670,13 +1477,10 @@ impl ManagedChild {
 
 /// The launch arguments of the two managed children, in the order the
 /// descriptors write them. The token after `--port` is parsed separately.
-#[cfg(unix)]
 const DSH_WEB_ARGS: &[&str] = &["web", "--no-open", "--host", "127.0.0.1", "--port"];
-#[cfg(unix)]
 const OPENCODE_SERVE_ARGS: &[&str] = &["serve", "--hostname", "127.0.0.1", "--port"];
 
 /// JavaScript runtimes an npm/bun bin shim uses to exec the harness script.
-#[cfg(unix)]
 const JS_RUNTIMES: &[&str] = &["node", "nodejs", "bun", "deno"];
 
 /// The managed child one `/proc/<pid>/cmdline` body names, when it is exactly
@@ -691,6 +1495,13 @@ const JS_RUNTIMES: &[&str] = &["node", "nodejs", "bun", "deno"];
 #[cfg(unix)]
 fn managed_child_from_cmdline(cmdline: &str) -> Option<ManagedChild> {
     let argv = argv_from_cmdline(cmdline);
+    managed_child_from_argv(&argv)
+}
+
+/// The same exact-shape decision over an already-split argv. Windows reads the
+/// command line through `NtQueryInformationProcess` and splits it into argv,
+/// so both platforms share this one matcher.
+fn managed_child_from_argv(argv: &[&str]) -> Option<ManagedChild> {
     if let Some(port) = managed_port(&argv, DSH_WEB_ARGS, "dsh") {
         return Some(ManagedChild::DshWeb { port });
     }
@@ -713,7 +1524,6 @@ fn argv_from_cmdline(cmdline: &str) -> Vec<&str> {
 
 /// The port of a managed child, when `argv` ends with one of the launch
 /// argument lists and the tokens before it name `harness`.
-#[cfg(unix)]
 fn managed_port(argv: &[&str], launch_args: &[&str], harness: &str) -> Option<u16> {
     let (port, head) = argv.split_last()?;
     let port = port_number(port)?;
@@ -727,7 +1537,6 @@ fn managed_port(argv: &[&str], launch_args: &[&str], harness: &str) -> Option<u1
 /// `.exe`), or the JavaScript script an npm/bun bin shim execs in its place.
 /// The script path must carry the harness name, so an unrelated script run
 /// with the same arguments is not mistaken for a managed child.
-#[cfg(unix)]
 fn managed_program(program: &[&str], harness: &str) -> bool {
     match program {
         [binary] => program_stem(binary).eq_ignore_ascii_case(harness),
@@ -744,9 +1553,8 @@ fn managed_program(program: &[&str], harness: &str) -> bool {
 
 /// The last component of an argv token, without a `.exe` suffix:
 /// `…/bin/opencode.exe` is `opencode`.
-#[cfg(unix)]
 fn program_stem(program: &str) -> &str {
-    let name = program.rsplit('/').next().unwrap_or(program);
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     name.strip_suffix(".exe")
         .or_else(|| name.strip_suffix(".EXE"))
         .unwrap_or(name)
@@ -754,7 +1562,6 @@ fn program_stem(program: &str) -> &str {
 
 /// A port argument exactly as the launch args write it: canonical decimal and
 /// nonzero (the app always picks a real free port).
-#[cfg(unix)]
 fn port_number(token: &str) -> Option<u16> {
     let port: u16 = token.parse().ok()?;
     (port != 0 && port.to_string() == token).then_some(port)
@@ -831,9 +1638,17 @@ pub fn report_stale_children() -> Vec<(u32, HarnessId)> {
 }
 
 /// Read-only orphan report is empty where `/proc` is unavailable.
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 pub fn report_stale_children() -> Vec<(u32, HarnessId)> {
     Vec::new()
+}
+
+/// Read-only report of same-user managed children whose parent is gone (or
+/// whose parent pid was reused by a newer unrelated process). Never signals or
+/// reaps anything.
+#[cfg(windows)]
+pub fn report_stale_children() -> Vec<(u32, HarnessId)> {
+    windows_process::report_orphans()
 }
 
 /// Reap orphaned managed children except the identities already adopted by
@@ -889,12 +1704,26 @@ fn reap_stale_children_under_parent(protected: &[ManagedChildIdentity], orphan_p
     }
 }
 
-/// Windows has no `/proc/<pid>/cmdline`, so the sweep is a no-op there.
-#[cfg(not(unix))]
+/// Platforms with neither `/proc` nor the Win32 process APIs have no sweep.
+#[cfg(all(not(unix), not(windows)))]
 pub fn reap_stale_children() {}
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 pub fn reap_stale_children_except(_protected: &[ManagedChildIdentity]) {}
+
+/// Windows orphan sweep: same user, exact managed argv shape, and a parent
+/// that is no longer a live older process. Adopted identities that still
+/// verify are skipped; every other candidate is terminated through a pinned,
+/// re-verified handle.
+#[cfg(windows)]
+pub fn reap_stale_children() {
+    reap_stale_children_except(&[]);
+}
+
+#[cfg(windows)]
+pub fn reap_stale_children_except(protected: &[ManagedChildIdentity]) {
+    windows_process::reap_orphans_except(protected);
+}
 
 /// Read one process's parent, owner and command line and reduce them to the
 /// stale managed child they describe.
@@ -1102,11 +1931,18 @@ impl ApiClient {
         is_healthy(&self.rest, &self.base_url).await
     }
 
-    pub async fn create_session(&self, title: &str) -> Result<SessionInfo> {
+    /// Create a server session. `title` rides only when the caller has a real
+    /// title: the draft placeholder is left out so opencode can auto-title the
+    /// chat after its first prompt.
+    pub async fn create_session(&self, title: Option<&str>) -> Result<SessionInfo> {
+        let mut body = json!({});
+        if let Some(title) = title {
+            body["title"] = json!(title);
+        }
         let resp = self
             .rest
             .post(format!("{}/session", self.base_url))
-            .json(&json!({ "title": title }))
+            .json(&body)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2625,4 +3461,433 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // ---- Windows live-process probes -------------------------------------
+
+    #[cfg(windows)]
+    fn windows_probe_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-win-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("windows probe dir");
+        root
+    }
+
+    #[cfg(windows)]
+    fn require_node_runtime_windows() -> Option<std::path::PathBuf> {
+        // Resolve node.exe from PATH explicitly: the test harness inherits a
+        // PATH that may carry quoted entries, and a Rust `Command::new("node")`
+        // lookup is not reliable there. The returned absolute path is also
+        // what the child records as its executable.
+        let mut candidates: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .map(|directory| directory.join("node.exe"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        candidates.push(std::path::PathBuf::from(
+            r"C:\Program Files\nodejs\node.exe",
+        ));
+        candidates.into_iter().find(|candidate| candidate.is_file())
+    }
+
+    /// RAII cleanup for a test scratch directory.
+    #[cfg(windows)]
+    struct WindowsDirGuard(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl Drop for WindowsDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// RAII cleanup for a directly spawned fixture child.
+    #[cfg(windows)]
+    struct WindowsChildGuard(Option<std::process::Child>);
+
+    #[cfg(windows)]
+    impl WindowsChildGuard {
+        fn new(child: std::process::Child) -> Self {
+            Self(Some(child))
+        }
+
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("live guard child").id()
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.0.as_mut().expect("live guard child").try_wait()
+        }
+
+        fn wait_and_take(&mut self) -> std::process::ExitStatus {
+            let mut child = self.0.take().expect("live guard child");
+            child.wait().expect("child reaped")
+        }
+
+        fn kill_now(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsChildGuard {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
+    }
+
+    /// RAII cleanup for an orphan fixture we only know by its verified
+    /// identity. Uses the same verified termination as adoption, so it can
+    /// never touch a reused pid.
+    #[cfg(windows)]
+    struct WindowsIdentityGuard(Option<ManagedChildIdentity>);
+
+    #[cfg(windows)]
+    impl WindowsIdentityGuard {
+        fn new(identity: ManagedChildIdentity) -> Self {
+            Self(Some(identity))
+        }
+
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsIdentityGuard {
+        fn drop(&mut self) {
+            if let Some(identity) = self.0.take()
+                && managed_child_identity_is_current(&identity)
+            {
+                let _ = terminate_verified_managed_child(&identity);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn_fake_managed_node(
+        node: &Path,
+        root: &Path,
+        script_name: &str,
+        port: u16,
+    ) -> std::process::Child {
+        let script = root.join(script_name);
+        // A sleeping fake child with the exact argv shape of a managed
+        // `opencode serve` launched through the npm-style node shim.
+        std::fs::write(&script, "setInterval(() => {}, 1000);\n").expect("fake script");
+        let port = port.to_string();
+        std::process::Command::new(node)
+            .arg(&script)
+            .args(["serve", "--hostname", "127.0.0.1", "--port", port.as_str()])
+            .current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("fake managed node child starts")
+    }
+
+    #[cfg(windows)]
+    fn wait_windows_capture(pid: u32) -> ManagedChildIdentity {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(identity) = capture_managed_child_identity(pid) {
+                return identity;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "live fake child {pid} identity was captured"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    fn wait_windows_identity_gone(identity: &ManagedChildIdentity) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !managed_child_identity_is_current(identity) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("fake managed child {} did not exit", identity.pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_process_identity_is_verified_and_terminated_through_pinned_handles() {
+        let Some(node) = require_node_runtime_windows() else {
+            eprintln!("node runtime unavailable; skipping Windows live identity probe");
+            return;
+        };
+        let root_path = windows_probe_root("identity");
+        let _root_guard = WindowsDirGuard(root_path.clone());
+        let root = root_path.as_path();
+        let port = find_free_port().expect("port");
+        let mut child = WindowsChildGuard::new(spawn_fake_managed_node(
+            &node,
+            root,
+            "opencode-win-fake.js",
+            port,
+        ));
+        let pid = child.id();
+        let identity = wait_windows_capture(pid);
+        let mut identity_guard = WindowsIdentityGuard::new(identity.clone());
+        assert_eq!(identity.pid, pid);
+        assert!(identity.start_time > 0, "creation time is captured");
+        assert_eq!(
+            identity.argv.len(),
+            7,
+            "exact argv: runtime + shim script + launch args: {:?}",
+            identity.argv
+        );
+        assert!(
+            identity.argv[0].to_ascii_lowercase().contains("node"),
+            "argv[0] names the actual runtime: {:?}",
+            identity.argv
+        );
+        assert!(
+            identity
+                .executable
+                .as_deref()
+                .is_some_and(|path| path.to_ascii_lowercase().ends_with("node.exe")),
+            "executable path is captured: {:?}",
+            identity.executable
+        );
+        assert_eq!(identity.cwd, None);
+        let opencode = HarnessId::new("opencode");
+        assert_eq!(
+            managed_child_command(&identity),
+            Some((opencode.clone(), port))
+        );
+        assert!(verify_managed_child_identity(&identity, &opencode, Some(&root)).is_ok());
+        assert!(
+            verify_managed_child_endpoint(&identity, &format!("http://127.0.0.1:{port}")).is_ok()
+        );
+        // Live-process checks go through query handles opened with SYNCHRONIZE;
+        // a regression there would make every live identity read as exited.
+        assert!(
+            managed_child_identity_is_current(&identity),
+            "a live child must read as current"
+        );
+        assert_eq!(
+            capture_managed_child_identity(pid),
+            Some(identity.clone()),
+            "pid-based capture through a query handle matches the handle-based capture"
+        );
+        assert!(
+            verify_managed_child_identity(&identity, &HarnessId::new("dsh"), None).is_err(),
+            "wrong harness is rejected"
+        );
+
+        // A reused-pid-like impostor (wrong creation time) must never be
+        // signalled, and a mismatched verification must not touch the live
+        // child.
+        let mut wrong_time = identity.clone();
+        wrong_time.start_time = wrong_time.start_time.wrapping_add(1);
+        assert!(verify_managed_child_identity(&wrong_time, &opencode, None).is_err());
+        assert!(!managed_child_identity_is_current(&wrong_time));
+        assert!(terminate_verified_managed_child(&wrong_time).is_err());
+        assert!(
+            managed_child_identity_is_current(&identity),
+            "a mismatched identity never signals the live child"
+        );
+        let mut wrong_argv = identity.clone();
+        wrong_argv.argv[1] = "C:\\other\\not-opencode.js".into();
+        assert!(verify_managed_child_identity(&wrong_argv, &opencode, None).is_err());
+        let mut wrong_exe = identity.clone();
+        wrong_exe.executable = Some("C:\\nonexistent\\opencode.exe".into());
+        assert!(verify_managed_child_identity(&wrong_exe, &opencode, None).is_err());
+        let mut wrong_pid = identity.clone();
+        wrong_pid.pid = u32::MAX - 1;
+        assert!(verify_managed_child_identity(&wrong_pid, &opencode, None).is_err());
+        assert!(terminate_verified_managed_child(&wrong_pid).is_err());
+
+        terminate_verified_managed_child(&identity).expect("verified termination succeeds");
+        wait_windows_identity_gone(&identity);
+        identity_guard.disarm();
+        let status = child.wait_and_take();
+        assert!(!status.success(), "the verified child was terminated");
+        assert!(
+            terminate_verified_managed_child(&identity).is_err(),
+            "a dead child's stale identity is never signalled again"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_adopted_child_stops_only_after_exact_identity_and_unrelated_is_left_alone() {
+        let Some(node) = require_node_runtime_windows() else {
+            eprintln!("node runtime unavailable; skipping Windows adoption probe");
+            return;
+        };
+        let root_path = windows_probe_root("adopt");
+        let _root_guard = WindowsDirGuard(root_path.clone());
+        let root = root_path.as_path();
+        let port = find_free_port().expect("port");
+        let mut child = WindowsChildGuard::new(spawn_fake_managed_node(
+            &node,
+            root,
+            "opencode-win-adopt.js",
+            port,
+        ));
+        let pid = child.id();
+        let identity = wait_windows_capture(pid);
+        let adopted =
+            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, identity.clone());
+        let attachment = adopted.reattach().expect("adopted child keeps identity");
+        assert_eq!(attachment.identity, identity);
+        let mut adopted = adopted;
+        adopted.stop();
+        wait_windows_identity_gone(&identity);
+        let _ = child.wait_and_take();
+
+        // Same argv shape under a script path that does not carry the
+        // harness name is not one of this app's managed launch shapes.
+        let unrelated_port = find_free_port().expect("unrelated port");
+        let mut unrelated = WindowsChildGuard::new(spawn_fake_managed_node(
+            &node,
+            root,
+            "unrelated-helper.js",
+            unrelated_port,
+        ));
+        let unrelated_pid = unrelated.id();
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            capture_managed_child_identity(unrelated_pid),
+            None,
+            "a non-harness script is not a managed child"
+        );
+        // Scoped to this fixture pid: the test seam can never touch an
+        // unrelated opencode/dsh process on the developer machine.
+        windows_process::reap_orphans_for_tests(&[], &[unrelated_pid]);
+        assert!(
+            unrelated.try_wait().expect("probe wait").is_none(),
+            "the unrelated node helper is never reaped"
+        );
+        unrelated.kill_now();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_orphan_sweep_reaps_only_verified_orphans_and_honors_protection() {
+        let Some(node) = require_node_runtime_windows() else {
+            eprintln!("node runtime unavailable; skipping Windows orphan-sweep probe");
+            return;
+        };
+        let root_path = windows_probe_root("orphan");
+        let _root_guard = WindowsDirGuard(root_path.clone());
+        let root = root_path.as_path();
+        let spawner = root.join("spawn-orphan.js");
+        let child_script = root.join("opencode-win-orphan.js");
+        std::fs::write(&child_script, "setInterval(() => {}, 1000);\n").expect("orphan script");
+        std::fs::write(
+            &spawner,
+            [
+                "const {spawn}=require('child_process');",
+                "const fs=require('fs');",
+                "const [childScript,port,out]=process.argv.slice(2);",
+                "const child=spawn(process.execPath,[childScript,'serve','--hostname','127.0.0.1','--port',String(port)],{detached:true,stdio:'ignore',windowsHide:true});",
+                "fs.writeFileSync(out,String(child.pid));",
+                "child.unref();",
+            ]
+            .join("\n"),
+        )
+        .expect("spawner script");
+
+        let spawn_orphan = |tag: &str| -> (u32, ManagedChildIdentity, std::path::PathBuf) {
+            let port = find_free_port().expect("orphan port");
+            let out = root.join(format!("orphan-{tag}.pid"));
+            let status = std::process::Command::new(&node)
+                .arg(&spawner)
+                .args([child_script.to_string_lossy().as_ref()])
+                .args([port.to_string().as_str()])
+                .args([out.to_string_lossy().as_ref()])
+                .status()
+                .expect("spawner runs");
+            assert!(status.success(), "spawner exits cleanly");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                if let Ok(text) = std::fs::read_to_string(&out)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                assert!(std::time::Instant::now() < deadline, "orphan pid written");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let identity = wait_windows_capture(pid);
+            (pid, identity, out)
+        };
+
+        // A managed child whose parent is a live older process (this test
+        // process) is never an orphan.
+        let live_port = find_free_port().expect("live port");
+        let mut live_child = WindowsChildGuard::new(spawn_fake_managed_node(
+            &node,
+            root,
+            "opencode-win-live.js",
+            live_port,
+        ));
+        let live_identity = wait_windows_capture(live_child.id());
+        windows_process::reap_orphans_for_tests(&[], &[live_child.id()]);
+        assert!(
+            managed_child_identity_is_current(&live_identity),
+            "a managed child with a live parent is never reaped"
+        );
+        terminate_verified_managed_child(&live_identity).expect("live fixture cleanup");
+        let _ = live_child.wait_and_take();
+
+        let (protected_pid, protected_identity, _) = spawn_orphan("protected");
+        let mut protected_guard = WindowsIdentityGuard::new(protected_identity.clone());
+        let reported = windows_process::report_orphans_for_tests(&[protected_pid]);
+        assert!(
+            reported
+                .iter()
+                .any(|(pid, harness)| *pid == protected_pid && harness.as_str() == "opencode"),
+            "the orphan report names the exact-shape orphan: {reported:?}"
+        );
+        windows_process::reap_orphans_for_tests(
+            std::slice::from_ref(&protected_identity),
+            &[protected_pid],
+        );
+        assert!(
+            managed_child_identity_is_current(&protected_identity),
+            "a protected adopted identity is excluded from the sweep"
+        );
+        windows_process::reap_orphans_for_tests(&[], &[protected_pid]);
+        wait_windows_identity_gone(&protected_identity);
+        protected_guard.disarm();
+
+        let (reaped_pid, reaped_identity, _) = spawn_orphan("reaped");
+        let mut reaped_guard = WindowsIdentityGuard::new(reaped_identity.clone());
+        assert_ne!(reaped_pid, protected_pid);
+        assert!(
+            windows_process::report_orphans_for_tests(&[reaped_pid])
+                .iter()
+                .any(|(pid, _)| *pid == reaped_pid)
+        );
+        windows_process::reap_orphans_for_tests(&[], &[reaped_pid]);
+        wait_windows_identity_gone(&reaped_identity);
+        reaped_guard.disarm();
+    }
 }
+
+// The Windows mid-turn dead-child regression drives the runtime service against
+// a real fake managed process. It lives in its own file because the runtime
+// sources deliberately never name this child-process module.
+#[cfg(all(test, windows))]
+#[path = "mid_turn_probe.rs"]
+mod mid_turn_probe;

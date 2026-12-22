@@ -27,6 +27,41 @@ fn unsupported_schema(err: &Error) -> bool {
     )
 }
 
+/// How many durable run ids `ui.json` remembers as already handled. Oldest
+/// entries are dropped first; the cap keeps the document bounded while still
+/// covering far more completed chats than a person is likely to relaunch past.
+pub const HANDLED_RUNS_CAP: usize = 256;
+
+/// Normalizes the persisted handled-run ids: non-empty, no duplicates, oldest
+/// entries dropped past [`HANDLED_RUNS_CAP`]. The tail is newest, so a
+/// hand-edited oversized file keeps the runs most likely to be checked again.
+fn bounded_handled_runs(runs: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique: Vec<String> = runs
+        .into_iter()
+        .rev()
+        .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+        .collect();
+    unique.reverse();
+    if unique.len() > HANDLED_RUNS_CAP {
+        unique.drain(..unique.len() - HANDLED_RUNS_CAP);
+    }
+    unique
+}
+
+/// One bound chat's composer picks. The app-wide `model`/`variant`/`agent`
+/// fields above are only the seeds for the next new draft; a chat that already
+/// has a session restores its own row so another chat's picks cannot rewrite
+/// it on relaunch or reattach. Missing fields from an older record fall back
+/// to the usual seed/transcript rules.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", default)]
+pub struct SessionComposerChoice {
+    pub model: Option<String>,
+    pub variant: Option<String>,
+    pub agent: Option<String>,
+}
+
 /// `ui.json`'s maps carry user keys: session ids under `pins`, `drafts` and
 /// `harness_by_session`, folder paths under `favorites`. Keys are opaque; only
 /// the top-level fields use snake_case.
@@ -56,6 +91,9 @@ pub struct UiState {
     /// Session id → harness wire id. A chat keeps the backend it was created
     /// with across restarts, so reopening routes to the right server.
     pub harness_by_session: KeyMap<HarnessId>,
+    /// Session id → the composer's chosen model, variant and agent. Restored
+    /// when a bound chat's tile is reopened after a relaunch or reattach.
+    pub composer_by_session: KeyMap<SessionComposerChoice>,
     /// The composer's ↑ prompt history, oldest first — the newest prompt is the
     /// last element, which is what the composer's recall reads. One global
     /// list for every chat and workspace. Written on every send (not at quit,
@@ -63,6 +101,14 @@ pub struct UiState {
     /// truncated on load, so a hand-edited file cannot outgrow the memory copy.
     #[serde(default)]
     pub prompt_history: Vec<String>,
+    /// Durable run ids whose terminal outcome was already applied to this
+    /// profile: a live terminal run-state observed while attached, or a
+    /// recovered-result note consumed after attach/relaunch. Oldest first,
+    /// capped at [`HANDLED_RUNS_CAP`] and normalized on load. Seeding the
+    /// runtime's seen set from this is what keeps a viewed result from being
+    /// announced again as `Recovered result from run …` on the next launch.
+    #[serde(default)]
+    pub handled_runs: Vec<String>,
 }
 
 impl UiState {
@@ -70,7 +116,10 @@ impl UiState {
         let path = AppPaths::ui_state_file();
         let store = Store::<UiState>::new(path.clone()).preserving_unknown();
         match store.load() {
-            Ok(ui) => ui,
+            Ok(mut ui) => {
+                ui.handled_runs = bounded_handled_runs(std::mem::take(&mut ui.handled_runs));
+                ui
+            }
             Err(err @ Error::Newer { .. }) => {
                 tracing::warn!(
                     "{} was written by a newer build ({err}); leaving it alone",
@@ -98,6 +147,20 @@ impl UiState {
                 Self::default()
             }
         }
+    }
+
+    /// Records one durable run id as handled. Returns true when the persisted
+    /// list changed (new id), false for an id already remembered or empty.
+    pub fn remember_handled_run(&mut self, run: &str) -> bool {
+        if run.is_empty() || self.handled_runs.iter().any(|known| known == run) {
+            return false;
+        }
+        self.handled_runs.push(run.to_string());
+        if self.handled_runs.len() > HANDLED_RUNS_CAP {
+            let excess = self.handled_runs.len() - HANDLED_RUNS_CAP;
+            self.handled_runs.drain(..excess);
+        }
+        true
     }
 
     pub fn save(&self) {
@@ -220,5 +283,110 @@ mod tests {
         let saved = serde_json::to_string(&ui).unwrap();
         assert!(saved.contains("\"opencode-v2\""));
         assert!(saved.contains("\"dsh\""));
+    }
+
+    /// The B7 polish fields are additive on the current schema: a file from
+    /// before them still deserializes, and the handled-run list stays bounded
+    /// newest-last in memory.
+    #[test]
+    fn polish_fields_default_for_old_documents_and_remember_runs_with_a_cap() {
+        let legacy: UiState =
+            serde_json::from_str(r#"{"schema_version":1,"pins":{"ses_old":true}}"#).unwrap();
+        assert_eq!(legacy.pins.get("ses_old"), Some(&true));
+        assert!(legacy.handled_runs.is_empty());
+        assert!(legacy.composer_by_session.is_empty());
+
+        let mut ui = UiState::default();
+        for index in 0..(HANDLED_RUNS_CAP + 12) {
+            assert!(ui.remember_handled_run(&format!("run-{index}")));
+        }
+        assert_eq!(ui.handled_runs.len(), HANDLED_RUNS_CAP);
+        assert_eq!(ui.handled_runs.first().map(String::as_str), Some("run-12"));
+        let newest = format!("run-{}", HANDLED_RUNS_CAP + 11);
+        assert_eq!(ui.handled_runs.last(), Some(&newest));
+        assert!(
+            !ui.remember_handled_run(&newest),
+            "an already handled run is idempotent"
+        );
+        assert!(
+            !ui.remember_handled_run(""),
+            "an empty run id is never stored"
+        );
+        assert_eq!(ui.handled_runs.len(), HANDLED_RUNS_CAP);
+
+        ui.composer_by_session.insert(
+            "ses_Polish".into(),
+            SessionComposerChoice {
+                model: Some("model-a".into()),
+                variant: Some("low".into()),
+                agent: Some("build".into()),
+            },
+        );
+        let json = serde_json::to_string(&ui).unwrap();
+        assert!(json.contains("\"composer_by_session\""));
+        assert!(json.contains("\"handled_runs\""));
+        assert!(json.contains("\"ses_Polish\""));
+        let round_trip: UiState = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            round_trip.composer_by_session.get("ses_Polish"),
+            Some(&SessionComposerChoice {
+                model: Some("model-a".into()),
+                variant: Some("low".into()),
+                agent: Some("build".into()),
+            })
+        );
+    }
+
+    /// Loading a schema-1 file keeps opaque per-session keys and bounds an
+    /// oversized/hand-edited handled-run list to the newest entries.
+    #[test]
+    fn ui_state_load_preserves_session_picks_and_bounds_oversized_handled_runs() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"pins":{"ses_OLD":true},"variant":"high"}"#,
+        )
+        .unwrap();
+        let legacy = UiState::load();
+        assert_eq!(legacy.pins.get("ses_OLD"), Some(&true));
+        assert_eq!(legacy.variant.as_deref(), Some("high"));
+        assert!(legacy.handled_runs.is_empty());
+        assert!(legacy.composer_by_session.is_empty());
+
+        let mut oversized = UiState::default();
+        oversized.handled_runs = (0..(HANDLED_RUNS_CAP + 20))
+            .map(|index| format!("run-{index}"))
+            .collect();
+        oversized.composer_by_session.insert(
+            "ses_UPPER".into(),
+            SessionComposerChoice {
+                model: Some("model-a".into()),
+                variant: Some("low".into()),
+                agent: None,
+            },
+        );
+        Store::<UiState>::new(path.clone())
+            .save(&oversized)
+            .expect("write oversized ui state");
+        let loaded = UiState::load();
+        assert_eq!(loaded.handled_runs.len(), HANDLED_RUNS_CAP);
+        assert_eq!(
+            loaded.handled_runs.first().map(String::as_str),
+            Some("run-20")
+        );
+        let newest = format!("run-{}", HANDLED_RUNS_CAP + 19);
+        assert_eq!(loaded.handled_runs.last(), Some(&newest));
+        assert_eq!(
+            loaded.composer_by_session.get("ses_UPPER"),
+            Some(&SessionComposerChoice {
+                model: Some("model-a".into()),
+                variant: Some("low".into()),
+                agent: None,
+            })
+        );
     }
 }

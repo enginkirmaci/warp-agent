@@ -177,6 +177,11 @@ impl Store {
     }
 
     pub(super) fn detach_tile(&mut self, key: &str, cx: &mut Context<Self>) {
+        // A closed tile cannot receive a prompt outcome: drop its in-flight
+        // marker so reopening a fresh draft is never gated by a stale key.
+        self.prompt_in_flight.remove(key);
+        self.pending_draft_runs
+            .retain(|_, pending| pending.tile_key != key);
         let session = self
             .open_tiles
             .iter()
@@ -237,6 +242,10 @@ impl Store {
         let _ = cx;
     }
 
+    /// Mirrors the queue's entries for this tile's session into the tile's
+    /// own row list, in queue order. The strip draws exactly these keys, so
+    /// opening a chat, enqueueing a prompt or draining one all move the UI
+    /// from this one projection.
     pub(super) fn show_queued_for(&mut self, tile_key: &str) {
         let Some(session_id) = self
             .tile_by_key(tile_key)
@@ -251,12 +260,41 @@ impl Store {
             .map(|e| e.key)
             .collect();
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
-            for key in keys {
-                if !tile.queue_rows.contains(&key) {
-                    tile.queue_rows.push(key);
-                }
-            }
+            tile.queue_rows = keys;
         }
+    }
+
+    /// Parks one prompt in the production queue for a busy session and shows
+    /// it on the tile right away. `front` preserves the order of a drained or
+    /// steered prompt that the runtime still refused as busy; a fresh send
+    /// joins the back of that session's queue.
+    pub(super) fn enqueue_prompt(
+        &mut self,
+        tile_key: &str,
+        session_id: &str,
+        text: String,
+        attachments: Vec<AttachmentItem>,
+        front: bool,
+    ) -> usize {
+        let key = self.next_key;
+        self.next_key += 1;
+        let entry = QueueEntry {
+            session_id: session_id.to_string(),
+            text,
+            attachments,
+            key,
+        };
+        let insert_at = if front {
+            self.queue
+                .iter()
+                .position(|queued| queued.session_id == session_id)
+                .unwrap_or(self.queue.len())
+        } else {
+            self.queue.len()
+        };
+        self.queue.insert(insert_at, entry);
+        self.show_queued_for(tile_key);
+        key
     }
 
     // ---- sending ----
@@ -407,15 +445,19 @@ impl Store {
             return;
         };
         let entry = self.queue[index].clone();
-        let Some(tile_key) = self.tile_by_session.get(&entry.session_id).cloned() else {
-            return;
-        };
+        let tile_key = self.tile_by_session.get(&entry.session_id).cloned();
         if !self.is_busy(&entry.session_id) {
             // nothing running anymore: dispatch it right away
+            let Some(tile_key) = tile_key else {
+                // closed chat: keep the prompt queued until its chat reopens
+                return;
+            };
             self.queue.remove(index);
             if let Some(tile) = self.tile_by_key_mut(&tile_key) {
                 tile.queue_rows.retain(|k| *k != queue_key);
             }
+            self.drain_parked_by_session.remove(&entry.session_id);
+            self.steer_requested_by_session.remove(&entry.session_id);
             let choice = self
                 .tile_by_key(&tile_key)
                 .map(attached_choice)
@@ -426,16 +468,37 @@ impl Store {
                 entry.text,
                 entry.attachments,
                 choice,
+                true,
                 cx,
             );
             return;
         }
-        // put it in front; the running turn's idle then sends this one first
-        if index > 0 {
-            self.queue.remove(index);
-            self.queue.insert(0, entry.clone());
+        // put it in front of its own session's queue; the running turn's idle
+        // then sends this one first, without jumping ahead of another chat.
+        let first_same = self
+            .queue
+            .iter()
+            .position(|queued| queued.session_id == entry.session_id)
+            .unwrap_or(index);
+        if first_same != index {
+            let steered = self.queue.remove(index);
+            self.queue.insert(first_same, steered);
+            if let Some(tile_key) = tile_key.as_deref() {
+                self.show_queued_for(tile_key);
+            }
         }
-        self.abort_tile(&tile_key, cx);
+        // Steer means abort the running turn and send this next. A chat whose
+        // tile was closed still has a session mapping, so cancel by session.
+        if let Some(tile_key) = tile_key {
+            self.abort_tile(&tile_key, cx);
+        } else {
+            self.runtime_cancel_session(&entry.session_id, cx);
+        }
+        // The cancel above was issued as a plain Stop; mark it as Steer so
+        // its idle/terminal completion drains the chosen front entry.
+        self.drain_parked_by_session.remove(&entry.session_id);
+        self.steer_requested_by_session
+            .insert(entry.session_id.clone());
     }
 
     /// Edit: pull a queued prompt back into the composer, dropping it from the queue.
@@ -443,23 +506,38 @@ impl Store {
         let Some(index) = self.queue.iter().position(|e| e.key == queue_key) else {
             return;
         };
+        let Some(tile_key) = self
+            .tile_by_session
+            .get(&self.queue[index].session_id)
+            .cloned()
+        else {
+            // the chat is closed: keep the prompt queued until it reopens
+            return;
+        };
         let entry = self.queue.remove(index);
-        if let Some(tile_key) = self.tile_by_session.get(&entry.session_id).cloned()
-            && let Some(tile) = self.tile_by_key_mut(&tile_key)
-        {
+        if let Some(tile) = self.tile_by_key_mut(&tile_key) {
             tile.queue_rows.retain(|k| *k != queue_key);
             tile.set_input_direct(entry.text.clone());
             for attachment in entry.attachments {
                 tile.attachments.push(attachment);
             }
         }
+        self.clear_parked_if_queue_empty(&entry.session_id);
         self.repaint(cx);
     }
 
     pub fn remove_queued(&mut self, queue_key: usize, cx: &mut Context<Self>) {
+        let session = self
+            .queue
+            .iter()
+            .find(|entry| entry.key == queue_key)
+            .map(|entry| entry.session_id.clone());
         self.queue.retain(|e| e.key != queue_key);
         for tile in &mut self.open_tiles {
             tile.queue_rows.retain(|k| *k != queue_key);
+        }
+        if let Some(session) = session {
+            self.clear_parked_if_queue_empty(&session);
         }
         self.repaint(cx);
     }
@@ -474,32 +552,74 @@ impl Store {
         for key in keys {
             self.remove_queued_inner(key);
         }
+        for session in session_ids {
+            self.drain_parked_by_session.remove(session);
+            self.steer_requested_by_session.remove(session);
+        }
     }
 
     fn remove_queued_inner(&mut self, key: usize) {
+        let session = self
+            .queue
+            .iter()
+            .find(|entry| entry.key == key)
+            .map(|entry| entry.session_id.clone());
         self.queue.retain(|e| e.key != key);
         for tile in &mut self.open_tiles {
             tile.queue_rows.retain(|k| *k != key);
+        }
+        if let Some(session) = session {
+            self.clear_parked_if_queue_empty(&session);
+        }
+    }
+
+    fn clear_parked_if_queue_empty(&mut self, session_id: &str) {
+        if !self
+            .queue
+            .iter()
+            .any(|entry| entry.session_id == session_id)
+        {
+            self.drain_parked_by_session.remove(session_id);
         }
     }
 
     /// Sends the oldest queued message after that chat finishes its turn; called on session.idle.
     pub(super) fn try_drain_queue(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.has_runtime(session_id) || self.is_busy(session_id) {
+        self.drain_queue(session_id, cx, false);
+    }
+
+    /// An explicit user send with queued prompts resumes the oldest one even
+    /// when the workspace's runtime is currently down: `run-prompt` is what
+    /// wakes/respawns the harness, so the user path must not wait for a
+    /// connected runtime that only a successful send can restore.
+    pub(super) fn resume_user_queue(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.drain_queue(session_id, cx, true);
+    }
+
+    fn drain_queue(&mut self, session_id: &str, cx: &mut Context<Self>, force_user: bool) {
+        if force_user {
+            self.drain_parked_by_session.remove(session_id);
+            self.steer_requested_by_session.remove(session_id);
+        }
+        if self.drain_parked_by_session.contains(session_id) {
+            return; // an explicit plain Stop parked this chat's queue
+        }
+        if (!force_user && !self.has_runtime(session_id)) || self.is_busy(session_id) {
             return; // busy: a steered prompt already took over; the rest stay queued
         }
         let Some(index) = self.queue.iter().position(|e| e.session_id == session_id) else {
             return;
         };
-        let entry = self.queue.remove(index);
-        if let Some(tile_key) = self.tile_by_session.get(session_id).cloned()
-            && let Some(tile) = self.tile_by_key_mut(&tile_key)
-        {
-            tile.queue_rows.retain(|k| *k != entry.key);
-        }
+        // The chat's tile was closed while this prompt waited: keep it in the
+        // queue (not lost) and let the reopen path drain it once the chat is
+        // open again.
         let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {
             return;
         };
+        let entry = self.queue.remove(index);
+        if let Some(tile) = self.tile_by_key_mut(&tile_key) {
+            tile.queue_rows.retain(|k| *k != entry.key);
+        }
         let choice = self
             .tile_by_key(&tile_key)
             .map(attached_choice)
@@ -510,6 +630,7 @@ impl Store {
             entry.text,
             entry.attachments,
             choice,
+            true,
             cx,
         );
     }
@@ -747,7 +868,7 @@ impl Store {
             }
             tile.selected_variant = Some(next);
         }
-        self.persist_composer();
+        self.persist_composer_for(Some(tile_key));
         self.repaint(cx);
     }
 
@@ -767,7 +888,7 @@ impl Store {
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_agent = Some(next);
         }
-        self.persist_composer();
+        self.persist_composer_for(Some(tile_key));
     }
 }
 

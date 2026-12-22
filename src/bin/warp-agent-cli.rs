@@ -47,9 +47,9 @@ Commands:
                            list durable runs newest-first (default 20; 0 = all)
   runs show <RUN> [--json] show one durable run snapshot (result included)
   cancel <RUN> [--json]    cancel a durable run (passive; waits when pending)
-  workspace list [--json]  runtime workspaces from the host status
+  workspace list [--json]  durable runtime workspaces from host status (not GUI-only folders)
   workspace open <PATH> [--json]
-                           ask an attached GUI to open a workspace (auto-starts host)
+                           open in the attached GUI; does not register a runtime workspace
   chat list [--harness ID] [--json]
                            runtime-owned chats (external/hidden excluded)
   chat show <SESSION> [--json]
@@ -399,6 +399,14 @@ fn spawn_serve() -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // A parent capturing `start`'s output (test harness, PowerShell, ...)
+        // hands this process inheritable stdout/stderr pipes. `serve` is meant
+        // to be detached with NUL stdio, but `Command::spawn` also lets it
+        // inherit every other inheritable handle unless we clear the flag on
+        // our own standard handles first. Otherwise the pipe's write end stays
+        // open in `serve` for as long as the host lives and the capturing
+        // parent waits forever for EOF even though `start` already exited.
+        detach_standard_handle_inheritance();
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command
@@ -409,6 +417,37 @@ fn spawn_serve() -> Result<(), String> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// Clear `HANDLE_FLAG_INHERIT` on this process's three standard handles so a
+/// detached child cannot keep a capturing parent's stdout/stderr pipes open.
+/// The handles stay usable in this process; `serve` gets fresh NUL handles
+/// from its explicit `Stdio::null()` configuration.
+#[cfg(windows)]
+fn detach_standard_handle_inheritance() {
+    use std::os::windows::io::AsRawHandle as _;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    let invalid_handle = -1isize as *mut core::ffi::c_void;
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() || handle == invalid_handle {
+            continue;
+        }
+        // SAFETY: standard handles are valid kernel handle values for this
+        // process; clearing only the inherit flag neither closes the handle
+        // nor changes where this process's own stdio writes go.
+        unsafe {
+            let _ = SetHandleInformation(handle as *mut core::ffi::c_void, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 fn stop_command(rest: &[String]) -> ExitCode {

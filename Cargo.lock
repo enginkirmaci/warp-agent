@@ -8230,6 +8230,7 @@ dependencies = [
  "tracing-appender",
  "warpui-kit-build",
  "warpui-kit-platform",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

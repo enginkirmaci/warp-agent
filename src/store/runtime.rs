@@ -120,8 +120,8 @@ impl Store {
             .spawn(move || {
                 let result = make(sender).recv_blocking();
                 let outcome = match tag {
-                    RuntimeOutcomeTag::Prompt { tile_key } => {
-                        RuntimeOutcome::Prompt { tile_key, result }
+                    RuntimeOutcomeTag::Prompt { prompt } => {
+                        RuntimeOutcome::Prompt { prompt, result }
                     }
                     RuntimeOutcomeTag::Settings => RuntimeOutcome::Settings { result },
                     RuntimeOutcomeTag::AskReply { kind, id, is_auto } => RuntimeOutcome::AskReply {
@@ -315,14 +315,29 @@ impl Store {
 
     fn on_runtime_outcome(&mut self, outcome: RuntimeOutcome, cx: &mut Context<Self>) {
         match outcome {
-            RuntimeOutcome::Prompt { tile_key, result } => match result {
+            RuntimeOutcome::Prompt { prompt, result } => match result {
                 Ok(value) => {
+                    let tile_key = prompt.tile_key.clone();
+                    let bound_on_send = prompt.session.is_some();
                     let run = value
                         .get("run")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
                     if run.is_empty() {
+                        if bound_on_send
+                            || self
+                                .tile_by_key(&tile_key)
+                                .is_some_and(|tile| tile.session_id.is_some())
+                        {
+                            self.prompt_in_flight.remove(&tile_key);
+                        }
+                        return;
+                    }
+                    if self.runtime_superseded_runs.contains(&run) {
+                        // A newer prompt already replaced this run on the tile:
+                        // ignore its late admission ack rather than reviving
+                        // the old run as the tile's latest.
                         return;
                     }
                     let entry = self.runtime_runs.entry(run.clone()).or_default();
@@ -332,12 +347,14 @@ impl Store {
                     self.runtime_latest_run_by_tile
                         .insert(tile_key.clone(), run.clone());
                     self.runtime_tile_runs.insert(run.clone(), tile_key.clone());
+                    let tile_has_session = self
+                        .tile_by_key(&tile_key)
+                        .is_some_and(|tile| tile.session_id.is_some());
                     if let Some(session) = known_session {
+                        self.prompt_in_flight.remove(&tile_key);
+                        self.pending_draft_runs.remove(&run);
                         self.runtime_session_runs.insert(session.clone(), run);
-                        let has_session = self
-                            .tile_by_key(&tile_key)
-                            .is_some_and(|tile| tile.session_id.is_some());
-                        if !has_session {
+                        if !tile_has_session {
                             let harness = self
                                 .tile_by_key(&tile_key)
                                 .map(|tile| tile.harness.clone())
@@ -362,21 +379,45 @@ impl Store {
                                 known_workspace.as_deref(),
                                 cx,
                             );
+                            self.remember_session_composer(&session);
                         }
+                    } else if bound_on_send || tile_has_session {
+                        // A bound prompt needs no session discovery; a draft
+                        // whose run-state already named its session does not
+                        // either. Anything else waits for run-state below.
+                        self.prompt_in_flight.remove(&tile_key);
+                    } else if self.tile_by_key(&tile_key).is_none() {
+                        // The draft tile closed while its prompt was accepted.
+                        self.prompt_in_flight.remove(&tile_key);
+                    } else {
+                        let reply_terminal = value
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .is_some_and(|state| {
+                                matches!(
+                                    state,
+                                    "completed" | "failed" | "interrupted" | "cancelled"
+                                )
+                            });
+                        if reply_terminal || self.runtime_seen_runs.contains(&run) {
+                            // The run ended before it ever named a session: no
+                            // run-state will bind this draft later, so roll
+                            // back instead of leaving the tile gated forever.
+                            self.prompt_in_flight.remove(&tile_key);
+                            self.handle_rejected_prompt(
+                                prompt,
+                                "the run ended before a chat session was created".into(),
+                                cx,
+                            );
+                            return;
+                        }
+                        // Accepted and still running without a session yet:
+                        // keep the refusal metadata by run id so a terminal
+                        // run-state that never names a session can roll back.
+                        self.pending_draft_runs.insert(run, prompt);
                     }
                 }
-                Err(error) => {
-                    if let Some(tile) = self.tile_by_key(&tile_key) {
-                        let key = tile.key.clone();
-                        self.tile_note(
-                            &key,
-                            &format!("Prompt was not accepted: {error}"),
-                            true,
-                            cx,
-                        );
-                    }
-                    self.runtime_fail(error.to_string(), cx);
-                }
+                Err(error) => self.handle_rejected_prompt(prompt, error.to_string(), cx),
             },
             RuntimeOutcome::Settings { result } => self.runtime_apply_settings_result(result, cx),
             RuntimeOutcome::Models { result } => match result {
@@ -432,9 +473,14 @@ impl Store {
                         },
                         cx,
                     );
-                    for (text, failed) in notes {
+                    for note in notes {
                         if let Some(tile_key) = self.tile_by_session.get(&session_id).cloned() {
-                            self.tile_note(&tile_key, &text, failed, cx);
+                            self.tile_note(&tile_key, &note.text, note.failed, cx);
+                            if let Some(run) = note.run.as_deref() {
+                                // The queued recovered note reached its chat's
+                                // tile: only now is the run durably handled.
+                                self.persist_handled_run(run);
+                            }
                         }
                     }
                 }
@@ -468,7 +514,14 @@ impl Store {
                 });
                 let text = runtime_recovered_note(&run, &state, &detail);
                 let failed = matches!(state.as_str(), "failed" | "interrupted" | "cancelled");
-                self.runtime_recovered_note(&session, &text, failed, cx);
+                let delivered =
+                    self.runtime_recovered_note(&session, &text, failed, Some(&run), cx);
+                // Only a note applied to an open tile makes the run durably
+                // handled. A queued closed-chat note persists when its
+                // transcript loads, so quitting before then recovers it again.
+                if delivered {
+                    self.persist_handled_run(&run);
+                }
             }
             RuntimeOutcome::Snapshots { result } => match result {
                 Ok(snapshots) => {
@@ -548,6 +601,124 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// Rolls back the optimistic half of a rejected `run-prompt`. A concurrent
+    /// busy refusal keeps the message by parking it back in the queue; any
+    /// other refusal gives the text and attachments back to the composer when
+    /// the tile is still open and leaves one error note on that tile.
+    fn handle_rejected_prompt(
+        &mut self,
+        prompt: PendingPrompt,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingPrompt {
+            tile_key,
+            session,
+            user_key,
+            payload,
+            prior_payload,
+            prior_turn_start,
+            from_queue,
+        } = prompt;
+        // The runtime refuses a follow-up while it still owns a running turn.
+        // That refusal is not a lost message and not the end of the original
+        // turn: its spinner, Stop button, retry payload and turn start stay.
+        let busy = error.to_ascii_lowercase().contains("already running");
+        // The optimistic user bubble is not in the server's transcript.
+        if let Some(user_key) = user_key
+            && let Some(tile) = self.tile_by_key_mut(&tile_key)
+        {
+            tile.items.retain(|item| {
+                !matches!(item.as_ref(), ChatItem::UserMessage { key, .. } if *key == user_key)
+            });
+        }
+        if busy && let Some(session_id) = session {
+            // Restore what this optimistic dispatch replaced on the still-
+            // running original turn, then park the refused prompt in the
+            // production queue. A drained entry goes back to the front so
+            // prompt order survives a concurrent turn boundary.
+            match prior_payload {
+                Some(prior) => {
+                    self.last_prompt_by_session
+                        .insert(session_id.clone(), prior);
+                }
+                None => {
+                    self.last_prompt_by_session.remove(&session_id);
+                }
+            }
+            if let Some(prior_start) = prior_turn_start {
+                self.turn_start_by_session
+                    .insert(session_id.clone(), prior_start);
+            }
+            self.prompt_in_flight.remove(&tile_key);
+            self.enqueue_prompt(
+                &tile_key,
+                &session_id,
+                payload.text,
+                payload.attachments,
+                from_queue,
+            );
+            self.repaint(cx);
+            return;
+        }
+        // Any other refusal is this attempt's failure alone: clear the
+        // optimistic run state and retry payload it installed.
+        if let Some(session_id) = session.as_deref() {
+            self.last_prompt_by_session.remove(session_id);
+            self.turn_start_by_session.remove(session_id);
+            self.set_running(Some(session_id), false);
+        }
+        self.prompt_in_flight.remove(&tile_key);
+        // Any other refusal: put the unsent message back in the composer
+        // instead of dropping it with the retracted bubble.
+        let tile_open = if let Some(tile) = self.tile_by_key_mut(&tile_key) {
+            if tile.input.trim().is_empty() {
+                tile.input = payload.text.clone();
+                tile.history_index = 0;
+                tile.reset_history();
+            }
+            for attachment in &payload.attachments {
+                if !tile
+                    .attachments
+                    .iter()
+                    .any(|known| known.key == attachment.key)
+                {
+                    tile.attachments.push(attachment.clone());
+                }
+            }
+            true
+        } else {
+            false
+        };
+        if !tile_open && let Some(session_id) = session.as_deref() {
+            // The chat was closed while its prompt was in flight: keep the
+            // text as its saved draft so reopening restores the composer.
+            let empty = self
+                .ui
+                .drafts
+                .get(session_id)
+                .is_none_or(|draft| draft.trim().is_empty());
+            if empty {
+                self.ui
+                    .drafts
+                    .insert(session_id.to_string(), payload.text.clone());
+                self.ui.save();
+            }
+        }
+        self.last_runtime_error = Some(error.clone());
+        if tile_open {
+            self.tile_note(
+                &tile_key,
+                &format!("Prompt was not accepted: {error}"),
+                true,
+                cx,
+            );
+        } else {
+            self.runtime_fail(error, cx);
+        }
+        self.repaint(cx);
     }
 
     /// Fetch the runs snapshot after (re)attach and recover visible terminal
@@ -639,13 +810,18 @@ impl Store {
             .any(|workspace| workspace.state.open_sessions.iter().any(|id| id == session))
     }
 
+    /// Adds a recovered terminal note to its open tile or queues it for a
+    /// closed-but-visible chat. Returns true only when the note was applied
+    /// directly to an open tile; a queued note returns false and its run is
+    /// persisted as handled when the transcript outcome delivers it.
     fn runtime_recovered_note(
         &mut self,
         session: &str,
         text: &str,
         failed: bool,
+        run: Option<&str>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if let Some(tile_key) = self.tile_by_session.get(session).cloned() {
             let exists = self.tile_by_key(&tile_key).is_some_and(|tile| {
                 tile.items.iter().any(|item| {
@@ -657,7 +833,7 @@ impl Store {
                 self.tile_note(&tile_key, text, failed, cx);
             }
             self.runtime_recovered_notes.remove(session);
-            return;
+            return true;
         }
         if self.workspace_visible_session(session) {
             // Closed but visible chat: keep the recovered note until its tile is
@@ -665,13 +841,18 @@ impl Store {
             self.runtime_recovered_notes
                 .entry(session.to_string())
                 .or_default()
-                .push((text.to_string(), failed));
+                .push(RecoveredNote {
+                    text: text.to_string(),
+                    failed,
+                    run: run.map(str::to_string),
+                });
             if self.workspace_open_session(session) {
                 self.runtime_open_session(session, cx);
             }
         } else {
             let _ = self.runtime_recovered_notes.remove(session);
         }
+        false
     }
 
     fn runtime_maybe_ensure(&mut self, _cx: &mut Context<Self>) {
@@ -713,6 +894,10 @@ impl Store {
         self.runtime_intentional_shutdown = false;
         self.runtime_ensure_attempts = 0;
         self.runtime_ensuring = false;
+        // Pending prompt workers from the old connection cannot be trusted to
+        // answer on this one; a fresh connection starts with no stale gate.
+        self.prompt_in_flight.clear();
+        self.pending_draft_runs.clear();
         self.request_runtime_snapshots(cx);
     }
 
@@ -760,6 +945,7 @@ impl Store {
             self.running_by_session.remove(id);
             self.turn_start_by_session.remove(id);
             self.user_stopped_by_session.remove(id);
+            self.stopped_note_by_session.remove(id);
             self.drop_pending(std::slice::from_ref(id));
             self.drop_retries(std::slice::from_ref(id));
             for workspace in &mut self.workspaces {
@@ -929,6 +1115,12 @@ impl Store {
                         healthy: None,
                     },
                 );
+                // A replacement managed child can come up after its workspace
+                // was reported disconnected (and its failed stream note was
+                // written). The fresh connected snapshot is then the recovery
+                // signal that settles that note; do not leave a stale red
+                // "Event stream is down." over a healthy, working chat.
+                self.settle_reconnect_note(&path, cx);
             } else {
                 self.runtimes.remove(&path);
             }
@@ -1172,7 +1364,20 @@ impl Store {
         if changed && !self.runtime_reconciling {
             self.save_state();
         }
-        self.restore_previous_session(cx);
+        self.reconcile_open_sessions(cx);
+        // A reconnect or a status snapshot can be the first proof that a
+        // session went idle (its idle/terminal frame was lost). Queued prompts
+        // for an open, live, not-busy session drain from this authoritative
+        // state; a queue parked by an explicit Stop stays parked.
+        let mut queued_sessions = Vec::new();
+        for entry in &self.queue {
+            if !queued_sessions.contains(&entry.session_id) {
+                queued_sessions.push(entry.session_id.clone());
+            }
+        }
+        for session in queued_sessions {
+            self.try_drain_queue(&session, cx);
+        }
         self.repaint(cx);
     }
 
@@ -1343,12 +1548,18 @@ impl Store {
         }
         let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
         if matches!(state, "completed" | "failed" | "interrupted" | "cancelled") {
+            let already_handled = self.runtime_seen_runs.contains(run);
+            // A recovered detail dispatched from a snapshot owns delivery: the
+            // run is persisted only once its note reaches an open tile.
+            let recovery_pending = self.runtime_recovered_runs.contains(run);
             self.runtime_seen_runs.insert(run.to_string());
+            let mut recovery_note_undelivered = false;
             // A terminal frame that raced snapshot reconciliation was buffered
             // and replayed: surface its result/reason as a recovered note when
             // no live transcript stream was observed for it.
             if self.runtime_replaying_pushes
-                && !self.runtime_recovered_runs.contains(run)
+                && !already_handled
+                && !recovery_pending
                 && let Some(session) = session
             {
                 let result = frame.get("result").and_then(Value::as_str).unwrap_or("");
@@ -1358,8 +1569,19 @@ impl Store {
                     let detail = json!({"result": result, "error": error});
                     let text = runtime_recovered_note(run, state, &detail);
                     let failed = matches!(state, "failed" | "interrupted" | "cancelled");
-                    self.runtime_recovered_note(session, &text, failed, cx);
+                    let delivered =
+                        self.runtime_recovered_note(session, &text, failed, Some(run), cx);
+                    // A note queued for a closed-but-visible chat (or dropped
+                    // because the chat is not visible yet) is persisted only
+                    // when its Transcript outcome applies it to a tile.
+                    recovery_note_undelivered = !delivered;
                 }
+            }
+            // A terminal frame observed live (or replayed with no pending or
+            // undelivered recovered note) is handled now: remember it across
+            // GUI relaunches so it never returns as a "Recovered result" note.
+            if !already_handled && !recovery_pending && !recovery_note_undelivered {
+                self.persist_handled_run(run);
             }
         }
         let tile_key = self
@@ -1374,6 +1596,14 @@ impl Store {
             .filter(|key| !key.is_empty())
             .or_else(|| session.and_then(|session| self.tile_by_session.get(session).cloned()));
         if let Some(tile_key) = tile_key {
+            if self.runtime_superseded_runs.contains(run) {
+                // A newer prompt already replaced this run on the tile. Its
+                // late terminal frame must not clear the new prompt's
+                // optimistic Running state or trigger the next queue drain.
+                return;
+            }
+            let terminal = matches!(state, "completed" | "failed" | "interrupted" | "cancelled");
+            let session_was_running = session.is_some_and(|sid| self.is_busy(sid));
             self.runtime_tile_runs
                 .insert(run.to_string(), tile_key.clone());
             self.runtime_latest_run_by_tile
@@ -1425,8 +1655,49 @@ impl Store {
                     .map(HarnessId::new)
                     .unwrap_or_else(|| self.settings.default_harness_id());
                 self.runtime_register_session(session, &harness, workspace, cx);
+                self.remember_session_composer(session);
+                // The draft's first prompt now has its session: later Enters
+                // queue against it as a normal bound chat.
+                self.prompt_in_flight.remove(&tile_key);
+                self.pending_draft_runs.remove(run);
+            } else if matches!(state, "completed" | "failed" | "interrupted" | "cancelled") {
+                // A run can terminate without ever naming a session (failed
+                // before session creation, or cancelled while queued). It will
+                // never bind this draft later, so release the gate now and
+                // give the unsent prompt back to the composer.
+                self.prompt_in_flight.remove(&tile_key);
+                if let Some(pending) = self.pending_draft_runs.remove(run) {
+                    self.handle_rejected_prompt(
+                        pending,
+                        "the run ended before a chat session was created".into(),
+                        cx,
+                    );
+                }
             }
             self.set_running(session, matches!(state, "queued" | "running" | "waiting"));
+            if terminal {
+                let steer = session.is_some_and(|sid| self.steer_requested_by_session.remove(sid));
+                let stopped = session.is_some_and(|sid| {
+                    let was_stopped = self.user_stopped_by_session.remove(sid);
+                    if was_stopped {
+                        // The SSE idle (and its "stopped in …" note) may still
+                        // follow this terminal frame; remember the stop until
+                        // that turn-duration note consumes it.
+                        self.stopped_note_by_session.insert(sid.to_string());
+                    }
+                    was_stopped
+                });
+                // A terminal run with no following idle (dead child, cancel
+                // while queued, lost SSE idle) is still the turn boundary:
+                // drain the next queued prompt, unless an explicit plain Stop
+                // parked the queue. Only Steer's cancellation bypasses that.
+                if session_was_running
+                    && (!stopped || steer)
+                    && let Some(session) = session
+                {
+                    self.try_drain_queue(session, cx);
+                }
+            }
             self.sync_run_rows();
             self.repaint(cx);
         } else if let Some(session) = session {
@@ -1936,6 +2207,8 @@ impl Store {
         match event {
             ClientEvent::State(ClientState::Disconnected { reason }) => {
                 self.runtime_attached = false;
+                self.prompt_in_flight.clear();
+                self.pending_draft_runs.clear();
                 self.last_runtime_error = Some(reason.clone());
                 self.announce(
                     &format!("Warp Agent runtime disconnected: {reason}"),
@@ -1966,6 +2239,8 @@ impl Store {
             }
             ClientEvent::State(ClientState::Shutdown) => {
                 self.runtime_intentional_shutdown = true;
+                self.prompt_in_flight.clear();
+                self.pending_draft_runs.clear();
                 self.last_runtime_error = Some("the Warp Agent host shut down".into());
             }
             ClientEvent::State(ClientState::Timeout) => {
@@ -2001,6 +2276,8 @@ impl Store {
             ClientEvent::AttachFailed { error } => self.runtime_fail(error, cx),
             ClientEvent::Shutdown { reason } => {
                 self.runtime_intentional_shutdown = true;
+                self.prompt_in_flight.clear();
+                self.pending_draft_runs.clear();
                 self.last_runtime_error =
                     Some(reason.unwrap_or_else(|| "the Warp Agent host shut down".into()));
             }
@@ -2755,6 +3032,7 @@ impl Store {
             .or_else(|| self.tile_ws_key(tile_key))
             .or_else(|| self.draft_workspace(tile_key));
         self.runtime_register_session(&session, harness, path.as_deref(), cx);
+        self.remember_session_composer(&session);
         Some(session)
     }
 
@@ -3020,6 +3298,18 @@ impl Store {
         let existing_session = self
             .tile_by_key(tile_key)
             .and_then(|tile| tile.session_id.clone());
+        if existing_session.is_none() && self.prompt_in_flight.contains(tile_key) {
+            // The draft's first prompt is still waiting for run-state to name
+            // its session. Keep this second message in the composer rather
+            // than firing a second session-less `run-prompt`.
+            self.tile_note_once(
+                tile_key,
+                "Still starting this chat — press Enter again once it is running to queue this message.",
+                cx,
+            );
+            self.repaint(cx);
+            return;
+        }
         if self.runtime_try_slash(tile_key, &text, cx) {
             return;
         }
@@ -3036,11 +3326,61 @@ impl Store {
             tile.history_index = 0;
         }
         self.record_prompt(&text);
-        self.runtime_dispatch_prompt(tile_key, existing_session, text, attachments, choice, cx);
+        if let Some(session_id) = existing_session.clone() {
+            // Keep the bound chat's own picks durable even if this tile was
+            // seeded or restored before the per-session map existed.
+            self.remember_session_composer(&session_id);
+            let has_queued = self.queue.iter().any(|e| e.session_id == session_id);
+            if has_queued {
+                // Older queued prompts keep FIFO order: this new Enter joins
+                // the back and, if the chat is idle (e.g. its queue was parked
+                // by an explicit Stop), it is an explicit user action that
+                // resumes draining from the oldest entry.
+                self.enqueue_prompt(tile_key, &session_id, text, attachments, false);
+                if !self.is_busy(&session_id) {
+                    // Explicit user action: clears any Stop park and skips the
+                    // has_runtime guard so the oldest prompt can wake a dead
+                    // or disconnected harness instead of stranding the queue.
+                    self.resume_user_queue(&session_id, cx);
+                }
+                self.repaint(cx);
+                return;
+            }
+            // A follow-up into a session that is still running waits in the
+            // production queue instead of racing the runtime's busy refusal.
+            // The running set already includes an optimistic in-flight
+            // dispatch, so two quick Enters cannot put two prompts on the
+            // wire at once.
+            if self.is_busy(&session_id) {
+                self.enqueue_prompt(tile_key, &session_id, text, attachments, false);
+                self.repaint(cx);
+                return;
+            }
+        }
+        self.runtime_dispatch_prompt(
+            tile_key,
+            existing_session,
+            text,
+            attachments,
+            choice,
+            false,
+            cx,
+        );
+    }
+
+    /// The workspace a prompt for an already-bound session must carry: the
+    /// session's own workspace, never the global sidebar selection.
+    fn prompt_workspace_for_session(&self, session_id: &str) -> Option<String> {
+        self.workspace_by_session
+            .get(session_id)
+            .cloned()
+            .or_else(|| self.runtime_session_workspace.get(session_id).cloned())
+            .or_else(|| self.effective_workspace_path(session_id))
     }
 
     /// Put one runtime prompt on the wire for a tile: optimistic transcript and
     /// run state, a durable GUI idempotency key, and the run-prompt request.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn runtime_dispatch_prompt(
         &mut self,
         tile_key: &str,
@@ -3048,30 +3388,60 @@ impl Store {
         text: String,
         attachments: Vec<AttachmentItem>,
         choice: crate::harness::ModelChoice,
+        from_queue: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(tile) = self.tile_by_key(tile_key) else {
+        let Some((harness, tile_session, worktree_folder)) =
+            self.tile_by_key(tile_key).map(|tile| {
+                (
+                    tile.harness.clone(),
+                    tile.session_id.clone(),
+                    tile.worktree
+                        .as_ref()
+                        .and_then(|worktree| worktree.folder.clone()),
+                )
+            })
+        else {
             return;
         };
-        let workspace = self
-            .draft_workspace(tile_key)
-            .or_else(|| self.tile_ws_key(tile_key))
-            .or_else(|| self.selected_workspace.clone());
-        let harness = tile.harness.clone();
+        // A bound chat sends to its explicit worktree folder, else to its own
+        // session's workspace. Only a real draft (no session yet) follows the
+        // selected workspace; selecting another workspace must never redirect
+        // a follow-up into the wrong server.
+        let bound = session.is_some() || tile_session.is_some();
+        let workspace = if bound {
+            worktree_folder
+                .or_else(|| {
+                    session
+                        .as_deref()
+                        .and_then(|sid| self.prompt_workspace_for_session(sid))
+                })
+                .or_else(|| {
+                    tile_session
+                        .as_deref()
+                        .and_then(|sid| self.prompt_workspace_for_session(sid))
+                })
+                .or_else(|| self.tile_ws_key(tile_key))
+                .or_else(|| self.selected_workspace.clone())
+        } else {
+            worktree_folder
+                .or_else(|| self.draft_parent_workspace(tile_key))
+                .or_else(|| self.tile_ws_key(tile_key))
+                .or_else(|| self.selected_workspace.clone())
+        };
+        let payload = PromptPayload {
+            text: text.clone(),
+            attachments,
+            model: choice.model.clone(),
+            variant: choice.variant.clone(),
+            agent: choice.agent.clone(),
+            attempts: 0,
+        };
         let key = self.next_key;
         self.next_key += 1;
-        if let Some(tile) = self.tile_by_key_mut(tile_key)
-            && !text.trim().is_empty()
-        {
-            tile.items.push(Arc::new(ChatItem::UserMessage {
-                key,
-                text: text.clone(),
-                created_ms: 0,
-            }));
-        }
         let request = RunPrompt {
             prompt: text.clone(),
-            workspace: workspace.clone(),
+            workspace,
             session: session.clone(),
             harness: Some(harness.as_str().to_string()),
             model: choice.model.clone(),
@@ -3080,35 +3450,81 @@ impl Store {
             background: false,
             idempotency: Some(format!("gui-{}-{}", std::process::id(), key)),
         };
-        if let Some(session) = &session {
-            self.last_prompt_by_session.insert(
-                session.clone(),
-                PromptPayload {
-                    text,
-                    attachments,
-                    model: choice.model,
-                    variant: choice.variant,
-                    agent: choice.agent,
-                    attempts: 0,
-                },
-            );
-            self.set_running(Some(session), true);
+        let Some(sender) = self.client.clone() else {
+            // No attached runtime to answer: roll back before creating any
+            // optimistic bubble or run state, handing the message back to the
+            // composer with one named error.
+            let pending = PendingPrompt {
+                tile_key: tile_key.to_string(),
+                session: None,
+                user_key: None,
+                payload,
+                prior_payload: None,
+                prior_turn_start: None,
+                from_queue,
+            };
+            self.handle_rejected_prompt(pending, "not connected to the runtime".into(), cx);
+            return;
+        };
+        let user_key = if !text.trim().is_empty() {
+            if let Some(tile) = self.tile_by_key_mut(tile_key) {
+                tile.items.push(Arc::new(ChatItem::UserMessage {
+                    key,
+                    text: text.clone(),
+                    created_ms: 0,
+                }));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        // A new prompt on this tile supersedes the run that was mapped there:
+        // a late terminal frame for that older run must not clear this
+        // prompt's optimistic state or drain another queue entry.
+        if let Some(previous_run) = self.runtime_latest_run_by_tile.get(tile_key).cloned() {
+            self.runtime_superseded_runs.insert(previous_run);
+        }
+        if let Some(session_id) = &session {
+            // A direct user send resumes a queue that an explicit Stop parked.
+            self.drain_parked_by_session.remove(session_id);
+            self.steer_requested_by_session.remove(session_id);
+            self.stopped_note_by_session.remove(session_id);
+        }
+        let prior_payload = session
+            .as_ref()
+            .and_then(|session_id| self.last_prompt_by_session.get(session_id).cloned());
+        let prior_turn_start = session
+            .as_ref()
+            .and_then(|session_id| self.turn_start_by_session.get(session_id).copied());
+        if let Some(session_id) = &session {
+            self.last_prompt_by_session
+                .insert(session_id.clone(), payload.clone());
+            self.set_running(Some(session_id), true);
             self.turn_start_by_session
-                .insert(session.clone(), Instant::now());
+                .insert(session_id.clone(), Instant::now());
+        } else {
+            // The first send of a draft has no session id until run-state
+            // arrives; remember that this tile already has a prompt on the
+            // wire so a second Enter cannot start a second session.
+            self.prompt_in_flight.insert(tile_key.to_string());
         }
-        if let Some(sender) = self.client.clone() {
-            let tx = self.runtime_tx.clone();
-            let tile_key_string = tile_key.to_string();
-            Self::spawn_reply(
-                cx,
-                sender,
-                tx,
-                RuntimeOutcomeTag::Prompt {
-                    tile_key: tile_key_string,
-                },
-                move |sender| sender.run_prompt(request),
-            );
-        }
+        let pending = PendingPrompt {
+            tile_key: tile_key.to_string(),
+            session: session.clone(),
+            user_key,
+            payload,
+            prior_payload,
+            prior_turn_start,
+            from_queue,
+        };
+        let tx = self.runtime_tx.clone();
+        Self::spawn_reply(
+            cx,
+            sender,
+            tx,
+            RuntimeOutcomeTag::Prompt { prompt: pending },
+            move |sender| sender.run_prompt(request),
+        );
         self.repaint(cx);
     }
 
@@ -3133,6 +3549,7 @@ impl Store {
             payload.text.clone(),
             payload.attachments.clone(),
             choice,
+            false,
             cx,
         );
     }
@@ -3142,6 +3559,17 @@ impl Store {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
+        // Plain Stop parks the queue: its completion must not auto-send the
+        // next queued prompt. Steer calls this too and marks its intent right
+        // after, so only an explicit Steer resumes draining.
+        self.steer_requested_by_session.remove(session_id);
+        if self
+            .queue
+            .iter()
+            .any(|entry| entry.session_id == session_id)
+        {
+            self.drain_parked_by_session.insert(session_id.to_string());
+        }
         let latest = self
             .tile_by_session
             .get(session_id)
@@ -3201,7 +3629,7 @@ impl Store {
 
 enum RuntimeOutcomeTag {
     Prompt {
-        tile_key: String,
+        prompt: PendingPrompt,
     },
     Settings,
     AskReply {
@@ -3392,4 +3820,116 @@ fn runtime_part_json(frame: &Value, data: &Value) -> Value {
         _ => {}
     }
     part
+}
+
+#[cfg(test)]
+mod prompt_rollback_tests {
+    use super::*;
+    use crate::store::test_support::{HomeGuard, lock_home, test_store};
+
+    fn payload(text: &str, attempts: u32) -> PromptPayload {
+        PromptPayload {
+            text: text.to_string(),
+            attachments: Vec::new(),
+            model: None,
+            variant: None,
+            agent: None,
+            attempts,
+        }
+    }
+
+    /// A follow-up refused as `already running` must not wipe the original
+    /// turn's Running state, retry payload or turn start. Only this attempt's
+    /// optimistic bubble is retracted and the message returns to the queue.
+    #[gpui_kit::gpui::test]
+    fn busy_rejection_preserves_the_original_running_turn_state(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let store = test_store(cx);
+        store.update(cx, |store, cx| {
+            let key = store.seed_probe_tile("/tmp/work", "s-1", "Chat", Vec::new(), true, cx);
+            // The original running turn's saved facts.
+            let prior_payload = payload("original prompt", 2);
+            store
+                .last_prompt_by_session
+                .insert("s-1".into(), prior_payload.clone());
+            let prior_start = Instant::now() - Duration::from_secs(4);
+            store.turn_start_by_session.insert("s-1".into(), prior_start);
+            // What this optimistic follow-up dispatch overwrote them with.
+            let user_key = store.next_key;
+            store.next_key += 1;
+            store.tile_by_key_mut(&key).unwrap().items.push(Arc::new(
+                ChatItem::UserMessage {
+                    key: user_key,
+                    text: "follow-up".into(),
+                    created_ms: 0,
+                },
+            ));
+            let follow_up = payload("follow-up", 0);
+            store
+                .last_prompt_by_session
+                .insert("s-1".into(), follow_up.clone());
+            store
+                .turn_start_by_session
+                .insert("s-1".into(), Instant::now());
+            store.set_running(Some("s-1"), true);
+            let pending = PendingPrompt {
+                tile_key: key.clone(),
+                session: Some("s-1".into()),
+                user_key: Some(user_key),
+                payload: follow_up,
+                prior_payload: Some(prior_payload),
+                prior_turn_start: Some(prior_start),
+                from_queue: true,
+            };
+            store.handle_rejected_prompt(
+                pending,
+                "unavailable: session s-1 in harness opencode is already running".into(),
+                cx,
+            );
+
+            let tile = store.tile_by_key(&key).expect("tile");
+            assert!(
+                !tile
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.as_ref(), ChatItem::UserMessage { text, .. } if text == "follow-up")),
+                "the refused optimistic bubble is retracted"
+            );
+            assert!(
+                store.is_busy("s-1"),
+                "the original running turn keeps its Running/Stop state"
+            );
+            let restored = store
+                .last_prompt_by_session
+                .get("s-1")
+                .expect("the original retry payload survives");
+            assert_eq!(restored.text, "original prompt");
+            assert_eq!(restored.attempts, 2);
+            assert_eq!(
+                store.turn_start_by_session.get("s-1").copied(),
+                Some(prior_start),
+                "the original turn's start time is restored"
+            );
+            assert_eq!(store.queue.len(), 1);
+            assert_eq!(store.queue[0].text, "follow-up");
+            assert_eq!(store.queue[0].session_id, "s-1");
+            assert_eq!(
+                tile.queue_rows,
+                vec![store.queue[0].key],
+                "the refused prompt is visibly queued on its tile"
+            );
+            assert!(
+                store.last_runtime_error.is_none(),
+                "a concurrent busy refusal is not a red runtime error"
+            );
+            assert!(
+                !tile.items.iter().any(|item| matches!(
+                    item.as_ref(),
+                    ChatItem::SystemNote { is_error: true, .. }
+                )),
+                "no error note is added for the still-running original turn"
+            );
+        });
+    }
 }

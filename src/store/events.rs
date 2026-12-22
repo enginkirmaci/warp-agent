@@ -140,19 +140,43 @@ impl Store {
                     // draft tile into open_tiles
                     let key = format!("t{}", self.next_tile_key);
                     self.next_tile_key += 1;
-                    let mut tile = ChatTile::new(
-                        key.clone(),
-                        self.seed_model(),
-                        self.seed_agent(),
-                        self.seed_variant(),
-                    );
+                    // A bound chat restores its own composer picks. Only a
+                    // chat with no saved row falls back to the global seeds.
+                    let saved_choice = self.ui.composer_by_session.get(&session_id).cloned();
+                    let (seed_model, seed_agent, seed_variant) = match &saved_choice {
+                        Some(choice) => (
+                            choice.model.clone(),
+                            choice.agent.clone(),
+                            choice.variant.clone(),
+                        ),
+                        None => (self.seed_model(), self.seed_agent(), self.seed_variant()),
+                    };
+                    let mut tile = ChatTile::new(key.clone(), seed_model, seed_agent, seed_variant);
                     tile.harness = self.session_harness(&session_id);
                     // the chat reopens with the model/variant its last turn ran
-                    // on; the seeds only stand until the transcript says otherwise
+                    // on where the per-session row did not record a real pick;
+                    // the seeds only stand until the transcript says otherwise
                     if let Some((model, variant)) = session_chat_settings(&messages) {
-                        tile.selected_model = Some(model);
-                        tile.selected_variant =
-                            Some(variant.unwrap_or_else(|| DEFAULT_VARIANT_ENTRY.into()));
+                        let saved_real_model = saved_choice.as_ref().is_some_and(|choice| {
+                            choice
+                                .model
+                                .as_deref()
+                                .is_some_and(|model| model != DEFAULT_MODEL_ENTRY)
+                        });
+                        if !saved_real_model {
+                            tile.selected_model = Some(model);
+                        }
+                        // A saved variant (including the explicit "(default)"
+                        // sentinel) is the user's pick for this chat; only a
+                        // row without one takes the transcript's variant.
+                        if saved_choice
+                            .as_ref()
+                            .and_then(|choice| choice.variant.as_ref())
+                            .is_none()
+                        {
+                            tile.selected_variant =
+                                Some(variant.unwrap_or_else(|| DEFAULT_VARIANT_ENTRY.into()));
+                        }
                     }
                     tile.apply_variant_list(
                         &self.variants_by_model,
@@ -181,6 +205,10 @@ impl Store {
                     self.flush_pending_permissions(&session_id, cx);
                     self.flush_pending_questions(&session_id, cx);
                     self.show_queued_for(&key);
+                    // A prompt queued while its chat was closed waited for
+                    // this tile: if the turn already went idle in the
+                    // meantime, the reopen is its draining moment.
+                    self.try_drain_queue(&session_id, cx);
                     // opening a chat sets it active on its workspace and focuses it
                     if let Some(path) = self.workspace_by_session.get(&session_id).cloned()
                         && let Some(ws) = self.workspace_by_path_mut(&path)

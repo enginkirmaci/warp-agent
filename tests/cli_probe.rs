@@ -10,7 +10,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -72,7 +72,8 @@ impl CliEnv {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().expect("run warp-agent-cli")
+        capture_command(self.command(args), Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("run warp-agent-cli {args:?}: {error}"))
     }
 }
 
@@ -84,7 +85,7 @@ impl Drop for CliEnv {
             {
                 break;
             }
-            let _ = self.command(&["stop"]).output();
+            let _ = capture_command(self.command(&["stop"]), Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(50));
         }
         let _ = fs::remove_dir_all(&self.root);
@@ -173,26 +174,90 @@ fn write_clean_settings(env: &CliEnv, fake_executable: &Path) {
     .expect("settings file");
 }
 
-fn wait_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, String> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+fn wait_with_timeout(command: Command, timeout: Duration) -> Result<Output, String> {
+    capture_command(command, timeout)
+}
+
+/// Run one CLI command with bounded wall time, capturing stdout/stderr into
+/// private scratch files instead of pipes. A detached host that accidentally
+/// kept inherited pipe handles open could otherwise keep `Command::output()`
+/// (and PowerShell capture) waiting for EOF after the CLI already exited; file
+/// captures make the wait depend only on the direct child exiting.
+fn capture_command(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let capture_id = CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "warp-agent-cli-capture-{}-{capture_id}",
+        std::process::id()
+    ));
+    let out_path = base.with_extension("out");
+    let err_path = base.with_extension("err");
+    let out_file = fs::File::create(&out_path)
+        .map_err(|error| format!("create stdout capture {}: {error}", out_path.display()))?;
+    let err_file = fs::File::create(&err_path)
+        .map_err(|error| format!("create stderr capture {}: {error}", err_path.display()))?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
     let mut child = command.spawn().map_err(|error| error.to_string())?;
+    drop(command);
     let started = Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            if let Some(mut pipe) = child.stdout.take() {
-                let _ = pipe.read_to_end(&mut out);
-            }
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_end(&mut err);
-            }
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
             let _ = child.wait();
-            return Ok(Output {
-                status,
-                stdout: out,
-                stderr: err,
-            });
+            let _ = fs::remove_file(&out_path);
+            let _ = fs::remove_file(&err_path);
+            return Err(format!("process did not exit within {timeout:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = fs::read(&out_path).unwrap_or_default();
+    let stderr = fs::read(&err_path).unwrap_or_default();
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Like [`capture_command`], but through real OS pipes (`Command::output`
+/// shape). The pipe reader threads are awaited with a bound so a regression
+/// where the detached host inherits and keeps the capture pipes open fails
+/// fast instead of hanging the probe.
+fn capture_pipes_bounded(mut command: Command, timeout: Duration) -> Result<Output, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    drop(command);
+    let stdout_pipe = child.stdout.take().ok_or("stdout pipe unavailable")?;
+    let stderr_pipe = child.stderr.take().ok_or("stderr pipe unavailable")?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut reader = stdout_pipe;
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        let _ = out_tx.send(bytes);
+    });
+    std::thread::spawn(move || {
+        let mut reader = stderr_pipe;
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        let _ = err_tx.send(bytes);
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            break status;
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
@@ -200,7 +265,19 @@ fn wait_with_timeout(mut command: Command, timeout: Duration) -> Result<Output, 
             return Err(format!("process did not exit within {timeout:?}"));
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
+    let eof_bound = Duration::from_secs(5);
+    let stdout = out_rx.recv_timeout(eof_bound).map_err(|_| {
+        "stdout pipe stayed open after the CLI exited (detached child inherited it)".to_string()
+    })?;
+    let stderr = err_rx.recv_timeout(eof_bound).map_err(|_| {
+        "stderr pipe stayed open after the CLI exited (detached child inherited it)".to_string()
+    })?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// A fake live door speaking an older protocol version, used to prove serve,
@@ -253,6 +330,9 @@ impl Drop for FakeOldOwner {
 }
 
 fn handle_fake_connection(stream: std::net::TcpStream, version: u32) -> std::io::Result<()> {
+    // On Windows an accepted socket inherits the nonblocking mode of a
+    // nonblocking listener; the fake door must block on its reads instead.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(300)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -464,6 +544,37 @@ fn start_reports_protocol_endpoint_pid_is_idempotent_and_stop_removes_endpoint()
         !env.agent_dir().join("ipc.port").exists(),
         "stop after stop does not start a host"
     );
+}
+
+#[test]
+fn start_json_returns_under_pipe_capture_while_detached_host_stays_alive() {
+    let env = CliEnv::new("start-pipe-capture");
+    let started = Instant::now();
+    let output = capture_pipes_bounded(env.command(&["start", "--json"]), Duration::from_secs(20))
+        .expect("start returns while the detached host stays alive under pipe capture");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "start answered within its own deadline: {:?}",
+        started.elapsed()
+    );
+    let value: Value = json_doc(&output);
+    assert_eq!(value["protocol"], 4);
+    assert_eq!(value["status"], "ready");
+    assert_eq!(value["started"], true);
+    let port = value["port"].as_u64().expect("port") as u16;
+    let pid = value["pid"].as_u64().expect("pid") as u32;
+    assert_eq!(host_pid(&env), Some(pid));
+    // The capture pipes reached EOF and start exited, yet the host is alive.
+    assert_eq!(
+        client::probe_in(&env.agent_dir(), Duration::from_secs(2)),
+        EndpointProbe::Ready { port }
+    );
+    let stopped = env.run(&["stop", "--json"]);
+    let stopped: Value = json_doc(&stopped);
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["port"], port);
+    assert!(!env.agent_dir().join("ipc.port").exists());
+    assert!(!env.agent_dir().join("ipc.token").exists());
 }
 
 #[test]
@@ -1837,6 +1948,7 @@ fn handle_fake_read_connection(
     stream: std::net::TcpStream,
     handler: FakeReadHandler,
 ) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -2629,6 +2741,7 @@ fn handle_fake_action_connection(
     connection: usize,
     handler: FakeActionHandler,
 ) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);

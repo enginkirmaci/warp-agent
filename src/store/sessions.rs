@@ -272,6 +272,7 @@ impl Store {
         }
         self.turn_start_by_session.remove(id);
         self.user_stopped_by_session.remove(id);
+        self.stopped_note_by_session.remove(id);
         self.workspace_by_session.remove(id);
         // a deleted parent takes its Agents section with it; a deleted child
         // leaves its parent's list
@@ -285,6 +286,7 @@ impl Store {
         self.sync_run_rows();
         self.refresh_tile_agents();
         self.ui.harness_by_session.remove(id);
+        self.ui.composer_by_session.remove(id);
         for ws in &mut self.ui.workspaces {
             ws.sessions.retain(|s| s != id);
         }
@@ -309,8 +311,23 @@ impl Store {
 
     // ---- restore ----
 
-    /// Reopens every chat the last session left tiled, starting each involved workspace's server.
+    /// The restore banner's explicit action: reopens every chat the last
+    /// session left tiled and only then drops leftover untouched drafts.
     pub fn restore_previous_session(&mut self, cx: &mut Context<Self>) {
+        self.restore_open_sessions(cx);
+        self.prune_untouched_drafts(cx);
+        self.repaint(cx);
+    }
+
+    /// A runtime status refresh reopens saved chats that are not tiled yet,
+    /// but never prunes drafts: a chat the person just opened with `+` is not
+    /// an artifact of the restore and must survive every snapshot push.
+    pub(super) fn reconcile_open_sessions(&mut self, cx: &mut Context<Self>) {
+        self.restore_open_sessions(cx);
+        self.repaint(cx);
+    }
+
+    fn restore_open_sessions(&mut self, cx: &mut Context<Self>) {
         self.show_restore_prompt = false;
         let wanted_by_ws: Vec<(String, Vec<String>)> = self
             .workspaces
@@ -324,7 +341,6 @@ impl Store {
             }
             self.restore_open_tiles(&path, wanted, cx);
         }
-        self.repaint(cx);
     }
 
     pub fn dismiss_restore_prompt(&mut self, cx: &mut Context<Self>) {
@@ -345,7 +361,6 @@ impl Store {
     ) {
         // tiles are (re)opening: the restore banner has served its purpose
         self.show_restore_prompt = false;
-        let mut added = 0;
         for id in wanted {
             let known = self
                 .workspaces
@@ -356,12 +371,7 @@ impl Store {
                 || self.subagent_by_session.contains_key(&id);
             if known && !self.tile_by_session.contains_key(&id) {
                 self.runtime_open_session(&id, cx);
-                added += 1;
             }
         }
-        if added == 0 {
-            self.prune_untouched_drafts(cx);
-        }
-        self.repaint(cx);
     }
 }

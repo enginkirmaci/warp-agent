@@ -8,6 +8,7 @@
 //! the transport module.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,26 @@ use crate::oc::{
 };
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
+
+/// The draft placeholder the app gives a new tile before the server names it.
+/// opencode only auto-titles a session created without an explicit `title`, so
+/// this placeholder is left off the create request (B7).
+const DRAFT_TITLE: &str = "New chat";
+
+/// The title to send on `POST /session`: only a real title rides along; the
+/// draft placeholder and a blank title are omitted so the server can name the
+/// chat after its first prompt.
+fn create_title(title: Option<&str>) -> Option<&str> {
+    title.filter(|title| {
+        let trimmed = title.trim();
+        !trimmed.is_empty() && trimmed != DRAFT_TITLE
+    })
+}
+
+/// How often the exit watcher checks the owned child handle / verified
+/// identity. A dead server must surface as unavailable within this window, not
+/// after the much slower HTTP health cadence or the SSE reconnect ladder.
+const EXIT_POLL: Duration = Duration::from_millis(150);
 
 /// What every surface says while the SSE pump has no live stream. The pump
 /// keeps retrying at this state; nothing reports "ready" until it reattaches.
@@ -135,6 +156,11 @@ pub struct OpenCodeV1Harness {
     stop: Option<Sender<()>>,
     pump: Option<tokio::task::JoinHandle<()>>,
     health_task: Option<tokio::task::JoinHandle<()>>,
+    exit_task: Option<tokio::task::JoinHandle<()>>,
+    /// Set by the exit watcher (or an explicit stop). The stream pump and the
+    /// HTTP health loop must never overwrite the "exited" health with "ready"
+    /// after the child is gone.
+    exited: Arc<AtomicBool>,
     pending: Arc<PendingApprovals>,
     last_model: Arc<Mutex<HashMap<SessionId, String>>>,
     /// Live status observed from the event stream. Fresh and reconnecting
@@ -165,6 +191,8 @@ impl OpenCodeV1Harness {
             stop: None,
             pump: None,
             health_task: None,
+            exit_task: None,
+            exited: Arc::new(AtomicBool::new(false)),
             pending: PendingApprovals::new(),
             last_model: Arc::new(Mutex::new(HashMap::new())),
             session_status: Arc::new(Mutex::new(HashMap::new())),
@@ -209,6 +237,7 @@ impl OpenCodeV1Harness {
         let pending = Arc::clone(&self.pending);
         let stream_down = Arc::clone(&self.stream_down);
         let session_status = Arc::clone(&self.session_status);
+        let exited = Arc::clone(&self.exited);
         let stream_state = Arc::new(Mutex::new(V1StreamState::default()));
         let task = self.runtime.spawn(async move {
             let mut attempts = 0u32;
@@ -243,10 +272,16 @@ impl OpenCodeV1Harness {
                     let health = Arc::clone(&health);
                     let stream_down = Arc::clone(&stream_down);
                     let session_status = Arc::clone(&session_status);
+                    let exited = Arc::clone(&exited);
                     move || {
+                        let mut guard = health.lock().expect("health");
+                        if exited.load(Ordering::SeqCst) {
+                            return;
+                        }
                         session_status.lock().expect("v1 session status").clear();
                         *stream_down.lock().expect("stream state") = None;
-                        *health.lock().expect("health") = HarnessHealth::ready();
+                        *guard = HarnessHealth::ready();
+                        drop(guard);
                         let _ = tx.try_send(HarnessEvent::Connected);
                     }
                 };
@@ -257,6 +292,9 @@ impl OpenCodeV1Harness {
                 drop(cancel_tx);
                 if let Err(err) = result {
                     tracing::warn!("opencode event stream dropped: {err:#}");
+                }
+                if exited.load(Ordering::SeqCst) {
+                    return;
                 }
                 // The ladder never gives up. A pump that returned would leave
                 // the HTTP health poll saying "ready" over a chat that can no
@@ -269,20 +307,35 @@ impl OpenCodeV1Harness {
                 attempts = step.reported;
                 delay = step.delay;
                 session_status.lock().expect("v1 session status").clear();
-                *stream_down.lock().expect("stream state") = Some(step.reason());
-                *health.lock().expect("health") = HarnessHealth::unavailable(step.reason());
+                {
+                    let mut guard = health.lock().expect("health");
+                    if exited.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    *stream_down.lock().expect("stream state") = Some(step.reason());
+                    *guard = HarnessHealth::unavailable(step.reason());
+                }
                 // a capped attempt repeats unchanged on every later failure,
                 // so the store's transition check stops rewriting its note
                 let _ = tx.try_send(step.event());
                 loop {
+                    if exited.load(Ordering::SeqCst) {
+                        return;
+                    }
                     tokio::select! {
                         _ = stop_rx.recv() => return,
                         _ = tokio::time::sleep(delay) => {}
+                    }
+                    if exited.load(Ordering::SeqCst) {
+                        return;
                     }
                     let healthy = tokio::select! {
                         _ = stop_rx.recv() => return,
                         healthy = client.healthy() => healthy,
                     };
+                    if exited.load(Ordering::SeqCst) {
+                        return;
+                    }
                     if healthy {
                         break;
                     }
@@ -294,23 +347,53 @@ impl OpenCodeV1Harness {
         self.pump = Some(task);
     }
 
-    fn spawn_health(&mut self, client: ApiClient, stop_rx: Receiver<()>, exit_probe: ExitProbe) {
+    /// Watch the owned child handle (spawned) or verified persisted identity
+    /// (adopted) on a short cadence. When the process is gone this is the
+    /// single owner of the transition to `Exited`: health becomes unavailable
+    /// immediately and the pump/HTTP loops stop overwriting it.
+    fn spawn_exit_watch(&mut self, stop_rx: Receiver<()>, exit_probe: ExitProbe) {
         let tx = self.tx.clone();
         let health = Arc::clone(&self.health);
-        let stream_down = Arc::clone(&self.stream_down);
+        let exited = Arc::clone(&self.exited);
         let task = self.runtime.spawn(async move {
             loop {
-                // the first probe runs before the wait: a start that already
-                // lost its child reports it, and the gauge fills immediately
+                if exited.load(Ordering::SeqCst) {
+                    return;
+                }
                 if child_exited(&exit_probe) {
+                    exited.store(true, Ordering::SeqCst);
                     *health.lock().expect("health") = HarnessHealth::unavailable("opencode exited");
                     let _ = tx.try_send(HarnessEvent::Exited);
                     return;
                 }
+                tokio::select! {
+                    _ = stop_rx.recv() => return,
+                    _ = tokio::time::sleep(EXIT_POLL) => {}
+                }
+            }
+        });
+        self.exit_task = Some(task);
+    }
+
+    fn spawn_health(&mut self, client: ApiClient, stop_rx: Receiver<()>) {
+        let tx = self.tx.clone();
+        let health = Arc::clone(&self.health);
+        let stream_down = Arc::clone(&self.stream_down);
+        let exited = Arc::clone(&self.exited);
+        let task = self.runtime.spawn(async move {
+            loop {
+                if exited.load(Ordering::SeqCst) {
+                    return;
+                }
+                // the first probe runs before the wait: a start that already
+                // lost its child reports it, and the gauge fills immediately
                 let healthy = tokio::select! {
                     _ = stop_rx.recv() => return,
                     healthy = client.healthy() => healthy,
                 };
+                if exited.load(Ordering::SeqCst) {
+                    return;
+                }
                 // HTTP health and the event stream are two different facts:
                 // a process answering /global/health over a dead SSE stream is
                 // the "connected but frozen" state the stream-down latch
@@ -321,7 +404,13 @@ impl OpenCodeV1Harness {
                     (true, Some(reason)) => HarnessHealth::unavailable(reason),
                     (false, _) => HarnessHealth::unavailable("opencode health check failed"),
                 };
-                *health.lock().expect("health") = state.clone();
+                {
+                    let mut guard = health.lock().expect("health");
+                    if exited.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    *guard = state.clone();
+                }
                 let _ = tx.try_send(HarnessEvent::Health(state));
                 tokio::select! {
                     _ = stop_rx.recv() => return,
@@ -398,6 +487,7 @@ impl Harness for OpenCodeV1Harness {
         let exit_probe = process.exit_probe();
         self.process = Some(process);
         self.client = Some(client.clone());
+        self.exited.store(false, Ordering::SeqCst);
         // a fresh start has no stream history: the first attach clears the
         // latch anyway, but the health poll must not read a stale "down" in
         // the gap before it
@@ -405,8 +495,9 @@ impl Harness for OpenCodeV1Harness {
         self.set_health(HarnessHealth::ready());
         let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
         self.stop = Some(stop_tx);
+        self.spawn_exit_watch(stop_rx.clone(), exit_probe);
         self.spawn_pump(client.clone(), stop_rx.clone());
-        self.spawn_health(client, stop_rx, exit_probe);
+        self.spawn_health(client, stop_rx);
         Ok(())
     }
 
@@ -414,6 +505,7 @@ impl Harness for OpenCodeV1Harness {
         if self.stop.is_none() && self.process.is_none() && self.client.is_none() {
             return Ok(());
         }
+        self.exited.store(true, Ordering::SeqCst);
         if let Some(stop) = self.stop.take() {
             stop.close();
         }
@@ -421,6 +513,9 @@ impl Harness for OpenCodeV1Harness {
             task.abort();
         }
         if let Some(task) = self.health_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.exit_task.take() {
             task.abort();
         }
         if let Some(mut process) = self.process.take() {
@@ -557,9 +652,9 @@ impl Harness for OpenCodeV1Harness {
                 "create_session with a parent on opencode v1",
             ));
         }
-        let title = spec.title.unwrap_or_else(|| "New chat".into());
+        let title = create_title(spec.title.as_deref());
         let client = self.client()?;
-        let info = self.block_on(client.create_session(&title))?;
+        let info = self.block_on(client.create_session(title))?;
         Ok(self.session_summary(info))
     }
 
@@ -1493,18 +1588,19 @@ fn read_strings(value: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        LadderStep, OpenCodeV1Harness, V1StreamState, translate_event, translate_stream_event,
+        DRAFT_TITLE, LadderStep, OpenCodeV1Harness, V1StreamState, translate_event,
+        translate_stream_event,
     };
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessReattach, HealthState,
-        ManagedChildIdentity, MessageRole, PartPayload, PermissionDecision, PermissionRequest,
-        SessionId, SessionState, TaskStatus, Todo, ToolState, TurnObservation,
+        ManagedChildIdentity, MessageRole, NewSession, PartPayload, PermissionDecision,
+        PermissionRequest, SessionId, SessionState, TaskStatus, Todo, ToolState, TurnObservation,
         TurnObservationRequest,
     };
     use crate::oc::{
         ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -1931,10 +2027,18 @@ mod tests {
         harness.stop().expect("a failed start still stops");
     }
 
+    #[derive(Clone, Debug)]
+    struct FakeV1Request {
+        method: String,
+        path: String,
+        body: Value,
+    }
+
     struct FakeV1Http {
         url: String,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
+        requests: Arc<std::sync::Mutex<Vec<FakeV1Request>>>,
     }
 
     impl FakeV1Http {
@@ -1944,20 +2048,122 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().expect("addr"));
             let stop = Arc::new(AtomicBool::new(false));
             let thread_stop = Arc::clone(&stop);
+            let requests = Arc::new(std::sync::Mutex::new(Vec::<FakeV1Request>::new()));
+            let thread_requests = Arc::clone(&requests);
             let thread = std::thread::spawn(move || {
+                let mut sessions = vec![json!({
+                    "id": "s1",
+                    "title": "Chat",
+                    "time": { "created": 1, "updated": 2 }
+                })];
+                let mut next_created = 0usize;
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buffer = [0u8; 4096];
-                            let read = stream.read(&mut buffer).unwrap_or(0);
-                            let request = String::from_utf8_lossy(&buffer[..read]);
-                            let path = request
+                            // Accepted sockets may inherit the listener's
+                            // nonblocking mode (and a first read can race the
+                            // client's send on Windows). Read the request
+                            // headers and body blocking until complete instead
+                            // of answering an empty/partial request with 404.
+                            let _ = stream.set_nonblocking(false);
+                            let mut buffer = Vec::new();
+                            let mut chunk = [0u8; 4096];
+                            let header_end = loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break None,
+                                    Ok(read) => {
+                                        buffer.extend_from_slice(&chunk[..read]);
+                                        if let Some(pos) = buffer
+                                            .windows(4)
+                                            .position(|window| window == b"\r\n\r\n")
+                                        {
+                                            break Some(pos);
+                                        }
+                                    }
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::WouldBlock =>
+                                    {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(_) => break None,
+                                }
+                            };
+                            let Some(header_end) = header_end else {
+                                continue;
+                            };
+                            let headers =
+                                String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+                            let content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    (name.trim().eq_ignore_ascii_case("content-length")
+                                        && !value.trim().is_empty())
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                                })
+                                .unwrap_or(0);
+                            let body_start = header_end + 4;
+                            while buffer.len() < body_start + content_length {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                                    Err(_) => break,
+                                }
+                            }
+                            let body_end = (body_start + content_length).min(buffer.len());
+                            let body = String::from_utf8_lossy(&buffer[body_start..body_end]);
+                            let mut request_line = headers
                                 .lines()
                                 .next()
-                                .and_then(|line| line.split_whitespace().nth(1))
-                                .unwrap_or("/");
-                            let (status, body) = if path.starts_with("/global/health") {
-                                ("200 OK", "{}".into())
+                                .unwrap_or_default()
+                                .split_whitespace();
+                            let method = request_line.next().unwrap_or("").to_string();
+                            let path = request_line.next().unwrap_or("/").to_string();
+                            let body = if body.trim().is_empty() {
+                                Value::Null
+                            } else {
+                                serde_json::from_str::<Value>(&body).unwrap_or(Value::Null)
+                            };
+                            thread_requests
+                                .lock()
+                                .expect("fake requests")
+                                .push(FakeV1Request {
+                                    method: method.clone(),
+                                    path: path.clone(),
+                                    body: body.clone(),
+                                });
+                            let (status, response_body) = if path.starts_with("/global/health") {
+                                ("200 OK", "{}".to_string())
+                            } else if method == "POST" && path == "/session" {
+                                next_created += 1;
+                                let id = format!("s_new_{next_created}");
+                                let title = body
+                                    .get("title")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| {
+                                        format!("New session - fake {next_created}")
+                                    });
+                                let session = json!({
+                                    "id": id,
+                                    "title": title,
+                                    "time": { "created": 10, "updated": 20 }
+                                });
+                                sessions.push(session.clone());
+                                ("200 OK", session.to_string())
+                            } else if method == "PATCH" && path.starts_with("/session/") {
+                                let id = path.trim_start_matches("/session/");
+                                let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+                                match sessions.iter_mut().find(|session| {
+                                    session.get("id").and_then(Value::as_str) == Some(id)
+                                }) {
+                                    Some(session) => {
+                                        session["title"] = json!(title);
+                                        ("200 OK", session.to_string())
+                                    }
+                                    None => ("404 Not Found", "{}".to_string()),
+                                }
                             } else if path.starts_with("/session/s1/message") {
                                 (
                                     "200 OK",
@@ -1981,23 +2187,15 @@ mod tests {
                                     .to_string(),
                                 )
                             } else if path.starts_with("/session") {
-                                (
-                                    "200 OK",
-                                    json!([{
-                                        "id": "s1",
-                                        "title": "Chat",
-                                        "time": { "created": 1, "updated": 2 }
-                                    }])
-                                    .to_string(),
-                                )
+                                ("200 OK", Value::Array(sessions.clone()).to_string())
                             } else if path.starts_with("/question") {
-                                ("200 OK", "[]".into())
+                                ("200 OK", "[]".to_string())
                             } else {
-                                ("404 Not Found", "{}".into())
+                                ("404 Not Found", "{}".to_string())
                             };
                             let response = format!(
-                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                                response_body.len()
                             );
                             let _ = stream.write_all(response.as_bytes());
                             let _ = stream.flush();
@@ -2013,7 +2211,12 @@ mod tests {
                 url,
                 stop,
                 thread: Some(thread),
+                requests,
             }
+        }
+
+        fn requests(&self) -> Vec<FakeV1Request> {
+            self.requests.lock().expect("fake requests").clone()
         }
     }
 
@@ -2024,6 +2227,116 @@ mod tests {
                 let _ = thread.join();
             }
         }
+    }
+
+    #[test]
+    fn v1_create_session_leaves_the_draft_title_out_so_the_server_can_auto_title() {
+        let server = FakeV1Http::start();
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+
+        let draft = harness
+            .create_session(NewSession {
+                title: Some(DRAFT_TITLE.into()),
+                ..Default::default()
+            })
+            .expect("draft create");
+        let untitled = harness
+            .create_session(NewSession::default())
+            .expect("untitled create");
+        let titled = harness
+            .create_session(NewSession {
+                title: Some("Release notes".into()),
+                ..Default::default()
+            })
+            .expect("titled create");
+        assert_eq!(draft.title, "New session - fake 1");
+        assert_eq!(untitled.title, "New session - fake 2");
+        assert_eq!(titled.title, "Release notes");
+
+        let creates: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "POST" && request.path == "/session")
+            .collect();
+        assert_eq!(creates.len(), 3, "each create is one POST /session");
+        assert!(
+            creates[0].body.get("title").is_none(),
+            "the draft placeholder must not ride the create, or real opencode never auto-titles the chat: {}",
+            creates[0].body
+        );
+        assert!(
+            creates[1].body.get("title").is_none(),
+            "an absent title must not be invented: {}",
+            creates[1].body
+        );
+        assert_eq!(
+            creates[2].body,
+            json!({ "title": "Release notes" }),
+            "a real title is sent unchanged"
+        );
+
+        harness
+            .rename_session(&draft.id, "Auto-titled chat")
+            .expect("rename through the server");
+        let listed = harness.sessions().expect("session list");
+        let found = listed
+            .iter()
+            .find(|summary| summary.id == draft.id)
+            .expect("created session is listed");
+        assert_eq!(
+            found.title, "Auto-titled chat",
+            "session summaries/list reflect the server title"
+        );
+    }
+
+    #[test]
+    fn v1_session_updated_carries_the_generated_title_into_the_typed_stream() {
+        let mut state = V1StreamState::default();
+        let event = translate_stream_event(
+            &json!({
+                "type": "session.updated",
+                "properties": {
+                    "sessionID": "ses_1",
+                    "info": {
+                        "id": "ses_1",
+                        "slug": "crisp-cactus",
+                        "version": "1.19.5",
+                        "title": "Exact PROBE_A_OK reply request",
+                        "agent": "build",
+                        "time": { "created": 1, "updated": 9 }
+                    }
+                }
+            }),
+            &mut state,
+        )
+        .expect("a session.updated frame translates");
+        assert!(matches!(
+            event,
+            HarnessEvent::SessionChanged {
+                session,
+                title: Some(title),
+                parent: None,
+                agent: Some(agent),
+            } if session.as_str() == "ses_1"
+                && title == "Exact PROBE_A_OK reply request"
+                && agent == "build"
+        ));
+
+        // a later metadata-only update that omits the title must not blank it
+        let titleless = translate_event(&json!({
+            "type": "session.updated",
+            "properties": { "info": { "id": "ses_1", "agent": "build" } }
+        }))
+        .expect("a title-less session.updated still translates");
+        assert!(matches!(
+            titleless,
+            HarnessEvent::SessionChanged {
+                title: None,
+                parent: None,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -418,6 +418,17 @@ fn runtime_store_prompts_streams_asks_settings_and_reopens(cx: &mut TestAppConte
     assert_eq!(reply["params"]["request"], "perm-1");
     assert_eq!(reply["params"]["decision"], "once");
 
+    // Finish the first turn first: a follow-up into a still-running session
+    // is queued by the store (B5), so the normal follow-up path needs an idle
+    // session just as the real runtime requires.
+    door.push_attached(json!({
+        "event": "run-state", "run": "run-1", "state": "completed",
+        "owner": "runtime", "harness": "opencode", "session": "s-run",
+        "workspace": work.to_str().unwrap(), "background": false,
+        "accepted": true, "sent": true, "result": "done"
+    }));
+    pump(cx, &store, &events_rx, |store| !store.is_busy("s-run"));
+
     // Follow-up uses run-prompt with the existing runtime session.
     store.update(cx, |store, cx| {
         store.tile_by_key_mut(&tile_key).unwrap().input = "follow up".into();

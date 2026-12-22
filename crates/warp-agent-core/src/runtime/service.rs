@@ -40,6 +40,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, unbounded};
 use serde_json::Value;
@@ -76,11 +77,27 @@ use crate::harness::{
 };
 use crate::recovery::{
     AdoptFailure, AdoptedChild, AdoptionReport, RecoveryDecision, RecoveryOutcome, RecoveryReport,
-    decide_missing_session, decide_recovery, recovery_observation_request, verify_record,
+    decide_missing_session, decide_recovery, managed_child_is_current,
+    recovery_observation_request, verify_record,
 };
 use crate::settings::{AppSettings, ModelInfo};
 
 type InstanceKey = (HarnessId, Option<PathBuf>);
+
+/// How often the runtime evaluates workspace servers for idle stop. The
+/// configured idle window is in minutes, so one periodic pass keeps the
+/// bookkeeping small and deterministic; the first pass waits one full period
+/// so a freshly started host always gives its instances the configured window.
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Last observed use of one running instance, plus whether the idle sweep has
+/// committed to stopping it. Transient by design: a new host process starts
+/// counting each instance's idle time from its start/adoption again.
+#[derive(Clone, Copy, Debug)]
+struct InstanceIdle {
+    last_activity: Instant,
+    stopping: bool,
+}
 
 /// A failure from the runtime service. Harness failures keep their typed form
 /// and the existing prefixed rendering; a raw harness-namespace call keeps the
@@ -581,6 +598,10 @@ struct ServiceShared {
     /// Flips to true once the service enters Closing so run waiters wake with
     /// the preserved nonterminal record (no synthetic terminal settlement).
     closing: watch::Sender<bool>,
+    /// Transient per-instance activity for the runtime-owned idle stop. Kept
+    /// outside `ServiceState` so staged journal drafts never carry or clobber
+    /// a wall-clock observation.
+    idle: Mutex<BTreeMap<InstanceKey, InstanceIdle>>,
     state: Mutex<ServiceState>,
 }
 
@@ -601,6 +622,13 @@ fn lock_host(shared: &ServiceShared) -> MutexGuard<'_, HarnessHost> {
 fn lock_state(shared: &ServiceShared) -> MutexGuard<'_, ServiceState> {
     shared
         .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock_idle(shared: &ServiceShared) -> MutexGuard<'_, BTreeMap<InstanceKey, InstanceIdle>> {
+    shared
+        .idle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -676,6 +704,174 @@ fn run_on_instance(record: &RunRecord, key: &InstanceKey) -> bool {
             Some(directory) => record.directory.as_ref() == Some(directory),
             None => true,
         }
+}
+
+/// Whether one adapter event is evidence of user, turn or session activity for
+/// the idle stop. Connection health/presence and catalog snapshots are passive
+/// background chatter: a managed workspace adapter's health task emits
+/// `Health` periodically (roughly every ten seconds for the v1 adapter) and
+/// its stream task emits reconnect/connected notices, so counting those would
+/// reset the idle clock forever and no workspace server would ever stop.
+/// Messages, parts, session lifecycle/status changes,
+/// asks, command output and errors are real activity; in particular the final
+/// `Idle` status of a turn still resets the window. An explicit catalog/model
+/// request already counts as activity in `ensure_started_key`; only the
+/// unsolicited load events are passive here.
+fn event_counts_as_activity(event: &HarnessEvent) -> bool {
+    match event {
+        HarnessEvent::Connected
+        | HarnessEvent::Reconnecting { .. }
+        | HarnessEvent::Disconnected { .. }
+        | HarnessEvent::Exited
+        | HarnessEvent::Health(_)
+        | HarnessEvent::ModelsLoaded { .. }
+        | HarnessEvent::AgentsLoaded { .. }
+        | HarnessEvent::CommandsLoaded { .. }
+        | HarnessEvent::SkillsLoaded { .. } => false,
+        HarnessEvent::SessionCreated { .. }
+        | HarnessEvent::SessionChanged { .. }
+        | HarnessEvent::SessionDeleted { .. }
+        | HarnessEvent::SessionStatus { .. }
+        | HarnessEvent::MessageSnapshot { .. }
+        | HarnessEvent::PartSnapshot { .. }
+        | HarnessEvent::PartRemoved { .. }
+        | HarnessEvent::Todos { .. }
+        | HarnessEvent::PermissionAsked { .. }
+        | HarnessEvent::PermissionReplied { .. }
+        | HarnessEvent::QuestionAsked { .. }
+        | HarnessEvent::QuestionResolved { .. }
+        | HarnessEvent::CommandOutput { .. }
+        | HarnessEvent::Error { .. } => true,
+    }
+}
+
+/// Whether an active run is actually attached to the instance whose managed
+/// child just exited. A run is attached once the adapter accepted/sent it, or
+/// while its send commit is in flight. A freshly submitted follow-up that is
+/// still being prepared by `drive_run` (queued/running, `accepted == false`,
+/// `sent == false`, no send in flight) belongs to the *next* instance: it is
+/// the very caller whose `ensure_started_key` is retiring the dead adapter and
+/// starting a replacement. Instance-exit settlement must skip it so it can be
+/// sent once to the fresh server instead of failing with "harness exited"
+/// before any request ever reached the dead child.
+fn run_is_attached_to_exit(entry: &RunEntry) -> bool {
+    entry.record.accepted || entry.record.sent || entry.prompt_sending
+}
+
+/// Clear the `running` flag of sessions served by an instance whose harness
+/// process exited, disconnected or failed at the server level, publishing one
+/// Session update per changed row. Otherwise a persisted `running=true` row
+/// would keep rejecting follow-up prompts with SessionBusy even after the
+/// runtime run itself has settled.
+///
+/// Rows positively naming this workspace are always cleared; rows naming
+/// another workspace (served by another managed child) are untouched. A
+/// legacy/restored row with no directory is cleared only when no active
+/// runtime run still references that session, or when this harness has no
+/// other tracked instance that could own it. That keeps a directory-less row
+/// on workspace B from being reported idle merely because workspace A died
+/// while B's turn is still running. Call this after the exiting instance's
+/// own nonterminal runs have been settled or marked settling.
+fn clear_running_sessions_for_instance(
+    state: &mut ServiceState,
+    key: &InstanceKey,
+    updates: &mut StateUpdates,
+) {
+    let active_run_sessions: BTreeSet<(HarnessId, SessionId)> = state
+        .runs
+        .values()
+        .filter(|entry| !entry.record.is_terminal() && !entry.settling)
+        .filter_map(|entry| {
+            entry
+                .record
+                .session
+                .as_ref()
+                .map(|session| (entry.record.harness.clone(), session.clone()))
+        })
+        .collect();
+    let has_other_instances = state
+        .instances
+        .keys()
+        .any(|instance| instance.0 == key.0 && instance != key);
+    let running: Vec<SessionId> = state
+        .sessions
+        .list()
+        .into_iter()
+        .filter(|record| {
+            if record.harness != key.0 || !record.running {
+                return false;
+            }
+            if key.1.is_none() || record.directory.as_deref() == key.1.as_deref() {
+                return true;
+            }
+            if record.directory.is_some() {
+                // Positively another workspace's row.
+                return false;
+            }
+            // Directory-less row: still running when another tracked instance
+            // could own it and an active run references that session.
+            !(has_other_instances
+                && active_run_sessions.contains(&(record.harness.clone(), record.id.clone())))
+        })
+        .map(|record| record.id)
+        .collect();
+    for session in running {
+        if let Some(event) = state.sessions.record_event(
+            &key.0,
+            key.1.as_deref(),
+            &HarnessEvent::SessionStatus {
+                session,
+                state: SessionState::Idle,
+            },
+        ) {
+            updates.event(RuntimeEvent::Session(event));
+        }
+    }
+}
+
+/// Clear one session's indexed `running` flag after a run for that session has
+/// settled terminal, unless another nonterminal run still targets the same
+/// harness and session. Recovery can interrupt or fail a persisted run whose
+/// session row was durably recorded as `running=true`; leaving that row set
+/// would reject the next follow-up as busy and show a stale spinner forever.
+/// Recording the Idle status through the session index emits one durable
+/// `SessionEvent::Updated` (running=false) that the transaction publishes and
+/// persists with the rest of the staged runtime state. Call only after the
+/// settled run's record is terminal, so the run itself is not counted as
+/// another active owner.
+fn clear_session_running_after_settle(
+    state: &mut ServiceState,
+    record: &RunRecord,
+    updates: &mut StateUpdates,
+) {
+    let Some(session) = record.session.as_ref() else {
+        return;
+    };
+    let another_active_run = state.runs.values().any(|entry| {
+        !entry.record.is_terminal()
+            && entry.record.harness == record.harness
+            && entry.record.session.as_ref() == Some(session)
+    });
+    if another_active_run {
+        return;
+    }
+    let Some(current) = state.sessions.get(&record.harness, session) else {
+        return;
+    };
+    if !current.running {
+        return;
+    }
+    let directory = current.directory.clone();
+    if let Some(event) = state.sessions.record_event(
+        &record.harness,
+        directory.as_deref(),
+        &HarnessEvent::SessionStatus {
+            session: session.clone(),
+            state: SessionState::Idle,
+        },
+    ) {
+        updates.event(RuntimeEvent::Session(event));
+    }
 }
 
 fn event_session_id(event: &HarnessEvent) -> Option<&SessionId> {
@@ -1598,6 +1794,19 @@ fn observe_ask_event(
 }
 
 impl ServiceShared {
+    /// Advance the idle clock for an instance whose adapter produced an event.
+    /// Unknown or already-stopping instances are ignored so a late queued
+    /// event cannot resurrect or delay a stop that is already under way.
+    fn note_event_activity(&self, key: &InstanceKey) {
+        let now = Instant::now();
+        let mut idle = lock_idle(self);
+        if let Some(entry) = idle.get_mut(key)
+            && !entry.stopping
+        {
+            entry.last_activity = now;
+        }
+    }
+
     /// Prepare a durable transition on a staging draft, persist the resulting
     /// batch off the state mutex, then apply and fan out. Nothing becomes
     /// visible (memory, watches, events, actions) until the journal commit
@@ -1667,6 +1876,7 @@ impl ServiceShared {
         key: &InstanceKey,
         event: HarnessEvent,
     ) -> Vec<RunAction> {
+        let counts_as_activity = event_counts_as_activity(&event);
         let key = key.clone();
         let result = self
             .transact(|state, updates| {
@@ -1726,6 +1936,11 @@ impl ServiceShared {
                         continue;
                     }
                     if let Some(outcome) = &instance_outcome {
+                        if !run_is_attached_to_exit(entry) {
+                            // A brand-new follow-up being prepared for a fresh
+                            // replacement instance, not a run on the dead one.
+                            continue;
+                        }
                         entry.send_abort.store(true, Ordering::SeqCst);
                         let outcome = outcome.clone();
                         if entry.needs_background_retirement() {
@@ -1912,6 +2127,13 @@ impl ServiceShared {
                         updates.settled(record);
                     }
                 }
+                if instance_outcome.is_some() {
+                    // After this instance's own runs settled above (or were
+                    // marked settling for background retirement), clear its
+                    // running session rows without touching rows that still
+                    // have an active run on another managed child.
+                    clear_running_sessions_for_instance(state, key, updates);
+                }
                 actions.extend(reconcile_run_asks(state, updates));
                 let mut events = Vec::with_capacity(3 + ask_events.len() + updates.events.len());
                 events.push(RuntimeEvent::Harness {
@@ -1929,7 +2151,16 @@ impl ServiceShared {
             })
             .await;
         match result {
-            Ok(actions) => actions,
+            Ok(actions) => {
+                // Only real user/turn/session activity restarts the idle
+                // window; passive health/connection/catalog events (a managed
+                // workspace health task emits one periodically) must not keep
+                // a server alive forever.
+                if counts_as_activity {
+                    self.note_event_activity(&key);
+                }
+                actions
+            }
             Err(error) => {
                 tracing::warn!(
                     "harness event persistence failed; dropping event and actions: {error}"
@@ -2082,7 +2313,7 @@ impl RuntimeService {
             .collect();
         let host = HarnessHost::new(registry.clone());
         let journal = JournalWriter::start(config.paths.clone(), config.journal_faults.clone());
-        Self {
+        let service = Self {
             shared: Arc::new(ServiceShared {
                 registry,
                 config,
@@ -2093,6 +2324,7 @@ impl RuntimeService {
                 journal,
                 recovery: tokio::sync::Mutex::new(()),
                 closing: watch::channel(false).0,
+                idle: Mutex::new(BTreeMap::new()),
                 state: Mutex::new(ServiceState {
                     sessions,
                     subscribers: Vec::new(),
@@ -2113,7 +2345,121 @@ impl RuntimeService {
                     phase: ServicePhase::Open,
                 }),
             }),
+        };
+        service.spawn_idle_sweeper();
+        service
+    }
+
+    /// Start the runtime-owned periodic idle sweep when a Tokio runtime is
+    /// available. The task holds only a weak reference so dropping the last
+    /// service handle ends it; shutdown flips `phase` and the pass returns
+    /// `Shutdown` without touching adapters the shutdown path is stopping.
+    fn spawn_idle_sweeper(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.shared);
+        handle.spawn(async move {
+            let start = tokio::time::Instant::now() + IDLE_SWEEP_INTERVAL;
+            let mut ticker = tokio::time::interval_at(start, IDLE_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(shared) = weak.upgrade() else {
+                    break;
+                };
+                let service = RuntimeService { shared };
+                match service.sweep_idle_instances(Instant::now()).await {
+                    Ok(_) => {}
+                    Err(ServiceError::Shutdown) => break,
+                    Err(error) => tracing::warn!("idle harness sweep failed: {error}"),
+                }
+            }
+        });
+    }
+
+    /// Record that a running instance was just started or used. Returns false
+    /// only when the idle sweep already marked it for stop; the caller must
+    /// then go through the start path instead of using its old handle.
+    fn mark_instance_activity(&self, key: &InstanceKey, now: Instant) -> bool {
+        let mut idle = lock_idle(&self.shared);
+        if let Some(entry) = idle.get_mut(key) {
+            if entry.stopping {
+                return false;
+            }
+            entry.last_activity = now;
+        } else {
+            idle.insert(
+                key.clone(),
+                InstanceIdle {
+                    last_activity: now,
+                    stopping: false,
+                },
+            );
         }
+        true
+    }
+
+    /// Register a freshly started/replaced instance with a zero idle clock.
+    fn record_instance_activity(&self, key: &InstanceKey, now: Instant) {
+        lock_idle(&self.shared).insert(
+            key.clone(),
+            InstanceIdle {
+                last_activity: now,
+                stopping: false,
+            },
+        );
+    }
+
+    fn touch_instance_activity(&self, key: &InstanceKey) {
+        let _ = self.mark_instance_activity(key, Instant::now());
+    }
+
+    fn forget_instance_activity(&self, key: &InstanceKey) {
+        lock_idle(&self.shared).remove(key);
+    }
+
+    /// Atomically check the idle window and, when due, mark the instance as
+    /// stopping so no new caller can acquire its handle while stop retires it.
+    fn begin_idle_stop(&self, key: &InstanceKey, now: Instant, idle_after: Duration) -> bool {
+        let mut idle = lock_idle(&self.shared);
+        let Some(entry) = idle.get_mut(key) else {
+            return false;
+        };
+        if entry.stopping || now.saturating_duration_since(entry.last_activity) < idle_after {
+            return false;
+        }
+        entry.stopping = true;
+        true
+    }
+
+    /// A failed idle stop leaves the adapter tracked for a later retry; keep
+    /// it out of the idle window until a full fresh period has passed.
+    fn cancel_idle_stop(&self, key: &InstanceKey, now: Instant) {
+        let mut idle = lock_idle(&self.shared);
+        if let Some(entry) = idle.get_mut(key) {
+            entry.stopping = false;
+            entry.last_activity = now;
+        }
+    }
+
+    /// Deterministic probe seam: move one tracked instance's idle clock to
+    /// `at` without touching its adapter. Does nothing (returns false) for an
+    /// instance that is not running or is already being stopped. Used by the
+    /// idle probes to age an instance without sleeping real minutes, then
+    /// prove passive events cannot silently refresh that aged clock.
+    #[doc(hidden)]
+    pub fn debug_set_instance_activity_at(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        at: Instant,
+    ) -> bool {
+        let Ok(key) = self.resolve_key(harness, directory, false) else {
+            return false;
+        };
+        let running = lock_state(&self.shared).instances.contains_key(&key);
+        running && self.mark_instance_activity(&key, at)
     }
 
     /// Subscribe to the typed event stream. Each subscriber gets every event
@@ -2196,6 +2542,102 @@ impl RuntimeService {
         })
         .await?;
         Ok(normalized)
+    }
+
+    /// Evaluate the idle-stop policy once against `now`. Returns how many
+    /// workspace servers this pass stopped. The runtime's own 60-second task
+    /// calls it with `Instant::now()`; the explicit instant lets probes decide
+    /// expiry deterministically without waiting real minutes.
+    ///
+    /// The policy is [`AppSettings::server_idle_stop_minutes`]:
+    /// - zero (or negative, which settings validation rejects) disables it;
+    /// - only workspace-scoped, managed harnesses are candidates, so the
+    ///   shared app-wide server and an attached external service are never
+    ///   stopped by idle time;
+    /// - an instance is busy while any nonterminal run targets it, any
+    ///   permission/question ask on it is pending, or any indexed session it
+    ///   serves is still reported running. A busy pass advances its idle
+    ///   clock to `now`, so the configured window starts when the work ends;
+    /// - a due instance is stopped through the same lifecycle path as
+    ///   [`Self::stop_harness`]: the adapter stops its managed child, the
+    ///   instance leaves the host, `HarnessStopped` is announced, and status
+    ///   stops reporting it connected. A later request starts a fresh one via
+    ///   the ordinary ensure/start path.
+    pub async fn sweep_idle_instances(&self, now: Instant) -> Result<usize, ServiceError> {
+        let _lifecycle = self.shared.lifecycle.lock().await;
+        let (idle_minutes, keys) = {
+            let state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            let idle_minutes = state.settings.server_idle_stop_minutes;
+            if idle_minutes <= 0 {
+                return Ok(0);
+            }
+            let keys: Vec<InstanceKey> = state
+                .instances
+                .keys()
+                .filter(|key| {
+                    key.1.is_some()
+                        && self.shared.registry.get(&key.0).is_some_and(|descriptor| {
+                            descriptor.scope == InstanceScope::Workspace
+                                && descriptor.connection == ConnectionKind::Managed
+                        })
+                })
+                .cloned()
+                .collect();
+            (idle_minutes, keys)
+        };
+        let idle_after = Duration::from_secs(idle_minutes as u64 * 60);
+        let mut stopped = 0;
+        for key in keys {
+            let busy = {
+                let state = lock_state(&self.shared);
+                state.runs.values().any(|entry| {
+                    !entry.record.is_terminal() && run_on_instance(&entry.record, &key)
+                }) || state
+                    .asks
+                    .values()
+                    .any(|entry| ask_on_instance(&entry.record, &key))
+                    || state.sessions.list().into_iter().any(|session| {
+                        session.running
+                            && session.harness == key.0
+                            && session.directory.as_deref() == key.1.as_deref()
+                    })
+            };
+            if busy {
+                // Busy time is not idle time: every pass while work is live
+                // moves the window forward, so stopping is only considered
+                // after a full configured period with no activity.
+                self.mark_instance_activity(&key, now);
+                continue;
+            }
+            if !self.begin_idle_stop(&key, now, idle_after) {
+                continue;
+            }
+            match self.stop_harness_locked(key.clone()).await {
+                Ok(()) => {
+                    stopped += 1;
+                    tracing::info!(
+                        harness = %key.0,
+                        workspace = ?key.1,
+                        idle_minutes,
+                        "stopped idle workspace harness"
+                    );
+                }
+                Err(error) => {
+                    // The failed stop kept the instance tracked. Clear the
+                    // stopping marker and start a fresh window before retry.
+                    self.cancel_idle_stop(&key, Instant::now());
+                    tracing::warn!(
+                        harness = %key.0,
+                        workspace = ?key.1,
+                        "idle harness stop failed; will retry after another idle window: {error}"
+                    );
+                }
+            }
+        }
+        Ok(stopped)
     }
 
     /// The live default harness/model/variant/agent a prompt or door resolver
@@ -2361,13 +2803,23 @@ impl RuntimeService {
         };
         let mut metadata = Vec::with_capacity(keys.len());
         for key in keys {
-            let still_running = {
+            let handle = {
                 let state = lock_state(&self.shared);
-                state.instances.contains_key(&key)
+                state
+                    .instances
+                    .get(&key)
+                    .map(|entry| Arc::clone(&entry.handle))
             };
-            if still_running {
-                metadata.push(self.metadata_for_key(&key).await?);
+            let Some(handle) = handle else {
+                continue;
+            };
+            // A tracked adapter whose managed child already exited is not a
+            // connected workspace: drop it from the status view immediately,
+            // before a later start/send retires and replaces it.
+            if self.dead_instance_health(&handle).await.is_some() {
+                continue;
             }
+            metadata.push(self.metadata_for_key(&key).await?);
         }
         Ok(metadata)
     }
@@ -2401,6 +2853,14 @@ impl RuntimeService {
     ) -> Result<(), ServiceError> {
         let key = self.resolve_key(harness, directory, false)?;
         let _lifecycle = self.shared.lifecycle.lock().await;
+        self.stop_harness_locked(key).await
+    }
+
+    /// Stop one resolved instance while the caller already holds the
+    /// lifecycle lock. Shared by the explicit stop above and the idle sweep,
+    /// which must keep activity from being re-acquired between its idle
+    /// decision and the actual stop.
+    async fn stop_harness_locked(&self, key: InstanceKey) -> Result<(), ServiceError> {
         let outcome = RunOutcome::Interrupted {
             error: Some(format!("unavailable: harness {} stopped", key.0)),
         };
@@ -2460,6 +2920,7 @@ impl RuntimeService {
                 let mut state = lock_state(&self.shared);
                 state.pending.remove(&key);
             }
+            self.forget_instance_activity(&key);
             return Ok(());
         };
         abort_pump(entry.pump.take()).await;
@@ -2485,6 +2946,7 @@ impl RuntimeService {
                     let mut state = lock_state(&self.shared);
                     state.pending.remove(&key);
                 }
+                self.forget_instance_activity(&key);
                 let key_for_child = key.clone();
                 if let Err(error) = self
                     .transact(move |state, _updates| {
@@ -2549,6 +3011,9 @@ impl RuntimeService {
             )
         };
         if let Some(handle) = handle {
+            if let Some(health) = self.dead_instance_health(&handle).await {
+                return Ok(health);
+            }
             let handle_for_health = Arc::clone(&handle);
             return tokio::task::spawn_blocking(move || lock_harness(&handle_for_health).health())
                 .await
@@ -2963,6 +3428,18 @@ impl RuntimeService {
             }
         }
         let key = self.resolve_key(&request.harness, request.directory.as_deref(), true)?;
+        // A new prompt is activity for an already-running target. When the
+        // idle sweep has already committed to stopping that instance, wait
+        // for the stop under the lifecycle lock before recording the run:
+        // creating it while stop holds the lifecycle lock would let stop's
+        // settlement interrupt the brand-new run, instead of drive_run
+        // starting one fresh server for it.
+        if lock_state(&self.shared).instances.contains_key(&key)
+            && !self.mark_instance_activity(&key, Instant::now())
+        {
+            let _lifecycle = self.shared.lifecycle.lock().await;
+            let _ = self.mark_instance_activity(&key, Instant::now());
+        }
         let background = request.background || request.prompt.background;
         let mut prompt = request.prompt.clone();
         prompt.background = background;
@@ -3103,6 +3580,10 @@ impl RuntimeService {
         match outcome {
             SubmitOutcome::Existing(record) => Ok(record),
             SubmitOutcome::New { record, plan } => {
+                // A new durable run is activity even before drive_run reaches
+                // the adapter; while it is nonterminal the sweep also treats
+                // the instance as busy.
+                self.touch_instance_activity(&plan.key);
                 let service = self.clone();
                 let task_run = record.id.clone();
                 let task = tokio::spawn(async move {
@@ -3608,6 +4089,7 @@ impl RuntimeService {
             let mut state = lock_state(&self.shared);
             (state.instances.remove(key), state.pending.remove(key))
         };
+        self.forget_instance_activity(key);
         if let Some(mut entry) = entry {
             abort_pump(entry.pump.take()).await;
             let handle = entry.handle;
@@ -3745,6 +4227,7 @@ impl RuntimeService {
             entry.settling = false;
             entry.prompt_sending = false;
             updates.settled(record.clone());
+            clear_session_running_after_settle(state, &record, updates);
             Ok(record)
         })
         .await
@@ -3771,6 +4254,7 @@ impl RuntimeService {
                     entry.settling = false;
                     entry.prompt_sending = false;
                     updates.settled(record.clone());
+                    clear_session_running_after_settle(state, &record, updates);
                     return Ok(record);
                 }
                 let current = entry.record.clone();
@@ -3856,6 +4340,7 @@ impl RuntimeService {
                     entry.settling = false;
                     entry.prompt_sending = false;
                     updates.settled(record.clone());
+                    clear_session_running_after_settle(state, &record, updates);
                     return Ok(record);
                 }
                 ensure_recovered_session(state, &snapshot);
@@ -3935,6 +4420,7 @@ impl RuntimeService {
                     entry.settling = false;
                     entry.prompt_sending = false;
                     updates.settled(record.clone());
+                    clear_session_running_after_settle(state, &record, updates);
                     return Ok(record);
                 }
                 ensure_recovered_session(state, &snapshot);
@@ -4750,6 +5236,9 @@ impl RuntimeService {
             let pending: Vec<InstanceKey> = state.pending.iter().cloned().collect();
             (tasks, entries, pending)
         };
+        // No idle pass may claim an instance once shutdown owns the lifecycle
+        // lock and has moved every tracked entry out of the state map.
+        lock_idle(&self.shared).clear();
         abort_run_tasks(run_tasks).await;
         let mut first_error: Option<ServiceError> = None;
         for (key, mut entry) in entries {
@@ -4964,14 +5453,19 @@ impl RuntimeService {
             let host = lock_host(&self.shared);
             host.handle_at(&key.0, key.1.as_deref()).is_some()
         };
-        let health = match handle {
-            Some(handle) => {
+        let dead_health = match &handle {
+            Some(handle) => self.dead_instance_health(handle).await,
+            None => None,
+        };
+        let health = match (dead_health, handle) {
+            (Some(health), _) => health,
+            (None, Some(handle)) => {
                 let handle_for_health = Arc::clone(&handle);
                 tokio::task::spawn_blocking(move || lock_harness(&handle_for_health).health())
                     .await
                     .map_err(|error| task_failure("health", &error))?
             }
-            None => HarnessHealth::unavailable("not running"),
+            (None, None) => HarnessHealth::unavailable("not running"),
         };
         Ok(HarnessMetadata {
             id: descriptor.id.clone(),
@@ -5000,16 +5494,33 @@ impl RuntimeService {
         if self.harness_disabled(&key.0) {
             return Err(ServiceError::from(HarnessError::Disabled(key.0.clone())));
         }
-        let already_running = {
+        let existing_handle = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
                 return Err(ServiceError::Shutdown);
             }
-            state.instances.contains_key(&key)
+            state
+                .instances
+                .get(&key)
+                .map(|entry| Arc::clone(&entry.handle))
         };
-        if already_running {
-            return self.metadata_for_key(&key).await;
+        if let Some(handle) = existing_handle {
+            if self.dead_instance_health(&handle).await.is_none() {
+                self.mark_instance_activity(&key, Instant::now());
+                return self.metadata_for_key(&key).await;
+            }
+            // The tracked adapter's managed child exited. A Start (or a later
+            // send) must produce one fresh healthy server, never reuse the
+            // dead client/port and never leave the old instance registered.
+            tracing::warn!(
+                "harness {} for workspace {:?} has exited; replacing it with a fresh start",
+                key.0,
+                key.1
+            );
+            self.retire_dead_instance(&key).await;
+            tracing::info!("replacement start is preparing after retirement");
         }
+        tracing::info!("launching replacement harness start worker");
         if self.shared.registry.get(&key.0).is_none() {
             return Err(ServiceError::from(HarnessError::UnknownHarness(
                 key.0.to_string(),
@@ -5031,14 +5542,19 @@ impl RuntimeService {
         let start_key = key.clone();
         let started = tokio::task::spawn_blocking(
             move || -> Result<(HarnessHandle, Receiver<HarnessEvent>), ServiceError> {
+                tracing::info!("replacement worker acquiring host registration");
                 let handle = {
                     let mut host = lock_host(&shared);
+                    tracing::info!("replacement worker acquired host registration");
                     host.ensure_instance(&start_key.0, &executable, start_key.1.as_deref())
                         .map_err(ServiceError::from)?
                 };
+                tracing::info!("replacement worker created or reused adapter handle");
                 let events = {
                     let mut instance = lock_harness(&handle);
+                    tracing::info!("replacement worker acquired adapter");
                     instance.start().map_err(ServiceError::from)?;
+                    tracing::info!("replacement adapter start returned");
                     instance.events()
                 };
                 Ok((handle, events))
@@ -5046,6 +5562,7 @@ impl RuntimeService {
         )
         .await
         .map_err(|error| task_failure("start", &error))?;
+        tracing::info!("replacement harness start joined ok={}", started.is_ok());
         let (handle, events) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -5093,6 +5610,7 @@ impl RuntimeService {
                 })),
             );
         }
+        self.record_instance_activity(&key, Instant::now());
         self.record_managed_child(&key, &handle).await;
         self.metadata_for_key(&key).await
     }
@@ -5127,14 +5645,30 @@ impl RuntimeService {
     }
 
     async fn ensure_started_key(&self, key: InstanceKey) -> Result<HarnessHandle, ServiceError> {
-        {
+        // A tracked instance is reused only while its managed child is still
+        // the same live process. A child that died since the last request is
+        // replaced by start_key under the lifecycle lock, so the caller sends
+        // to one fresh healthy server instead of the dead loopback port.
+        let existing = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
                 return Err(ServiceError::Shutdown);
             }
-            if let Some(entry) = state.instances.get(&key) {
-                return Ok(Arc::clone(&entry.handle));
+            state
+                .instances
+                .get(&key)
+                .map(|entry| Arc::clone(&entry.handle))
+        };
+        if let Some(handle) = existing
+            && self.dead_instance_health(&handle).await.is_none()
+        {
+            if self.mark_instance_activity(&key, Instant::now()) {
+                return Ok(handle);
             }
+            // The idle sweep has already committed to stopping this instance
+            // and holds the lifecycle lock until it is gone. Fall through to
+            // the normal start path, which waits for that stop and creates
+            // one fresh healthy server for this caller.
         }
         self.start_key(key.clone()).await?;
         let state = lock_state(&self.shared);
@@ -5151,6 +5685,113 @@ impl RuntimeService {
                     key.0
                 )))
             })
+    }
+
+    /// The health a tracked instance's dead managed child must report, or
+    /// None when the process is still the same live child (or the harness has
+    /// no managed child to verify). This is a cheap process-identity check,
+    /// not a network probe: a live server whose SSE stream is merely
+    /// reconnecting is not dead and must not be restarted here.
+    async fn dead_instance_health(&self, handle: &HarnessHandle) -> Option<HarnessHealth> {
+        let handle = Arc::clone(handle);
+        tokio::task::spawn_blocking(move || {
+            let instance = lock_harness(&handle);
+            let health = instance.health();
+            let reported_exited = matches!(health.state, crate::harness::HealthState::Unavailable)
+                && health
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.ends_with(" exited"));
+            if reported_exited {
+                return Some(health);
+            }
+            match instance.managed_child() {
+                Some(attachment) if !managed_child_is_current(&attachment.identity) => {
+                    Some(HarnessHealth::unavailable("harness process exited"))
+                }
+                _ => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Retire a tracked instance whose managed child exited, so the next
+    /// start can install a fresh adapter and the status view stops calling
+    /// the workspace connected. The caller holds the lifecycle lock.
+    ///
+    /// Only the cheap state transition is synchronous: settle/withdraw/clear
+    /// while the old instance is still addressable, then remove it from the
+    /// service and host maps at once. Stopping and dropping the old adapter
+    /// (which can own a private runtime with blocked I/O tasks) happens on a
+    /// detached blocking worker, so a slow or wedged teardown can never hold
+    /// the lifecycle lock or delay the replacement spawn / follow-up send.
+    async fn retire_dead_instance(&self, key: &InstanceKey) -> bool {
+        tracing::info!(
+            harness = %key.0,
+            workspace = ?key.1,
+            "retiring exited managed harness"
+        );
+        // Apply the same terminal transition an observed Exited event would,
+        // even when the adapter's try_send(Exited) was dropped or the pump was
+        // aborted first: active runs on this instance settle (failed/
+        // unavailable), pending asks withdraw, running session rows clear.
+        // Without this a killed mid-turn managed child would leave its run
+        // nonterminal and its session busy forever, blocking follow-ups.
+        // Brand-new unsent follow-ups being prepared for the replacement are
+        // skipped by the instance-outcome filter in publish_harness_event.
+        let actions = self
+            .shared
+            .publish_harness_event(key, HarnessEvent::Exited)
+            .await;
+        tracing::info!("settled the exited instance's runs and sessions");
+        let entry = {
+            let mut state = lock_state(&self.shared);
+            state.pending.remove(key);
+            state.instances.remove(key)
+        };
+        let Some(mut entry) = entry else {
+            return false;
+        };
+        self.forget_instance_activity(key);
+        // The instance is no longer tracked: any late event from the aborted
+        // pump is ignored by publish_harness_event. Do not wait for the pump
+        // task itself; aborting is enough and awaiting it is part of the slow
+        // teardown we are moving off the start path.
+        if let Some(pump) = entry.pump.take() {
+            pump.abort();
+        }
+        // Give the cancelled pump a turn to finish its drop before the
+        // replacement starts. It is already aborted and may be slow to release
+        // adapter resources; never wait for it beyond this scheduler yield.
+        tokio::task::yield_now().await;
+        tracing::info!("cancelled the exited instance's event pump");
+        // Free the host registration synchronously (a map removal) so the
+        // fresh `ensure_instance` in start_key creates a new adapter instead
+        // of returning the dead one. Dropping the returned clone here only
+        // decrements the Arc; `entry` still owns the adapter until the
+        // detached teardown below.
+        let _ = lock_host(&self.shared).remove_instance_at(&key.0, key.1.as_deref());
+        tracing::info!("released the exited instance's host registration");
+        self.handle_run_actions(actions).await;
+        tracing::info!("completed the exited instance's retirement actions");
+        let stop_handle = Arc::clone(&entry.handle);
+        let teardown = tokio::task::spawn_blocking(move || {
+            // Best-effort stop and release of the dead adapter on a worker of
+            // its own. The handle stop may wait on a gated/slow adapter and
+            // dropping the adapter may drop its private tokio runtime; neither
+            // is allowed to delay the fresh start.
+            let _ = lock_harness(&stop_handle).stop();
+            drop(entry);
+        });
+        tokio::spawn(async move {
+            if let Err(error) = teardown.await {
+                tracing::warn!("dead harness instance teardown failed: {error}");
+            }
+        });
+        tracing::info!("dispatched dead harness teardown off the start path");
+        true
     }
 
     async fn cleanup_failed_start(&self, key: &InstanceKey) {
@@ -5927,6 +6568,67 @@ mod tests {
         RuntimeService::with_paths(registry, RuntimePaths::under(root))
     }
 
+    #[test]
+    fn passive_health_connection_and_catalog_events_do_not_count_as_idle_activity() {
+        for event in [
+            HarnessEvent::Connected,
+            HarnessEvent::Reconnecting { attempt: 1 },
+            HarnessEvent::Disconnected { reason: None },
+            HarnessEvent::Exited,
+            HarnessEvent::Health(HarnessHealth::ready()),
+            HarnessEvent::ModelsLoaded { models: Vec::new() },
+            HarnessEvent::AgentsLoaded { agents: Vec::new() },
+            HarnessEvent::CommandsLoaded {
+                directory: None,
+                commands: Vec::new(),
+            },
+            HarnessEvent::SkillsLoaded {
+                directory: None,
+                skills: Vec::new(),
+            },
+        ] {
+            assert!(
+                !event_counts_as_activity(&event),
+                "passive event {event:?} must not reset the idle clock"
+            );
+        }
+        for event in [
+            HarnessEvent::SessionCreated {
+                session: SessionId::new("s-idle"),
+                title: None,
+                parent: None,
+                agent: None,
+            },
+            HarnessEvent::SessionChanged {
+                session: SessionId::new("s-idle"),
+                title: Some("renamed".into()),
+                parent: None,
+                agent: None,
+            },
+            HarnessEvent::SessionDeleted {
+                session: SessionId::new("s-idle"),
+            },
+            HarnessEvent::SessionStatus {
+                session: SessionId::new("s-idle"),
+                state: SessionState::Idle,
+            },
+            HarnessEvent::Todos {
+                session: SessionId::new("s-idle"),
+                todos: Vec::new(),
+            },
+            HarnessEvent::Error {
+                session: None,
+                message: "server error".into(),
+                retryable: false,
+            },
+        ] {
+            assert!(
+                event_counts_as_activity(&event),
+                "user/turn/session event {event:?} must reset the idle clock"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn stale_events_are_dropped_when_untracked_or_closing() {
         let service = scratch_service(HarnessRegistry::new());
@@ -6127,5 +6829,325 @@ mod tests {
         let entry = &state.runs[&id];
         assert_eq!(entry.record.state, RunState::Running);
         assert!(entry.record.sent, "the sent fact is durable progress");
+    }
+
+    #[tokio::test]
+    async fn exit_clears_running_rows_without_a_directory_but_keeps_other_workspaces() {
+        let service = scratch_service(HarnessRegistry::new());
+        let harness = HarnessId::new("workspace-harness");
+        let summary = |id: &str, directory: Option<PathBuf>| crate::harness::SessionSummary {
+            id: SessionId::new(id),
+            title: id.into(),
+            parent: None,
+            directory,
+            updated_ms: 1,
+            created_ms: 1,
+            running: false,
+            origin: None,
+        };
+        let mut state = lock_state(&service.shared);
+        state
+            .sessions
+            .record_summary(&harness, summary("no-directory", None), None);
+        state.sessions.record_summary(
+            &harness,
+            summary("other-workspace", Some(PathBuf::from("other-workspace"))),
+            Some(PathBuf::from("other-workspace")),
+        );
+        for id in ["no-directory", "other-workspace"] {
+            state.sessions.record_event(
+                &harness,
+                None,
+                &HarnessEvent::SessionStatus {
+                    session: SessionId::new(id),
+                    state: SessionState::Busy,
+                },
+            );
+        }
+        let workspace: InstanceKey = (harness.clone(), Some(PathBuf::from("this-workspace")));
+        let mut updates = StateUpdates::default();
+        clear_running_sessions_for_instance(&mut state, &workspace, &mut updates);
+        assert!(
+            !state
+                .sessions
+                .get(&harness, &SessionId::new("no-directory"))
+                .expect("no-directory row")
+                .running,
+            "a running row with no directory belongs to the exited workspace instance"
+        );
+        assert!(
+            state
+                .sessions
+                .get(&harness, &SessionId::new("other-workspace"))
+                .expect("other-workspace row")
+                .running,
+            "a row naming another workspace is served by another managed child"
+        );
+        assert!(
+            updates.events.iter().any(|event| matches!(
+                event,
+                RuntimeEvent::Session(SessionEvent::Updated(record))
+                    if record.id == SessionId::new("no-directory") && !record.running
+            )),
+            "the cleared row is published as a Session update"
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_less_running_row_stays_running_while_another_workspace_run_is_active() {
+        let (service, _run) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        let other_handle: HarnessHandle = Arc::new(Mutex::new(Box::new(
+            crate::harness::test_support::FakeHarness::new("fake"),
+        )));
+        let mut state = lock_state(&service.shared);
+        state.sessions.record_summary(
+            &harness,
+            crate::harness::SessionSummary {
+                id: session.clone(),
+                title: "B chat".into(),
+                parent: None,
+                directory: None,
+                updated_ms: 1,
+                created_ms: 1,
+                running: false,
+                origin: None,
+            },
+            None,
+        );
+        state.sessions.record_event(
+            &harness,
+            None,
+            &HarnessEvent::SessionStatus {
+                session: session.clone(),
+                state: SessionState::Busy,
+            },
+        );
+        state.instances.insert(
+            (harness.clone(), Some(PathBuf::from("other-workspace"))),
+            RunningInstance {
+                handle: other_handle,
+                pump: None,
+            },
+        );
+        let exited: InstanceKey = (harness.clone(), Some(PathBuf::from("exited-workspace")));
+        let mut updates = StateUpdates::default();
+        clear_running_sessions_for_instance(&mut state, &exited, &mut updates);
+        assert!(
+            state
+                .sessions
+                .get(&harness, &session)
+                .expect("session row")
+                .running,
+            "another tracked instance plus its active run keeps the directory-less row running"
+        );
+        assert!(updates.events.is_empty());
+        // Once no other tracked instance remains (or the run is no longer
+        // active), the directory-less row is safe to clear.
+        state
+            .instances
+            .remove(&(harness.clone(), Some(PathBuf::from("other-workspace"))));
+        clear_running_sessions_for_instance(&mut state, &exited, &mut updates);
+        assert!(
+            !state
+                .sessions
+                .get(&harness, &session)
+                .expect("session row")
+                .running,
+            "with no other instance the directory-less row is cleared"
+        );
+    }
+
+    /// Regression for the real GUI reopen race: an idle dead child is retired
+    /// by a brand-new follow-up. That unsent run must survive the synthetic
+    /// exit settlement, exactly one replacement must spawn, new prompts must
+    /// complete on it, and a wedged old-adapter stop/drop must not delay any
+    /// of that (the gate below is released only after the run completes).
+    mod gated_dead_child_respawn_tests {
+        use super::*;
+        use crate::harness::test_support::{FakeHarness, FakeStopGate};
+        use crate::harness::{
+            HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessReattach,
+            HarnessRegistry, ManagedChildIdentity, SessionSummary,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        static GATED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn session_summary(directory: Option<PathBuf>) -> SessionSummary {
+            SessionSummary {
+                id: SessionId::new("ses-idle-followup"),
+                title: "Idle chat".into(),
+                parent: None,
+                directory,
+                updated_ms: 1,
+                created_ms: 1,
+                running: false,
+                origin: None,
+            }
+        }
+
+        fn gated_factory(config: HarnessConfig) -> Box<dyn Harness> {
+            GATED_CALLS.fetch_add(1, Ordering::SeqCst);
+            let session = SessionId::new("ses-idle-followup");
+            let directory = config.directory.clone();
+            let mut fake = FakeHarness::new("workspace-harness")
+                .seed_session(session_summary(directory.clone()));
+            if let Some(directory) = directory {
+                fake = fake.scoped(directory);
+            }
+            Box::new(fake.scripted(vec![
+                HarnessEvent::SessionStatus {
+                    session: session.clone(),
+                    state: SessionState::Busy,
+                },
+                HarnessEvent::SessionStatus {
+                    session,
+                    state: SessionState::Idle,
+                },
+            ]))
+        }
+
+        #[tokio::test]
+        async fn new_followup_survives_dead_exit_and_spawns_once_while_old_teardown_blocks() {
+            GATED_CALLS.store(0, Ordering::SeqCst);
+            let harness = HarnessId::new("workspace-harness");
+            let directory = PathBuf::from("gated-workspace");
+            let key: InstanceKey = (harness.clone(), Some(directory.clone()));
+            let mut registry = HarnessRegistry::new();
+            registry
+                .register(HarnessDescriptor {
+                    id: harness.clone(),
+                    label: "workspace harness",
+                    default_executable: "fake",
+                    connection: ConnectionKind::Managed,
+                    scope: InstanceScope::Workspace,
+                    capabilities: HarnessCapabilities::NONE,
+                    launch: None,
+                    factory: Some(gated_factory),
+                })
+                .expect("descriptor registers");
+            let root = std::env::temp_dir().join(format!(
+                "warp-agent-gated-dead-child-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|time| time.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let service = RuntimeService::with_paths(registry, RuntimePaths::under(root));
+
+            let (entered_tx, entered_rx) = async_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+            let dead_identity = ManagedChildIdentity {
+                pid: u32::MAX - 1,
+                start_time: 7,
+                argv: vec![
+                    "workspace-harness".into(),
+                    "serve".into(),
+                    "--hostname".into(),
+                    "127.0.0.1".into(),
+                    "--port".into(),
+                    "1".into(),
+                ],
+                executable: None,
+                cwd: None,
+            };
+            let old_fake = FakeHarness::new("workspace-harness")
+                .scoped(directory.clone())
+                .with_managed_child(HarnessReattach {
+                    base_url: "http://127.0.0.1:1".into(),
+                    token: None,
+                    identity: dead_identity,
+                })
+                .with_stop_gate(FakeStopGate {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            let old_handle: HarnessHandle =
+                Arc::new(Mutex::new(Box::new(old_fake) as Box<dyn Harness>));
+            {
+                let mut state = lock_state(&service.shared);
+                state.sessions.record_summary(
+                    &harness,
+                    session_summary(Some(directory.clone())),
+                    Some(directory.clone()),
+                );
+                state.instances.insert(
+                    key.clone(),
+                    RunningInstance {
+                        handle: old_handle,
+                        pump: None,
+                    },
+                );
+            }
+            assert!(
+                service
+                    .running_harnesses()
+                    .await
+                    .expect("running")
+                    .is_empty(),
+                "the dead child is already hidden from status before the follow-up"
+            );
+            assert_eq!(
+                service
+                    .health(&harness, Some(&directory))
+                    .await
+                    .expect("health")
+                    .state,
+                crate::harness::HealthState::Unavailable
+            );
+
+            let submitted = service
+                .submit_prompt(RunPromptRequest::follow_up(
+                    harness.clone(),
+                    Some(directory.clone()),
+                    SessionId::new("ses-idle-followup"),
+                    Prompt {
+                        text: "follow-up after idle child died".into(),
+                        ..Prompt::default()
+                    },
+                ))
+                .await
+                .expect("brand-new follow-up accepted");
+            let finished =
+                tokio::time::timeout(Duration::from_secs(5), service.wait_run(&submitted.id))
+                    .await
+                    .expect("the fresh spawn must not wait for the blocked old-adapter stop")
+                    .expect("run settles");
+            assert_eq!(finished.state, RunState::Completed);
+            assert!(
+                finished.error.is_none(),
+                "the brand-new follow-up was not settled by the old child's exit: {:?}",
+                finished.error
+            );
+            assert_eq!(
+                GATED_CALLS.load(Ordering::SeqCst),
+                1,
+                "exactly one fresh instance was spawned"
+            );
+            let running = service.running_harnesses().await.expect("running");
+            assert_eq!(running.len(), 1);
+            assert_eq!(running[0].health.state, crate::harness::HealthState::Ready);
+            // The old adapter's stop was reached on the detached worker and is
+            // still blocked on our gate; release it only now.
+            tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+                .await
+                .expect("old stop started on the detached worker")
+                .expect("stop entered signal");
+            let _ = release_tx.send(()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                service
+                    .stop_harness(&harness, Some(&directory))
+                    .await
+                    .is_ok(),
+                true,
+                "the replacement instance stops normally"
+            );
+            service.shutdown().await.expect("shutdown");
+        }
     }
 }

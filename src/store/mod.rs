@@ -6,7 +6,7 @@ use crate::harness::{HarnessId, TaskStatus, ToolStatus};
 use crate::oc::{self, CommandInfo, ModelInfo, StoredMessage};
 // the store's event intake is public, so its event type is reachable from here
 pub use crate::oc::UiEvent;
-use crate::settings::{AppSettings, UiState, WorkspaceState};
+use crate::settings::{AppSettings, SessionComposerChoice, UiState, WorkspaceState};
 // the stage's arrangement is read through the store, so its type travels with
 // the module that answers it
 pub use crate::settings::ChatLayout;
@@ -459,7 +459,9 @@ pub struct Store {
     /// Recovered terminal runs already surfaced (once per durable run id).
     runtime_recovered_runs: HashSet<String>,
     /// Recovered terminal notes waiting for an open chat's transcript tile.
-    runtime_recovered_notes: HashMap<String, Vec<(String, bool)>>,
+    /// Each note keeps its durable run id so it is persisted as handled only
+    /// once the note is actually applied to that tile.
+    runtime_recovered_notes: HashMap<String, Vec<RecoveredNote>>,
     /// Durable run ids whose terminal outcome was already observed/applied
     /// (terminal run-state or an applied recovery detail). Active runs and
     /// transcript loads never mark a run seen, so a run active at disconnect
@@ -493,6 +495,27 @@ pub struct Store {
     user_stopped_by_session: HashSet<String>,
     /// last prompt per session, replayed when a turn dies retryable
     last_prompt_by_session: HashMap<String, PromptPayload>,
+    /// Draft tiles whose first prompt is on the wire before any run-state has
+    /// named its session. A second Enter keeps its text in the composer while
+    /// the flag is set instead of starting a second session.
+    prompt_in_flight: HashSet<String>,
+    /// Accepted draft prompts still waiting for run-state to name their
+    /// session, keyed by durable run id. A terminal run that never named a
+    /// session rolls the draft back from here and clears the in-flight flag.
+    pending_draft_runs: HashMap<String, PendingPrompt>,
+    /// Run ids a newer prompt dispatch has already superseded: a late
+    /// terminal/idle frame for them must not clear the new prompt's run state
+    /// or drain the next queued entry.
+    runtime_superseded_runs: HashSet<String>,
+    /// Sessions whose queue an explicit plain Stop parked. Only an explicit
+    /// Steer (or the next user send) resumes automatic draining.
+    drain_parked_by_session: HashSet<String>,
+    /// Sessions being cancelled on behalf of Steer rather than plain Stop;
+    /// their completion drains the steered front entry.
+    steer_requested_by_session: HashSet<String>,
+    /// A terminal run-state consumed the user-stop flag before the harness
+    /// idle arrived; the later turn-duration note still says "stopped in".
+    stopped_note_by_session: HashSet<String>,
     /// sessions whose turn died retryable; their next session.idle re-sends
     retry_due_by_session: HashSet<String>,
     /// The one evolving "connection lost" note per workspace: (tile key, note
@@ -625,11 +648,38 @@ struct RuntimeRun {
     workspace: Option<String>,
 }
 
+/// One recovered terminal note queued for a closed-but-visible chat. It is
+/// consumed when the chat's tile loads; only then does its run become
+/// durably handled, so quitting with the chat still closed recovers it again.
+#[derive(Clone, Debug)]
+struct RecoveredNote {
+    text: String,
+    failed: bool,
+    run: Option<String>,
+}
+
+/// The optimistic facts one `run-prompt` dispatch produced, carried on the
+/// outcome lane so a rejection can roll the tile back to its pre-send state.
+#[derive(Clone)]
+struct PendingPrompt {
+    tile_key: String,
+    session: Option<String>,
+    user_key: Option<usize>,
+    payload: PromptPayload,
+    /// The payload and turn start a still-running session already had before
+    /// this optimistic dispatch replaced them.
+    prior_payload: Option<PromptPayload>,
+    prior_turn_start: Option<Instant>,
+    /// A queued entry was drained into this dispatch: a concurrent-busy
+    /// rejection puts it back at the front of that session's queue.
+    from_queue: bool,
+}
+
 /// One asynchronous protocol-4 result delivered back to the GPUI store.
 #[allow(clippy::large_enum_variant)]
 enum RuntimeOutcome {
     Prompt {
-        tile_key: String,
+        prompt: PendingPrompt,
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
     Settings {
@@ -821,7 +871,9 @@ impl Store {
             runtime_intentional_shutdown: false,
             runtime_recovered_runs: HashSet::new(),
             runtime_recovered_notes: HashMap::new(),
-            runtime_seen_runs: HashSet::new(),
+            // Runs already handled by an earlier GUI process must not be
+            // announced again as recovered results on this launch.
+            runtime_seen_runs: ui.handled_runs.iter().cloned().collect(),
             runtime_opening_sessions: HashSet::new(),
             runtime_attached: false,
             runtime_reconciling: false,
@@ -839,6 +891,12 @@ impl Store {
             turn_start_by_session: HashMap::new(),
             user_stopped_by_session: HashSet::new(),
             last_prompt_by_session: HashMap::new(),
+            prompt_in_flight: HashSet::new(),
+            pending_draft_runs: HashMap::new(),
+            runtime_superseded_runs: HashSet::new(),
+            drain_parked_by_session: HashSet::new(),
+            steer_requested_by_session: HashSet::new(),
+            stopped_note_by_session: HashSet::new(),
             retry_due_by_session: HashSet::new(),
             reconnect_notes: HashMap::new(),
             queue: Vec::new(),
@@ -1108,7 +1166,26 @@ impl Store {
         }
     }
 
+    fn composer_choice(tile: &ChatTile) -> SessionComposerChoice {
+        SessionComposerChoice {
+            model: tile.selected_model.clone(),
+            variant: tile.selected_variant.clone(),
+            agent: tile.selected_agent.clone(),
+        }
+    }
+
     pub fn persist_composer(&mut self) {
+        let focused = self.focused_tile.clone();
+        self.persist_composer_for(focused.as_deref());
+    }
+
+    /// Writes the app-wide seeds from the focused tile (exactly as before) and
+    /// the target tile's picks under its bound session id. `tile_key` can be a
+    /// hovered tile whose picker changed without it holding focus.
+    pub(super) fn persist_composer_for(&mut self, tile_key: Option<&str>) {
+        let target_choice = tile_key
+            .and_then(|key| self.tile_by_key(key))
+            .map(Self::composer_choice);
         let (model, variant, agent) = {
             let tile = self.focused_tile();
             (
@@ -1120,10 +1197,50 @@ impl Store {
                     .filter(|a| a != DEFAULT_AGENT_ENTRY),
             )
         };
+        let mut changed =
+            self.ui.model != model || self.ui.variant != variant || self.ui.agent != agent;
         self.ui.model = model;
         self.ui.variant = variant;
         self.ui.agent = agent;
-        self.ui.save();
+        if let Some(choice) = target_choice
+            && let Some(session) = tile_key
+                .and_then(|key| self.tile_by_key(key))
+                .and_then(|tile| tile.session_id.clone())
+            && self.ui.composer_by_session.get(&session) != Some(&choice)
+        {
+            self.ui.composer_by_session.insert(session, choice);
+            changed = true;
+        }
+        if changed {
+            self.ui.save();
+        }
+    }
+
+    /// Snapshots a bound tile's current composer picks under its session. Used
+    /// when a draft first becomes a session and on a bound send, so a choice
+    /// made before the session existed still survives the next relaunch.
+    pub(super) fn remember_session_composer(&mut self, session: &str) {
+        let Some(tile_key) = self.tile_by_session.get(session).cloned() else {
+            return;
+        };
+        let Some(choice) = self.tile_by_key(&tile_key).map(Self::composer_choice) else {
+            return;
+        };
+        if self.ui.composer_by_session.get(session) != Some(&choice) {
+            self.ui
+                .composer_by_session
+                .insert(session.to_string(), choice);
+            self.ui.save();
+        }
+    }
+
+    /// Persists one durable run id whose recovered note reached an open tile
+    /// (or whose terminal frame was observed live), so a later GUI process
+    /// seeds it as already seen.
+    pub(super) fn persist_handled_run(&mut self, run: &str) {
+        if self.ui.remember_handled_run(run) {
+            self.ui.save();
+        }
     }
 
     // ---- composer suggestions (/commands, @files) ----
@@ -2409,6 +2526,11 @@ impl Store {
             runtime.stop();
         }
         self.runtimes.clear();
+        self.prompt_in_flight.clear();
+        self.pending_draft_runs.clear();
+        self.drain_parked_by_session.clear();
+        self.steer_requested_by_session.clear();
+        self.stopped_note_by_session.clear();
         self.save_state();
     }
 
@@ -2537,21 +2659,21 @@ impl Store {
         tile.selected_model = model;
         tile.variants = variant_list_for(&variants_by_model, &tile.selected_model);
         tile.selected_variant = highest.or_else(|| Some(DEFAULT_VARIANT_ENTRY.into()));
-        self.persist_composer();
+        self.persist_composer_for(Some(tile_key));
     }
 
     pub fn set_tile_variant(&mut self, tile_key: &str, variant: Option<String>) {
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_variant = variant;
         }
-        self.persist_composer();
+        self.persist_composer_for(Some(tile_key));
     }
 
     pub fn set_tile_agent(&mut self, tile_key: &str, agent: Option<String>) {
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_agent = agent;
         }
-        self.persist_composer();
+        self.persist_composer_for(Some(tile_key));
     }
 
     // ---- sidebar geometry ----

@@ -257,6 +257,12 @@ impl RuntimeProbe {
         wait_attached(&events_rx);
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(events_rx);
         let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow));
+        // Probes use a fake door, never the real headless host: a simulated
+        // disconnect must not ask the kit companion resolver for the real
+        // `warp-agent-cli` beside the installed GUI.
+        store.update(cx, |store, _| {
+            store.set_runtime_ensure(std::sync::Arc::new(|| Ok(())));
+        });
         self.wait_until(cx, &store, "the runtime snapshot bundle settles", |store| {
             store.probe_runtime_settled()
         });

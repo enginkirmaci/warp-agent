@@ -167,9 +167,18 @@ impl Store {
                     }
                     // one read of the turn for both surfaces: the transcript's
                     // "done in …" line and the alert a person elsewhere gets
-                    if let Some((stopped, elapsed)) = self.note_turn_duration(sid, cx) {
+                    let steer = self.steer_requested_by_session.remove(sid);
+                    let turn = self.note_turn_duration(sid, cx);
+                    let turn_stopped = turn.is_some_and(|(stopped, _)| stopped);
+                    if let Some((stopped, elapsed)) = turn {
                         self.alert_turn_finished(sid, stopped, elapsed, cx);
                     }
+                    // A terminal run-state may already have consumed the
+                    // user-stop flag; the note marker keeps "stopped in" and
+                    // the plain-Stop drain gate correct for this late idle.
+                    let stopped = turn_stopped
+                        || self.user_stopped_by_session.remove(sid)
+                        || self.stopped_note_by_session.remove(sid);
                     // a background run's turn settling must not pull its
                     // (about to be deleted) session into the sidebar lists
                     let background = self
@@ -191,7 +200,10 @@ impl Store {
                             let _ = store.update(cx, |store, cx| store.fire_auto_retry(&sid, cx));
                         })
                         .detach();
-                    } else {
+                    } else if !stopped || steer {
+                        // A plain Stop parks this chat's queue until the user
+                        // acts again; only Steer's own cancellation drains the
+                        // entry it moved to the front.
                         self.try_drain_queue(&sid, cx);
                     }
                 }
@@ -333,8 +345,9 @@ impl Store {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<(bool, std::time::Duration)> {
-        let stopped = self.user_stopped_by_session.remove(session_id);
         let start = self.turn_start_by_session.remove(session_id)?;
+        let stopped = self.user_stopped_by_session.remove(session_id)
+            || self.stopped_note_by_session.remove(session_id);
         let elapsed = start.elapsed();
         let duration = format_duration(elapsed);
         let Some(tile_key) = self.tile_by_session.get(session_id).cloned() else {

@@ -20,13 +20,18 @@ const MAX_SKIPPED_PUSHES: usize = 256;
 /// Named failures from the blocking protocol-4 client and passive probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DoorClientError {
-    /// No endpoint files, no listener, or the connection ended before a reply.
+    /// No endpoint files, no loopback listener accepted the connection (a
+    /// closed port that times out instead of refusing counts here), or the
+    /// connection ended before a reply.
     NotRunning,
     /// The door rejected the published token.
     AuthRefused,
     /// A live owner answered, but not as protocol 4 / the Warp Agent app.
     OldProtocol { version: Option<u32> },
-    /// The connect/auth/request did not finish within the bound.
+    /// A live listener accepted the TCP connection but the auth/ping/request
+    /// handshake did not finish within the bound. A connect that never
+    /// completes on loopback is a dead endpoint ([`Self::NotRunning`]), not an
+    /// unresponsive owner.
     Timeout { waited: Duration },
     /// The host answered a request with a named error.
     Door(String),
@@ -112,8 +117,7 @@ impl DoorClient {
         let deadline = started + timeout.max(Duration::from_millis(1));
         let address = SocketAddr::from(([127, 0, 0, 1], port));
         let remaining = remaining(deadline, started)?;
-        let stream = TcpStream::connect_timeout(&address, remaining)
-            .map_err(|error| connect_error(error, started, deadline))?;
+        let stream = TcpStream::connect_timeout(&address, remaining).map_err(connect_error)?;
         let _ = stream.set_nodelay(true);
         let mut client = Self {
             reader: std::io::BufReader::new(stream),
@@ -302,25 +306,26 @@ fn remaining(deadline: Instant, started: Instant) -> Result<Duration, DoorClient
         .max(Duration::from_millis(1)))
 }
 
-fn connect_error(error: io::Error, started: Instant, deadline: Instant) -> DoorClientError {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-    ) || Instant::now() >= deadline
-    {
-        DoorClientError::Timeout {
-            waited: started.elapsed(),
-        }
-    } else if matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::NotFound
-            | io::ErrorKind::AddrNotAvailable
-    ) {
-        DoorClientError::NotRunning
-    } else {
-        DoorClientError::Transport(error.to_string())
+fn connect_error(error: io::Error) -> DoorClientError {
+    // A connect error means the TCP connection was never established. On
+    // Windows, connecting to a closed loopback port does not fail promptly:
+    // the kernel waits out its SYN retry budget (~2 s) before reporting
+    // WSAETIMEDOUT. The probe's shorter bound therefore expires first, and
+    // that connect-phase timeout names a dead endpoint (the force-killed host
+    // whose stale ipc.port/ipc.token files were left behind) rather than a
+    // live, unresponsive owner. A live loopback listener accepts at the
+    // kernel before its application answers anything; an owner that accepts
+    // the connection but stalls in auth/ping times out in the read/write
+    // phase, which still surfaces as [`DoorClientError::Timeout`].
+    match error.kind() {
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotFound
+        | io::ErrorKind::AddrNotAvailable => DoorClientError::NotRunning,
+        _ => DoorClientError::Transport(error.to_string()),
     }
 }
 
@@ -342,5 +347,163 @@ fn io_error(
             waited: started.elapsed(),
         },
         _ => DoorClientError::Transport(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+
+    static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-client-{tag}-{}-{}",
+            std::process::id(),
+            SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch root");
+        root
+    }
+
+    fn write_endpoint(dir: &Path, port: u16, token: &str) {
+        std::fs::create_dir_all(dir).expect("endpoint dir");
+        std::fs::write(dir.join("ipc.port"), format!("{port}\n")).expect("port file");
+        std::fs::write(dir.join("ipc.token"), format!("{token}\n")).expect("token file");
+    }
+
+    /// A live loopback owner that completes the TCP handshake (the kernel does
+    /// that even before `accept`) but never finishes the protocol-4 handshake:
+    /// either it stays silent before the welcome, or it welcomes and then
+    /// never answers the ping.
+    fn spawn_stalled_owner(welcome: bool) -> (u16, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("stalled listener");
+        let port = listener.local_addr().expect("stalled addr").port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept probe");
+            let mut writer = stream.try_clone().expect("clone probe stream");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            if welcome {
+                writeln!(writer, "{}", json!({"ok": true})).expect("welcome");
+                writer.flush().expect("flush welcome");
+                line.clear();
+                let _ = reader.read_line(&mut line);
+            }
+            // Hold the accepted connection open without answering until the
+            // probing thread has observed its own bounded timeout.
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        (port, release_tx, server)
+    }
+
+    #[test]
+    fn connect_phase_failures_never_name_a_live_owner() {
+        // A closed loopback port is a stale endpoint on every platform. On
+        // Windows the connect is not refused promptly, so the bounded connect
+        // times out (TimedOut/WouldBlock) before the kernel gives up.
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            assert_eq!(
+                connect_error(io::Error::from(kind)),
+                DoorClientError::NotRunning,
+                "connect-phase {kind:?} must be a dead endpoint, not an unresponsive owner"
+            );
+        }
+        assert!(matches!(
+            connect_error(io::Error::from(io::ErrorKind::PermissionDenied)),
+            DoorClientError::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn dead_loopback_endpoint_probes_not_running_within_bound() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("ephemeral listener");
+        let stale_port = listener.local_addr().expect("ephemeral addr").port();
+        drop(listener);
+        let dir = scratch("dead-endpoint");
+        write_endpoint(&dir, stale_port, "stale-token");
+        let started = Instant::now();
+        let probe = probe_in(&dir, Duration::from_millis(150));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            probe,
+            EndpointProbe::NotRunning,
+            "a dead loopback port (even one whose bounded connect times out) is a stale endpoint"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe stayed bounded: {elapsed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ipc.port")).expect("stale port remains"),
+            format!("{stale_port}\n"),
+            "a passive probe never edits endpoint files"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ipc.token")).expect("stale token remains"),
+            "stale-token\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_owner_stalling_before_the_welcome_is_still_timeout() {
+        let (port, release, server) = spawn_stalled_owner(false);
+        let dir = scratch("stalled-welcome");
+        write_endpoint(&dir, port, "silent-token");
+        let started = Instant::now();
+        let probe = probe_in(&dir, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            probe,
+            EndpointProbe::Timeout,
+            "an accepted connection that never finishes the handshake is a live unknown owner"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe stayed bounded: {elapsed:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ipc.port")).expect("foreign port remains"),
+            format!("{port}\n")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("ipc.token")).expect("foreign token remains"),
+            "silent-token\n"
+        );
+        let _ = release.send(());
+        server.join().expect("stalled server");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_owner_stalling_after_the_welcome_is_still_timeout() {
+        let (port, release, server) = spawn_stalled_owner(true);
+        let dir = scratch("stalled-ping");
+        write_endpoint(&dir, port, "ping-stalled-token");
+        assert_eq!(
+            probe_in(&dir, Duration::from_millis(200)),
+            EndpointProbe::Timeout,
+            "a peer that welcomes and then ignores the ping is a live unresponsive owner"
+        );
+        let _ = release.send(());
+        server.join().expect("stalled server");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

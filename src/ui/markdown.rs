@@ -101,7 +101,7 @@ pub fn render_markdown(
         let key = format!("{flash_base}#code{}", block.index);
         let flashed = flash_active.as_deref() == Some(key.as_str());
         let (icon_path, icon_color, border) = if flashed {
-            ("icons/icon-check.svg", accent, accent)
+            ("icons/icon-check.svg", crate::theme::accent_ink(), accent)
         } else {
             (
                 "icons/icon-copy.svg",

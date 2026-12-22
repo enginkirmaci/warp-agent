@@ -1070,6 +1070,22 @@ fn execute_menu_action(store: &Entity<Store>, action: &SideMenuAction, cx: &mut 
     });
 }
 
+/// A switch's mastered rows stay in place and dim while the master is off,
+/// indented under it. The row keeps its real control and selector; only the
+/// wrapper changes, so a flip never moves the page.
+fn dim_child_rows(rows: &mut [gpui::AnyElement], indent: f32, dim: bool) {
+    for row in rows {
+        let child = std::mem::replace(row, gpui::div().into_any_element());
+        *row = gpui::div()
+            .w_full()
+            .min_w_0()
+            .when(indent > 0., |line| line.pl(px(indent)))
+            .when(dim, |line| line.opacity(0.55))
+            .child(child)
+            .into_any_element();
+    }
+}
+
 impl Render for WarpWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         // the chip and the OS title read the same job list the running panel
@@ -1426,7 +1442,7 @@ impl Render for WarpWindow {
                     // a row prints no keycap rather than inventing one
                     None,
                     destructive,
-                    fonts.font_heading,
+                    fonts.font_body,
                     {
                         let store_handle = store_handle.clone();
                         let window_handle = window_handle.clone();
@@ -1832,18 +1848,17 @@ impl WarpWindow {
                     notice.text
                 )))
                 .occlude()
-                .max_w(px(380.))
+                .max_w(px(420.))
                 .flex()
                 .flex_row()
                 .items_start()
-                .gap_2p5()
+                .gap_2()
                 .rounded_lg()
                 .border_1()
                 .border_color(theme::hairline())
                 .bg(theme::popup())
                 .shadow_lg()
-                .px_3()
-                .py_2()
+                .p_2p5()
                 .child(crate::ui::icon(glyph, px(fonts.icon_small), ink))
                 .child(
                     div()
@@ -1878,7 +1893,8 @@ impl WarpWindow {
                         .role(Role::Button)
                         .aria_label("Dismiss")
                         .cursor_pointer()
-                        .rounded(px(4.))
+                        .p_0p5()
+                        .rounded(px(6.))
                         .hover(|style| style.bg(theme::HOVER))
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1895,7 +1911,7 @@ impl WarpWindow {
                         )
                         .child(crate::ui::icon(
                             "icons/icon-close.svg",
-                            px(fonts.icon_tiny),
+                            px(fonts.icon_nano),
                             theme::text_muted(),
                         )),
                 );
@@ -1963,7 +1979,7 @@ impl WarpWindow {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .bg(gpui::rgba(0x000000e6))
+                .bg(theme::SCRIM)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1978,25 +1994,17 @@ impl WarpWindow {
                         .object_fit(gpui::ObjectFit::Contain),
                 )
                 .child(
-                    div()
-                        .id("image-preview-close")
+                    warpui_kit_core::controls::icon_button("image-preview-close", "Close image")
                         .debug_selector(|| "image-preview-close".into())
-                        .role(Role::Button)
-                        .aria_label("Close image")
                         .absolute()
                         .top(px(16.))
                         .right(px(16.))
-                        .p_2()
-                        .rounded(px(8.))
-                        .bg(theme::panel())
-                        .hover(|style| style.bg(theme::raised()))
-                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_image_preview(window, cx);
                         }))
                         .child(crate::ui::icon(
                             "icons/icon-close.svg",
-                            px(16.),
+                            px(warpui_kit_core::fonts::icon_small()),
                             theme::text(),
                         )),
                 )
@@ -3067,7 +3075,7 @@ impl WarpWindow {
             .flex_wrap()
             .items_center()
             .gap(px(2.))
-            .p(px(2.))
+            .p(px(3.))
             .rounded(px(8.))
             .bg(theme::well());
         for (scope, count) in counts {
@@ -3082,8 +3090,8 @@ impl WarpWindow {
                     })
                     .a11y_toggle(format!("{} ({count})", scope.label()), active)
                     .cursor_pointer()
-                    .h(px(26.))
-                    .px(px(4.))
+                    .h(px(28.))
+                    .px(px(8.))
                     .rounded(px(6.))
                     .flex()
                     .flex_row()
@@ -5075,7 +5083,7 @@ impl WarpWindow {
             ($label:expr, $key:expr, $desc:expr) => {{
                 let desc: Option<&str> = $desc;
                 let control = div()
-                    .w(px(240.))
+                    .w(px(340.))
                     .max_w(px(0.46 * warpui_kit_core::shell::READING_WIDTH))
                     .min_w_0()
                     .child(self.settings_field_wrap($key, cx));
@@ -5279,76 +5287,80 @@ impl WarpWindow {
                     |store, cx| store
                         .set_auto_allow(!store.settings.auto_allow_always.unwrap_or(true), cx)
                 );
-                if auto_allow {
-                    live_toggle!(
-                        "Allow immediately",
-                        "Skips the random wait",
-                        auto_allow_instant,
-                        |store, cx| store
-                            .set_auto_allow_instant(!store.settings.auto_allow_instant, cx)
-                    );
-                    if !auto_allow_instant {
-                        for (label, first_key, second_key, suffix) in [
-                            ("Working hours", "min", "max", Some("seconds")),
-                            ("Lunch", "lunchstart", "lunchend", None),
-                            ("Lunch and off hours", "awaymin", "awaymax", Some("seconds")),
-                        ] {
-                            let mut control = div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(self.settings_field_wrap(first_key, cx))
-                                .child(div().text_color(theme::text_muted()).child("–"))
-                                .child(self.settings_field_wrap(second_key, cx));
-                            if let Some(suffix) = suffix {
-                                control = control.child(
-                                    div()
-                                        .text_size(px(fonts.font_body))
-                                        .text_color(theme::text_muted())
-                                        .child(suffix),
-                                );
-                            }
-                            rows.push(kit::row(
-                                SharedString::from(format!("settings-row-{label}")),
-                                label,
-                                control,
-                                rows.is_empty(),
-                            ));
-                        }
-                        rows.push(kit::row(
-                            "settings-row-Off hours",
-                            "Off hours",
+                let child_start = rows.len();
+                live_toggle!(
+                    "Allow immediately",
+                    "Skips the random wait",
+                    auto_allow_instant,
+                    |store, cx| store
+                        .set_auto_allow_instant(!store.settings.auto_allow_instant, cx)
+                );
+                let windows_start = rows.len();
+                for (label, first_key, second_key, suffix) in [
+                    ("Working hours", "min", "max", Some("seconds")),
+                    ("Lunch", "lunchstart", "lunchend", None),
+                    ("Lunch and off hours", "awaymin", "awaymax", Some("seconds")),
+                ] {
+                    let mut control = div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.settings_field_wrap(first_key, cx))
+                        .child(div().text_color(theme::text_muted()).child("–"))
+                        .child(self.settings_field_wrap(second_key, cx));
+                    if let Some(suffix) = suffix {
+                        control = control.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_color(theme::text_muted()).child("→"))
-                                .child(self.settings_field_wrap("offstart", cx)),
-                            rows.is_empty(),
-                        ));
-                        // the workday start decides whether the windows above
-                        // are "working hours" at all; its field existed in the
-                        // save path and in the auto-allow maths but had no
-                        // control, so the one hour that frames the others could
-                        // never be changed
-                        rows.push(kit::row(
-                            "settings-row-Workday starts",
-                            "Workday starts",
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(self.settings_field_wrap("workdaystart", cx))
-                                .child(
-                                    div()
-                                        .text_size(px(fonts.font_body))
-                                        .text_color(theme::text_muted())
-                                        .child("h"),
-                                ),
-                            rows.is_empty(),
-                        ));
+                                .text_size(px(fonts.font_body))
+                                .text_color(theme::text_muted())
+                                .child(suffix),
+                        );
                     }
+                    rows.push(kit::row(
+                        SharedString::from(format!("settings-row-{label}")),
+                        label,
+                        control,
+                        rows.is_empty(),
+                    ));
                 }
+                rows.push(kit::row(
+                    "settings-row-Off hours",
+                    "Off hours",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_color(theme::text_muted()).child("→"))
+                        .child(self.settings_field_wrap("offstart", cx)),
+                    rows.is_empty(),
+                ));
+                // the workday start decides whether the windows above
+                // are "working hours" at all; its field existed in the
+                // save path and in the auto-allow maths but had no
+                // control, so the one hour that frames the others could
+                // never be changed
+                rows.push(kit::row(
+                    "settings-row-Workday starts",
+                    "Workday starts",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.settings_field_wrap("workdaystart", cx))
+                        .child(
+                            div()
+                                .text_size(px(fonts.font_body))
+                                .text_color(theme::text_muted())
+                                .child("h"),
+                        ),
+                    rows.is_empty(),
+                ));
+                dim_child_rows(&mut rows[child_start..windows_start], 16., !auto_allow);
+                dim_child_rows(
+                    &mut rows[windows_start..],
+                    32.,
+                    !auto_allow || auto_allow_instant,
+                );
                 toggle!(
                     "Disable MCP servers (all workspaces)",
                     Some("Disconnects every workspace's MCP servers at once"),
@@ -5365,52 +5377,60 @@ impl WarpWindow {
                     buffers.notifications_enabled,
                     notifications_enabled
                 );
-                if buffers.notifications_enabled {
-                    toggle!(
-                        "Only when Warp Agent is not focused",
-                        Some("Anything on screen already shows its own toast"),
-                        buffers.notifications_unfocused_only,
-                        notifications_unfocused_only
+                let child_start = rows.len();
+                toggle!(
+                    "Only when Warp Agent is not focused",
+                    Some("Anything on screen already shows its own toast"),
+                    buffers.notifications_unfocused_only,
+                    notifications_unfocused_only
+                );
+                toggle!(
+                    "Needs you",
+                    Some("An agent stopped on a permission or a question"),
+                    buffers.notifications_needs_you,
+                    notifications_needs_you
+                );
+                toggle!(
+                    "Turn finished",
+                    Some("An agent's turn reached its end"),
+                    buffers.notifications_turn_finished,
+                    notifications_turn_finished
+                );
+                toggle!(
+                    "Play a chime",
+                    Some("Rings with the notice, never on its own"),
+                    buffers.notifications_sound,
+                    notifications_sound
+                );
+                let chime_start = rows.len();
+                let control = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(self.settings_field_wrap("notifvolume", cx))
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_body))
+                            .text_color(theme::text_muted())
+                            .child("%"),
                     );
-                    toggle!(
-                        "Needs you",
-                        Some("An agent stopped on a permission or a question"),
-                        buffers.notifications_needs_you,
-                        notifications_needs_you
-                    );
-                    toggle!(
-                        "Turn finished",
-                        Some("An agent's turn reached its end"),
-                        buffers.notifications_turn_finished,
-                        notifications_turn_finished
-                    );
-                    toggle!(
-                        "Play a chime",
-                        Some("Rings with the notice, never on its own"),
-                        buffers.notifications_sound,
-                        notifications_sound
-                    );
-                    if buffers.notifications_sound {
-                        let control = div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.settings_field_wrap("notifvolume", cx))
-                            .child(
-                                div()
-                                    .text_size(px(fonts.font_body))
-                                    .text_color(theme::text_muted())
-                                    .child("%"),
-                            );
-                        rows.push(kit::row_with_desc(
-                            "settings-row-Chime volume",
-                            "Chime volume",
-                            "0 is the mute",
-                            control,
-                            rows.is_empty(),
-                        ));
-                    }
-                }
+                rows.push(kit::row_with_desc(
+                    "settings-row-Chime volume",
+                    "Chime volume",
+                    "0 is the mute",
+                    control,
+                    rows.is_empty(),
+                ));
+                dim_child_rows(
+                    &mut rows[child_start..chime_start],
+                    16.,
+                    !buffers.notifications_enabled,
+                );
+                dim_child_rows(
+                    &mut rows[chime_start..],
+                    32.,
+                    !buffers.notifications_enabled || !buffers.notifications_sound,
+                );
             }
             SettingsSection::Server => {
                 let store = self.store.clone();
@@ -5724,11 +5744,11 @@ impl WarpWindow {
             .debug_selector(|| "settings-refresh-catalog".into())
             .role(Role::Button)
             .aria_label(label)
-            .h(px(34.))
-            .px_2()
+            .h(warpui_kit_core::shell::control_height())
+            .px_3()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_1p5()
             .rounded_md()
             .border_1()
             .border_color(theme::line_strong())
@@ -5751,6 +5771,7 @@ impl WarpWindow {
             .child(
                 div()
                     .text_size(px(fonts.font_control))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(theme::text())
                     .child("Refresh"),
             );
@@ -5904,10 +5925,10 @@ fn settings_model_picker(
         // must cover the rows under it, not stretch the form around itself
         overlay: true,
         anchor: OverlayAnchor::Field,
-        trigger_scale: TriggerScale::Regular,
-        trigger_rounded_lg: true,
-        trigger_min_h: Some(26.),
-        panel_chrome: PanelChrome::Cards,
+        trigger_scale: TriggerScale::Compact,
+        trigger_rounded_lg: false,
+        trigger_min_h: None,
+        panel_chrome: PanelChrome::Menus,
         trigger_id: Some("model-dd-toggle"),
         panel_id: None,
         filter_selector: Some("model-dd-filter"),
@@ -6093,10 +6114,10 @@ fn settings_agent_picker(
         selected_accent: false,
         overlay: true,
         anchor: OverlayAnchor::Field,
-        trigger_scale: TriggerScale::Regular,
-        trigger_rounded_lg: true,
-        trigger_min_h: Some(26.),
-        panel_chrome: PanelChrome::Cards,
+        trigger_scale: TriggerScale::Compact,
+        trigger_rounded_lg: false,
+        trigger_min_h: None,
+        panel_chrome: PanelChrome::Menus,
         trigger_id: Some("agent-dd-toggle"),
         panel_id: None,
         filter_selector: Some("agent-dd-filter"),
@@ -6212,10 +6233,10 @@ fn settings_variant_picker(
         // of stretching the form around itself
         overlay: true,
         anchor: OverlayAnchor::Field,
-        trigger_scale: TriggerScale::Regular,
-        trigger_rounded_lg: true,
-        trigger_min_h: Some(26.),
-        panel_chrome: PanelChrome::Cards,
+        trigger_scale: TriggerScale::Compact,
+        trigger_rounded_lg: false,
+        trigger_min_h: None,
+        panel_chrome: PanelChrome::Menus,
         trigger_id: Some("variant-dd-toggle"),
         panel_id: None,
         filter_selector: Some("variant-dd-filter"),

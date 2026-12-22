@@ -635,7 +635,7 @@ impl FlowSheet {
                                 .when(radio, |style| style.rounded_full())
                                 .when(!radio, |style| style.rounded(px(4.)))
                                 .border_1()
-                                .border_color(theme::text_muted()),
+                                .border_color(theme::line_strong()),
                         )
                         .child(
                             div()
@@ -747,7 +747,7 @@ impl FlowSheet {
                 let submit = button(
                     gpui::ElementId::Name(format!("flow-submit-{folder}-btn").into()),
                     "Submit",
-                    BtnKind::Chip,
+                    BtnKind::Primary(accent),
                     accent,
                     fonts.font_control,
                     any_picked,
@@ -821,7 +821,7 @@ impl FlowSheet {
                 let submit = button(
                     gpui::ElementId::Name(format!("flow-text-submit-{folder}-btn").into()),
                     "Submit",
-                    BtnKind::Chip,
+                    BtnKind::Primary(accent),
                     accent,
                     fonts.font_control,
                     filled,
@@ -1191,22 +1191,14 @@ impl Render for FlowSheet {
             FlowStatus::Absent { .. } => ("not running".to_owned(), theme::WARN),
         };
 
-        div()
+        shell::dialog_scrim()
             .id("flow-sheet")
             .debug_selector(|| "flow-sheet".into())
             .role(Role::Dialog)
             .aria_label("Flow — warp-flow runs")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(palette::SCRIM)
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .child(
-                div()
+                shell::dialog_card()
                     .id("flow-card")
                     .debug_selector(|| "flow-card".into())
                     .key_context("Flow")
@@ -1224,32 +1216,12 @@ impl Render for FlowSheet {
                     .w(px(FLOW_CARD_WIDTH))
                     .max_w(relative(1.))
                     .max_h(relative(0.92))
-                    .flex()
-                    .flex_col()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(palette::line_strong())
-                    .bg(palette::popup())
-                    .shadow_lg()
-                    .child(
+                    .child(shell::dialog_header(
+                        "Flow",
                         div()
-                            .flex_shrink_0()
-                            .h(px(shell::scaled(56.)))
-                            .px_4()
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap_3()
-                            .border_b_1()
-                            .border_color(palette::hairline())
-                            .child(
-                                div()
-                                    .text_size(px(fonts.font_list_title))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child("Flow"),
-                            )
-                            .child(div().flex_1())
+                            .gap_2()
                             .child(
                                 div()
                                     .debug_selector(|| "flow-status".into())
@@ -1269,32 +1241,23 @@ impl Render for FlowSheet {
                                     .child(SharedString::from(status_word)),
                             )
                             .child(
-                                div()
-                                    .debug_selector(|| "flow-close".into())
-                                    .flex_shrink_0()
-                                    .child(button(
-                                        gpui::ElementId::Name("flow-close-btn".into()),
-                                        "Close",
-                                        BtnKind::Chip,
-                                        palette::accent(),
-                                        fonts.font_control,
-                                        true,
-                                        cx.listener(|this, _, window, cx| this.close(window, cx)),
-                                    )),
+                                warpui_kit_core::controls::quiet_close(
+                                    gpui::ElementId::Name("flow-close-btn".into()),
+                                    "Close",
+                                )
+                                .debug_selector(|| "flow-close".into())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.close(window, cx)),
+                                ),
                             ),
-                    )
+                    ))
                     .child(body.flex_1().min_h(px(0.)))
-                    .child(
+                    .child(shell::dialog_footer(
                         div()
-                            .flex_shrink_0()
-                            .h(px(shell::scaled(44.)))
-                            .px_4()
+                            .w_full()
                             .flex()
-                            .flex_row()
                             .items_center()
                             .gap_2()
-                            .border_t_1()
-                            .border_color(palette::hairline())
                             .text_size(px(fonts.font_meta))
                             .text_color(theme::text_muted())
                             .child(
@@ -1305,7 +1268,7 @@ impl Render for FlowSheet {
                             .child(warpui_kit_core::field::kbd("↑ ↓"))
                             .child(warpui_kit_core::field::kbd("Enter"))
                             .child(warpui_kit_core::field::kbd("Esc")),
-                    ),
+                    )),
             )
             .into_any_element()
     }

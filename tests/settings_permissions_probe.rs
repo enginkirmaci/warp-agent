@@ -139,8 +139,12 @@ fn the_two_auto_allow_switches_land_on_disk(cx: &mut TestAppContext) {
         "the off click lands in settings.json"
     );
     assert!(
-        bounds_of(cx, "settings-row-Allow immediately").is_none(),
-        "the instant row is hidden while auto-allow is off"
+        bounds_of(cx, "settings-row-Allow immediately").is_some(),
+        "the instant row stays visible and dimmed while auto-allow is off"
+    );
+    assert!(
+        bounds_of(cx, "settings-row-Working hours").is_some(),
+        "the mastered time windows stay visible while auto-allow is off"
     );
 
     // Back on, then "Allow immediately" on: the second switch owns its own key.

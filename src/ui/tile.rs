@@ -45,15 +45,14 @@ const TILE_PAD_X: f32 = 20.;
 const TRANSCRIPT_PAD_Y: f32 = 16.;
 /// The copied-flash key of the head's worktree line.
 const WORKTREE_COPY_KEY: &str = "worktree-path";
-/// A message bubble's radius and padding, concept 1's `14` and `14/16`. The
+/// A message bubble's radius and padding, on the family's card step. The
 /// prompt is the narrower box on the right, the answer the wider one on the
 /// left: the prompt is what was asked, the answer what was said.
-const BUBBLE_RADIUS: f32 = 14.;
+const BUBBLE_RADIUS: f32 = 8.;
 const BUBBLE_PAD_X: f32 = 16.;
 const BUBBLE_PAD_Y: f32 = 14.;
-/// The card inside a tile (approval, question): concept 1's 12 against the
-/// bubble's 14.
-const OFFER_RADIUS: f32 = 12.;
+/// The card inside a tile (approval, question): the family's card step.
+const OFFER_RADIUS: f32 = 8.;
 /// The thinking beat, concept 1's `.dots`: 6 px dots, a 5 px gap, a 1.2 s
 /// cycle, each dot `.15s` behind the one before, lifting 3 px at its peak.
 ///
@@ -1957,7 +1956,7 @@ impl TileView {
                 let flash_key = item_id.to_string();
                 let flashed = self.copied_flash.as_deref() == Some(item_id);
                 let (copy_icon_path, copy_icon_color, copy_border) = if flashed {
-                    ("icons/icon-check.svg", accent, accent)
+                    ("icons/icon-check.svg", theme::accent_ink(), accent)
                 } else {
                     (
                         "icons/icon-copy.svg",
@@ -2225,7 +2224,7 @@ impl TileView {
                 let flash_key = item_id.to_string();
                 let flashed = self.copied_flash.as_deref() == Some(item_id);
                 let (copy_icon_path, copy_icon_color, copy_border) = if flashed {
-                    ("icons/icon-check.svg", accent, accent)
+                    ("icons/icon-check.svg", theme::accent_ink(), accent)
                 } else {
                     (
                         "icons/icon-copy.svg",
@@ -3062,6 +3061,7 @@ impl TileView {
         // is open, so the ask above it keeps the column every other row keeps.
         let wide = open_diff && self.wide_folds.contains(&diff_key);
         let on_accent = self.store.read(cx).accent.on;
+        let pending = perm.is_pending();
         div()
             .w_full()
             .flex()
@@ -3076,7 +3076,11 @@ impl TileView {
                     .when(!wide, |d| d.w_full())
                     .rounded(px(OFFER_RADIUS))
                     .border_1()
-                    .border_color(theme::CHANGES)
+                    .border_color(if pending {
+                        theme::CHANGES
+                    } else {
+                        theme::hairline()
+                    })
                     .bg(theme::panel())
                     .overflow_hidden()
                     .flex()
@@ -3097,13 +3101,21 @@ impl TileView {
                                     .child(crate::ui::icon(
                                         "icons/icon-shield.svg",
                                         px(fonts.icon_small),
-                                        theme::CHANGES,
+                                        if pending {
+                                            theme::CHANGES
+                                        } else {
+                                            theme::text_muted()
+                                        },
                                     ))
                                     .child(
                                         div()
                                             .text_size(px(fonts.font_body))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme::CHANGES)
+                                            .text_color(if pending {
+                                                theme::CHANGES
+                                            } else {
+                                                theme::text_dim()
+                                            })
                                             .child(SharedString::from(perm.kind.clone())),
                                     ),
                             )
@@ -3586,38 +3598,42 @@ impl TileView {
                         if is_multi {
                             if selected {
                                 div()
-                                    .size(px(13.))
+                                    .size(px(15.))
                                     .mt_1()
-                                    .rounded_sm()
+                                    .rounded(px(4.))
                                     .bg(accent)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(crate::ui::icon(
                                         "icons/icon-check.svg",
-                                        px(fonts.icon_nano),
-                                        theme::surface(),
+                                        px(fonts.icon_tiny),
+                                        warpui_kit_core::palette::on_accent(),
                                     ))
                                     .into_any_element()
                             } else {
                                 div()
-                                    .size(px(13.))
+                                    .size(px(15.))
                                     .mt_1()
-                                    .rounded_sm()
+                                    .rounded(px(4.))
                                     .border_1()
-                                    .border_color(theme::text_muted())
+                                    .border_color(theme::line_strong())
                                     .into_any_element()
                             }
                         } else if selected {
-                            crate::ui::icon("icons/icon-check.svg", px(fonts.icon_small), accent)
-                                .into_any_element()
+                            crate::ui::icon(
+                                "icons/icon-check.svg",
+                                px(fonts.icon_small),
+                                theme::accent_ink(),
+                            )
+                            .into_any_element()
                         } else {
                             div()
-                                .size(px(12.))
+                                .size(px(15.))
                                 .mt_0p5()
                                 .rounded_full()
                                 .border_1()
-                                .border_color(theme::text_muted())
+                                .border_color(theme::line_strong())
                                 .into_any_element()
                         },
                     )
@@ -3919,7 +3935,7 @@ impl TileView {
             let id =
                 gpui::ElementId::NamedInteger("tile-worktree".into(), TileView::hash(&self.key));
             let (icon_path, icon_color) = if copied {
-                ("icons/icon-check.svg", snap.accent)
+                ("icons/icon-check.svg", theme::accent_ink())
             } else {
                 ("icons/icon-branch.svg", theme::BRANCH)
             };
@@ -4345,6 +4361,8 @@ impl TileView {
                         .w_full()
                         .min_h(px(36.))
                         .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::hairline())
                         .bg(theme::panel())
                         .pl_3()
                         .pr_1p5()
@@ -5021,7 +5039,7 @@ impl TileView {
                 .role(Role::Button)
                 .flex_shrink_0()
                 .size(px(SEND_SIZE))
-                .rounded(px(11.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -5999,10 +6017,10 @@ impl TileView {
             .child(attachments_el)
             .child(
                 div()
-                    // Concept 1's field: a 10 radius and the accent ink while it
+                    // The family's field radius and the accent ink while it
                     // holds focus; its height is the room's, 42 at full.
                     .min_h(px(shell::scaled(room.2)))
-                    .rounded(px(10.))
+                    .rounded(px(6.))
                     .border_1()
                     // the design's `textarea.area`: the default `line`, the
                     // accent ink while it holds focus
@@ -7189,9 +7207,9 @@ impl Render for QuestionField {
             .role(Role::TextInput)
             .aria_label("Custom answer")
             .aria_placeholder("custom answer…")
-            // the prototype's "Custom answer" is a `.field text`, so a value,
-            // not prose
-            .child(warpui_kit_core::field::mono(
+            // A custom answer is prose, so it takes the family's text field
+            // rather than the mono machine-value face.
+            .child(warpui_kit_core::field::text(
                 // One id per field: the kit's box uses its id as its debug
                 // selector, so two questions sharing "field-state" left the
                 // *last* box addressable and the first one unreadable by any

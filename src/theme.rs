@@ -10,8 +10,8 @@ pub use warpui_kit_core::fonts::{FontTokens, active_tokens, code_font, ui_font};
 // colors stay constants (they never follow the palette), while surfaces and
 // the accent family come from the live palette ramp
 pub use warpui_kit_core::palette::{
-    ADD, AccentColors, BEHIND, BRANCH, CHANGES, DANGER, DEL, HOVER, RUNNING, SUCCESS_BRIGHT, WARN,
-    accent_ink, tint,
+    ADD, AccentColors, BEHIND, BRANCH, CHANGES, DANGER, DEL, HOVER, RUNNING, SCRIM, SUCCESS_BRIGHT,
+    WARN, accent_ink, tint,
 };
 // ---- gpui-kit theme mapping ------------------------------------------------
 

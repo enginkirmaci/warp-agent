@@ -2792,7 +2792,7 @@ fn normalize_dir(path: &str) -> String {
         })
         .unwrap_or_else(|_| trimmed.to_string());
     #[cfg(windows)]
-    let full = full.trim_end_matches(|c| c == '/' || c == '\\').to_string();
+    let full = full.trim_end_matches(['/', '\\']).to_string();
     #[cfg(not(windows))]
     let full = full.trim_end_matches('/').to_string();
     // a bare drive ("C:") points at the drive's forgotten current directory;

@@ -260,7 +260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -878,7 +878,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1063,7 +1063,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1749,16 +1749,16 @@ dependencies = [
 
 [[package]]
 name = "warpui-kit-build"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "winresource",
 ]
 
 [[package]]
 name = "warpui-kit-platform"
-version = "0.2.203"
-source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.203#4f3cd1a3734001475745cc32743ba20cd1a669c6"
+version = "0.2.224"
+source = "git+https://github.com/enginkirmaci/warp-suite?tag=kits-v0.2.224#375b792ce9ad69c045a8e02a8b7c67f62fb32c6f"
 dependencies = [
  "anyhow",
  "rand",

@@ -2312,23 +2312,12 @@ impl WarpWindow {
                             .child(shell::wordmark(about::AppId::Agent)),
                     )
                     .child(shell::bar_separator())
-                    // the family: the sibling apps this window can open, right
-                    // after its own mark and name
-                    .child(
-                        shell::app_links().child(tip(
-                            shell::app_link(
-                                "launch-station",
-                                about::AppId::Station,
-                                "Open Warp Station",
-                            )
-                            .on_click(|_, _, _| {
-                                if let Err(err) = crate::services::launch_sibling("warp-station") {
-                                    tracing::warn!("could not launch warp-station: {err}");
-                                }
-                            }),
-                            "Open Warp Station",
-                        )),
-                    ),
+                    // the family: the shared titlebar row, right after the
+                    // app's own mark and name
+                    .child(shell::family_links(
+                        about::AppId::Agent,
+                        self.store.read(cx).tool_tips_visible,
+                    )),
             )
             // The search sits between the brand column and the controls, on
             // the window's centre line: two flexible columns either side of it
@@ -3435,8 +3424,11 @@ impl WarpWindow {
                                 .role(Role::Button)
                                 .aria_label("Add a workspace folder")
                                 .cursor_pointer()
-                                .p_1()
-                                .rounded_sm()
+                                .size(px(24.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .hover(|s| s.bg(theme::raised()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.pick_folder(cx);
@@ -3511,8 +3503,11 @@ impl WarpWindow {
                         .role(Role::Button)
                         .aria_label(SharedString::from(format!("New chat in {branch}")))
                         .cursor_pointer()
-                        .p_1()
-                        .rounded_sm()
+                        .size(px(24.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .hover(|s| s.bg(theme::HOVER))
                         .on_click(move |_, _, cx| {
                             // the header is not a row: no expansion behind it
@@ -3736,8 +3731,11 @@ impl WarpWindow {
                                 .role(Role::Button)
                                 .aria_label(SharedString::from(format!("New chat in {}", ws.name)))
                                 .cursor_pointer()
-                                .p_1()
-                                .rounded_sm()
+                                .size(px(24.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .hover(|s| s.bg(theme::HOVER))
                                 .on_click(move |_, _, cx| {
                                     // row under this button must not see the
@@ -3769,8 +3767,11 @@ impl WarpWindow {
                                         ws.name
                                     )))
                                     .cursor_pointer()
-                                    .p_1()
-                                    .rounded_sm()
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .hover(|s| s.bg(theme::HOVER))
                                     .on_click(move |event, _, cx| {
                                         // menu only — the row must not toggle expansion
@@ -3797,7 +3798,7 @@ impl WarpWindow {
                             )
                             .child(crate::ui::icon(
                                 "icons/icon-kebab.svg",
-                                px(fonts.icon_medium),
+                                px(fonts.icon_small),
                                 theme::text_muted(),
                             )),
                         )
@@ -3878,7 +3879,7 @@ impl WarpWindow {
             )
             - 2.; // a pixel of cushion before truncation kicks in
         let show_harness =
-            line_width(window, &chat.title, fonts.font_body, title_weight) <= room_with_harness;
+            line_width(window, &chat.title, fonts.font_name, title_weight) <= room_with_harness;
         let id = chat.id.clone();
         let store_click = self.store.clone();
         let id_click = id.clone();
@@ -3931,6 +3932,7 @@ impl WarpWindow {
                     ))
                     .a11y_toggle(if pinned { "Unpin chat" } else { "Pin chat" }, pinned)
                     .cursor_pointer()
+                    .size(px(24.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4042,7 +4044,7 @@ impl WarpWindow {
                         .debug_selector(|| "chat-title".into())
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(fonts.font_body))
+                        .text_size(px(fonts.font_name))
                         .when(chat.is_selected || emphasise, |d| {
                             d.font_weight(title_weight)
                         })
@@ -4079,7 +4081,7 @@ impl WarpWindow {
                 .child(
                     div()
                         .absolute()
-                        .right_1()
+                        .right_2()
                         .top_0()
                         .bottom_0()
                         .flex()
@@ -4100,8 +4102,11 @@ impl WarpWindow {
                                         "Delete chat"
                                     })
                                     .cursor_pointer()
-                                    .p_1()
-                                    .rounded_sm()
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .hover(|s| s.bg(theme::HOVER))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         // the row must not select behind the button
@@ -4123,7 +4128,7 @@ impl WarpWindow {
                             )
                             .child(crate::ui::icon(
                                 "icons/icon-trash.svg",
-                                px(fonts.icon_medium),
+                                px(fonts.icon_small),
                                 if delete_armed {
                                     theme::DEL
                                 } else {
@@ -4144,8 +4149,11 @@ impl WarpWindow {
                                         chat.title
                                     )))
                                     .cursor_pointer()
-                                    .p_1()
-                                    .rounded_sm()
+                                    .size(px(24.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .hover(|s| s.bg(theme::HOVER))
                                     .on_click(move |event, _, cx| {
                                         // menu only — the row must not select
@@ -4169,7 +4177,7 @@ impl WarpWindow {
                             )
                             .child(crate::ui::icon(
                                 "icons/icon-kebab.svg",
-                                px(fonts.icon_medium),
+                                px(fonts.icon_small),
                                 theme::text_muted(),
                             )),
                         ),
@@ -5295,6 +5303,7 @@ impl WarpWindow {
                     |store, cx| store
                         .set_auto_allow_instant(!store.settings.auto_allow_instant, cx)
                 );
+                rows.push(kit::subhead("Working hours"));
                 let windows_start = rows.len();
                 for (label, first_key, second_key, suffix) in [
                     ("Working hours", "min", "max", Some("seconds")),
@@ -5402,6 +5411,7 @@ impl WarpWindow {
                     buffers.notifications_sound,
                     notifications_sound
                 );
+                rows.push(kit::subhead("Chime"));
                 let chime_start = rows.len();
                 let control = div()
                     .flex()
@@ -5596,6 +5606,7 @@ impl WarpWindow {
                         ));
                     }
                 }
+                rows.push(kit::subhead("Idle stop"));
                 let control = div()
                     .flex()
                     .items_center()

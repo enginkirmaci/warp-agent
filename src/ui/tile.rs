@@ -4208,6 +4208,7 @@ impl TileView {
                         // no jump at all.
                         .cursor_pointer()
                         .rounded(px(4.))
+                        .when(snap.density != TileDensity::Narrow, |d| d.px_1().py_0p5())
                         .hover(|s| s.bg(theme::raised()))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.reveal_pending(window, cx)),
@@ -4538,6 +4539,8 @@ impl TileView {
                             att.file_name
                         )))
                         .cursor_pointer()
+                        .p_0p5()
+                        .rounded(px(4.))
                         .on_click({
                             let store_handle = store_handle.clone();
                             let key = key.clone();

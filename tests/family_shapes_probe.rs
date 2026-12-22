@@ -62,3 +62,12 @@ fn the_window_control_is_not_drawn_by_hand() {
         offenders.join("\n")
     );
 }
+
+#[test]
+fn the_titlebar_uses_the_shared_family_row() {
+    let titlebar = include_str!("../src/ui/window.rs");
+    assert!(
+        titlebar.contains("shell::family_links"),
+        "the title bar uses shell::family_links instead of a local sibling row"
+    );
+}

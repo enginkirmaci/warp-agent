@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent-core"
-version = "0.1.146"
+version = "0.1.147"
 edition = "2024"
 description = "Headless Warp Agent runtime core — harness transports, settings and the legacy in-process owner; no UI dependencies"
 license = "GPL-3.0"
@@ -11,7 +11,7 @@ publish = false
 # kit line: pinned by tag, patched to kits/ by warp-suite's local build
 # `default-features = false`: the assets feature is the app's UI half; the
 # core takes only the io/logging/config/door/platform halves
-warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-platform", default-features = false }
+warpui-kit-platform = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.224", package = "warpui-kit-platform", default-features = false }
 
 # third-party
 anyhow = "1"
@@ -30,7 +30,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 
 [build-dependencies]
-warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.203", package = "warpui-kit-build" }
+warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.224", package = "warpui-kit-build" }
 
 [target.'cfg(unix)'.dependencies]
 # PR_SET_PDEATHSIG for the spawned serve/dsh children

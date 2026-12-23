@@ -8,10 +8,17 @@ impl Store {
             UiEvent::RepositoryProbed {
                 folder,
                 repository,
+                branch,
                 worktrees,
             } => {
                 self.repository_probing.remove(&folder);
-                self.repository_probes.insert(folder, repository.is_some());
+                self.repository_probes
+                    .insert(folder.clone(), repository.is_some());
+                if let Some(branch) = branch.filter(|branch| !branch.trim().is_empty()) {
+                    self.branch_by_folder.insert(folder, branch);
+                } else {
+                    self.branch_by_folder.remove(&folder);
+                }
                 if let Some(root) = repository {
                     let mut children: Vec<WorktreeEntry> = worktrees
                         .into_iter()

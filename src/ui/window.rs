@@ -57,6 +57,11 @@ struct SectionWorkspace<'a> {
 /// virtualized list can size itself without measuring.
 const SIDEBAR_ROW_HEIGHT: f32 = 40.;
 
+/// The right-hand slot a sidebar row's hover actions occupy: two 24 px
+/// buttons, their 2 px gap and the 8 px inset. A row's title and metadata stay
+/// left of it, so an action never paints over a name.
+const SIDEBAR_ROW_ACTIONS_WIDTH: f32 = 58.;
+
 /// The sidebar filter's placeholder, and the accessible name of its field.
 ///
 /// The field sits on the title bar, over the list it searches — the family's
@@ -3581,7 +3586,10 @@ impl WarpWindow {
             .w_full()
             .h(px(SIDEBAR_ROW_HEIGHT))
             .pl_4()
-            .pr_3()
+            // Folder rows reserve the hover-action slot: a long name and its
+            // count trim before the plus/kebab instead of running under them.
+            .when(general, |row| row.pr_3())
+            .when(!general, |row| row.pr(px(SIDEBAR_ROW_ACTIONS_WIDTH)))
             .hover(|s| s.bg(theme::raised()))
             .when(cursor, |row| row.bg(theme::panel()))
             .cursor_pointer()
@@ -3652,6 +3660,7 @@ impl WarpWindow {
                 let group = ws.is_general();
                 div()
                     .min_w_0()
+                    .when(!group, |d| d.debug_selector(|| "ws-name".into()))
                     // the margin spaced the name from the star/glyph; Tasks
                     // has neither, so it aligns flush with the Workspaces label
                     .when(!group, |d| d.ml_2())
@@ -3728,6 +3737,7 @@ impl WarpWindow {
                                     TileView::hash(&path),
                                 ))
                                 .when(general, |d| d.debug_selector(|| "tasks-new".into()))
+                                .when(!general, |d| d.debug_selector(|| "ws-new".into()))
                                 .role(Role::Button)
                                 .aria_label(SharedString::from(format!("New chat in {}", ws.name)))
                                 .cursor_pointer()
@@ -3761,6 +3771,7 @@ impl WarpWindow {
                                         "ws-kebab".into(),
                                         TileView::hash(&path),
                                     ))
+                                    .debug_selector(|| "ws-kebab".into())
                                     .role(Role::Button)
                                     .aria_label(SharedString::from(format!(
                                         "{} — workspace actions",
@@ -3836,10 +3847,15 @@ impl WarpWindow {
         let cursor = self.sidebar_cursor.as_ref() == Some(&SidebarCursor::Chat(chat.id.clone()));
         let (fonts, accent, harness_label, waiting, row_width) = {
             let store = self.store.read(cx);
+            let harness = store.session_harness(&chat.id);
             (
                 store.fonts,
                 store.accent.accent,
-                store.session_harness(&chat.id).label(),
+                if store.harness_label_redundant(&harness) {
+                    ""
+                } else {
+                    harness.label()
+                },
                 store.session_waiting(&chat.id),
                 store.sidebar_shown_width,
             )
@@ -3862,24 +3878,26 @@ impl WarpWindow {
         // for the list's overlay scrollbar before the row trims
         let fixed = 24. + 12. + 16. + 4. + 8.;
         let meta_overhead = 8. + 4.; // the meta's ml_2 and the gap before the age
-        let room_with_harness = row_width
-            - fixed
-            - meta_overhead
-            - line_width(
-                window,
-                harness_label,
-                fonts.font_meta,
-                gpui::FontWeight::NORMAL,
-            )
-            - line_width(
-                window,
-                &time_label,
-                fonts.font_meta,
-                gpui::FontWeight::NORMAL,
-            )
-            - 2.; // a pixel of cushion before truncation kicks in
-        let show_harness =
-            line_width(window, &chat.title, fonts.font_name, title_weight) <= room_with_harness;
+        let time_width = line_width(
+            window,
+            &time_label,
+            fonts.font_meta,
+            gpui::FontWeight::NORMAL,
+        );
+        let harness_width = line_width(
+            window,
+            harness_label,
+            fonts.font_meta,
+            gpui::FontWeight::NORMAL,
+        );
+        // The meta's right slot is at least the action slot, so hovering never
+        // lets the title run under the delete/kebab buttons. The row's own
+        // 12 px right padding is outside this slot.
+        let meta_floor = SIDEBAR_ROW_ACTIONS_WIDTH - 12.;
+        let meta_with_harness = (meta_overhead + harness_width + time_width).max(meta_floor);
+        let room_with_harness = row_width - fixed - meta_with_harness - 2.;
+        let show_harness = !harness_label.is_empty()
+            && line_width(window, &chat.title, fonts.font_name, title_weight) <= room_with_harness;
         let id = chat.id.clone();
         let store_click = self.store.clone();
         let id_click = id.clone();
@@ -4059,15 +4077,21 @@ impl WarpWindow {
                 .child({
                     let mut meta = div()
                         .flex_shrink_0()
+                        .min_w(px(SIDEBAR_ROW_ACTIONS_WIDTH - 12.))
                         .flex()
                         .items_center()
+                        .justify_end()
                         .gap_1()
                         .group_hover("chatrow", |s| s.opacity(0.))
                         .ml_2()
                         .text_size(px(fonts.font_meta))
                         .text_color(theme::text_muted());
                     if show_harness {
-                        meta = meta.child(SharedString::from(harness_label));
+                        meta = meta.child(
+                            div()
+                                .debug_selector(|| "chat-harness".into())
+                                .child(SharedString::from(harness_label)),
+                        );
                     }
                     meta.child(time_label.clone())
                 })
@@ -4096,6 +4120,7 @@ impl WarpWindow {
                                         "chat-del".into(),
                                         TileView::hash(&id),
                                     ))
+                                    .debug_selector(|| "chat-del".into())
                                     .a11y_button(if delete_armed {
                                         "Confirm delete"
                                     } else {
@@ -4143,6 +4168,7 @@ impl WarpWindow {
                                         "chat-more".into(),
                                         TileView::hash(&id),
                                     ))
+                                    .debug_selector(|| "chat-more".into())
                                     .role(Role::Button)
                                     .aria_label(SharedString::from(format!(
                                         "{} — chat actions",

@@ -56,6 +56,7 @@ fn run(command: WorktreeCommand) -> UiEvent {
         WorktreeCommand::Probe { folder } => {
             let path = std::path::Path::new(&folder);
             let mut repository = None;
+            let mut branch = None;
             let mut worktrees = Vec::new();
             if warpui_kit_worktree::is_repository(path)
                 && let Ok(entries) = warpui_kit_worktree::list(path)
@@ -64,6 +65,12 @@ fn run(command: WorktreeCommand) -> UiEvent {
                 // ran from
                 if let Some(main) = entries.iter().find(|entry| entry.main) {
                     repository = Some(main.path.to_string_lossy().into_owned());
+                    let in_linked_worktree = entries
+                        .iter()
+                        .any(|entry| !entry.main && path.starts_with(&entry.path));
+                    if !in_linked_worktree {
+                        branch = main.branch.clone().filter(|branch| !branch.is_empty());
+                    }
                 }
                 worktrees = entries
                     .into_iter()
@@ -74,6 +81,7 @@ fn run(command: WorktreeCommand) -> UiEvent {
             UiEvent::RepositoryProbed {
                 folder,
                 repository,
+                branch,
                 worktrees,
             }
         }

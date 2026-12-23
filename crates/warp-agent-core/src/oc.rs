@@ -2561,10 +2561,13 @@ pub enum StreamStatus {
 pub enum UiEvent {
     /// A folder was probed for its repository: `repository` is the main
     /// checkout when there is one, and `worktrees` its linked worktrees as
-    /// (folder, branch-or-label), main excluded.
+    /// (folder, branch-or-label), main excluded. `branch` is the branch
+    /// checked out at `folder` when that folder sits in the main checkout;
+    /// it is None for a linked worktree, a detached HEAD, or no repository.
     RepositoryProbed {
         folder: String,
         repository: Option<String>,
+        branch: Option<String>,
         worktrees: Vec<(String, String)>,
     },
     /// A draft's worktree now exists; `folder` is its working directory.

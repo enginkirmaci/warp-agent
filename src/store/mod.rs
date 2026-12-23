@@ -555,6 +555,11 @@ pub struct Store {
     repository_probes: HashMap<String, bool>,
     /// Folders with a repository probe in flight.
     repository_probing: HashSet<String>,
+    /// The branch checked out at a probed workspace folder when that folder
+    /// is in a repository's main checkout. A linked worktree keeps its own
+    /// branch on [`WorktreeIdentity`]; a detached HEAD or plain folder has
+    /// no entry here.
+    branch_by_folder: HashMap<String, String>,
     /// Linked worktrees by their repository's main checkout, branch-sorted.
     worktrees_by_parent: HashMap<String, Vec<WorktreeEntry>>,
     /// Every linked-worktree folder: its own row is hidden, and it never
@@ -916,6 +921,7 @@ impl Store {
             ),
             repository_probes: HashMap::new(),
             repository_probing: HashSet::new(),
+            branch_by_folder: HashMap::new(),
             worktrees_by_parent: HashMap::new(),
             worktree_folders: HashSet::new(),
             todos_spring: None,
@@ -2155,6 +2161,25 @@ impl Store {
         self.settings.harness_enabled(id)
     }
 
+    /// The one harness enabled in Settings, when exactly one is. With a
+    /// single harness there is nothing for the selector to switch to, so its
+    /// name is noise in the composer and the sidebar.
+    pub fn single_enabled_harness(&self) -> Option<HarnessId> {
+        let enabled = self.settings.enabled_harness_ids();
+        if enabled.len() != 1 {
+            return None;
+        }
+        HarnessId::from_wire(&enabled[0])
+    }
+
+    /// Whether this harness name may be withheld: it is the only enabled
+    /// harness and the tile or session using it is that same backend. A chat
+    /// bound to a different (even disabled) harness keeps its label so the
+    /// backend it runs on stays visible.
+    pub fn harness_label_redundant(&self, harness: &HarnessId) -> bool {
+        self.single_enabled_harness().as_ref() == Some(harness)
+    }
+
     /// The next enabled harness after `current`, for the composer pill.
     pub fn next_enabled_harness(&self, current: &HarnessId) -> Option<HarnessId> {
         let all = HarnessId::all();
@@ -2288,6 +2313,34 @@ impl Store {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    /// The branch checked out for a chat running in a repository's main
+    /// checkout, shown beside the workspace name in the tile head. A linked
+    /// worktree already carries its own branch on [`WorktreeIdentity`], and a
+    /// draft with the worktree choice on is about to run in one, so both read
+    /// None here; so does a plain folder or a probe that has not answered.
+    pub fn tile_workspace_branch(&self, tile_key: &str) -> Option<String> {
+        let tile = self.tile_by_key(tile_key)?;
+        if self.tile_worktree_identity(tile_key).is_some() {
+            return None;
+        }
+        if tile
+            .worktree
+            .as_ref()
+            .is_some_and(|worktree| worktree.enabled || worktree.folder.is_some())
+        {
+            return None;
+        }
+        let folder = match tile.session_id.as_deref() {
+            Some(session) => self.effective_workspace_path(session)?,
+            None => tile
+                .worktree
+                .as_ref()
+                .and_then(|worktree| worktree.folder.clone())
+                .or_else(|| self.selected_workspace.clone())?,
+        };
+        self.branch_by_folder.get(&folder).cloned()
     }
 
     /// The linked worktree a tile runs in, when its workspace is one. A chat

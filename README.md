@@ -83,7 +83,8 @@ door.
   `<repo>/.worktrees/<branch>` on the first send and runs the chat there, so
   the main checkout stays where its owner left it. The runtime accepts the
   worktree folder as the prompt workspace; the GUI's worktree kit owns the git
-  rules.
+  rules. A tile's head names its repository and branch — `repo · branch` in a
+  main checkout, `repo › worktree · branch` for a linked worktree.
 - **Model, variant and agent pickers** fed by the runtime's catalogs, with a
   context-usage readout in the tile corner.
 - **Durable runtime-owned work**: prompt runs are recorded under

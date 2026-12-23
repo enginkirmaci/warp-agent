@@ -555,6 +555,9 @@ pub struct TileView {
     /// and the distance from the tile's bottom to its bottom edge
     picker_placement: Option<(Pixels, Pixels)>,
     composer: Entity<TextareaState>,
+    /// The placeholder the composer currently shows, mirrored for probes and
+    /// re-synced in render when the sole-harness rule changes it.
+    composer_placeholder: String,
     /// the same textarea state wrapped in a leaf view: a keystroke notifies
     /// TextareaState, and any view that read the entity during its render
     /// re-renders — embedding the kit element straight in TileView made every
@@ -1025,6 +1028,12 @@ impl TileView {
         &self.last_field_text
     }
 
+    /// The composer's visible placeholder, for the harness-label probe.
+    #[doc(hidden)]
+    pub fn composer_placeholder_for_probe(&self) -> &str {
+        &self.composer_placeholder
+    }
+
     /// Opens or closes the `Tasks & agents` flyout, for the agents-tree probe.
     #[doc(hidden)]
     pub fn set_flyout_open_for_probe(&mut self, open: bool) {
@@ -1425,14 +1434,26 @@ impl TileView {
             .map(|t| t.input.clone())
             .unwrap_or_default();
         let initial_text = initial.clone();
-        let harness_label = store
-            .read(cx)
-            .tile_by_key(&key)
-            .map(|t| t.harness.label())
-            .unwrap_or("opencode");
+        let (harness_label, harness_name_hidden) = {
+            let store = store.read(cx);
+            store
+                .tile_by_key(&key)
+                .map(|tile| {
+                    (
+                        tile.harness.label(),
+                        store.harness_label_redundant(&tile.harness),
+                    )
+                })
+                .unwrap_or(("opencode", false))
+        };
+        let placeholder = if harness_name_hidden {
+            "Ask…".to_string()
+        } else {
+            format!("Ask {harness_label}…")
+        };
         let composer = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx)
-                .placeholder(SharedString::from(format!("Ask {harness_label}…")))
+                .placeholder(SharedString::from(placeholder.clone()))
                 .submit_on_enter(true)
                 .auto_grow(2, 9);
             if !initial.is_empty() {
@@ -1595,6 +1616,7 @@ impl TileView {
             pill_bounds: std::array::from_fn(|_| std::rc::Rc::new(std::cell::Cell::new(None))),
             picker_placement: None,
             composer,
+            composer_placeholder: placeholder,
             composer_field,
             composer_focused: false,
             last_field_text: initial_text,
@@ -3704,6 +3726,10 @@ struct TileSnap {
     /// The chat's workspace name, the head's second line (concept 1's
     /// `.tile-ws`). Empty for a chat whose session has no workspace yet.
     workspace: String,
+    /// The branch checked out for an ordinary repository workspace, drawn
+    /// beside the workspace name. None for a worktree (the worktree line
+    /// carries its own branch), a plain folder, or a pending probe.
+    workspace_branch: Option<String>,
     /// The linked worktree the chat runs in, when it is one; the head's second
     /// line names this instead of the workspace name.
     worktree: Option<WorktreeIdentity>,
@@ -3728,6 +3754,9 @@ struct TileSnap {
     /// session exists (a chat is bound to the server it was created on).
     harness: HarnessId,
     harness_label: &'static str,
+    /// Only one harness is enabled and this tile runs on it: the composer
+    /// omits the redundant harness name and selector pill.
+    harness_name_hidden: bool,
     harness_locked: bool,
     has_tasks_or_agents: bool,
     has_tasks: bool,
@@ -3801,14 +3830,23 @@ impl TileView {
         true
     }
 
-    /// Header row: close, busy pulse, title, then the right cluster —
-    /// reconnecting pill, context ring readout, tasks/agents toggle.
+    /// Header row: close, busy pulse, title, state, then the right cluster —
+    /// reconnecting pill, tasks/agents toggle, and the context readout last.
     fn render_header(&mut self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let close_store = self.store.clone();
         let close_key = self.key.clone();
 
-        let mut header_right = div().flex_shrink_0().flex().items_center().gap_1p5();
+        // The right cluster may give up width at the narrowest panes, but the
+        // context readout is its last child and truncates in place: the
+        // running state or the tasks toggle must never push it off the tile.
+        let mut header_right = div()
+            .flex_shrink_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1p5();
         // stream-status pill: amber while this tile's workspace pump retries
         // its event stream, salmon once it has no live connection at all. The
         // health poll can still answer ready in that state, so the head is
@@ -3847,9 +3885,10 @@ impl TileView {
                 ),
             );
         }
-        // the context readout: the ring and its numbers, and the way into the
-        // flyout when the chat has tasks
-        let readout = if snap.density == TileDensity::Full {
+        // the context readout: the ring and its numbers, pinned as the tile's
+        // rightmost fact — independent of the running state and of whether
+        // the tasks/agents toggle is present
+        let readout_text = if snap.density == TileDensity::Full {
             snap.ctx.as_str()
         } else {
             snap.ctx
@@ -3858,16 +3897,20 @@ impl TileView {
         };
         let readout = div()
             .flex()
+            .flex_shrink_1()
+            .min_w_0()
             .items_center()
             .gap_1p5()
             .when(snap.has_ctx, |d| {
                 d.child(context_ring(snap.ctx_frac)).child(
                     div()
+                        .flex_shrink_1()
+                        .min_w_0()
                         .max_w(px(180.))
                         .text_size(px(fonts.font_meta))
                         .text_color(theme::text_dim())
                         .truncate()
-                        .child(SharedString::from(readout.to_string())),
+                        .child(SharedString::from(readout_text.to_string())),
                 )
             });
         if snap.has_tasks_or_agents {
@@ -3890,24 +3933,26 @@ impl TileView {
                         })),
                     "Tasks & agents",
                 )
-                .child(if snap.has_ctx {
-                    readout.into_any_element()
-                } else {
-                    crate::ui::icon(
-                        "icons/icon-expand.svg",
-                        px(fonts.icon_small),
-                        theme::text_dim(),
-                    )
-                    .into_any_element()
-                }),
+                .child(crate::ui::icon(
+                    "icons/icon-expand.svg",
+                    px(fonts.icon_small),
+                    theme::text_dim(),
+                )),
             );
-        } else if snap.has_ctx {
+        }
+        // The readout is always the cluster's last child: the running state,
+        // the reconnect pill and the tasks toggle sit to its left and yield
+        // their room first, so the context size stays at the far right.
+        if snap.has_ctx {
             header_right = header_right.child(
                 tip(
                     div()
                         .id("ctx-readout")
+                        .debug_selector(|| "ctx-readout".into())
                         .role(Role::Label)
                         .aria_label(SharedString::from(format!("Context used: {}", snap.ctx)))
+                        .flex_shrink_1()
+                        .min_w_0()
                         .px_1p5(),
                     format!("Context used: {}", snap.ctx),
                 )
@@ -4024,16 +4069,51 @@ impl TileView {
                 .into_any_element(),
             )
         } else if !snap.workspace.is_empty() {
-            Some(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme::code_font())
-                    .text_size(px(fonts.font_micro))
-                    .text_color(theme::text_muted())
-                    .child(SharedString::from(snap.workspace.clone()))
-                    .into_any_element(),
-            )
+            let branch = snap
+                .workspace_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .map(str::to_string);
+            let mut line = div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .font_family(theme::code_font())
+                .text_size(px(fonts.font_micro))
+                .child(
+                    div()
+                        .debug_selector(|| "tile-workspace-name".into())
+                        // The repository yields to its branch, the way the
+                        // worktree line's repo yields to `worktree · branch`.
+                        .flex_shrink(100.)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme::text_muted())
+                        .child(SharedString::from(snap.workspace.clone())),
+                );
+            if let Some(branch) = branch {
+                line = line
+                    .child(
+                        div()
+                            .debug_selector(|| "tile-workspace-sep".into())
+                            .flex_shrink_0()
+                            .text_color(theme::text_dim())
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "tile-workspace-branch".into())
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(SharedString::from(branch)),
+                    );
+            }
+            Some(line.into_any_element())
         } else {
             None
         };
@@ -4719,73 +4799,75 @@ impl TileView {
             .items_center()
             .gap_0p5()
             .overflow_hidden();
-        // harness pill: click cycles to the next enabled harness on a draft; a
-        // chat that already has a session is bound to its server
-        let current_harness = snap.harness.clone();
-        let next_harness = self
-            .store
-            .read(cx)
-            .next_enabled_harness(&current_harness)
-            .map(|harness| harness.label())
-            .unwrap_or(snap.harness_label);
-        pills = pills.child(
-            tip(
-                div()
-                    .id("pill-harness")
-                    .debug_selector(|| "pill-harness".into())
-                    .flex_shrink_0()
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(format!(
-                        "Harness: {} — click to use {}",
-                        snap.harness_label, next_harness
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h(px(PILL_HEIGHT))
-                    .px_1p5()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_color(theme::text_muted())
-                    .when(!snap.harness_locked, |d| {
-                        d.text_color(theme::text())
-                            .hover(|s| s.bg(theme::raised()).text_color(accent_text))
-                    })
-                    .when(snap.harness_locked, |d| d.cursor_default()),
-                if snap.harness_locked {
-                    format!("runs on {} — new chats can switch", snap.harness_label)
-                } else {
-                    format!("Harness — click to use {}", next_harness)
-                },
-            )
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_tile_harness(window, cx)))
-            .on_a11y_action(
-                AccessibleAction::Click,
-                TileView::a11y_activator(cx, TileView::toggle_tile_harness),
-            )
-            .when(snap.harness_locked, |d| {
-                d.child(crate::ui::icon(
-                    "icons/icon-spark.svg",
-                    px(fonts.icon_tiny),
-                    theme::text_muted(),
-                ))
-            })
-            .when(snap.density.harness_word(), |d| {
-                d.child(
+        if !snap.harness_name_hidden {
+            // harness pill: click cycles to the next enabled harness on a draft; a
+            // chat that already has a session is bound to its server
+            let current_harness = snap.harness.clone();
+            let next_harness = self
+                .store
+                .read(cx)
+                .next_enabled_harness(&current_harness)
+                .map(|harness| harness.label())
+                .unwrap_or(snap.harness_label);
+            pills = pills.child(
+                tip(
                     div()
-                        .debug_selector(|| "pill-harness-word".into())
-                        .text_size(px(fonts.font_meta))
-                        .child(SharedString::from(snap.harness_label)),
+                        .id("pill-harness")
+                        .debug_selector(|| "pill-harness".into())
+                        .flex_shrink_0()
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "Harness: {} — click to use {}",
+                            snap.harness_label, next_harness
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h(px(PILL_HEIGHT))
+                        .px_1p5()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_color(theme::text_muted())
+                        .when(!snap.harness_locked, |d| {
+                            d.text_color(theme::text())
+                                .hover(|s| s.bg(theme::raised()).text_color(accent_text))
+                        })
+                        .when(snap.harness_locked, |d| d.cursor_default()),
+                    if snap.harness_locked {
+                        format!("runs on {} — new chats can switch", snap.harness_label)
+                    } else {
+                        format!("Harness — click to use {}", next_harness)
+                    },
                 )
-            })
-            .when(!snap.harness_locked, |d| {
-                d.child(crate::ui::icon(
-                    "icons/icon-chevron-down.svg",
-                    px(fonts.icon_tiny),
-                    theme::text_muted(),
-                ))
-            }),
-        );
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_tile_harness(window, cx)))
+                .on_a11y_action(
+                    AccessibleAction::Click,
+                    TileView::a11y_activator(cx, TileView::toggle_tile_harness),
+                )
+                .when(snap.harness_locked, |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-spark.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                })
+                .when(snap.density.harness_word(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "pill-harness-word".into())
+                            .text_size(px(fonts.font_meta))
+                            .child(SharedString::from(snap.harness_label)),
+                    )
+                })
+                .when(!snap.harness_locked, |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-chevron-down.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                }),
+            );
+        }
         if snap.worktree_missing {
             pills = pills.child(self.render_worktree_restore(snap));
         }
@@ -5059,8 +5141,10 @@ impl TileView {
         // the kit placeholder was baked in at construction; the flip rewrites
         // it (the leaf's aria_placeholder follows via notify)
         let label = next.label();
+        self.composer_placeholder = format!("Ask {label}…");
+        let placeholder = self.composer_placeholder.clone();
         self.composer.update(cx, |state, cx| {
-            state.set_placeholder(format!("Ask {label}…"), window, cx);
+            state.set_placeholder(placeholder, window, cx);
         });
         self.composer_field.update(cx, |_, cx| cx.notify());
         cx.notify();
@@ -6426,6 +6510,7 @@ impl Render for TileView {
                 is_focused: tile.is_focused,
                 title: tile.title.clone(),
                 workspace: store.tile_workspace_name(&self.key),
+                workspace_branch: store.tile_workspace_branch(&self.key),
                 worktree: store.tile_worktree_identity(&self.key),
                 ctx: tile.context_text.clone().unwrap_or_default(),
                 ctx_frac: tile.context_frac,
@@ -6454,6 +6539,7 @@ impl Render for TileView {
                 has_agents: store.has_agents(),
                 harness: tile.harness.clone(),
                 harness_label: tile.harness.label(),
+                harness_name_hidden: store.harness_label_redundant(&tile.harness),
                 harness_locked: tile.session_id.is_some(),
                 has_tasks_or_agents: tile.has_tasks_or_agents(),
                 has_tasks: tile.has_tasks(),
@@ -6497,6 +6583,20 @@ impl Render for TileView {
                 .update(cx, |menu, cx| menu.recompute(&text, true, cx));
         }
         self.last_composer_text = snap.input.clone();
+        // Settings can change the active harness count while a tile is open:
+        // re-sync the placeholder so a sole enabled harness stops naming
+        // itself (and starts again when another harness is enabled).
+        let placeholder = if snap.harness_name_hidden {
+            "Ask…".to_string()
+        } else {
+            format!("Ask {}…", snap.harness_label)
+        };
+        if self.composer_placeholder != placeholder {
+            self.composer_placeholder = placeholder.clone();
+            self.composer.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx);
+            });
+        }
 
         // a live todo batch springs the flyout open
         if snap.spring {

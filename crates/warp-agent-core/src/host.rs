@@ -429,11 +429,33 @@ where
             }
         };
 
+        // Permission countdowns belong to the runtime: the host owns the 1 Hz
+        // auto-allow tick, and the GUI only renders and replies to asks. A
+        // host without this loop leaves every armed permission card waiting
+        // forever, even with auto-allow enabled.
+        let auto_allow_tick = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    match service.tick_auto_allow().await {
+                        Ok(_) => {}
+                        Err(crate::runtime::ServiceError::Shutdown) => break,
+                        Err(error) => tracing::warn!("auto-allow tick failed: {error}"),
+                    }
+                }
+            })
+        };
+
         let outcome = tokio::select! {
             biased;
             _ = signals.wait() => door.shutdown().await,
             result = door.wait() => result,
         };
+        auto_allow_tick.abort();
         drop(door);
         let service_result = service.shutdown().await;
         drop(lock);

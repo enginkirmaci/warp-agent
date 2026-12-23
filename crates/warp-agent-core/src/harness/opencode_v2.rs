@@ -40,7 +40,7 @@ pub struct OpenCodeV2Harness {
     http: reqwest::Client,
     base_url: Mutex<Option<String>>,
     password: Mutex<Option<String>>,
-    health: Mutex<HarnessHealth>,
+    health: Arc<Mutex<HarnessHealth>>,
     tx: Sender<HarnessEvent>,
     rx: Receiver<HarnessEvent>,
     pump: Option<tokio::task::JoinHandle<()>>,
@@ -65,10 +65,10 @@ impl OpenCodeV2Harness {
                 .unwrap_or_default(),
             base_url: Mutex::new(None),
             password: Mutex::new(None),
-            health: Mutex::new(HarnessHealth {
+            health: Arc::new(Mutex::new(HarnessHealth {
                 state: HealthState::Starting,
                 detail: None,
-            }),
+            })),
             tx,
             rx,
             pump: None,
@@ -136,8 +136,18 @@ impl OpenCodeV2Harness {
             .unwrap_or_default();
         let tx = self.tx.clone();
         let session_status = Arc::clone(&self.session_status);
+        let health = Arc::clone(&self.health);
         let handle = self.runtime.spawn(async move {
-            event_pump(http, base, password, tx, thread_stop, session_status).await;
+            event_pump(
+                http,
+                base,
+                password,
+                tx,
+                thread_stop,
+                session_status,
+                health,
+            )
+            .await;
         });
         self.pump = Some(handle);
         self.pump_stop = Some(stop);
@@ -173,13 +183,30 @@ impl OpenCodeV2Harness {
             let mut request = self
                 .http
                 .request(method.clone(), url)
-                .basic_auth("opencode", Some(password));
+                .basic_auth("opencode", Some(password.clone()));
             if let Some(body) = body.clone() {
                 request = request.json(&body);
             }
-            let response = request.send().await.map_err(|err| {
-                HarnessError::Failed(format!("opencode v2 request failed: {err}"))
-            })?;
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(err) => {
+                    // the shared service may have restarted on another port
+                    // (or rotated its password): the registration file is the
+                    // authority, and a connection failure never reaches the
+                    // 401 path below, so re-read it here once
+                    if !retried
+                        && let Ok((next_base, next_password)) = read_registration()
+                        && (next_base != base || next_password != password)
+                    {
+                        self.set_credentials(next_base, next_password);
+                        retried = true;
+                        continue;
+                    }
+                    return Err(HarnessError::Failed(format!(
+                        "opencode v2 request failed: {err}"
+                    )));
+                }
+            };
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 if !retried && let Ok((base, password)) = read_registration() {
@@ -247,6 +274,93 @@ impl OpenCodeV2Harness {
         let data = value.get("data").unwrap_or(value);
         session_summary(data)
             .ok_or_else(|| HarnessError::Failed("opencode v2 returned no session".into()))
+    }
+
+    /// The IDs the service currently reports as running. The attached stream
+    /// only carries status changes, so a fresh host (or a reconnect that
+    /// missed the start) cannot learn an already-running turn from SSE alone.
+    fn active_session_ids(&self) -> Result<std::collections::HashSet<SessionId>, HarnessError> {
+        let value = self.get("/api/session/active", false)?;
+        let active = value
+            .get("data")
+            .and_then(Value::as_object)
+            .ok_or_else(|| {
+                HarnessError::Failed(
+                    "opencode v2 active sessions response has no data object".into(),
+                )
+            })?;
+        Ok(active.keys().map(|id| SessionId::new(id.clone())).collect())
+    }
+
+    /// Align the session's stored agent/model with the choice a prompt carried.
+    /// The current session is read first so an unchanged choice sends no
+    /// switch request (which would emit bogus agent-switched rows). The read
+    /// is best-effort: a failed lookup must not block a prompt that the
+    /// service could still accept, and an invalid agent/model is left for the
+    /// session endpoint to reject with its own error instead of being
+    /// silently ignored here.
+    fn apply_prompt_choice(
+        &mut self,
+        session: &SessionId,
+        choice: &ModelChoice,
+    ) -> Result<(), HarnessError> {
+        if choice.agent.is_none() && choice.model.is_none() {
+            return Ok(());
+        }
+        let path = format!("/api/session/{}", session.as_str());
+        let value = self.get(&path, false).ok();
+        let info = value
+            .as_ref()
+            .map(|value| value.get("data").unwrap_or(value));
+        if let Some(agent) = choice.agent.as_deref() {
+            let same_agent = info
+                .and_then(|info| info.get("agent"))
+                .and_then(Value::as_str)
+                == Some(agent);
+            if !same_agent {
+                self.block_on(self.request(
+                    reqwest::Method::POST,
+                    &format!("{path}/agent"),
+                    false,
+                    Some(json!({ "agent": agent })),
+                ))?;
+            }
+        }
+        if let Some(model) = choice.model.as_deref() {
+            let reference = model_reference(model, choice.variant.as_deref());
+            let same_model = info.is_some_and(|info| {
+                let current = info.get("model");
+                let same_model = current
+                    .and_then(|model| model.get("providerID"))
+                    .and_then(Value::as_str)
+                    == reference.get("providerID").and_then(Value::as_str)
+                    && current
+                        .and_then(|model| model.get("id"))
+                        .and_then(Value::as_str)
+                        == reference.get("id").and_then(Value::as_str);
+                // an absent variant in the choice is "no preference", not a
+                // request to drop the variant the session already runs
+                let same_variant = match choice.variant.as_deref() {
+                    Some(variant) => {
+                        current
+                            .and_then(|model| model.get("variant"))
+                            .and_then(Value::as_str)
+                            == Some(variant)
+                    }
+                    None => true,
+                };
+                same_model && same_variant
+            });
+            if !same_model {
+                self.block_on(self.request(
+                    reqwest::Method::POST,
+                    &format!("{path}/model"),
+                    false,
+                    Some(json!({ "model": reference })),
+                ))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -498,15 +612,29 @@ impl Harness for OpenCodeV2Harness {
                 },
             ));
         }
-        let status = self.current_session_status(session);
-        let active = status.map(|state| matches!(state, SessionState::Busy | SessionState::Retry));
-        let allow_never_accepted = status == Some(SessionState::Idle);
+        // The service's active map is authoritative: the volatile SSE stream
+        // does not replay statuses, so after a host restart a still-running
+        // turn would otherwise read as "unknown" and be marked interrupted.
+        let (active, idle) = match self.active_session_ids() {
+            Ok(active) => {
+                let busy = active.contains(session);
+                (Some(busy), !busy)
+            }
+            Err(_) => {
+                let status = self.current_session_status(session);
+                (
+                    status.map(|state| matches!(state, SessionState::Busy | SessionState::Retry)),
+                    status == Some(SessionState::Idle),
+                )
+            }
+        };
+        let allow_never_accepted = idle;
         Ok(super::observation::classify_turn_observation(
             super::observation::TurnEvidence {
                 history: &history,
                 request,
                 active,
-                turn_completed: status == Some(SessionState::Idle),
+                turn_completed: idle,
                 permissions,
                 questions,
                 allow_never_accepted,
@@ -529,15 +657,7 @@ impl Harness for OpenCodeV2Harness {
             body["agent"] = json!(agent);
         }
         if let Some(model) = spec.choice.model.as_deref() {
-            let (provider, id) = match model.split_once('/') {
-                Some((provider, id)) => (provider, id),
-                None => (model, ""),
-            };
-            let mut reference = json!({ "providerID": provider, "id": id });
-            if let Some(variant) = spec.choice.variant {
-                reference["variant"] = json!(variant);
-            }
-            body["model"] = reference;
+            body["model"] = model_reference(model, spec.choice.variant.as_deref());
         }
         let directory = spec.directory.or_else(|| self.config.directory.clone());
         if let Some(directory) = directory {
@@ -587,15 +707,26 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn send_prompt(&mut self, session: &SessionId, prompt: Prompt) -> Result<(), HarnessError> {
-        let mut body = json!({ "text": prompt.text });
-        if let Some(agent) = prompt.choice.agent
-            && self
-                .agents()
-                .map(|agents| agents.iter().any(|known| known.name == agent))
-                .unwrap_or(false)
-        {
-            body["agents"] = json!([agent]);
+        // The v2 service keeps the agent and model on the session; a prompt
+        // carries only the text (`agents` on the wire is the list of
+        // @-mentioned subagents, as objects with a `name`, not the session's
+        // own agent). A composer choice that changed since the session was
+        // created must be switched through the session's own endpoints first,
+        // or the service keeps answering with the old agent/model.
+        let Prompt {
+            text,
+            choice,
+            command,
+            ..
+        } = prompt;
+        self.apply_prompt_choice(session, &choice)?;
+        if let Some(mut command) = command {
+            if command.text.is_empty() {
+                command.text = text;
+            }
+            return self.run_command(session, command);
         }
+        let body = json!({ "text": text });
         self.block_on(self.request(
             reqwest::Method::POST,
             &format!("/api/session/{}/prompt", session.as_str()),
@@ -678,7 +809,7 @@ impl Harness for OpenCodeV2Harness {
                 request
             ),
             false,
-            Some(json!({ "reply": reply })),
+            Some(json!({ "decision": reply })),
         ))
         .map(|_| ())
     }
@@ -1258,6 +1389,18 @@ fn variant_names(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn model_reference(model: &str, variant: Option<&str>) -> Value {
+    let (provider, id) = match model.split_once('/') {
+        Some((provider, id)) => (provider, id),
+        None => (model, ""),
+    };
+    let mut reference = json!({ "providerID": provider, "id": id });
+    if let Some(variant) = variant {
+        reference["variant"] = json!(variant);
+    }
+    reference
+}
+
 fn session_summary(value: &Value) -> Option<SessionSummary> {
     let id = value.get("id").and_then(Value::as_str)?;
     let updated_ms = value
@@ -1330,9 +1473,17 @@ async fn event_pump(
     tx: Sender<HarnessEvent>,
     stop: Arc<AtomicBool>,
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
+    health: Arc<Mutex<HarnessHealth>>,
 ) {
     let mut state = V2StreamState::default();
     while !stop.load(Ordering::SeqCst) {
+        // the service may have been restarted on a new port or rotated its
+        // password; re-read the registration for every attach attempt so the
+        // pump is not pinned to a dead endpoint forever
+        if let Ok((next_base, next_password)) = read_registration() {
+            base = next_base;
+            password = next_password;
+        }
         // A status is only evidence while the stream that observed it is
         // attached; reconnect must go through unknown until the new stream
         // re-seeds it.
@@ -1343,6 +1494,10 @@ async fn event_pump(
             .header("accept", "text/event-stream");
         match request.send().await {
             Ok(response) if response.status().is_success() => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                *health.lock().expect("v2 health") = HarnessHealth::ready();
                 if tx.try_send(HarnessEvent::Connected).is_err() {
                     break;
                 }
@@ -1375,17 +1530,31 @@ async fn event_pump(
                         }
                     }
                 }
-                let _ = tx.try_send(HarnessEvent::Disconnected {
-                    reason: Some("event stream ended".into()),
-                });
+                if !stop.load(Ordering::SeqCst) {
+                    let _ = tx.try_send(HarnessEvent::Disconnected {
+                        reason: Some("event stream ended".into()),
+                    });
+                    *health.lock().expect("v2 health") =
+                        HarnessHealth::unavailable("opencode v2 event stream ended");
+                }
             }
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 if let Ok((new_base, new_password)) = read_registration() {
                     base = new_base;
                     password = new_password;
                 }
+                if !stop.load(Ordering::SeqCst) {
+                    *health.lock().expect("v2 health") = HarnessHealth::unavailable(
+                        "opencode v2 rejected the registration password",
+                    );
+                }
             }
-            Ok(_) | Err(_) => {}
+            Ok(_) | Err(_) => {
+                if !stop.load(Ordering::SeqCst) {
+                    *health.lock().expect("v2 health") =
+                        HarnessHealth::unavailable("opencode v2 service is unreachable");
+                }
+            }
         }
         invalidate_v2_session_status(&session_status);
         if stop.load(Ordering::SeqCst) {
@@ -1483,12 +1652,12 @@ fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<Harnes
         // the live v2 service ends a turn with execution.* rather than
         // session.idle; without this the tile stayed "Running" after the
         // answer had landed
-        "session.execution.succeeded" | "session.execution.cancelled" => {
-            Some(HarnessEvent::SessionStatus {
-                session: event_session(data)?,
-                state: SessionState::Idle,
-            })
-        }
+        "session.execution.succeeded"
+        | "session.execution.interrupted"
+        | "session.execution.cancelled" => Some(HarnessEvent::SessionStatus {
+            session: event_session(data)?,
+            state: SessionState::Idle,
+        }),
         "session.execution.started" => Some(HarnessEvent::SessionStatus {
             session: event_session(data)?,
             state: SessionState::Busy,
@@ -1517,16 +1686,22 @@ fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<Harnes
         | "session.tool.success"
         | "session.tool.failed" => tool_part(state, data, kind),
         "session.created" => {
-            let info = data.get("info").unwrap_or(data);
-            let summary = session_summary(info)?;
+            let raw = data.get("info").unwrap_or(data);
+            // the live service names the field `sessionID` at the top of the
+            // event data, while older shapes (and the nested `info` form)
+            // use `id`: accept both instead of dropping every created event
+            let session_id = raw
+                .get("sessionID")
+                .or_else(|| raw.get("id"))
+                .and_then(Value::as_str)?;
+            let mut shaped = raw.clone();
+            shaped["id"] = json!(session_id);
+            let summary = session_summary(&shaped)?;
             Some(HarnessEvent::SessionCreated {
                 session: summary.id,
-                title: Some(summary.title),
+                title: raw.get("title").and_then(Value::as_str).map(str::to_string),
                 parent: summary.parent,
-                agent: info
-                    .get("agent")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                agent: raw.get("agent").and_then(Value::as_str).map(str::to_string),
             })
         }
         "session.deleted" => Some(HarnessEvent::SessionDeleted {
@@ -2088,11 +2263,15 @@ mod tests {
         stop: Arc<AtomicBool>,
         rotation: Arc<Mutex<Option<Rotation>>>,
         requests: Arc<Mutex<Vec<String>>>,
+        active: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     impl FakeV2 {
         fn start(password: &str) -> Self {
-            Self::start_with_sse(password, default_sse_frames(), Duration::ZERO)
+            // Keep the fake stream open long enough that the adapter's pump
+            // does not race the test by reporting the stream ended (and thus
+            // flipping health to unavailable) right after start.
+            Self::start_with_sse(password, default_sse_frames(), Duration::from_secs(60))
         }
 
         fn start_with_sse(password: &str, frames: Vec<Value>, hold: Duration) -> Self {
@@ -2104,11 +2283,13 @@ mod tests {
             let rotation = Arc::new(Mutex::new(None));
             let requests = Arc::new(Mutex::new(Vec::new()));
             let sse_frames = Arc::new(Mutex::new(frames));
+            let active = Arc::new(Mutex::new(std::collections::HashSet::new()));
             let thread_password = password.clone();
             let thread_rotation = rotation.clone();
             let thread_requests = requests.clone();
             let thread_sse = sse_frames.clone();
             let thread_stop = stop.clone();
+            let thread_active = active.clone();
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -2119,6 +2300,7 @@ mod tests {
                                 &thread_rotation,
                                 &thread_requests,
                                 &thread_sse,
+                                &thread_active,
                                 hold,
                             );
                         }
@@ -2134,7 +2316,13 @@ mod tests {
                 stop,
                 rotation,
                 requests,
+                active,
             }
+        }
+
+        fn set_active(&self, sessions: &[&str]) {
+            *self.active.lock().expect("active") =
+                sessions.iter().map(|session| session.to_string()).collect();
         }
 
         fn rotate_on_unauthorized(&self, registration: PathBuf, password: &str) {
@@ -2162,6 +2350,7 @@ mod tests {
         rotation: &Arc<Mutex<Option<Rotation>>>,
         requests: &Arc<Mutex<Vec<String>>>,
         sse_frames: &Arc<Mutex<Vec<Value>>>,
+        active: &Arc<Mutex<std::collections::HashSet<String>>>,
         sse_hold: Duration,
     ) {
         let Some((method, path, authorization, body)) = read_request(&mut stream) else {
@@ -2203,6 +2392,14 @@ mod tests {
             std::thread::spawn(move || respond_sse(&mut stream, &frames, sse_hold));
             return;
         }
+        let active_body = {
+            let sessions = active.lock().expect("active");
+            let mut data = serde_json::Map::new();
+            for session in sessions.iter() {
+                data.insert(session.clone(), json!({"type": "running"}));
+            }
+            json!({ "data": data }).to_string()
+        };
         let (status, body) = match (method.as_str(), path) {
             ("GET", "/api/info") => (
                 "200 OK",
@@ -2217,7 +2414,7 @@ mod tests {
             }
             ("GET", "/api/agent") => (
                 "200 OK",
-                r#"{"data":[{"id":"build","name":"build","mode":"primary","hidden":false}]}"#,
+                r#"{"data":[{"id":"build","name":"build","mode":"primary","hidden":false},{"id":"plan","name":"plan","mode":"primary","hidden":false}]}"#,
             ),
             ("GET", "/api/command") => (
                 "200 OK",
@@ -2231,13 +2428,14 @@ mod tests {
                 "200 OK",
                 r#"{"data":[{"id":"s1","title":"Session One","time":{"created":1,"updated":2},"location":{"directory":"/tmp/work"}},{"id":"s2","title":"Child","parentID":"s1","time":{"updated":3},"location":{"directory":"/tmp/work"}}]}"#,
             ),
+            ("GET", "/api/session/active") => ("200 OK", active_body.as_str()),
             ("POST", "/api/session") => (
                 "200 OK",
                 r#"{"data":{"id":"s3","title":"Created","time":{"updated":4},"location":{"directory":"/tmp/work"}}}"#,
             ),
             ("GET", "/api/session/s1") => (
                 "200 OK",
-                r#"{"data":{"id":"s1","title":"Session One","time":{"updated":2},"location":{"directory":"/tmp/work"}}}"#,
+                r#"{"data":{"id":"s1","title":"Session One","agent":"build","model":{"id":"m1","providerID":"p1","variant":"low"},"time":{"updated":2},"location":{"directory":"/tmp/work"}}}"#,
             ),
             ("GET", "/api/session/s1/message") => (
                 "200 OK",
@@ -2259,11 +2457,16 @@ mod tests {
             ("POST", "/api/session/s1/prompt")
             | ("POST", "/api/session/s1/interrupt")
             | ("POST", "/api/session/s1/compact") => ("200 OK", r#"{"data":{}}"#),
+            ("POST", "/api/session/s1/agent") | ("POST", "/api/session/s1/model") => {
+                ("200 OK", r#"{"data":{}}"#)
+            }
             ("GET", "/api/session/s1/permission") => (
                 "200 OK",
                 r#"{"data":[{"id":"p1","sessionID":"s1","action":"edit","resources":["src/main.rs"],"metadata":{"diff":"@@ -1 +1 @@"},"message":"Allow edit?"}]}"#,
             ),
-            ("POST", "/api/session/s1/permission/p1/reply") => ("200 OK", "{}"),
+            ("POST", "/api/session/s1/permission/p1/reply") if body.contains("\"decision\"") => {
+                ("204 No Content", "")
+            }
             ("GET", "/api/session/s1/form") => (
                 "200 OK",
                 r#"{"data":[{"id":"f1","sessionID":"s1","title":"Deploy where?","fields":[{"id":"target","title":"Target","type":"string","required":true},{"id":"envs","title":"Environments","type":"multiselect","options":["dev","prod"]}]}]}"#,
@@ -2602,6 +2805,79 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_switches_a_changed_choice_and_never_sends_the_own_agent_as_a_mention() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("prompt-choice");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches to the fake service");
+        let session = SessionId::new("s1");
+
+        // the session already runs build / p1/m1#low: no switch is needed
+        harness
+            .send_prompt(
+                &session,
+                Prompt {
+                    text: "same choice".into(),
+                    choice: ModelChoice {
+                        agent: Some("build".into()),
+                        model: Some("p1/m1".into()),
+                        variant: Some("low".into()),
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("prompt is accepted");
+        let unchanged = server.requests();
+        assert!(
+            !unchanged
+                .iter()
+                .any(|request| request.starts_with("POST /api/session/s1/agent ")
+                    || request.starts_with("POST /api/session/s1/model ")),
+            "an unchanged choice must not re-switch the session: {unchanged:?}"
+        );
+
+        harness
+            .send_prompt(
+                &session,
+                Prompt {
+                    text: "changed choice".into(),
+                    choice: ModelChoice {
+                        agent: Some("plan".into()),
+                        model: Some("p1/m1".into()),
+                        variant: Some("high".into()),
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("prompt is accepted");
+        let requests = server.requests();
+        let prompt = requests
+            .iter()
+            .find(|request| request.starts_with("POST /api/session/s1/prompt "))
+            .expect("the prompt request");
+        assert!(
+            !prompt.contains("\"agents\""),
+            "v2 `agents` is the @-mention list, not the session's own agent: {prompt}"
+        );
+        assert!(
+            requests.iter().any(|request| {
+                request.starts_with("POST /api/session/s1/agent ")
+                    && request.contains("\"agent\":\"plan\"")
+            }),
+            "a changed agent is switched on the session: {requests:?}"
+        );
+        assert!(
+            requests.iter().any(|request| {
+                request.starts_with("POST /api/session/s1/model ")
+                    && request.contains("\"variant\":\"high\"")
+            }),
+            "a changed model/variant is switched on the session: {requests:?}"
+        );
+    }
+
+    #[test]
     fn a_prompt_streams_text_reasoning_tools_and_idle() {
         let _lock = lock_home();
         let xdg = XdgGuard::new("stream");
@@ -2718,7 +2994,7 @@ mod tests {
         let requests = server.requests();
         assert!(requests.iter().any(|request| {
             request.contains("/api/session/s1/permission/p1/reply")
-                && request.contains("\"reply\":\"once\"")
+                && request.contains("\"decision\":\"once\"")
         }));
         assert!(requests.iter().any(|request| {
             request.contains("/api/session/s1/form/f1/reply")
@@ -3124,6 +3400,27 @@ mod tests {
             })
         );
 
+        let live_created = json!({
+            "type": "session.created",
+            "data": {
+                "sessionID": "s5",
+                "parentID": "s1",
+                "agent": "build",
+                "projectID": "p1",
+                "location": { "directory": "/tmp/work" }
+            }
+        });
+        assert_eq!(
+            translate_v2_event(&live_created, &mut state),
+            Some(HarnessEvent::SessionCreated {
+                session: SessionId::new("s5"),
+                title: None,
+                parent: Some(SessionId::new("s1")),
+                agent: Some("build".into()),
+            }),
+            "the live flat sessionID shape is accepted too"
+        );
+
         let skill = json!({
             "type": "session.skill.activated",
             "data": {
@@ -3151,6 +3448,18 @@ mod tests {
                 session: SessionId::new("s1"),
                 state: SessionState::Idle,
             })
+        );
+        let interrupted = json!({
+            "type": "session.execution.interrupted",
+            "data": { "sessionID": "s1", "reason": "user" }
+        });
+        assert_eq!(
+            translate_v2_event(&interrupted, &mut state),
+            Some(HarnessEvent::SessionStatus {
+                session: SessionId::new("s1"),
+                state: SessionState::Idle,
+            }),
+            "an interrupted turn must clear the running state"
         );
     }
 
@@ -3280,67 +3589,33 @@ mod tests {
     }
 
     #[test]
-    fn observe_turn_uses_fresh_live_status_and_invalidates_it_on_disconnect() {
+    fn observe_turn_uses_the_services_authoritative_active_map() {
         let _lock = lock_home();
-        let xdg = XdgGuard::new("observe-status");
-        let frames = vec![
-            json!({"type":"session.status","data":{"sessionID":"s-active","status":{"type":"busy"}}}),
-        ];
-        let server = FakeV2::start_with_sse("secret", frames, Duration::from_millis(250));
+        let xdg = XdgGuard::new("observe-active");
+        let server = FakeV2::start("secret");
         xdg.write_registration(&server.url, "secret");
         let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
         harness.start().expect("attaches to the fake service");
         let request = crate::harness::TurnObservationRequest::new(vec!["original prompt".into()]);
-        let s_active = SessionId::new("s-active");
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if harness
-                .session_status
-                .lock()
-                .expect("v2 session status")
-                .get(&s_active)
-                == Some(&SessionState::Busy)
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the fresh stream must seed the live busy status"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let active = SessionId::new("s-active");
+        server.set_active(&["s-active"]);
         let fresh = harness
-            .observe_turn(&s_active, &request)
+            .observe_turn(&active, &request)
             .expect("fresh observation");
         assert_eq!(
             fresh,
             crate::harness::TurnObservation::Active {
                 cursor: Some("m-active".into())
             },
-            "a fresh adapter must use the live stream's busy status, not Indeterminate"
+            "the service's active map proves a running turn after a fresh attach"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if !harness
-                .session_status
-                .lock()
-                .expect("v2 session status")
-                .contains_key(&s_active)
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "a dropped stream must invalidate stale session status"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let stale = harness
-            .observe_turn(&s_active, &request)
-            .expect("post-disconnect observation");
+        server.set_active(&[]);
+        let idle = harness
+            .observe_turn(&active, &request)
+            .expect("idle observation");
         assert!(
-            matches!(stale, crate::harness::TurnObservation::Indeterminate { .. }),
-            "a stale Busy/Idle status must not survive reconnect; got {stale:?}"
+            matches!(idle, crate::harness::TurnObservation::IdleWithPrompt { .. }),
+            "absence from the active map is authoritative idle, not unknown; got {idle:?}"
         );
     }
 }

@@ -92,10 +92,7 @@ pub fn install_panic_hook() {
         if panic_is_handled() {
             return;
         }
-        let message = info.to_string();
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        tracing::error!("panic: {message}\n{backtrace}");
-        eprintln!("[warp-agent] panic: {message}");
+        warp_agent_core::logging::log_panic(info);
     }));
 }
 

@@ -260,8 +260,13 @@ pub enum ServeOutcome {
 /// idempotent (exit 0); an old/unknown owner is refused without stealing.
 pub fn serve() -> anyhow::Result<ServeOutcome> {
     let _log_guard = logging::initialize();
+    logging::install_panic_hook();
     let reap = std::env::var_os("WARP_AGENT_DISABLE_REAP").is_none();
-    serve_at(&AppPaths::config_dir(), reap)
+    let outcome = serve_at(&AppPaths::config_dir(), reap);
+    if let Err(error) = &outcome {
+        tracing::error!("Warp Agent host failed: {error:#}");
+    }
+    outcome
 }
 
 /// Run the host at an explicit agent directory. Production calls this through

@@ -106,7 +106,7 @@ door.
 | `~/.warp/agent/instance.lock` | runtime host | the single-host OS lock (pid/version diagnostic) |
 | `~/.warp/agent/start.lock` | CLI `start` | transient start-flight lock (one CLI starter spawns the host) |
 | `~/.warp/agent/general/` | runtime host | the General workspace directory |
-| `~/.warp/logs/` | suite | shared rolling logs; never tokens, prompts or transcripts |
+| `~/.warp/logs/` | suite | shared rolling logs (30 days; `serve` errors and panics included); never tokens, prompts or transcripts |
 
 Settings, UI state, the model cache, runtime state and run files are versioned
 JSON at the current schema. An unversioned, older-schema, newer-schema or non-object file is

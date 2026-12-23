@@ -100,6 +100,25 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn logs_text(env: &CliEnv) -> String {
+    let mut text = String::new();
+    let Ok(entries) = fs::read_dir(env.logs_dir()) else {
+        return text;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_file()
+            && let Ok(log) = fs::read_to_string(&path)
+        {
+            text.push_str(&log);
+        }
+    }
+    text
+}
+
 fn json_doc<T: serde::de::DeserializeOwned>(output: &Output) -> T {
     assert!(
         output.status.success(),
@@ -623,8 +642,10 @@ fn concurrent_starts_converge_on_one_live_host() {
 fn serve_refuses_a_live_old_v3_owner_without_stealing_or_killing() {
     let env = CliEnv::new("old-v3");
     let owner = FakeOldOwner::start(&env, 3, "old-token");
-    let output = wait_with_timeout(env.command(&["serve"]), Duration::from_secs(8))
-        .expect("serve exits on old owner");
+    let mut serve = env.command(&["serve"]);
+    serve.env_remove("RUST_LOG");
+    let output =
+        wait_with_timeout(serve, Duration::from_secs(8)).expect("serve exits on old owner");
     assert_eq!(output.status.code(), Some(1));
     let error = stderr(&output);
     assert!(
@@ -635,6 +656,15 @@ fn serve_refuses_a_live_old_v3_owner_without_stealing_or_killing() {
     assert!(
         !env.agent_dir().join(INSTANCE_LOCK_FILE).exists(),
         "refused serve never takes ownership"
+    );
+    let logs = logs_text(&env);
+    assert!(
+        logs.contains("ERROR") && logs.contains("Warp Agent host failed"),
+        "failed serve writes an error line to the shared daily log: {logs}"
+    );
+    assert!(
+        logs.contains("old Warp Agent window owns the door"),
+        "the logged error names the refusal: {logs}"
     );
     assert_eq!(
         fs::read_to_string(env.agent_dir().join("ipc.port")).expect("old port remains"),

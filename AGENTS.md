@@ -58,8 +58,10 @@ left untouched, read as defaults and named as unsupported, with no importer.
 It takes the OS lock `~/.warp/agent/instance.lock`, treats a live protocol-4
 endpoint as idempotent success, refuses an old/unknown owner without stealing or
 killing it, adopts/reaps/recover runtime state before publishing, and runs a
-final port-aware admission before writing `ipc.token`/`ipc.port`. It installs
-signal watchers before recovery and cleans up on a signal during startup.
+final port-aware admission before writing `ipc.token`/`ipc.port`. Fatal host
+errors and panics are written at error level to the shared daily log
+(`~/.warp/logs/warpagent-.log.<date>`, kept for 30 days). It installs signal
+watchers before recovery and cleans up on a signal during startup.
 `start` is a detached `serve` launcher with the short-lived `start.lock`
 single-flight; `stop` is passive and never kills an old owner; `doctor` is
 standalone/read-only and creates no file or log. Help, version and usage errors

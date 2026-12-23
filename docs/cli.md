@@ -51,7 +51,9 @@ JSON document on stdout. No command launches a GUI.
   `old Warp Agent window owns the door ...; close/update it` and exits 1 without
   stealing or killing it. Final publish admission is port-aware: stale endpoint
   files naming the loopback port the new host just bound are replaced, while a
-  live foreign/v3 owner on another port is refused.
+  live foreign/v3 owner on another port is refused. Fatal startup/host errors
+  and panics are also written at error level to the shared daily log
+  (`~/.warp/logs/warpagent-.log.<date>`, kept for 30 days).
 - **`start`** is passive first: a live protocol-4 host is returned as-is.
   Otherwise it spawns `warp-agent-cli serve` detached with null stdio
   (`CREATE_NO_WINDOW` on Windows), polls with bounded deadlines for an

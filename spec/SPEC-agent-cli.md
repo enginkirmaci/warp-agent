@@ -54,12 +54,14 @@ queries and `stop` never start anything.
 
 ### Lifecycle and on-demand start
 
-- `serve` initializes shared logging, installs SIGINT/SIGTERM (Unix) or
-  console close/shutdown (Windows) watchers before recovery, and takes
-  exclusive host ownership through `~/.warp/agent/instance.lock` plus live
-  protocol-4 endpoint admission. If a current protocol-4 host already owns the
-  endpoint, it exits 0 without starting another. If an old v3/unknown/unresponsive
-  owner holds it, it refuses without stealing or killing it: a named
+- `serve` initializes shared logging, logs fatal startup/host errors and
+  panics at error level to the shared 30-day daily log, installs SIGINT/SIGTERM
+  (Unix) or console close/shutdown (Windows) watchers before recovery, and
+  takes exclusive host ownership through `~/.warp/agent/instance.lock` plus
+  live protocol-4 endpoint admission. If a current protocol-4 host already owns
+  the endpoint, it exits 0 without starting another. If an old
+  v3/unknown/unresponsive owner holds it, it refuses without stealing or
+  killing it: a named
   `old Warp Agent window owns the door ...; close/update it` error and exit 1.
   Once it owns the lock it adopts/reaps managed children (unless
   `WARP_AGENT_DISABLE_REAP=1`, which suppresses only the machine-wide sweep) and

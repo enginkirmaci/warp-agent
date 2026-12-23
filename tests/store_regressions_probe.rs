@@ -589,6 +589,44 @@ fn queued_prompt_supports_steer_edit_and_remove(cx: &mut TestAppContext) {
     });
 }
 
+/// Stop on a busy session that has no mapped durable run — a running
+/// subagent, or a turn the GUI attached to without one — interrupts that
+/// session through its harness instead of silently doing nothing.
+#[gpui::test]
+fn stopping_a_busy_session_without_a_run_interrupts_its_harness(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-stop-runless");
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-child", "Child chat")])
+    )]));
+    let store = probe.attach(cx);
+    store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-child", "Child chat", Vec::new(), true, cx);
+    });
+    store.update(cx, |store, cx| store.stop_running("s-child", cx));
+    probe.wait_until(cx, &store, "stop interrupts the harness session", |_| {
+        probe
+            .door
+            .requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "harness" && frame["method"] == "interrupt")
+    });
+    let requests = probe.door.requests();
+    let interrupt = requests
+        .iter()
+        .find(|frame| frame["cmd"] == "harness" && frame["method"] == "interrupt")
+        .expect("interrupt request");
+    assert_eq!(interrupt["params"]["harness"], "opencode");
+    assert_eq!(interrupt["params"]["session"], "s-child");
+    assert_eq!(
+        probe.door.request_count("cancel"),
+        0,
+        "no unrelated durable run is cancelled"
+    );
+}
+
 /// B5 concurrency: if the runtime still answers `already running` when a
 /// queued prompt is drained, the message returns to the front of the queue,
 /// the optimistic bubble is retracted, the Running state stays truthful, and

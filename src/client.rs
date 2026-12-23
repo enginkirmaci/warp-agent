@@ -79,6 +79,12 @@ impl Default for Timing {
     }
 }
 
+/// Catalog reads may wait for an opencode v1 server to start (its own start
+/// deadline is 25 s). Give those two calls enough headroom that a new chat on
+/// a cold workspace does not tear down the GUI connection and cascade every
+/// status, ask and run snapshot into a timeout.
+pub const CATALOG_CALL_TIMEOUT: Duration = Duration::from_secs(35);
+
 /// Named connection/lifecycle state of the adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientState {
@@ -370,6 +376,9 @@ pub enum ClientCommand {
         command: String,
         params: Value,
         reply: async_channel::Sender<Result<Value, ClientError>>,
+        /// Per-request override of [`Timing::call`]; catalog reads use the
+        /// longer startup headroom without extending every other request.
+        timeout: Option<Duration>,
     },
     /// Close the current connection and reconnect/reattach now (or retry
     /// after an old owner/attach refusal/shutdown).
@@ -385,11 +394,21 @@ pub struct ClientSender {
 
 impl ClientSender {
     fn send_request(&self, command: &str, params: Value) -> ClientReply {
+        self.send_request_with_timeout(command, params, None)
+    }
+
+    fn send_request_with_timeout(
+        &self,
+        command: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> ClientReply {
         let (reply, rx) = async_channel::bounded::<Result<Value, ClientError>>(1);
         let command = ClientCommand::Request {
             command: command.to_string(),
             params,
             reply,
+            timeout,
         };
         if let Err(error) = self.commands.try_send(command) {
             let async_channel::TrySendError::Closed(ClientCommand::Request { reply, .. }) = error
@@ -448,7 +467,7 @@ impl ClientSender {
         if refresh {
             params.insert("refresh".into(), json!(true));
         }
-        self.request("models", Value::Object(params))
+        self.send_request_with_timeout("models", Value::Object(params), Some(CATALOG_CALL_TIMEOUT))
     }
 
     pub fn runs(&self, limit: Option<u64>) -> ClientReply {
@@ -496,6 +515,21 @@ impl ClientSender {
     /// Low-level harness-namespace call; the payload is the method's answer.
     pub fn harness_call(&self, method: &str, params: Value) -> ClientReply {
         self.request("harness", json!({"method": method, "params": params}))
+    }
+
+    /// A harness call that may wait for a cold harness start, such as the
+    /// agent catalog read on a new opencode v1 workspace.
+    pub fn harness_call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> ClientReply {
+        self.send_request_with_timeout(
+            "harness",
+            json!({"method": method, "params": params}),
+            Some(timeout),
+        )
     }
 
     pub fn sessions(&self, harness: Option<&str>) -> ClientReply {
@@ -1118,11 +1152,17 @@ async fn serve_attached(
                         fail_pending(&mut pending, ClientError::Disconnected("client reconnecting".into()));
                         return SessionEnd::Reconnect;
                     }
-                    ClientCommand::Request { command, params, reply } => {
+                    ClientCommand::Request {
+                        command,
+                        params,
+                        reply,
+                        timeout,
+                    } => {
                         let id = connection.next_id;
                         connection.next_id = connection.next_id.wrapping_add(1);
                         let frame = door::request_frame(id, &command, params);
-                        if let Err(error) = connection.write_frame(&frame, timing.call).await {
+                        let call_timeout = timeout.unwrap_or(timing.call);
+                        if let Err(error) = connection.write_frame(&frame, call_timeout).await {
                             let (error, timed_out) = match error {
                                 FrameIoError::Timeout => (ClientError::Timeout, true),
                                 FrameIoError::Closed(reason) => {
@@ -1144,7 +1184,7 @@ async fn serve_attached(
                         }
                         pending.insert(id, PendingRequest {
                             reply,
-                            deadline: tokio::time::Instant::now() + timing.call,
+                            deadline: tokio::time::Instant::now() + call_timeout,
                         });
                     }
                 }

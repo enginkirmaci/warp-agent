@@ -134,6 +134,9 @@ impl Store {
                     RuntimeOutcomeTag::Cancelled { run } => {
                         RuntimeOutcome::Cancelled { run, result }
                     }
+                    RuntimeOutcomeTag::Interrupted { session } => {
+                        RuntimeOutcome::Interrupted { session, result }
+                    }
                 };
                 let _ = tx.send_blocking(outcome);
             });
@@ -192,7 +195,11 @@ impl Store {
                 // The protocol exposes the presets through the harness
                 // namespace; keep them paired with the same refresh.
                 let result = sender
-                    .harness_call("agents", json!({"harness": harness_name}))
+                    .harness_call_with_timeout(
+                        "agents",
+                        json!({"harness": harness_name}),
+                        crate::client::CATALOG_CALL_TIMEOUT,
+                    )
                     .recv_blocking();
                 let _ = tx.send_blocking(RuntimeOutcome::Agents { result });
             });
@@ -227,6 +234,11 @@ impl Store {
                     let subscribe = sender
                         .subscribe("gui", crate::client::SubscriptionFilter::default())
                         .recv_blocking();
+                    // State that never needs a harness round trip comes before
+                    // the catalog reads. A slow v1 model/agent fetch must not
+                    // strand the queue, run and ask snapshots behind it.
+                    let asks = sender.asks().recv_blocking();
+                    let runs = sender.runs(Some(100)).recv_blocking();
                     let models = sender.models(None, false).recv_blocking();
                     // The agent picker reads the selected harness's presets; the
                     // runtime owns them, so the initial bundle asks for them with
@@ -244,10 +256,12 @@ impl Store {
                         })
                         .unwrap_or_else(|| "opencode".to_string());
                     let agents = sender
-                        .harness_call("agents", json!({"harness": default_harness}))
+                        .harness_call_with_timeout(
+                            "agents",
+                            json!({"harness": default_harness}),
+                            crate::client::CATALOG_CALL_TIMEOUT,
+                        )
                         .recv_blocking();
-                    let asks = sender.asks().recv_blocking();
-                    let runs = sender.runs(Some(100)).recv_blocking();
                     Ok(RuntimeSnapshots {
                         subscribe,
                         settings,
@@ -445,6 +459,12 @@ impl Store {
                 if let Err(error) = result {
                     self.runtime_fail(format!("cancel {run} failed: {error}"), cx);
                 }
+            }
+            RuntimeOutcome::Interrupted { session, result } => {
+                if let Err(error) = result {
+                    self.runtime_fail(format!("stop {session} failed: {error}"), cx);
+                }
+                let _ = cx;
             }
             RuntimeOutcome::Transcript { session_id, result } => match result {
                 Ok(value) => {
@@ -1696,7 +1716,13 @@ impl Store {
                     && (!stopped || steer)
                     && let Some(session) = session
                 {
-                    self.try_drain_queue(session, cx);
+                    if steer {
+                        // Steer is an explicit user send: like any user Drain it
+                        // may wake a harness whose ready map has not caught up.
+                        self.resume_user_queue(session, cx);
+                    } else {
+                        self.try_drain_queue(session, cx);
+                    }
                 }
             }
             self.sync_run_rows();
@@ -3587,20 +3613,45 @@ impl Store {
             .tile_by_session
             .get(session_id)
             .and_then(|tile| self.runtime_latest_run_by_tile.get(tile).cloned());
-        let Some(run) = latest.or_else(|| self.runtime_session_runs.get(session_id).cloned())
-        else {
+        if let Some(run) = latest.or_else(|| self.runtime_session_runs.get(session_id).cloned()) {
+            self.user_stopped_by_session.insert(session_id.to_string());
+            if let Some(sender) = self.client.clone() {
+                let tx = self.runtime_tx.clone();
+                let run_for_tag = run.clone();
+                Self::spawn_reply(
+                    cx,
+                    sender,
+                    tx,
+                    RuntimeOutcomeTag::Cancelled { run: run_for_tag },
+                    move |sender| sender.cancel(&run),
+                );
+            }
+            self.repaint(cx);
             return true;
-        };
+        }
+        // A busy session with no mapped durable run (a running subagent, or a
+        // turn the GUI attached to without a run record) stops through the
+        // harness itself. The runtime interrupt routes a dsh child through
+        // subagents/interruptByUser and a chat through session/cancel.
+        if !self.is_busy(session_id) {
+            return false;
+        }
         self.user_stopped_by_session.insert(session_id.to_string());
         if let Some(sender) = self.client.clone() {
             let tx = self.runtime_tx.clone();
-            let run_for_tag = run.clone();
+            let harness = self.session_harness(session_id);
+            let params = json!({
+                "harness": harness.as_str(),
+                "session": session_id,
+            });
             Self::spawn_reply(
                 cx,
                 sender,
                 tx,
-                RuntimeOutcomeTag::Cancelled { run: run_for_tag },
-                move |sender| sender.cancel(&run),
+                RuntimeOutcomeTag::Interrupted {
+                    session: session_id.to_string(),
+                },
+                move |sender| sender.harness_call("interrupt", params),
             );
         }
         self.repaint(cx);
@@ -3652,6 +3703,9 @@ enum RuntimeOutcomeTag {
     },
     Cancelled {
         run: String,
+    },
+    Interrupted {
+        session: String,
     },
 }
 

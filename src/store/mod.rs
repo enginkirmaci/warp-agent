@@ -706,6 +706,10 @@ enum RuntimeOutcome {
         run: String,
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
+    Interrupted {
+        session: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
     Transcript {
         session_id: String,
         result: Result<serde_json::Value, crate::client::ClientError>,
@@ -1746,6 +1750,20 @@ impl Store {
     }
 
     pub fn has_runtime(&self, session_id: &str) -> bool {
+        let harness = self.session_harness(session_id);
+        // The app-scoped harnesses (dsh's managed server, opencode v2's
+        // attached service) have no per-workspace entry in `runtimes`; their
+        // status-snapshot row is the one connection fact. Without this a
+        // ready dsh chat reads as disconnected, so a queued follow-up never
+        // drains and Steer's queued prompt stays parked.
+        if crate::harness::app_scope(&harness)
+            && self
+                .runtime_harnesses
+                .get(&harness)
+                .is_some_and(|runtime| runtime.state == "ready")
+        {
+            return true;
+        }
         self.net_key_for_session(session_id)
             .map(|p| self.runtimes.contains_key(&p))
             .unwrap_or(false)
@@ -4036,6 +4054,38 @@ mod stream_state_tests {
                     frame,
                 },
                 cx,
+            );
+        });
+    }
+
+    /// A ready app-scoped harness is a live runtime even though it has no
+    /// per-workspace `runtimes` entry. Queued prompts and Steer use this fact.
+    #[gpui_kit::gpui::test]
+    fn a_ready_app_scoped_harness_reads_as_a_live_runtime(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let store = super::test_support::test_store(cx);
+        store.update(cx, |store, _| {
+            store
+                .ui
+                .harness_by_session
+                .insert("s-dsh".into(), HarnessId::from("dsh"));
+            store.runtime_harnesses.insert(
+                HarnessId::from("dsh"),
+                RuntimeHarness {
+                    state: "ready".into(),
+                },
+            );
+            assert!(store.has_runtime("s-dsh"));
+            store.runtime_harnesses.insert(
+                HarnessId::from("dsh"),
+                RuntimeHarness {
+                    state: "stopped".into(),
+                },
+            );
+            assert!(
+                !store.has_runtime("s-dsh"),
+                "a stopped managed harness is not a live runtime"
             );
         });
     }

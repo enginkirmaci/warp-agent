@@ -203,8 +203,14 @@ impl Store {
                     } else if !stopped || steer {
                         // A plain Stop parks this chat's queue until the user
                         // acts again; only Steer's own cancellation drains the
-                        // entry it moved to the front.
-                        self.try_drain_queue(&sid, cx);
+                        // entry it moved to the front. Steer is an explicit
+                        // user send, so it skips the ready-map gate that a
+                        // normal idle drain honours.
+                        if steer {
+                            self.resume_user_queue(&sid, cx);
+                        } else {
+                            self.try_drain_queue(&sid, cx);
+                        }
                     }
                 }
             }

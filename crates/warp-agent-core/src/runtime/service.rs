@@ -639,6 +639,41 @@ fn lock_harness(handle: &HarnessHandle) -> MutexGuard<'_, Box<dyn Harness>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A dead managed child reported by an adapter, without touching the service
+/// state. The caller already holds the adapter.
+fn dead_instance_health_of(instance: &dyn Harness) -> Option<HarnessHealth> {
+    let health = instance.health();
+    let reported_exited = matches!(health.state, crate::harness::HealthState::Unavailable)
+        && health
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.ends_with(" exited"));
+    if reported_exited {
+        return Some(health);
+    }
+    match instance.managed_child() {
+        Some(attachment) if !managed_child_is_current(&attachment.identity) => {
+            Some(HarnessHealth::unavailable("harness process exited"))
+        }
+        _ => None,
+    }
+}
+
+/// The same dead-child check without waiting for the adapter. A long catalog
+/// or session operation holds the adapter lock; the status view must still
+/// answer instead of turning into a door timeout.
+fn try_dead_instance_health(handle: &HarnessHandle) -> Option<HarnessHealth> {
+    let instance = handle.try_lock().ok()?;
+    dead_instance_health_of(instance.as_ref())
+}
+
+/// Read an adapter's health only if its lock is free. Reporting ready for a
+/// tracked-but-busy instance is preferable to blocking the whole status reply;
+/// a genuinely dead child is still caught once its lock is free.
+fn try_health(handle: &HarnessHandle) -> Option<HarnessHealth> {
+    handle.try_lock().ok().map(|instance| instance.health())
+}
+
 fn publish_events(state: &mut ServiceState, events: &[RuntimeEvent]) {
     for event in events {
         let mut index = 0;
@@ -2815,8 +2850,10 @@ impl RuntimeService {
             };
             // A tracked adapter whose managed child already exited is not a
             // connected workspace: drop it from the status view immediately,
-            // before a later start/send retires and replaces it.
-            if self.dead_instance_health(&handle).await.is_some() {
+            // before a later start/send retires and replaces it. This read is
+            // deliberately non-blocking: a slow model/session call must not
+            // make every status snapshot time out.
+            if try_dead_instance_health(&handle).is_some() {
                 continue;
             }
             metadata.push(self.metadata_for_key(&key).await?);
@@ -3790,8 +3827,23 @@ impl RuntimeService {
             }
             Decision::Interrupt { handle, session } => {
                 if let Some(handle) = handle {
-                    self.interrupt_session_with_error(run, &handle, &session)
-                        .await;
+                    if handle.try_lock().is_err() {
+                        // A long adapter operation (a model catalog fetch or a
+                        // session create on opencode v1) already holds this
+                        // instance. Waiting for it here turns Stop into a
+                        // door timeout; record the interrupt intent and let the
+                        // worker issue it as soon as the adapter is free.
+                        let service = self.clone();
+                        let run_for_task = run.clone();
+                        tokio::spawn(async move {
+                            service
+                                .interrupt_session_with_error(&run_for_task, &handle, &session)
+                                .await;
+                        });
+                    } else {
+                        self.interrupt_session_with_error(run, &handle, &session)
+                            .await;
+                    }
                 }
                 self.reconcile_asks_now().await?;
                 self.get_run(run).await
@@ -5454,17 +5506,15 @@ impl RuntimeService {
             host.handle_at(&key.0, key.1.as_deref()).is_some()
         };
         let dead_health = match &handle {
-            Some(handle) => self.dead_instance_health(handle).await,
+            Some(handle) => try_dead_instance_health(handle),
             None => None,
         };
         let health = match (dead_health, handle) {
             (Some(health), _) => health,
-            (None, Some(handle)) => {
-                let handle_for_health = Arc::clone(&handle);
-                tokio::task::spawn_blocking(move || lock_harness(&handle_for_health).health())
-                    .await
-                    .map_err(|error| task_failure("health", &error))?
-            }
+            // A tracked instance can be busy inside a long adapter call. Never
+            // wait on that call from metadata: the status reply is shared by
+            // every door client and a ten-second poll must stay cheap.
+            (None, Some(handle)) => try_health(&handle).unwrap_or_else(HarnessHealth::ready),
             (None, None) => HarnessHealth::unavailable("not running"),
         };
         Ok(HarnessMetadata {
@@ -5696,21 +5746,7 @@ impl RuntimeService {
         let handle = Arc::clone(handle);
         tokio::task::spawn_blocking(move || {
             let instance = lock_harness(&handle);
-            let health = instance.health();
-            let reported_exited = matches!(health.state, crate::harness::HealthState::Unavailable)
-                && health
-                    .detail
-                    .as_deref()
-                    .is_some_and(|detail| detail.ends_with(" exited"));
-            if reported_exited {
-                return Some(health);
-            }
-            match instance.managed_child() {
-                Some(attachment) if !managed_child_is_current(&attachment.identity) => {
-                    Some(HarnessHealth::unavailable("harness process exited"))
-                }
-                _ => None,
-            }
+            dead_instance_health_of(instance.as_ref())
         })
         .await
         .ok()
@@ -6566,6 +6602,107 @@ mod tests {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         RuntimeService::with_paths(registry, RuntimePaths::under(root))
+    }
+
+    /// A status poll must answer while an adapter is busy inside a long
+    /// model/session call. Waiting on the instance lock turns the whole door
+    /// into timeouts and makes Stop/Steer unreachable during opencode v1
+    /// catalog loads.
+    #[tokio::test]
+    async fn a_busy_adapter_does_not_block_harness_status() {
+        use crate::harness::test_support::FakeHarness;
+        use std::sync::Mutex as StdMutex;
+
+        let service = scratch_service(HarnessRegistry::builtin());
+        let handle: HarnessHandle = Arc::new(StdMutex::new(
+            Box::new(FakeHarness::new("dsh")) as Box<dyn Harness>
+        ));
+        {
+            let mut state = lock_state(&service.shared);
+            state.instances.insert(
+                (HarnessId::new("dsh"), None),
+                RunningInstance {
+                    handle: Arc::clone(&handle),
+                    pump: None,
+                },
+            );
+        }
+        // Hold the adapter the way a long catalog call would.
+        let (locked_tx, locked_rx) = async_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let held = Arc::clone(&handle);
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().expect("adapter lock");
+            let _ = locked_tx.send_blocking(());
+            let _ = release_rx.recv_blocking();
+        });
+        locked_rx.recv().await.expect("holder took the lock");
+
+        let metadata = tokio::time::timeout(Duration::from_millis(500), service.harnesses())
+            .await
+            .expect("harness status must not wait for the busy adapter")
+            .expect("harness metadata");
+        let dsh = metadata
+            .iter()
+            .find(|metadata| metadata.id == HarnessId::new("dsh"))
+            .expect("dsh metadata");
+        assert_eq!(
+            dsh.health.state,
+            crate::harness::HealthState::Ready,
+            "a tracked busy instance still reports alive instead of timing out"
+        );
+
+        release_tx.send(()).await.expect("release holder");
+        holder.join().expect("holder joins");
+    }
+
+    /// Cancel must not wait behind a long adapter operation. The run records
+    /// cancel intent at once; the interrupt worker advances as soon as the
+    /// adapter lock frees, instead of turning Stop into a door timeout.
+    #[tokio::test]
+    async fn cancel_returns_while_a_busy_adapter_holds_the_instance() {
+        use crate::harness::test_support::FakeHarness;
+        use std::sync::Mutex as StdMutex;
+
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let handle: HarnessHandle = Arc::new(StdMutex::new(
+            Box::new(FakeHarness::new("fake")) as Box<dyn Harness>
+        ));
+        let key = (HarnessId::new("fake"), None);
+        {
+            let mut state = lock_state(&service.shared);
+            state.runs.get_mut(&id).expect("run").record.sent = true;
+            state.runs.get_mut(&id).expect("run").prompt_sending = false;
+            state.instances.insert(
+                key,
+                RunningInstance {
+                    handle: Arc::clone(&handle),
+                    pump: None,
+                },
+            );
+        }
+        let (locked_tx, locked_rx) = async_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let held = Arc::clone(&handle);
+        let holder = std::thread::spawn(move || {
+            let _guard = held.lock().expect("adapter lock");
+            let _ = locked_tx.send_blocking(());
+            let _ = release_rx.recv_blocking();
+        });
+        locked_rx.recv().await.expect("holder took the lock");
+
+        let record = tokio::time::timeout(Duration::from_millis(500), service.cancel_run(&id))
+            .await
+            .expect("cancel must not wait for the busy adapter")
+            .expect("cancel result");
+        assert!(record.cancel_requested, "cancel intent is recorded");
+        assert!(
+            !record.is_terminal(),
+            "the running turn has not settled yet"
+        );
+
+        release_tx.send(()).await.expect("release holder");
+        holder.join().expect("holder joins");
     }
 
     #[test]

@@ -76,6 +76,7 @@ fn mount<'a>(cx: &'a mut TestAppContext, home: &HomeGuard) -> &'a mut VisualTest
                 key: 0,
                 text: "Add the bump gate script and prove it runs.".into(),
                 created_ms: 0,
+                attachments: Vec::new(),
             },
             ChatItem::Tool(ToolItem::probe_completed(
                 "tool-1",

@@ -1471,12 +1471,17 @@ async fn models_for(
 }
 
 async fn run_prompt(shared: &DoorShared, request: &Value) -> Result<Value, String> {
-    let prompt_text = request
-        .get("prompt")
-        .and_then(Value::as_str)
-        .filter(|prompt| !prompt.trim().is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| invalid("prompt is required"))?;
+    let attachments = call::attachments(request).map_err(invalid)?;
+    let prompt_text = match request.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => (!text.trim().is_empty()).then(|| text.to_string()),
+        Some(_) => return Err(invalid("prompt must be a string")),
+    };
+    let prompt_text = match prompt_text {
+        Some(text) => text,
+        None if !attachments.is_empty() => String::new(),
+        None => return Err(invalid("prompt is required")),
+    };
     let session = optional_string(request, "session")?.map(SessionId::new);
     let mut harness = optional_string(request, "harness")?.map(HarnessId::new);
     if harness.is_none() {
@@ -1571,7 +1576,7 @@ async fn run_prompt(shared: &DoorShared, request: &Value) -> Result<Value, Strin
         text: prompt_text,
         choice,
         background,
-        attachments: Vec::new(),
+        attachments,
         command: None,
     };
     let mut submit = match session {

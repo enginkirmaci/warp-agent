@@ -1550,7 +1550,7 @@ pub async fn send_message(
             content.push(json!({
                 "type": "image",
                 "mediaType": mime,
-                "data": crate::oc::base64_encode(data),
+                "data": crate::base64_encode(data),
                 "name": file_name,
             }));
         } else {

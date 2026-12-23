@@ -51,6 +51,7 @@ fn items() -> Vec<ChatItem> {
         key: 0,
         text: "probe message".into(),
         created_ms: 0,
+        attachments: Vec::new(),
     }]
 }
 

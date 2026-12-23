@@ -61,6 +61,7 @@ fn window_with<'a>(
         key: 0,
         text: "One message, so the transcript has a row to lay out.".into(),
         created_ms: 1,
+        attachments: Vec::new(),
     }];
     let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {
@@ -290,6 +291,7 @@ fn focus_layout_draws_no_strip_with_one_chat(cx: &mut TestAppContext) {
                     key: 0,
                     text: "One message, so the transcript has a row to lay out.".into(),
                     created_ms: 2,
+                    attachments: Vec::new(),
                 }],
                 false,
                 cx,
@@ -412,6 +414,7 @@ fn the_strip_leads_with_the_chat_that_needs_a_person(cx: &mut TestAppContext) {
                     key: 0,
                     text: "One message, so the transcript has a row to lay out.".into(),
                     created_ms: at,
+                    attachments: Vec::new(),
                 }];
                 // a parked card outranks the running flag, so the waiting chat is
                 // seeded idle and the card is what makes it need a person
@@ -625,6 +628,7 @@ fn a_running_strip_chat_turns_and_an_idle_one_holds_still(cx: &mut TestAppContex
             key: 0,
             text: "A line the strip can preview.".into(),
             created_ms: 2,
+            attachments: Vec::new(),
         }]
     };
     let (running, idle) = window.update(cx, |window, cx| {

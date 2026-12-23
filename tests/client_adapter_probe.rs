@@ -8,13 +8,14 @@ mod client_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use serde_json::{Value, json};
 use warp_agent::client::{
     ClientError, ClientEvent, ClientRuntime, ClientSender, ClientState, RunPrompt,
-    SubscriptionFilter, Timing,
+    RunPromptAttachment, SubscriptionFilter, Timing,
 };
 use warpui_kit_platform::door::MAX_LINE;
 
@@ -212,6 +213,11 @@ fn adapter_attaches_and_drives_runtime_snapshots_and_runs() {
             variant: Some("high".into()),
             background: true,
             idempotency: Some("gui-key-1".into()),
+            attachments: vec![RunPromptAttachment {
+                filename: "ref.txt".into(),
+                mime: "text/plain".into(),
+                data: Arc::new(b"hello".to_vec()),
+            }],
             ..RunPrompt::default()
         })
         .recv_blocking()
@@ -230,6 +236,15 @@ fn adapter_attaches_and_drives_runtime_snapshots_and_runs() {
     assert_eq!(recorded["variant"], "high");
     assert_eq!(recorded["background"], true);
     assert_eq!(recorded["idempotency"], "gui-key-1");
+    assert_eq!(
+        recorded["attachments"],
+        json!([{
+            "filename": "ref.txt",
+            "mime": "text/plain",
+            "data": "aGVsbG8=",
+        }]),
+        "composer attachments reach the runtime as base64 wire files"
+    );
 
     let run = sender.run("run-1").recv_blocking().expect("run");
     assert_eq!(run["run"], "run-1");

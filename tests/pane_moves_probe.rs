@@ -52,6 +52,7 @@ fn pane_moves_walk_the_sidebar_and_the_grid_in_order(cx: &mut TestAppContext) {
                  past the bottom of the tile and the offset has somewhere to go."
             ),
             created_ms: 0,
+            attachments: Vec::new(),
         })
         .collect();
     let (first, second, third) = store.update(cx, |store, cx| {

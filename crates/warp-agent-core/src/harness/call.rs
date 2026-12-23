@@ -726,8 +726,12 @@ fn optional_command(params: &Value) -> Result<Option<CommandRun>, String> {
     }))
 }
 
+/// Shared attachment parser guard; a door frame's 8 MB line cap bounds a whole
+/// request earlier, while opencode v2 documents a 20 MB per-file limit.
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
 /// A prompt's file attachments: `[{filename, mime, data}]`, `data` base64.
-fn attachments(params: &Value) -> Result<Vec<crate::harness::Attachment>, String> {
+pub(crate) fn attachments(params: &Value) -> Result<Vec<crate::harness::Attachment>, String> {
     let Some(items) = params.get("attachments") else {
         return Ok(Vec::new());
     };
@@ -752,6 +756,12 @@ fn attachments(params: &Value) -> Result<Vec<crate::harness::Attachment>, String
             .ok_or_else(|| "attachment data is required".to_string())?;
         let bytes = crate::decode_base64(data)
             .ok_or_else(|| format!("attachment {filename} is not valid base64"))?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "attachment {filename} is over 20 MB ({} bytes)",
+                bytes.len()
+            ));
+        }
         attachments.push(crate::harness::Attachment {
             filename: filename.to_string(),
             mime,

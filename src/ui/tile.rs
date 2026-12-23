@@ -1946,7 +1946,7 @@ impl TileView {
                 key: msg_key,
                 text,
                 created_ms,
-                ..
+                attachments,
             } => {
                 // cached, pointer-stable: the read-only editor is fed a new
                 // document only when the text actually moved
@@ -2051,6 +2051,24 @@ impl TileView {
                         menu.separator().item(edit).item(reprompt).item(fork)
                     })
                 };
+                let attachments_el = self.render_user_attachments(item_id, attachments, fonts);
+                let text_el = (!text.is_empty()).then(|| {
+                    div()
+                        .debug_selector(|| "text-user".into())
+                        .child(render_markdown(
+                            &editor,
+                            fonts.font_body,
+                            fonts.icon_medium,
+                            item_id.to_string(),
+                            self.copied_flash.as_deref(),
+                            cx.entity().downgrade(),
+                            accent,
+                            Some(host_menu),
+                            Some(0.0),
+                            cx,
+                        ))
+                        .into_any_element()
+                });
                 div()
                     .w_full()
                     .flex()
@@ -2071,25 +2089,11 @@ impl TileView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(
-                                // the same read-only markdown surface as an
-                                // answer; its menu carries the message actions
-                                // after Copy / Select all
-                                div()
-                                    .debug_selector(|| "text-user".into())
-                                    .child(render_markdown(
-                                        &editor,
-                                        fonts.font_body,
-                                        fonts.icon_medium,
-                                        item_id.to_string(),
-                                        self.copied_flash.as_deref(),
-                                        cx.entity().downgrade(),
-                                        accent,
-                                        Some(host_menu),
-                                        Some(0.0),
-                                        cx,
-                                    )),
-                            )
+                            .when_some(attachments_el, |bubble, el| bubble.child(el))
+                            // the same read-only markdown surface as an
+                            // answer; its menu carries the message actions
+                            // after Copy / Select all
+                            .when_some(text_el, |bubble, el| bubble.child(el))
                             .child({
                                 // The meta line carries the prompt's actions as
                                 // quiet icons (they appear on hover, like the
@@ -4497,6 +4501,95 @@ impl TileView {
         queue_rows_el.into_any_element()
     }
 
+    /// The files sent with one user prompt, drawn inside its bubble: an image
+    /// is a thumbnail that opens at full size, any other file a doc chip.
+    fn render_user_attachments(
+        &mut self,
+        item_id: &str,
+        attachments: &[crate::store::AttachmentItem],
+        fonts: theme::FontTokens,
+    ) -> Option<gpui::AnyElement> {
+        if attachments.is_empty() {
+            return None;
+        }
+        let mut strip = div().flex().flex_wrap().gap_1p5();
+        for (index, att) in attachments.iter().enumerate() {
+            let file_chip = || {
+                div()
+                    .debug_selector(|| "user-attachment-file".into())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .bg(theme::panel())
+                    .px_2()
+                    .py_1()
+                    .child(crate::ui::icon(
+                        "icons/icon-doc.svg",
+                        px(fonts.icon_small),
+                        theme::text_muted(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_meta))
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(att.file_name.clone()),
+                    )
+            };
+            let chip = if att.is_image() {
+                let cache_key = format!("{item_id}:att{index}");
+                match self.image_for(&cache_key, &att.data) {
+                    Some(render) => {
+                        let store = self.store.clone();
+                        let file_name = att.file_name.clone();
+                        let data = att.data.clone();
+                        let a11y_store = self.store.clone();
+                        let a11y_name = att.file_name.clone();
+                        let a11y_data = att.data.clone();
+                        div()
+                            .id(SharedString::from(format!("user-att-{item_id}-{index}")))
+                            .debug_selector(|| "user-attachment-image".into())
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!(
+                                "Open {} at full size",
+                                att.file_name
+                            )))
+                            .cursor_pointer()
+                            .w(px(148.))
+                            .h(px(96.))
+                            .rounded_lg()
+                            .overflow_hidden()
+                            .bg(theme::panel())
+                            .on_click(move |_, _, cx| {
+                                store.update(cx, |store, cx| {
+                                    store.request_image_preview(file_name.clone(), data.clone(), cx)
+                                })
+                            })
+                            // the same press from assistive tech: the
+                            // thumbnail is a button
+                            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                                a11y_store.update(cx, |store, cx| {
+                                    store.request_image_preview(
+                                        a11y_name.clone(),
+                                        a11y_data.clone(),
+                                        cx,
+                                    )
+                                })
+                            })
+                            .child(img(render).size_full().object_fit(gpui::ObjectFit::Contain))
+                            .into_any_element()
+                    }
+                    None => file_chip().into_any_element(),
+                }
+            } else {
+                file_chip().into_any_element()
+            };
+            strip = strip.child(chip);
+        }
+        Some(strip.into_any_element())
+    }
+
     /// Composer attachment chips: thumbnail or doc glyph, with a remove X.
     fn render_attachments(&mut self, snap: &TileSnap) -> gpui::AnyElement {
         let fonts = snap.fonts;
@@ -6250,6 +6343,11 @@ impl TileView {
     /// question card owns besides its own id.
     fn item_sub_keys(id: &str, item: &ChatItem, live: &mut HashSet<String>) {
         match item {
+            ChatItem::UserMessage { attachments, .. } => {
+                for index in 0..attachments.len() {
+                    live.insert(format!("{id}:att{index}"));
+                }
+            }
             ChatItem::Tool(tool) => {
                 live.insert(format!("{id}:title"));
                 if tool.has_details() {
@@ -6282,6 +6380,14 @@ impl TileView {
                 false.hash(hasher);
                 question.questions.len().hash(hasher);
                 question.resolution.is_some().hash(hasher);
+            }
+            ChatItem::UserMessage { attachments, .. } => {
+                1u8.hash(hasher);
+                attachments.len().hash(hasher);
+                for attachment in attachments {
+                    attachment.key.hash(hasher);
+                    attachment.data.len().hash(hasher);
+                }
             }
             _ => 0u8.hash(hasher),
         }
@@ -7477,6 +7583,7 @@ mod transcript_row_tests {
             key,
             text: format!("prompt {key}"),
             created_ms,
+            attachments: Vec::new(),
         })
     }
 
@@ -7485,6 +7592,7 @@ mod transcript_row_tests {
             key,
             text: format!("prompt {key}"),
             created_ms: 0,
+            attachments: Vec::new(),
         })
     }
 

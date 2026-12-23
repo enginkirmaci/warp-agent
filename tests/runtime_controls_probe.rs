@@ -134,6 +134,7 @@ fn slash_commands_and_compact_route_through_the_runtime_harness_namespace(cx: &m
                 key: 1,
                 text: "hi".into(),
                 created_ms: 0,
+                attachments: Vec::new(),
             }],
             false,
             cx,

@@ -94,6 +94,7 @@ fn mount<'a>(
             key: 0,
             text: "Add the bump gate script and prove it runs.".into(),
             created_ms: 1,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -405,6 +406,7 @@ fn a_two_chat_row_truncates_the_model_before_the_effort(cx: &mut TestAppContext)
         key: 0,
         text: "A chat in a two-track grid.".into(),
         created_ms: 1,
+        attachments: Vec::new(),
     }];
     let store = home.attach(cx);
     store.update(cx, |store, cx| {

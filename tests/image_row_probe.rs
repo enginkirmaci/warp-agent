@@ -11,7 +11,7 @@ mod client_support;
 use client_support::runtime::HomeGuard;
 
 use gpui::{Bounds, TestAppContext, VisualTestContext, px};
-use warp_agent::store::ChatItem;
+use warp_agent::store::{AttachmentItem, ChatItem};
 use warp_agent::ui::window::WarpWindow;
 
 fn draw(cx: &mut VisualTestContext) {
@@ -169,5 +169,75 @@ fn the_backdrop_closes_the_full_view(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("image-preview").is_none(),
         "the backdrop takes the full view down"
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn a_user_message_wraps_its_attachments_in_its_bubble(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("user-attachment-bubble");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let folder = workspace.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        let items = vec![ChatItem::UserMessage {
+            key: 0,
+            text: "hata".into(),
+            created_ms: 1,
+            attachments: vec![
+                AttachmentItem {
+                    file_name: "ref.png".into(),
+                    mime: "image/png".into(),
+                    data: std::sync::Arc::new(png(320, 180)),
+                    key: 1,
+                },
+                AttachmentItem {
+                    file_name: "notlar.txt".into(),
+                    mime: "text/plain".into(),
+                    data: std::sync::Arc::new(b"notlar".to_vec()),
+                    key: 2,
+                },
+            ],
+        }];
+        let key = store.seed_probe_tile(&folder, "probe-chat", "Probe chat", items, false, cx);
+        store.focus_tile(&key, cx);
+    });
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    draw(cx);
+    draw(cx);
+
+    let bubble = cx.debug_bounds("bubble-user").expect("user bubble draws");
+    let thumb = cx
+        .debug_bounds("user-attachment-image")
+        .expect("the image attachment draws inside the bubble");
+    assert!(
+        inside(thumb, bubble),
+        "the thumbnail stays inside the user bubble: thumb {thumb:?}, bubble {bubble:?}"
+    );
+    let file = cx
+        .debug_bounds("user-attachment-file")
+        .expect("the non-image attachment draws its file chip");
+    assert!(
+        inside(file, bubble),
+        "the file chip stays inside the user bubble: file {file:?}, bubble {bubble:?}"
+    );
+    let text = cx.debug_bounds("text-user").expect("the prompt text draws");
+    assert!(
+        inside(text, bubble),
+        "the prompt text stays inside the user bubble: text {text:?}, bubble {bubble:?}"
+    );
+
+    cx.simulate_click(thumb.center(), gpui::Modifiers::default());
+    draw(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("image-preview").is_some(),
+        "a press on a bubble thumbnail opens the full-size image"
     );
 }

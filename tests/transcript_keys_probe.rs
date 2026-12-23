@@ -62,6 +62,7 @@ fn transcript_keys_scroll_the_real_window(cx: &mut TestAppContext) {
                  past the bottom of the window and the offset has somewhere to go."
             ),
             created_ms: 0,
+            attachments: Vec::new(),
         })
         .collect();
     let key = store.update(cx, |store, cx| {

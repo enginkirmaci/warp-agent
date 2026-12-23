@@ -68,6 +68,7 @@ fn mount(cx: &mut TestAppContext, home: &HomeGuard) -> (gpui::Entity<Store>, Str
                 key: 0,
                 text: PROMPT_TEXT.into(),
                 created_ms: 0,
+                attachments: Vec::new(),
             },
             ChatItem::AssistantText {
                 key: "reply-1".into(),

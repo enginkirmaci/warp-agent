@@ -717,6 +717,7 @@ impl Harness for OpenCodeV2Harness {
             text,
             choice,
             command,
+            attachments,
             ..
         } = prompt;
         self.apply_prompt_choice(session, &choice)?;
@@ -726,7 +727,24 @@ impl Harness for OpenCodeV2Harness {
             }
             return self.run_command(session, command);
         }
-        let body = json!({ "text": text });
+        let mut body = json!({ "text": text });
+        if !attachments.is_empty() {
+            let files: Vec<Value> = attachments
+                .iter()
+                .map(|attachment| {
+                    let mime = if attachment.mime.trim().is_empty() {
+                        "application/octet-stream"
+                    } else {
+                        attachment.mime.as_str()
+                    };
+                    json!({
+                        "uri": format!("data:{mime};base64,{}", crate::base64_encode(&attachment.bytes)),
+                        "name": attachment.filename,
+                    })
+                })
+                .collect();
+            body["files"] = json!(files);
+        }
         self.block_on(self.request(
             reqwest::Method::POST,
             &format!("/api/session/{}/prompt", session.as_str()),
@@ -1962,7 +1980,48 @@ fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> 
     match item.get("type").and_then(Value::as_str)? {
         "user" => {
             let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-            if text.is_empty() {
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(HistoryPart {
+                    id: format!("{id}:text"),
+                    payload: PartPayload::Text(text.to_string()),
+                });
+            }
+            if let Some(files) = item.get("files").and_then(Value::as_array) {
+                for (index, file) in files.iter().enumerate() {
+                    let filename = file
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    // The stored attachment carries its bytes inline; a file
+                    // reference the service did not inline can still be shown
+                    // by name when it has a URI.
+                    let url = match file
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .filter(|data| !data.is_empty())
+                    {
+                        Some(data) => {
+                            let mime = file
+                                .get("mime")
+                                .and_then(Value::as_str)
+                                .unwrap_or("application/octet-stream");
+                            format!("data:{mime};base64,{data}")
+                        }
+                        None => match file.pointer("/source/uri").and_then(Value::as_str) {
+                            Some(uri) if !uri.is_empty() => uri.to_string(),
+                            _ => continue,
+                        },
+                    };
+                    parts.push(HistoryPart {
+                        id: format!("{id}:file:{index}"),
+                        payload: PartPayload::File(FileSnapshot { url, filename }),
+                    });
+                }
+            }
+            if parts.is_empty() {
                 return None;
             }
             Some(HistoryMessage {
@@ -1978,10 +2037,7 @@ fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> 
                     tokens: None,
                     cost_micros: None,
                 },
-                parts: vec![HistoryPart {
-                    id: format!("{id}:text"),
-                    payload: PartPayload::Text(text.to_string()),
-                }],
+                parts,
             })
         }
         "assistant" => {
@@ -2362,7 +2418,7 @@ mod tests {
             .push(format!("{method} {path} {body}"));
         let expected = format!(
             "Basic {}",
-            crate::oc::base64_encode(
+            crate::base64_encode(
                 format!("opencode:{}", password.lock().expect("password")).as_bytes()
             )
         );
@@ -2440,7 +2496,7 @@ mod tests {
             ("GET", "/api/session/s1/message") => (
                 "200 OK",
                 r#"{"data":[
-                    {"id":"m1","time":{"created":10},"type":"user","text":"hello"},
+                    {"id":"m1","time":{"created":10},"type":"user","text":"hello","files":[{"name":"note.txt","mime":"text/plain","source":{"type":"inline"},"data":"aGVsbG8="}]},
                     {"id":"m2","time":{"created":11,"completed":12},"type":"assistant","model":{"id":"m1","providerID":"p1"},"content":[
                         {"type":"reasoning","text":"think"},
                         {"type":"text","text":"hi"},
@@ -2878,6 +2934,50 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_sends_attachments_as_data_url_files() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("prompt-attachments");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches to the fake service");
+
+        harness
+            .send_prompt(
+                &SessionId::new("s1"),
+                Prompt {
+                    text: "hata".into(),
+                    attachments: vec![Attachment {
+                        filename: "ref.png".into(),
+                        mime: "image/png".into(),
+                        bytes: Arc::new(vec![0x89, b'P', b'N', b'G']),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("prompt with an attachment is accepted");
+
+        let prompt = server
+            .requests()
+            .into_iter()
+            .find(|request| request.starts_with("POST /api/session/s1/prompt "))
+            .expect("the prompt request");
+        assert!(
+            prompt.contains("\"files\""),
+            "attachments travel in the prompt's files list: {prompt}"
+        );
+        assert!(
+            prompt.contains("\"name\":\"ref.png\"")
+                && prompt.contains("\"uri\":\"data:image/png;base64,iVBORw==\""),
+            "the attachment is a named data URL: {prompt}"
+        );
+        assert!(
+            !prompt.contains("\"agents\""),
+            "files must not turn into @-mentioned agents: {prompt}"
+        );
+    }
+
+    #[test]
     fn a_prompt_streams_text_reasoning_tools_and_idle() {
         let _lock = lock_home();
         let xdg = XdgGuard::new("stream");
@@ -3036,6 +3136,18 @@ mod tests {
         assert!(matches!(
             &history[0].parts[0].payload,
             PartPayload::Text(text) if text == "hello"
+        ));
+        let user_kinds: Vec<&str> = history[0]
+            .parts
+            .iter()
+            .map(|part| part.payload.as_wire())
+            .collect();
+        assert_eq!(user_kinds, ["text", "file"]);
+        assert!(matches!(
+            &history[0].parts[1].payload,
+            PartPayload::File(file)
+                if file.filename == "note.txt"
+                    && file.url == "data:text/plain;base64,aGVsbG8="
         ));
 
         let assistant = &history[1];

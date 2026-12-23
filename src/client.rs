@@ -37,9 +37,9 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -247,7 +247,7 @@ pub enum ClientEvent {
 /// Parameters for one runtime-owned prompt submission (`run-prompt`). The
 /// runtime mints the durable run id and optional `idempotency` is forwarded
 /// verbatim. Omitted optional fields are not sent.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunPrompt {
     pub prompt: String,
     pub workspace: Option<String>,
@@ -258,6 +258,16 @@ pub struct RunPrompt {
     pub agent: Option<String>,
     pub background: bool,
     pub idempotency: Option<String>,
+    pub attachments: Vec<RunPromptAttachment>,
+}
+
+/// One composer file sent with a runtime prompt. The bytes stay behind an
+/// `Arc` until `to_params` encodes them on the client worker thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunPromptAttachment {
+    pub filename: String,
+    pub mime: String,
+    pub data: Arc<Vec<u8>>,
 }
 
 impl RunPrompt {
@@ -294,6 +304,20 @@ impl RunPrompt {
         }
         if let Some(idempotency) = &self.idempotency {
             params.insert("idempotency".into(), json!(idempotency));
+        }
+        if !self.attachments.is_empty() {
+            let attachments: Vec<Value> = self
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    json!({
+                        "filename": attachment.filename,
+                        "mime": attachment.mime,
+                        "data": warp_agent_core::base64_encode(&attachment.data),
+                    })
+                })
+                .collect();
+            params.insert("attachments".into(), Value::Array(attachments));
         }
         Value::Object(params)
     }

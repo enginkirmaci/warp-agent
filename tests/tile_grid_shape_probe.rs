@@ -48,6 +48,7 @@ fn tile_bounds(
         key: 0,
         text: "One message, so the transcript has a row to lay out.".into(),
         created_ms: 0,
+        attachments: Vec::new(),
     }];
     let store = home.attach(cx);
     let keys = store.update(cx, |store, cx| {

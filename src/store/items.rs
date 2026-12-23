@@ -251,6 +251,8 @@ pub enum ChatItem {
         key: usize,
         text: String,
         created_ms: i64,
+        /// Files the person sent with this prompt, shown inside the bubble.
+        attachments: Vec<AttachmentItem>,
     },
     AssistantText {
         key: String, // part id

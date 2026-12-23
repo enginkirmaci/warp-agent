@@ -2309,6 +2309,131 @@ fn terminal_run_replayed_from_snapshot_window_is_surfaced_once(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn user_prompt_attachments_are_sent_and_restored_into_the_bubble(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("attachments");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_transcript(vec![json!({
+        "message": {"id": "m-u", "session": "s-1", "role": "user"},
+        "parts": [
+            {"id": "p-u-text", "payload": {"kind": "text", "text": "hata"}},
+            {"id": "p-u-file", "payload": {
+                "kind": "file",
+                "url": "data:image/png;base64,aGVsbG8=",
+                "filename": "ref.png"
+            }}
+        ]
+    })]);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.state.sessions.contains(&"s-1".to_string()))
+    });
+    store.update(cx, |store, cx| store.select_session("s-1", cx));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-1"))
+    });
+    let tile_key = store.update(cx, |store, _| {
+        store
+            .open_tiles
+            .iter()
+            .find(|tile| tile.session_id.as_deref() == Some("s-1"))
+            .expect("opened tile")
+            .key
+            .clone()
+    });
+
+    // A restored user file lives inside the user bubble rather than as its
+    // own transcript image row.
+    store.read_with(cx, |store, _| {
+        let tile = store.tile_by_key(&tile_key).expect("tile");
+        let (text, attachments) = tile
+            .items
+            .iter()
+            .find_map(|item| match item.as_ref() {
+                ChatItem::UserMessage {
+                    text, attachments, ..
+                } => Some((text.clone(), attachments.clone())),
+                _ => None,
+            })
+            .expect("restored user bubble");
+        assert_eq!(text, "hata");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].file_name, "ref.png");
+        assert_eq!(&*attachments[0].data, b"hello");
+        assert!(
+            !tile
+                .items
+                .iter()
+                .any(|item| matches!(item.as_ref(), ChatItem::Image { .. })),
+            "the restored user file is not a standalone image row"
+        );
+    });
+
+    // A follow-up with a file sends the bytes and shows them optimistically
+    // while the composer's copy is cleared.
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(&tile_key).unwrap().input = "ikinci".into();
+        store.attach_file(
+            &tile_key,
+            "note.txt".into(),
+            "text/plain".into(),
+            b"hello".to_vec(),
+        );
+        store.send_from_tile(&tile_key, cx);
+    });
+    pump(cx, &store, &events_rx, |_| {
+        door.request_count("run-prompt") == 1
+    });
+    let frame = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "run-prompt")
+        .expect("run-prompt frame");
+    assert_eq!(
+        frame["attachments"],
+        json!([{
+            "filename": "note.txt",
+            "mime": "text/plain",
+            "data": "aGVsbG8="
+        }]),
+        "the composer attachment reaches the runtime"
+    );
+    store.read_with(cx, |store, _| {
+        let tile = store.tile_by_key(&tile_key).expect("tile");
+        assert!(tile.attachments.is_empty(), "the composer chip is consumed");
+        let optimistic = tile
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item.as_ref() {
+                ChatItem::UserMessage {
+                    text, attachments, ..
+                } if text == "ikinci" => Some(attachments.clone()),
+                _ => None,
+            })
+            .expect("optimistic user bubble");
+        assert_eq!(optimistic.len(), 1);
+        assert_eq!(optimistic[0].file_name, "note.txt");
+    });
+    store.update(cx, |store, _| store.shutdown());
+}
+
+#[gpui::test]
 fn ask_events_buffered_during_snapshot_window_replay_in_order(cx: &mut TestAppContext) {
     let _lock = HOME_LOCK
         .lock()

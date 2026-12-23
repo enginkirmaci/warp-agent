@@ -41,6 +41,7 @@ fn user_and_assistant_bubbles_share_their_measure(cx: &mut TestAppContext) {
             key: 0,
             text: "Make the prompt bubble match the answer bubble.".into(),
             created_ms: 0,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -184,6 +185,7 @@ fn a_subagents_reply_takes_the_recessed_fill(cx: &mut TestAppContext) {
             key: 0,
             text: "Fan this out.".into(),
             created_ms: 0,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -272,6 +274,7 @@ fn a_persons_reply_keeps_the_panel_fill(cx: &mut TestAppContext) {
             key: 0,
             text: "A question.".into(),
             created_ms: 0,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),

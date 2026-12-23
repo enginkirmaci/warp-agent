@@ -129,6 +129,7 @@ fn a_question_option_answers_a_mouse_press(cx: &mut TestAppContext) {
                 key: 0,
                 text: "give me sample question form".into(),
                 created_ms: 1,
+                attachments: Vec::new(),
             },
             form("probe-chat"),
         ];

@@ -137,6 +137,7 @@ fn content_text_keeps_its_copy_menu_and_a_tool_title_stays_plain(cx: &mut TestAp
                 key: 0,
                 text: USER_MARKDOWN.into(),
                 created_ms: 0,
+                attachments: Vec::new(),
             },
             ChatItem::Reasoning {
                 key: "reasoning-1".into(),

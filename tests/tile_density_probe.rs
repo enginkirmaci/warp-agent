@@ -57,6 +57,7 @@ fn mount<'a>(
             key: 0,
             text: "Add the bump gate script and prove it runs.".into(),
             created_ms: 1,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),

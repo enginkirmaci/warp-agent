@@ -43,6 +43,7 @@ fn seed(
             key: 0,
             text: "Review the door protocol against the token file rules.".into(),
             created_ms: 0,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -206,6 +207,7 @@ fn a_chat_blocked_on_a_person_draws_no_beat_and_keeps_its_stop(cx: &mut TestAppC
             key: 0,
             text: "Push it, then tell me what landed.".into(),
             created_ms: 0,
+            attachments: Vec::new(),
         },
         ChatItem::Permission(PermissionItem {
             id: "ask-1".into(),
@@ -286,6 +288,7 @@ fn a_chat_waiting_on_two_cards_counts_them_and_jumps_to_one(cx: &mut TestAppCont
             key: i,
             text: format!("filler message {i}"),
             created_ms: i as i64,
+            attachments: Vec::new(),
         });
         items.push(ChatItem::AssistantText {
             key: format!("a{i}"),
@@ -393,6 +396,7 @@ fn a_settled_chat_says_how_long_ago_it_moved(cx: &mut TestAppContext) {
             key: 0,
             text: "Run the bump gate.".into(),
             created_ms: two_hours_ago,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -449,6 +453,7 @@ fn a_running_chat_carries_no_age_mark(cx: &mut TestAppContext) {
             key: 0,
             text: "Run the bump gate.".into(),
             created_ms: now - 1000,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),

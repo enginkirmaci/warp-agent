@@ -7,7 +7,7 @@
 //! in-process net thread or legacy GUI door: the CLI host owns every harness.
 
 mod util;
-pub use util::{decode_base64, variant_rank};
+pub use util::{base64_encode, decode_base64, variant_rank};
 
 pub mod client;
 pub mod doctor;

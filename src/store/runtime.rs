@@ -9,6 +9,7 @@
 use super::*;
 use crate::client::{
     ClientError, ClientEvent, ClientRuntime, ClientSender, ClientState, RunPrompt,
+    RunPromptAttachment,
 };
 use crate::harness::HarnessId;
 use serde_json::{Value, json};
@@ -3275,7 +3276,7 @@ impl Store {
             return;
         };
         let text = tile.input.trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && tile.attachments.is_empty() {
             return;
         }
         if !self.harness_enabled(&tile.harness) {
@@ -3325,7 +3326,9 @@ impl Store {
             tile.input.clear();
             tile.history_index = 0;
         }
-        self.record_prompt(&text);
+        if !text.is_empty() {
+            self.record_prompt(&text);
+        }
         if let Some(session_id) = existing_session.clone() {
             // Keep the bound chat's own picks durable even if this tile was
             // seeded or restored before the per-session map existed.
@@ -3449,6 +3452,15 @@ impl Store {
             agent: choice.agent.clone(),
             background: false,
             idempotency: Some(format!("gui-{}-{}", std::process::id(), key)),
+            attachments: payload
+                .attachments
+                .iter()
+                .map(|attachment| RunPromptAttachment {
+                    filename: attachment.file_name.clone(),
+                    mime: attachment.mime.clone(),
+                    data: Arc::clone(&attachment.data),
+                })
+                .collect(),
         };
         let Some(sender) = self.client.clone() else {
             // No attached runtime to answer: roll back before creating any
@@ -3466,12 +3478,13 @@ impl Store {
             self.handle_rejected_prompt(pending, "not connected to the runtime".into(), cx);
             return;
         };
-        let user_key = if !text.trim().is_empty() {
+        let user_key = if !text.trim().is_empty() || !payload.attachments.is_empty() {
             if let Some(tile) = self.tile_by_key_mut(tile_key) {
                 tile.items.push(Arc::new(ChatItem::UserMessage {
                     key,
                     text: text.clone(),
                     created_ms: 0,
+                    attachments: payload.attachments.clone(),
                 }));
             }
             Some(key)
@@ -3863,6 +3876,7 @@ mod prompt_rollback_tests {
                     key: user_key,
                     text: "follow-up".into(),
                     created_ms: 0,
+                    attachments: Vec::new(),
                 },
             ));
             let follow_up = payload("follow-up", 0);

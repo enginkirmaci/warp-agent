@@ -340,6 +340,23 @@ pub(super) fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     decode_base64(base64_part)
 }
 
+/// Split a base64 `data:` URL into its media type and decoded bytes. Unlike
+/// [`decode_data_url`], this accepts any media type so a prompt's non-image
+/// file attachment can still be shown by name in the transcript.
+pub(super) fn decode_attachment_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mut segments = meta.split(';');
+    let mime = segments
+        .next()
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or("application/octet-stream");
+    if !segments.any(|segment| segment.eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    Some((mime.to_string(), decode_base64(data)?))
+}
+
 pub use warp_agent_core::decode_base64;
 
 pub fn derive_title(text: &str) -> String {

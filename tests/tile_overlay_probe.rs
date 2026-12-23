@@ -63,6 +63,7 @@ fn mount<'a>(
             key: 0,
             text: "Add the bump gate script and prove it runs.".into(),
             created_ms: 1,
+            attachments: Vec::new(),
         },
         ChatItem::AssistantText {
             key: "1".into(),
@@ -210,6 +211,7 @@ fn the_flyout_fits_inside_its_tile(cx: &mut TestAppContext) {
             key: 0,
             text: "One message, so the transcript has a row.".into(),
             created_ms: 1,
+            attachments: Vec::new(),
         },
         ChatItem::Tool(ToolItem::probe_completed(
             "tool-1",
@@ -324,6 +326,7 @@ fn a_permission_patch_can_take_the_whole_tile(cx: &mut TestAppContext) {
             key: 0,
             text: "Apply this patch.".into(),
             created_ms: 1,
+            attachments: Vec::new(),
         },
         ChatItem::Permission(PermissionItem {
             id: "perm-diff".into(),

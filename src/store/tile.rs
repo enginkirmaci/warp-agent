@@ -903,6 +903,40 @@ impl ChatTile {
                     self.token_order.push(msg.id.clone());
                 }
             }
+            if msg.role == "user" {
+                // A user message's text and files draw as one bubble, so no
+                // separate image rows are pushed for the files.
+                let mut text = String::new();
+                let mut attachments = Vec::new();
+                for part in &msg.parts {
+                    match part.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") => {
+                            if let Some(chunk) =
+                                part.get("text").and_then(serde_json::Value::as_str)
+                            {
+                                text.push_str(chunk);
+                            }
+                        }
+                        Some("file") => {
+                            if let Some(attachment) = user_attachment(part, *next_key) {
+                                attachments.push(attachment);
+                                *next_key += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() || !attachments.is_empty() {
+                    self.items.push(Arc::new(ChatItem::UserMessage {
+                        key: *next_key,
+                        text,
+                        created_ms: msg.created_ms,
+                        attachments,
+                    }));
+                    *next_key += 1;
+                }
+                continue;
+            }
             for part in &msg.parts {
                 let (Some(id), Some(part_type)) = (
                     part.get("id").and_then(serde_json::Value::as_str),
@@ -916,26 +950,15 @@ impl ChatTile {
                             .get("text")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("");
-                        if msg.role == "user" {
-                            if !text.is_empty() {
-                                self.items.push(Arc::new(ChatItem::UserMessage {
-                                    key: *next_key,
-                                    text: text.into(),
-                                    created_ms: msg.created_ms,
-                                }));
-                                *next_key += 1;
-                            }
-                        } else {
-                            let item_id = format!("a{id}");
-                            self.items.push(Arc::new(ChatItem::AssistantText {
-                                key: id.into(),
-                                text: text.into(),
-                                meta_label: self.meta_for(Some(&msg.id)),
-                                created_ms: msg.created_ms,
-                            }));
-                            self.key_by_part
-                                .insert(format!("{}:{}", msg.id, id), item_id);
-                        }
+                        let item_id = format!("a{id}");
+                        self.items.push(Arc::new(ChatItem::AssistantText {
+                            key: id.into(),
+                            text: text.into(),
+                            meta_label: self.meta_for(Some(&msg.id)),
+                            created_ms: msg.created_ms,
+                        }));
+                        self.key_by_part
+                            .insert(format!("{}:{}", msg.id, id), item_id);
                     }
                     "reasoning" => {
                         let text = part
@@ -1010,6 +1033,27 @@ impl ChatTile {
         }
         self.update_context_text();
     }
+}
+
+/// Turn a stored `file` part into the attachment chip the user bubble draws.
+/// A data URL supplies both bytes and media type; any other URL still keeps
+/// the file's name visible (an empty byte buffer means "no preview").
+fn user_attachment(part: &serde_json::Value, key: usize) -> Option<AttachmentItem> {
+    let url = part.get("url").and_then(serde_json::Value::as_str)?;
+    let file_name = part
+        .get("filename")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let (mime, data) = decode_attachment_data_url(url)
+        .unwrap_or_else(|| ("application/octet-stream".to_string(), Vec::new()));
+    Some(AttachmentItem {
+        file_name,
+        mime,
+        data: Arc::new(data),
+        key,
+    })
 }
 
 #[cfg(test)]

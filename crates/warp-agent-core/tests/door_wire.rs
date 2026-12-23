@@ -699,6 +699,85 @@ fn run_prompt_is_immediate_durable_idempotent_and_queryable_across_reconnect() {
 }
 
 #[test]
+fn run_prompt_carries_attachments_and_rejects_malformed_files() {
+    let env = DoorEnv::start("run-attachments");
+    let mut wire = env.authed();
+    let accepted = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "look at this",
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+            "attachments": [{
+                "filename": "ref.txt",
+                "mime": "text/plain",
+                "data": "aGVsbG8=",
+            }],
+        }),
+    );
+    assert!(accepted["run"].is_string(), "{accepted}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.prompt_count() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = env
+        .records
+        .prompt_calls
+        .lock()
+        .expect("prompt calls")
+        .clone();
+    assert_eq!(calls.len(), 1, "the prompt reached the harness once");
+    assert_eq!(calls[0].1.text, "look at this");
+    assert_eq!(calls[0].1.attachments.len(), 1);
+    assert_eq!(calls[0].1.attachments[0].filename, "ref.txt");
+    assert_eq!(calls[0].1.attachments[0].mime, "text/plain");
+    assert_eq!(&*calls[0].1.attachments[0].bytes, b"hello");
+
+    let bad = wire.call_err(
+        "run-prompt",
+        json!({
+            "prompt": "x",
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+            "attachments": [{"filename": "bad.txt", "data": "not base64!"}],
+        }),
+    );
+    assert!(bad.starts_with("invalid:"), "{bad}");
+    assert!(bad.contains("bad.txt"), "{bad}");
+
+    let missing = wire.call_err(
+        "run-prompt",
+        json!({"workspace": env.workspace, "harness": WORKSPACE}),
+    );
+    assert_eq!(missing, "invalid: prompt is required", "{missing}");
+
+    let only = wire.call_ok(
+        "run-prompt",
+        json!({
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+            "attachments": [{
+                "filename": "only.txt",
+                "mime": "text/plain",
+                "data": "aGVsbG8=",
+            }],
+        }),
+    );
+    assert!(only["run"].is_string(), "{only}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.prompt_count() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        env.prompt_count(),
+        2,
+        "the attachment-only prompt reached the harness"
+    );
+
+    env.shutdown();
+}
+
+#[test]
 fn harness_namespace_preserves_shapes_and_ownership() {
     let env = DoorEnv::start("harness");
     let mut wire = env.authed();

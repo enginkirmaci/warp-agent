@@ -88,6 +88,12 @@ rode the agent net thread.
   for chats it owns; that path remains client-owned for external clients such
   as warp-flow. The GUI maps the observed session to its tile and never creates
   a second session when the run's session appears.
+  Composer attachments travel with the same `run-prompt` request as base64
+  files; an attachment-only send carries an empty prompt. The user bubble draws
+  its attachments immediately (image thumbnails and file chips) and a restored
+  transcript folds the harness's `file` parts into the same bubble instead of
+  drawing standalone rows. Sending consumes the composer copies; a rejected
+  send returns them to the composer.
 - **Draft slash commands and catalog sessions:** a draft's slash command or
   slash-command catalog refresh that needs a session creates one through
   `harness create` with `"ownership": "runtime"` and a draft title, adopts the

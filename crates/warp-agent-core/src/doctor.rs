@@ -509,10 +509,10 @@ fn check_harness_auth(agent_dir: &Path) -> DoctorCheck {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         {
             Some(value) => {
-                let harness = value
-                    .get("harness")
-                    .and_then(Value::as_str)
-                    .unwrap_or(name.trim_start_matches("auth-required-").trim_end_matches(".json"));
+                let harness = value.get("harness").and_then(Value::as_str).unwrap_or(
+                    name.trim_start_matches("auth-required-")
+                        .trim_end_matches(".json"),
+                );
                 let detail = value
                     .get("detail")
                     .and_then(Value::as_str)

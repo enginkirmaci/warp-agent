@@ -664,9 +664,7 @@ struct StartFlight {
     result: tokio::sync::watch::Sender<Option<StartOutcome>>,
 }
 
-fn lock_start_flights(
-    shared: &ServiceShared,
-) -> MutexGuard<'_, HashMap<InstanceKey, StartFlight>> {
+fn lock_start_flights(shared: &ServiceShared) -> MutexGuard<'_, HashMap<InstanceKey, StartFlight>> {
     shared
         .start_flights
         .lock()
@@ -5591,10 +5589,7 @@ impl RuntimeService {
             host.handle_at(&key.0, key.1.as_deref()).is_some()
         };
         let auth_pending = if handle.is_none() {
-            lock_state(&self.shared)
-                .auth_pending
-                .get(&key.0)
-                .cloned()
+            lock_state(&self.shared).auth_pending.get(&key.0).cloned()
         } else {
             None
         };
@@ -7615,20 +7610,16 @@ mod slow_start_tests {
     }
 
     fn auth_required_factory(config: HarnessConfig) -> Box<dyn Harness> {
-        let mut fake = FakeHarness::new("auth-harness")
-            .failing_start(HarnessError::AuthRequired(
-                "finish the login page in the browser".into(),
-            ));
+        let mut fake = FakeHarness::new("auth-harness").failing_start(HarnessError::AuthRequired(
+            "finish the login page in the browser".into(),
+        ));
         if let Some(directory) = config.directory {
             fake = fake.scoped(directory);
         }
         Box::new(fake)
     }
 
-    fn descriptor(
-        id: &str,
-        factory: fn(HarnessConfig) -> Box<dyn Harness>,
-    ) -> HarnessDescriptor {
+    fn descriptor(id: &str, factory: fn(HarnessConfig) -> Box<dyn Harness>) -> HarnessDescriptor {
         HarnessDescriptor {
             id: HarnessId::new(id),
             label: "slow-start harness",

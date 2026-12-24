@@ -2799,11 +2799,7 @@ mod tests {
         assert_eq!(decode_base64("not*base64"), None);
     }
 
-    fn health_server(
-        status: &'static str,
-        headers: &'static str,
-        body: &'static str,
-    ) -> String {
+    fn health_server(status: &'static str, headers: &'static str, body: &'static str) -> String {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         std::thread::spawn(move || {
@@ -2841,7 +2837,10 @@ mod tests {
                 r#"{"error":"login required"}"#,
             );
             assert!(
-                matches!(probe_health(&unauthorized).await, HealthProbe::AuthRequired(_)),
+                matches!(
+                    probe_health(&unauthorized).await,
+                    HealthProbe::AuthRequired(_)
+                ),
                 "401 means a human login is pending"
             );
 
@@ -2861,7 +2860,10 @@ mod tests {
                 "<html><body>Sign in to continue</body></html>",
             );
             assert!(
-                matches!(probe_health(&login_page).await, HealthProbe::AuthRequired(_)),
+                matches!(
+                    probe_health(&login_page).await,
+                    HealthProbe::AuthRequired(_)
+                ),
                 "an HTML login page on the health route is not healthy"
             );
 
@@ -2892,7 +2894,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     static AUTH_NODE_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     #[cfg(target_os = "linux")]
-    static AUTH_NODE_NEVER_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static AUTH_NODE_NEVER_SCRIPT: std::sync::OnceLock<std::path::PathBuf> =
+        std::sync::OnceLock::new();
 
     #[cfg(target_os = "linux")]
     static AUTH_NODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

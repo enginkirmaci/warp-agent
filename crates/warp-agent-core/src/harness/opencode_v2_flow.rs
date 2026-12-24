@@ -12,11 +12,14 @@
 //!
 //! The profile defines the strict read-only reviewer agent `flow-review`
 //! (K08): every tool is denied except `read`, `glob`, `grep` and `list`,
-//! and `edit` is allowed only under `.scratch/`, where the flow runner keeps the
-//! issue folder and the review artifact (`review-NN.md`). `edit` is the
-//! permission action opencode 2.6.7 checks for the `edit`, `write` and
-//! `patch` tools; `shell`, the code-mode `execute` tool, subagents,
-//! worktrees and automations all fall under the deny-all rule.
+//! `edit` is allowed only under `.scratch/` (both the worktree copy and the
+//! run's issue folder, which an `external_directory` allow reaches), and
+//! `shell` is limited to the read-only git commands the review skill needs
+//! (`rev-parse`, `branch --show-current`, `diff`, `status`, `log`, `show`).
+//! `edit` is the permission action opencode 2.6.7 checks for the `edit`,
+//! `write` and `patch` tools; every other shell command, the code-mode
+//! `execute` tool, subagents, worktrees and automations fall under the
+//! deny-all rule.
 //!
 //! The profile also isolates every flow session from the context the shared
 //! service loads and flow never uses (K03): `mcp.servers` is empty and
@@ -80,7 +83,15 @@ pub const FLOW_CONFIG: &str = r###"{
         { "action": "glob", "resource": "*", "effect": "allow" },
         { "action": "grep", "resource": "*", "effect": "allow" },
         { "action": "list", "resource": "*", "effect": "allow" },
-        { "action": "edit", "resource": ".scratch/*", "effect": "allow" }
+        { "action": "edit", "resource": ".scratch/*", "effect": "allow" },
+        { "action": "edit", "resource": "*/.scratch/*", "effect": "allow" },
+        { "action": "external_directory", "resource": "*/.scratch/*", "effect": "allow" },
+        { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
+        { "action": "shell", "resource": "git branch --show-current", "effect": "allow" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+        { "action": "shell", "resource": "git status *", "effect": "allow" },
+        { "action": "shell", "resource": "git log *", "effect": "allow" },
+        { "action": "shell", "resource": "git show *", "effect": "allow" }
       ]
     }
   }
@@ -351,11 +362,33 @@ mod tests {
             let action = rule["action"].as_str().unwrap_or_default();
             if rule["effect"] == "allow" {
                 assert!(
-                    ["read", "glob", "grep", "list", "edit"].contains(&action),
+                    [
+                        "read",
+                        "glob",
+                        "grep",
+                        "list",
+                        "edit",
+                        "external_directory",
+                        "shell"
+                    ]
+                    .contains(&action),
                     "unexpected allow for {action}"
                 );
                 if action == "edit" {
-                    assert_eq!(rule["resource"], ".scratch/*");
+                    assert!(
+                        rule["resource"] == ".scratch/*" || rule["resource"] == "*/.scratch/*",
+                        "an edit allow only writes the scratch artifact: {rule}"
+                    );
+                }
+                if action == "external_directory" {
+                    assert_eq!(rule["resource"], "*/.scratch/*");
+                }
+                if action == "shell" {
+                    let resource = rule["resource"].as_str().unwrap_or_default();
+                    assert!(
+                        resource.starts_with("git "),
+                        "only read-only git commands may use shell: {resource}"
+                    );
                 }
             }
         }
@@ -438,8 +471,18 @@ mod tests {
             .as_array()
             .expect("review permissions");
         assert_eq!(rules[0]["effect"], "deny");
-        let mut allowed = allows(&rules[1..]);
-        allowed.sort();
-        assert_eq!(allowed, ["edit", "glob", "grep", "list", "read"]);
+        let allowed: std::collections::BTreeSet<String> = allows(&rules[1..]).into_iter().collect();
+        assert_eq!(
+            allowed.into_iter().collect::<Vec<_>>(),
+            [
+                "edit",
+                "external_directory",
+                "glob",
+                "grep",
+                "list",
+                "read",
+                "shell"
+            ]
+        );
     }
 }

@@ -272,6 +272,7 @@ impl Store {
         }
         self.turn_start_by_session.remove(id);
         self.user_stopped_by_session.remove(id);
+        self.quiet_stop_by_session.remove(id);
         self.stopped_note_by_session.remove(id);
         self.workspace_by_session.remove(id);
         // a deleted parent takes its Agents section with it; a deleted child

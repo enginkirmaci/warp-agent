@@ -237,6 +237,17 @@ impl Store {
                 let (message, retryable) = read_error_info(data);
                 let error_session = read_session_id(data);
                 if let Some(sid) = error_session {
+                    // A harness reports its own abort as an error frame
+                    // ("Aborted" / "Step interrupted"). After an explicit
+                    // Stop or Steer that is expected, never a red transcript
+                    // note and never an auto-retry trigger.
+                    if self.quiet_stop_by_session.contains(sid)
+                        || self.user_stopped_by_session.contains(sid)
+                        || self.stopped_note_by_session.contains(sid)
+                        || self.steer_requested_by_session.contains(sid)
+                    {
+                        return;
+                    }
                     let attempt = if retryable {
                         self.arm_auto_retry(sid)
                     } else {

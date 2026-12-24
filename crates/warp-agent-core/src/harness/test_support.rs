@@ -39,6 +39,13 @@ pub struct FakeReplyGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `interrupt` waits on: it signals `entered` and returns
+/// only after the test sends on `release`.
+pub struct FakeInterruptGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A gate a fake's `observe_turn` waits on: it signals `entered` and returns
 /// only after the test sends on `release`.
 pub struct FakeObserveGate {
@@ -72,6 +79,7 @@ pub struct FakeHarness {
     create_error: Option<HarnessError>,
     send_error: Option<HarnessError>,
     interrupt_error: Option<HarnessError>,
+    interrupt_gate: Option<FakeInterruptGate>,
     delete_error: Option<HarnessError>,
     permission_reply_error: Option<HarnessError>,
     form_reply_error: Option<HarnessError>,
@@ -181,6 +189,12 @@ impl FakeHarness {
     /// Make `interrupt` return this error after recording the call.
     pub fn failing_interrupt(mut self, error: HarnessError) -> Self {
         self.interrupt_error = Some(error);
+        self
+    }
+
+    /// Hold `interrupt` after recording the call until the gate is released.
+    pub fn with_interrupt_gate(mut self, gate: FakeInterruptGate) -> Self {
+        self.interrupt_gate = Some(gate);
         self
     }
 
@@ -552,6 +566,10 @@ macro_rules! impl_fake_harness {
                     .lock()
                     .expect("recorded interrupts")
                     .push(session.clone());
+                if let Some(gate) = &self.interrupt_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
                 if let Some(error) = &self.interrupt_error {
                     return Err(error.clone());
                 }

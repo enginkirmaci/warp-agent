@@ -143,6 +143,12 @@ impl Store {
         if self.focused_tile.as_deref() == Some(key) {
             return;
         }
+        // A closed tile is not focusable: a stale run-time mapping must not
+        // become the focused key or every later sidebar click would target a
+        // tile that is not in the grid.
+        if self.tile_by_key(key).is_none() {
+            return;
+        }
         for tile in &mut self.open_tiles {
             tile.is_focused = tile.key == key;
         }
@@ -163,6 +169,19 @@ impl Store {
         self.persist_tiles();
         self.save_state();
         self.repaint(cx);
+    }
+
+    /// The live tile key for a session, dropping a mapping whose tile was
+    /// closed. A late run event can have rebound the session to the dead
+    /// tile's key; a sidebar click must clear that and load a fresh tile.
+    pub(super) fn open_tile_key_for_session(&mut self, session_id: &str) -> Option<String> {
+        let key = self.tile_by_session.get(session_id)?.clone();
+        if self.tile_by_key(&key).is_some() {
+            Some(key)
+        } else {
+            self.tile_by_session.remove(session_id);
+            None
+        }
     }
 
     /// Closing a tile only un-tiles it; the chat stays in the sidebar and keeps running in the background.

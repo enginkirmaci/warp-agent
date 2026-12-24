@@ -3754,7 +3754,6 @@ impl RuntimeService {
     pub async fn cancel_run(&self, run: &RunId) -> Result<RunRecord, ServiceError> {
         #[allow(clippy::large_enum_variant)]
         enum Decision {
-            Wait,
             Return(RunRecord),
             Interrupt {
                 handle: Option<HarnessHandle>,
@@ -3770,7 +3769,9 @@ impl RuntimeService {
                     return Ok(Decision::Return(entry.record.clone()));
                 }
                 if entry.settling {
-                    return Ok(Decision::Wait);
+                    // Settlement is already underway; report the current
+                    // record instead of holding the door open on its progress.
+                    return Ok(Decision::Return(entry.record.clone()));
                 }
                 if entry.record.cancel_requested {
                     // A repeated cancel re-asserts the interrupt intent, so a
@@ -3820,30 +3821,25 @@ impl RuntimeService {
             })
             .await?;
         match decision {
-            Decision::Wait => self.wait_run(run).await,
             Decision::Return(_record) => {
                 self.reconcile_asks_now().await?;
                 self.get_run(run).await
             }
             Decision::Interrupt { handle, session } => {
                 if let Some(handle) = handle {
-                    if handle.try_lock().is_err() {
-                        // A long adapter operation (a model catalog fetch or a
-                        // session create on opencode v1) already holds this
-                        // instance. Waiting for it here turns Stop into a
-                        // door timeout; record the interrupt intent and let the
-                        // worker issue it as soon as the adapter is free.
-                        let service = self.clone();
-                        let run_for_task = run.clone();
-                        tokio::spawn(async move {
-                            service
-                                .interrupt_session_with_error(&run_for_task, &handle, &session)
-                                .await;
-                        });
-                    } else {
-                        self.interrupt_session_with_error(run, &handle, &session)
+                    // Never hold the cancel answer on the adapter interrupt:
+                    // a harness RPC can take longer than the client call
+                    // timeout, and waiting makes Stop tear the GUI connection
+                    // down instead of just stopping the turn. The intent is
+                    // already recorded; the worker issues it and records any
+                    // failure before the run settles.
+                    let service = self.clone();
+                    let run_for_task = run.clone();
+                    tokio::spawn(async move {
+                        service
+                            .interrupt_session_with_error(&run_for_task, &handle, &session)
                             .await;
-                    }
+                    });
                 }
                 self.reconcile_asks_now().await?;
                 self.get_run(run).await
@@ -6703,6 +6699,46 @@ mod tests {
 
         release_tx.send(()).await.expect("release holder");
         holder.join().expect("holder joins");
+    }
+
+    /// A cancel answer does not wait for a slow adapter interrupt. The worker
+    /// issues it in the background, so a harness RPC slower than the client
+    /// call timeout cannot tear down the GUI connection at Stop.
+    #[tokio::test]
+    async fn cancel_returns_while_a_slow_interrupt_is_still_in_flight() {
+        use crate::harness::test_support::{FakeHarness, FakeInterruptGate};
+        use std::sync::Mutex as StdMutex;
+
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let (entered_tx, entered_rx) = async_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+        let handle: HarnessHandle = Arc::new(StdMutex::new(Box::new(
+            FakeHarness::new("fake").with_interrupt_gate(FakeInterruptGate {
+                entered: entered_tx,
+                release: release_rx,
+            }),
+        ) as Box<dyn Harness>));
+        let key = (HarnessId::new("fake"), None);
+        {
+            let mut state = lock_state(&service.shared);
+            state.runs.get_mut(&id).expect("run").record.sent = true;
+            state.runs.get_mut(&id).expect("run").prompt_sending = false;
+            state
+                .instances
+                .insert(key, RunningInstance { handle, pump: None });
+        }
+
+        let record = tokio::time::timeout(Duration::from_millis(500), service.cancel_run(&id))
+            .await
+            .expect("cancel must not wait for a slow interrupt")
+            .expect("cancel result");
+        assert!(record.cancel_requested, "cancel intent is recorded");
+        assert!(!record.is_terminal());
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("the interrupt worker entered the adapter")
+            .expect("entered signal");
+        let _ = release_tx.send(()).await;
     }
 
     #[test]

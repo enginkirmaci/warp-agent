@@ -373,12 +373,18 @@ impl Store {
                             let harness = self
                                 .tile_by_key(&tile_key)
                                 .map(|tile| tile.harness.clone())
+                                .or_else(|| self.ui.harness_by_session.get(&session).cloned())
                                 .unwrap_or_else(|| self.settings.default_harness_id());
                             if let Some(tile) = self.tile_by_key_mut(&tile_key) {
                                 tile.session_id = Some(session.clone());
                             }
-                            self.tile_by_session
-                                .insert(session.clone(), tile_key.clone());
+                            // The prompt's draft may have been closed while its
+                            // run was being accepted: never bind the session to
+                            // a tile key that is no longer in the grid.
+                            if self.tile_by_key(&tile_key).is_some() {
+                                self.tile_by_session
+                                    .insert(session.clone(), tile_key.clone());
+                            }
                             self.ui
                                 .harness_by_session
                                 .insert(session.clone(), harness.clone());
@@ -526,22 +532,31 @@ impl Store {
                 result,
             } => {
                 self.runtime_recovered_runs.insert(run.clone());
-                let detail = result.unwrap_or_else(|_| {
-                    if fallback_error.is_empty() {
-                        json!({})
-                    } else {
-                        json!({"error": fallback_error})
-                    }
-                });
-                let text = runtime_recovered_note(&run, &state, &detail);
-                let failed = matches!(state.as_str(), "failed" | "interrupted" | "cancelled");
-                let delivered =
-                    self.runtime_recovered_note(&session, &text, failed, Some(&run), cx);
-                // Only a note applied to an open tile makes the run durably
-                // handled. A queued closed-chat note persists when its
-                // transcript loads, so quitting before then recovers it again.
-                if delivered {
+                let quiet_cancel = state == "cancelled"
+                    && (self.quiet_stop_by_session.contains(&session)
+                        || self.user_stopped_by_session.contains(&session)
+                        || self.steer_requested_by_session.contains(&session));
+                if quiet_cancel {
+                    self.runtime_seen_runs.insert(run.clone());
                     self.persist_handled_run(&run);
+                } else {
+                    let detail = result.unwrap_or_else(|_| {
+                        if fallback_error.is_empty() {
+                            json!({})
+                        } else {
+                            json!({"error": fallback_error})
+                        }
+                    });
+                    let text = runtime_recovered_note(&run, &state, &detail);
+                    let failed = matches!(state.as_str(), "failed" | "interrupted" | "cancelled");
+                    let delivered =
+                        self.runtime_recovered_note(&session, &text, failed, Some(&run), cx);
+                    // Only a note applied to an open tile makes the run durably
+                    // handled. A queued closed-chat note persists when its
+                    // transcript loads, so quitting before then recovers it again.
+                    if delivered {
+                        self.persist_handled_run(&run);
+                    }
                 }
             }
             RuntimeOutcome::Snapshots { result } => match result {
@@ -779,10 +794,23 @@ impl Store {
                     self.runtime_tile_runs.insert(id.to_string(), tile_key);
                 }
             }
+            let quiet_cancel = state == "cancelled"
+                && !session.is_empty()
+                && (self.quiet_stop_by_session.contains(&session)
+                    || self.user_stopped_by_session.contains(&session)
+                    || self.steer_requested_by_session.contains(&session));
+            if quiet_cancel {
+                // The person stopped this turn from this GUI; a stale
+                // cancelled run recovered during a reconnect is not an error
+                // worth a red "Recovered run" banner.
+                self.runtime_seen_runs.insert(id.to_string());
+                self.persist_handled_run(id);
+            }
             if matches!(
                 state.as_str(),
                 "completed" | "failed" | "interrupted" | "cancelled"
-            ) && !session.is_empty()
+            ) && !quiet_cancel
+                && !session.is_empty()
                 && !self.runtime_seen_runs.contains(id)
                 && !self.runtime_recovered_runs.contains(id)
                 && self.client.is_some()
@@ -966,6 +994,7 @@ impl Store {
             self.running_by_session.remove(id);
             self.turn_start_by_session.remove(id);
             self.user_stopped_by_session.remove(id);
+            self.quiet_stop_by_session.remove(id);
             self.stopped_note_by_session.remove(id);
             self.drop_pending(std::slice::from_ref(id));
             self.drop_retries(std::slice::from_ref(id));
@@ -1568,6 +1597,12 @@ impl Store {
             return;
         }
         let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
+        let quiet_cancel = state == "cancelled"
+            && session.is_some_and(|sid| {
+                self.quiet_stop_by_session.contains(sid)
+                    || self.user_stopped_by_session.contains(sid)
+                    || self.steer_requested_by_session.contains(sid)
+            });
         if matches!(state, "completed" | "failed" | "interrupted" | "cancelled") {
             let already_handled = self.runtime_seen_runs.contains(run);
             // A recovered detail dispatched from a snapshot owns delivery: the
@@ -1581,6 +1616,7 @@ impl Store {
             if self.runtime_replaying_pushes
                 && !already_handled
                 && !recovery_pending
+                && !quiet_cancel
                 && let Some(session) = session
             {
                 let result = frame.get("result").and_then(Value::as_str).unwrap_or("");
@@ -1605,17 +1641,17 @@ impl Store {
                 self.persist_handled_run(run);
             }
         }
-        let tile_key = self
-            .runtime_tile_runs
-            .get(run)
-            .cloned()
+        // A reopened chat has a new live tile: prefer it over the tile key a
+        // run remembered, which may belong to the closed tile behind it.
+        let tile_key = session
+            .and_then(|session| self.open_tile_key_for_session(session))
+            .or_else(|| self.runtime_tile_runs.get(run).cloned())
             .or_else(|| {
                 self.runtime_runs
                     .get(run)
                     .map(|entry| entry.tile_key.clone())
             })
-            .filter(|key| !key.is_empty())
-            .or_else(|| session.and_then(|session| self.tile_by_session.get(session).cloned()));
+            .filter(|key| !key.is_empty());
         if let Some(tile_key) = tile_key {
             if self.runtime_superseded_runs.contains(run) {
                 // A newer prompt already replaced this run on the tile. Its
@@ -1656,8 +1692,12 @@ impl Store {
                         tile.session_id = Some(session.to_string());
                         tile.harness = harness.clone();
                     }
-                    self.tile_by_session
-                        .insert(session.to_string(), tile_key.clone());
+                    // A closed tile stays closed: the late run event must not
+                    // resurrect its key as the session's clickable tile.
+                    if self.tile_by_key(&tile_key).is_some() {
+                        self.tile_by_session
+                            .insert(session.to_string(), tile_key.clone());
+                    }
                     if let Some(path) = path {
                         self.workspace_by_session
                             .insert(session.to_string(), path.clone());
@@ -3263,7 +3303,7 @@ impl Store {
     /// Open a runtime-owned chat: fetch its transcript through the runtime
     /// harness namespace.
     pub(super) fn runtime_open_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(tile_key) = self.tile_by_session.get(session_id).cloned() {
+        if let Some(tile_key) = self.open_tile_key_for_session(session_id) {
             self.focus_tile(&tile_key, cx);
             return;
         }
@@ -3527,6 +3567,7 @@ impl Store {
             // A direct user send resumes a queue that an explicit Stop parked.
             self.drain_parked_by_session.remove(session_id);
             self.steer_requested_by_session.remove(session_id);
+            self.quiet_stop_by_session.remove(session_id);
             self.stopped_note_by_session.remove(session_id);
         }
         let prior_payload = session
@@ -3615,6 +3656,7 @@ impl Store {
             .and_then(|tile| self.runtime_latest_run_by_tile.get(tile).cloned());
         if let Some(run) = latest.or_else(|| self.runtime_session_runs.get(session_id).cloned()) {
             self.user_stopped_by_session.insert(session_id.to_string());
+            self.quiet_stop_by_session.insert(session_id.to_string());
             if let Some(sender) = self.client.clone() {
                 let tx = self.runtime_tx.clone();
                 let run_for_tag = run.clone();
@@ -3637,6 +3679,7 @@ impl Store {
             return false;
         }
         self.user_stopped_by_session.insert(session_id.to_string());
+        self.quiet_stop_by_session.insert(session_id.to_string());
         if let Some(sender) = self.client.clone() {
             let tx = self.runtime_tx.clone();
             let harness = self.session_harness(session_id);

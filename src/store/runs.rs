@@ -601,7 +601,7 @@ impl Store {
     /// A depth ≥ 2 child has no workspace entry of its own, so the walk to the
     /// root is what makes its transcript reachable at all.
     pub fn open_subagent_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if let Some(tile_key) = self.tile_by_session.get(session_id).cloned() {
+        if let Some(tile_key) = self.open_tile_key_for_session(session_id) {
             self.focus_tile(&tile_key, cx);
             return;
         }
@@ -626,7 +626,7 @@ impl Store {
         {
             return;
         }
-        if let Some(tile_key) = self.tile_by_session.get(session_id).cloned() {
+        if let Some(tile_key) = self.open_tile_key_for_session(session_id) {
             self.focus_tile(&tile_key, cx);
             return;
         }

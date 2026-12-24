@@ -493,6 +493,10 @@ pub struct Store {
     tile_by_session: HashMap<String, String>, // session id → tile key
     turn_start_by_session: HashMap<String, Instant>,
     user_stopped_by_session: HashSet<String>,
+    /// Sessions whose current turn the person stopped or steered: the
+    /// harness's own abort error ("Aborted", "Step interrupted") is expected
+    /// chatter, not a transcript error. Cleared when a new prompt dispatches.
+    quiet_stop_by_session: HashSet<String>,
     /// last prompt per session, replayed when a turn dies retryable
     last_prompt_by_session: HashMap<String, PromptPayload>,
     /// Draft tiles whose first prompt is on the wire before any run-state has
@@ -899,6 +903,7 @@ impl Store {
             tile_by_session: HashMap::new(),
             turn_start_by_session: HashMap::new(),
             user_stopped_by_session: HashSet::new(),
+            quiet_stop_by_session: HashSet::new(),
             last_prompt_by_session: HashMap::new(),
             prompt_in_flight: HashSet::new(),
             pending_draft_runs: HashMap::new(),
@@ -2551,6 +2556,7 @@ impl Store {
             self.title_by_session.remove(sid);
             self.turn_start_by_session.remove(sid);
             self.user_stopped_by_session.remove(sid);
+            self.quiet_stop_by_session.remove(sid);
         }
         // only this workspace's tiles leave the grid; other workspaces' stay
         let tiles_to_remove: Vec<String> = self
@@ -2601,6 +2607,7 @@ impl Store {
         self.pending_draft_runs.clear();
         self.drain_parked_by_session.clear();
         self.steer_requested_by_session.clear();
+        self.quiet_stop_by_session.clear();
         self.stopped_note_by_session.clear();
         self.save_state();
     }

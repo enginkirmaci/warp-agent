@@ -241,3 +241,21 @@ fn a_user_message_wraps_its_attachments_in_its_bubble(cx: &mut TestAppContext) {
         "a press on a bubble thumbnail opens the full-size image"
     );
 }
+
+/// The bytes handed to gpui are BGRA, not RGBA: without the channel swap a
+/// red mark in an attached screenshot draws blue-purple in the composer, its
+/// bubble, and the full-size preview alike.
+#[test]
+fn an_image_keeps_its_red_channel_when_handed_to_gpui() {
+    let source = image::RgbaImage::from_pixel(1, 1, image::Rgba([220, 40, 60, 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    source
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .expect("encode the probe png");
+    let decoded = warpui_kit_core::decode_png_render(bytes.get_ref()).expect("decode the png");
+    assert_eq!(
+        decoded.as_bytes(0).expect("frame bytes"),
+        &[60, 40, 220, 255],
+        "a red pixel arrives in gpui's BGRA order"
+    );
+}

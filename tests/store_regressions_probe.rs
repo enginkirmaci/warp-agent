@@ -1088,6 +1088,17 @@ fn plain_stop_parks_the_queue_until_the_next_user_send_drains_oldest_first(
     probe.wait_until(cx, &store, "Stop cancels the running run", |_| {
         probe.door.request_count("cancel") == 1
     });
+    // A harness reports its own abort after Stop; that is expected chatter,
+    // not a red transcript error and not a retry trigger.
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode",
+            "session": "s-alpha", "type": "error",
+            "data": {"message": "Aborted", "retryable": false}
+        }),
+    );
     // Terminal run-state of the stopped turn must not auto-send the queue.
     probe.push(
         cx,
@@ -1155,6 +1166,10 @@ fn plain_stop_parks_the_queue_until_the_next_user_send_drains_oldest_first(
             notes.iter().all(|note| !note.starts_with("done in")),
             "an explicitly stopped turn never reads as done: {notes:?}"
         );
+        assert!(
+            notes.iter().all(|note| !note.contains("Aborted")),
+            "the harness abort error from Stop stays out of the transcript: {notes:?}"
+        );
     });
 
     // Next explicit user Enter: the new prompt joins the back and the oldest
@@ -1218,6 +1233,33 @@ fn plain_stop_parks_the_queue_until_the_next_user_send_drains_oldest_first(
             vec!["first", "second parked", "third after stop"]
         );
     });
+
+    // The suppression belongs to the stopped turn only: once a new prompt was
+    // dispatched, a real harness error is visible again.
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode",
+            "session": "s-alpha", "type": "error",
+            "data": {"message": "real failure", "retryable": false}
+        }),
+    );
+    // A push that lands during a snapshot reconcile is buffered and replayed,
+    // so wait for the note instead of reading the same frame.
+    probe.wait_until(
+        cx,
+        &store,
+        "an actual harness error after the stop still shows",
+        |store| {
+            store.tile_by_key(&key).is_some_and(|tile| {
+                tile.items.iter().any(|item| {
+                    matches!(item.as_ref(), ChatItem::SystemNote { text, .. }
+                        if text.contains("real failure"))
+                })
+            })
+        },
+    );
 }
 
 /// B5/gap1: a dead or disconnected workspace removes its runtime entry, but

@@ -7,6 +7,10 @@
 //! and adapter locks never sit on an async worker or a caller's thread.
 //! Lifecycle transitions (start, stop, shutdown) are serialized so shutdown
 //! waits for an in-flight start and then stops every instance it installed.
+//! Starts hold the shared side of the lifecycle lock (several cold starts for
+//! different keys may overlap) while stops, shutdown and settings/cache
+//! mutations hold its exclusive side; concurrent callers for one key join the
+//! single in-flight start instead of queueing behind it.
 //!
 //! Instances are keyed by harness id and, for a per-workspace harness, its
 //! folder. That covers per-workspace managed servers, the app-wide managed
@@ -35,7 +39,7 @@
 //! run between start and send, or recovery concurrent with Closing, cannot
 //! send or settle terminal after the service began closing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +47,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, unbounded};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -574,6 +578,12 @@ struct ServiceState {
     children: BTreeMap<InstanceKey, ManagedChildRecord>,
     /// Read-only load diagnostics for the doctor/T14 surface.
     diagnostics: Vec<RuntimeDiagnostic>,
+    /// Harnesses whose last start ended in a named interactive-login
+    /// requirement, by harness id (the detail for `auth-required`). Not
+    /// durable: cleared by a successful start or an explicit stop. Metadata
+    /// reports it so status and the doctor can tell "log in" apart from "not
+    /// running" without keeping a dead adapter registered.
+    auth_pending: BTreeMap<HarnessId, String>,
     /// Runs for which this host already sent a recovery prompt. Transient by
     /// design: the one-attempt-per-restart bound is reset by a new process.
     recovery_prompts: BTreeSet<RunId>,
@@ -584,7 +594,14 @@ struct ServiceShared {
     registry: HarnessRegistry,
     config: RuntimeServiceConfig,
     host: Mutex<HarnessHost>,
-    lifecycle: tokio::sync::Mutex<()>,
+    /// Shared while a start runs (different harness keys may cold-start at
+    /// the same time); exclusive for stop, shutdown, idle stop and
+    /// settings/cache mutations, which must wait for in-flight starts.
+    lifecycle: tokio::sync::RwLock<()>,
+    /// In-flight harness starts by instance key. A second caller for the same
+    /// key awaits the leader's result instead of starting a second adapter or
+    /// queueing behind the cold start.
+    start_flights: Mutex<HashMap<InstanceKey, StartFlight>>,
     /// Serializes settings/model-cache writes so the runtime stays the single
     /// writer under concurrent mutations.
     storage: tokio::sync::Mutex<()>,
@@ -637,6 +654,61 @@ fn lock_harness(handle: &HarnessHandle) -> MutexGuard<'_, Box<dyn Harness>> {
     handle
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The settled result of one harness start, shared by every caller that
+/// joined it. `None` while the start is still in flight.
+type StartOutcome = Result<HarnessMetadata, ServiceError>;
+
+struct StartFlight {
+    result: tokio::sync::watch::Sender<Option<StartOutcome>>,
+}
+
+fn lock_start_flights(
+    shared: &ServiceShared,
+) -> MutexGuard<'_, HashMap<InstanceKey, StartFlight>> {
+    shared
+        .start_flights
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Settles a start flight exactly once: publishes the result to every waiter
+/// and frees the key for a later start. A leader dropped without settling
+/// (panic or abort) removes its entry and wakes waiters with a named error so
+/// no caller can wait forever on a flight that will never answer.
+struct StartFlightGuard {
+    shared: Arc<ServiceShared>,
+    key: InstanceKey,
+    sender: Option<tokio::sync::watch::Sender<Option<StartOutcome>>>,
+}
+
+impl StartFlightGuard {
+    fn finish(mut self, result: StartOutcome) -> StartOutcome {
+        {
+            let mut flights = lock_start_flights(&self.shared);
+            flights.remove(&self.key);
+        }
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(result.clone()));
+        }
+        result
+    }
+}
+
+impl Drop for StartFlightGuard {
+    fn drop(&mut self) {
+        let Some(sender) = self.sender.take() else {
+            return;
+        };
+        {
+            let mut flights = lock_start_flights(&self.shared);
+            flights.remove(&self.key);
+        }
+        let _ = sender.send(Some(Err(ServiceError::Unavailable(
+            "harness start was aborted".into(),
+        ))));
+    }
 }
 
 /// A dead managed child reported by an adapter, without touching the service
@@ -790,7 +862,14 @@ fn event_counts_as_activity(event: &HarnessEvent) -> bool {
 /// sent once to the fresh server instead of failing with "harness exited"
 /// before any request ever reached the dead child.
 fn run_is_attached_to_exit(entry: &RunEntry) -> bool {
-    entry.record.accepted || entry.record.sent || entry.prompt_sending
+    entry.record.accepted
+        || entry.record.sent
+        || entry.prompt_sending
+        // A run creating its own session has no other instance it could be
+        // re-homed to: it is still on the exiting instance while its session
+        // is being created. Only an existing-session follow-up (session
+        // already bound) being prepared for the replacement is skipped.
+        || entry.record.session.is_none()
 }
 
 /// Clear the `running` flag of sessions served by an instance whose harness
@@ -1078,6 +1157,7 @@ fn clone_staging_state(live: &ServiceState) -> ServiceState {
         idempotency: live.idempotency.clone(),
         children: live.children.clone(),
         diagnostics: live.diagnostics.clone(),
+        auth_pending: live.auth_pending.clone(),
         recovery_prompts: live.recovery_prompts.clone(),
         phase: live.phase,
     }
@@ -1133,6 +1213,9 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
     }
     if baseline.phase != draft.phase {
         live.phase = draft.phase;
+    }
+    if baseline.auth_pending != draft.auth_pending {
+        live.auth_pending = draft.auth_pending.clone();
     }
     for run in baseline
         .recovery_prompts
@@ -2353,7 +2436,8 @@ impl RuntimeService {
                 registry,
                 config,
                 host: Mutex::new(host),
-                lifecycle: tokio::sync::Mutex::new(()),
+                lifecycle: tokio::sync::RwLock::new(()),
+                start_flights: Mutex::new(HashMap::new()),
                 storage: tokio::sync::Mutex::new(()),
                 journal_gate: tokio::sync::Mutex::new(()),
                 journal,
@@ -2376,6 +2460,7 @@ impl RuntimeService {
                     idempotency,
                     children,
                     diagnostics,
+                    auth_pending: BTreeMap::new(),
                     recovery_prompts: BTreeSet::new(),
                     phase: ServicePhase::Open,
                 }),
@@ -2554,7 +2639,7 @@ impl RuntimeService {
     /// is visible before shutdown, while one arriving after shutdown is
     /// refused with [`ServiceError::Shutdown`] before any write or swap.
     pub async fn set_settings(&self, candidate: AppSettings) -> Result<AppSettings, ServiceError> {
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         let _storage = self.shared.storage.lock().await;
         if self.is_shutdown() {
             return Err(ServiceError::Shutdown);
@@ -2599,7 +2684,7 @@ impl RuntimeService {
     ///   stops reporting it connected. A later request starts a fresh one via
     ///   the ordinary ensure/start path.
     pub async fn sweep_idle_instances(&self, now: Instant) -> Result<usize, ServiceError> {
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         let (idle_minutes, keys) = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
@@ -2699,7 +2784,7 @@ impl RuntimeService {
         &self,
         models: &[ModelInfo],
     ) -> Result<Vec<ModelInfo>, ServiceError> {
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         let _storage = self.shared.storage.lock().await;
         if self.is_shutdown() {
             return Err(ServiceError::Shutdown);
@@ -2724,7 +2809,7 @@ impl RuntimeService {
             .cloned()
             .map(|model| cached_model(harness, model))
             .collect();
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         let _storage = self.shared.storage.lock().await;
         if self.is_shutdown() {
             return Err(ServiceError::Shutdown);
@@ -2889,7 +2974,7 @@ impl RuntimeService {
         directory: Option<&Path>,
     ) -> Result<(), ServiceError> {
         let key = self.resolve_key(harness, directory, false)?;
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         self.stop_harness_locked(key).await
     }
 
@@ -2956,7 +3041,9 @@ impl RuntimeService {
             {
                 let mut state = lock_state(&self.shared);
                 state.pending.remove(&key);
+                state.auth_pending.remove(&key.0);
             }
+            self.clear_auth_required(&key.0);
             self.forget_instance_activity(&key);
             return Ok(());
         };
@@ -2982,7 +3069,9 @@ impl RuntimeService {
                 {
                     let mut state = lock_state(&self.shared);
                     state.pending.remove(&key);
+                    state.auth_pending.remove(&key.0);
                 }
+                self.clear_auth_required(&key.0);
                 self.forget_instance_activity(&key);
                 let key_for_child = key.clone();
                 if let Err(error) = self
@@ -3474,7 +3563,7 @@ impl RuntimeService {
         if lock_state(&self.shared).instances.contains_key(&key)
             && !self.mark_instance_activity(&key, Instant::now())
         {
-            let _lifecycle = self.shared.lifecycle.lock().await;
+            let _lifecycle = self.shared.lifecycle.write().await;
             let _ = self.mark_instance_activity(&key, Instant::now());
         }
         let background = request.background || request.prompt.background;
@@ -5253,7 +5342,7 @@ impl RuntimeService {
     /// managed children stop. A failed adapter stop leaves the service
     /// retryable and keeps its child record for the retry.
     pub async fn shutdown(&self) -> Result<(), ServiceError> {
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let _lifecycle = self.shared.lifecycle.write().await;
         let (run_tasks, entries, pending) = {
             let mut state = lock_state(&self.shared);
             if state.phase == ServicePhase::Closed {
@@ -5501,17 +5590,35 @@ impl RuntimeService {
             let host = lock_host(&self.shared);
             host.handle_at(&key.0, key.1.as_deref()).is_some()
         };
-        let dead_health = match &handle {
-            Some(handle) => try_dead_instance_health(handle),
-            None => None,
+        let auth_pending = if handle.is_none() {
+            lock_state(&self.shared)
+                .auth_pending
+                .get(&key.0)
+                .cloned()
+        } else {
+            None
         };
-        let health = match (dead_health, handle) {
-            (Some(health), _) => health,
+        let health = match handle {
             // A tracked instance can be busy inside a long adapter call. Never
             // wait on that call from metadata: the status reply is shared by
-            // every door client and a ten-second poll must stay cheap.
-            (None, Some(handle)) => try_health(&handle).unwrap_or_else(HarnessHealth::ready),
-            (None, None) => HarnessHealth::unavailable("not running"),
+            // every door client and a ten-second poll must stay cheap. The
+            // probes still run off the async caller thread (the harness
+            // contract: adapter calls never sit on a caller's thread).
+            Some(handle) => {
+                let handle = Arc::clone(&handle);
+                tokio::task::spawn_blocking(move || {
+                    if let Some(health) = try_dead_instance_health(&handle) {
+                        return health;
+                    }
+                    try_health(&handle).unwrap_or_else(HarnessHealth::ready)
+                })
+                .await
+                .unwrap_or_else(|_| HarnessHealth::ready())
+            }
+            None => match auth_pending {
+                Some(detail) => HarnessHealth::auth_required(detail),
+                None => HarnessHealth::unavailable("not running"),
+            },
         };
         Ok(HarnessMetadata {
             id: descriptor.id.clone(),
@@ -5535,8 +5642,58 @@ impl RuntimeService {
             .map_err(|error| task_failure("events", &error))
     }
 
+    /// Start the harness instance for one key, joining an in-flight start for
+    /// that key when one exists. The leader runs on a detached task so a
+    /// dropped caller (for example an aborted door handler) cannot abandon a
+    /// spawn-blocking start halfway and leave every other waiter hanging.
     async fn start_key(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
-        let _lifecycle = self.shared.lifecycle.lock().await;
+        let mut receiver = {
+            let mut flights = lock_start_flights(&self.shared);
+            if let Some(flight) = flights.get(&key) {
+                flight.result.subscribe()
+            } else {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                flights.insert(
+                    key.clone(),
+                    StartFlight {
+                        result: sender.clone(),
+                    },
+                );
+                drop(flights);
+                let service = self.clone();
+                let shared = Arc::clone(&self.shared);
+                let flight_key = key.clone();
+                tokio::spawn(async move {
+                    let guard = StartFlightGuard {
+                        shared,
+                        key: flight_key.clone(),
+                        sender: Some(sender),
+                    };
+                    let result = service.start_key_leader(flight_key).await;
+                    let _ = guard.finish(result);
+                });
+                receiver
+            }
+        };
+        loop {
+            if let Some(result) = receiver.borrow_and_update().clone() {
+                return result;
+            }
+            if receiver.changed().await.is_err() {
+                return Err(ServiceError::Unavailable(
+                    "harness start task ended without a result".into(),
+                ));
+            }
+        }
+    }
+
+    async fn start_key_leader(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
+        // Shared side: a cold start may take tens of seconds (a slow machine
+        // or an interactive login), so other keys' starts and status reads
+        // must not queue behind it. Stop, shutdown and settings/cache writes
+        // take the exclusive side and therefore wait for every in-flight
+        // start before changing the lifecycle.
+        let _lifecycle = self.shared.lifecycle.read().await;
         if self.harness_disabled(&key.0) {
             return Err(ServiceError::from(HarnessError::Disabled(key.0.clone())));
         }
@@ -5613,6 +5770,35 @@ impl RuntimeService {
             Ok(started) => started,
             Err(error) => {
                 self.cleanup_failed_start(&key).await;
+                // An interactive-login failure is a named, actionable state:
+                // keep it on the service so status and the doctor can say
+                // "log in" instead of "not running" after the dead adapter is
+                // cleaned up. A later successful start clears it.
+                if let ServiceError::Harness(HarnessError::AuthRequired(detail)) = &error {
+                    let detail = detail.clone();
+                    lock_state(&self.shared)
+                        .auth_pending
+                        .insert(key.0.clone(), detail);
+                    self.record_auth_required(&key.0).await;
+                }
+                match &error {
+                    ServiceError::Harness(HarnessError::AuthRequired(reason)) => {
+                        tracing::warn!(
+                            harness = %key.0,
+                            directory = ?key.1,
+                            reason = %reason,
+                            "harness start is waiting for an interactive login"
+                        );
+                    }
+                    _ => {
+                        tracing::error!(
+                            harness = %key.0,
+                            directory = ?key.1,
+                            error = %error,
+                            "harness start failed"
+                        );
+                    }
+                }
                 self.shared
                     .emit_lifecycle(LifecycleEvent::HarnessStartFailed {
                         harness: key.0.clone(),
@@ -5640,6 +5826,8 @@ impl RuntimeService {
         {
             let mut state = lock_state(&self.shared);
             let pump = spawn_pump(&self.shared, key.clone(), events);
+            state.auth_pending.remove(&key.0);
+            self.clear_auth_required(&key.0);
             state.instances.insert(
                 key.clone(),
                 RunningInstance {
@@ -5657,8 +5845,69 @@ impl RuntimeService {
             );
         }
         self.record_instance_activity(&key, Instant::now());
+        tracing::info!(harness = %key.0, directory = ?key.1, "harness started");
         self.record_managed_child(&key, &handle).await;
         self.metadata_for_key(&key).await
+    }
+
+    /// Persist the named interactive-login requirement so a later doctor run
+    /// can report it even when this host has already cleaned up the dead
+    /// adapter. Best effort: a write failure is logged, never propagated.
+    async fn record_auth_required(&self, harness: &HarnessId) {
+        let Some(path) = self.auth_required_file(harness) else {
+            return;
+        };
+        let document = json!({
+            "harness": harness.as_str(),
+            "detail": "the harness requires an interactive login; finish its login page and start it again",
+            "recorded_ms": now_ms(),
+        });
+        let saved = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let text = serde_json::to_string_pretty(&document)
+                .map_err(|error| format!("serialize login record: {error}"))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("create {}: {error}", parent.display()))?;
+            }
+            let temp = path.with_extension("json.tmp");
+            std::fs::write(&temp, text)
+                .map_err(|error| format!("write {}: {error}", temp.display()))?;
+            // Windows refuses to rename over an existing file: a repeated
+            // login failure must still replace the previous record.
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            std::fs::rename(&temp, &path)
+                .map_err(|error| format!("replace {}: {error}", path.display()))
+        })
+        .await;
+        if let Err(error) = saved {
+            tracing::warn!("recording the pending harness login failed: {error}");
+        }
+    }
+
+    fn clear_auth_required(&self, harness: &HarnessId) {
+        let Some(path) = self.auth_required_file(harness) else {
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!("clearing the pending harness login failed: {error}"),
+        }
+    }
+
+    /// The endpoint directory owns the login record: it is the data root
+    /// holding `settings.json` (production `~/.warp/agent`, probes a scratch
+    /// root), and the doctor reads the same file from it. One record per
+    /// harness, so a second harness's login does not hide the first.
+    fn auth_required_file(&self, harness: &HarnessId) -> Option<std::path::PathBuf> {
+        self.shared
+            .config
+            .paths
+            .settings_file
+            .parent()
+            .map(|root| crate::doctor::auth_required_file(root, harness.as_str()))
     }
 
     async fn record_managed_child(&self, key: &InstanceKey, handle: &HarnessHandle) {
@@ -6872,7 +7121,7 @@ mod tests {
     #[tokio::test]
     async fn settings_and_cache_mutations_wait_for_lifecycle_before_closing() {
         let service = scratch_service(HarnessRegistry::new());
-        let lifecycle = service.shared.lifecycle.lock().await;
+        let lifecycle = service.shared.lifecycle.write().await;
         {
             let mut state = lock_state(&service.shared);
             state.phase = ServicePhase::Closing;
@@ -7322,5 +7571,242 @@ mod tests {
             );
             service.shutdown().await.expect("shutdown");
         }
+    }
+}
+
+#[cfg(test)]
+mod slow_start_tests {
+    use super::*;
+    use crate::harness::test_support::{FakeHarness, FakeStartGate};
+    use crate::harness::{ConnectionKind, HarnessCapabilities, HarnessConfig, HarnessDescriptor};
+
+    struct StartGate {
+        entered_tx: Sender<()>,
+        entered_rx: Receiver<()>,
+        release_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    }
+
+    static START_GATE: std::sync::OnceLock<StartGate> = std::sync::OnceLock::new();
+
+    fn gate() -> &'static StartGate {
+        START_GATE.get_or_init(|| {
+            let (entered_tx, entered_rx) = unbounded();
+            let (release_tx, release_rx) = unbounded();
+            StartGate {
+                entered_tx,
+                entered_rx,
+                release_tx,
+                release_rx,
+            }
+        })
+    }
+
+    fn shared_start_factory(config: HarnessConfig) -> Box<dyn Harness> {
+        let gate = gate();
+        let mut fake = FakeHarness::new("shared-start").with_start_gate(FakeStartGate {
+            entered: gate.entered_tx.clone(),
+            release: gate.release_rx.clone(),
+        });
+        if let Some(directory) = config.directory {
+            fake = fake.scoped(directory);
+        }
+        Box::new(fake)
+    }
+
+    fn auth_required_factory(config: HarnessConfig) -> Box<dyn Harness> {
+        let mut fake = FakeHarness::new("auth-harness")
+            .failing_start(HarnessError::AuthRequired(
+                "finish the login page in the browser".into(),
+            ));
+        if let Some(directory) = config.directory {
+            fake = fake.scoped(directory);
+        }
+        Box::new(fake)
+    }
+
+    fn descriptor(
+        id: &str,
+        factory: fn(HarnessConfig) -> Box<dyn Harness>,
+    ) -> HarnessDescriptor {
+        HarnessDescriptor {
+            id: HarnessId::new(id),
+            label: "slow-start harness",
+            default_executable: "fake",
+            connection: ConnectionKind::Managed,
+            scope: InstanceScope::Workspace,
+            capabilities: HarnessCapabilities::NONE,
+            launch: None,
+            factory: Some(factory),
+        }
+    }
+
+    /// Two callers for one key share a single adapter start, while a second
+    /// key starts concurrently (the shared side of the lifecycle lock) and a
+    /// stop still waits for both in-flight starts to finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_key_joins_a_start_while_another_key_starts_concurrently() {
+        let gate = gate();
+        let mut registry = HarnessRegistry::new();
+        registry
+            .register(descriptor("shared-start", shared_start_factory))
+            .expect("descriptor registers");
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-shared-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let service = RuntimeService::with_paths(registry, RuntimePaths::under(root.clone()));
+        let harness = HarnessId::new("shared-start");
+        let dir_a = PathBuf::from("ws-a");
+        let dir_b = PathBuf::from("ws-b");
+
+        let first = {
+            let service = service.clone();
+            let harness = harness.clone();
+            let dir = dir_a.clone();
+            tokio::spawn(async move { service.start_harness(&harness, Some(&dir)).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), gate.entered_rx.recv())
+            .await
+            .expect("first adapter start entered")
+            .expect("entered signal");
+
+        let joined = {
+            let service = service.clone();
+            let harness = harness.clone();
+            let dir = dir_a.clone();
+            tokio::spawn(async move { service.start_harness(&harness, Some(&dir)).await })
+        };
+        let other = {
+            let service = service.clone();
+            let harness = harness.clone();
+            let dir = dir_b.clone();
+            tokio::spawn(async move { service.start_harness(&harness, Some(&dir)).await })
+        };
+        // The other key's cold start must reach its adapter while the first
+        // key is still blocked on its own login gate.
+        tokio::time::timeout(Duration::from_secs(2), gate.entered_rx.recv())
+            .await
+            .expect("the other key's adapter start entered concurrently")
+            .expect("entered signal");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            gate.entered_rx.try_recv().is_err(),
+            "a caller for the same key joins the flight instead of starting a second adapter"
+        );
+        assert!(!joined.is_finished());
+
+        let stop = {
+            let service = service.clone();
+            let harness = harness.clone();
+            let dir = dir_a.clone();
+            tokio::spawn(async move { service.stop_harness(&harness, Some(&dir)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !stop.is_finished(),
+            "stop/shutdown waits for in-flight starts before stopping"
+        );
+
+        gate.release_tx.send(()).await.expect("release first start");
+        gate.release_tx.send(()).await.expect("release other start");
+        let m1 = first.await.expect("first joins").expect("first start");
+        let m2 = joined
+            .await
+            .expect("joined joins")
+            .expect("joined start reuses the same instance");
+        let m3 = other.await.expect("other joins").expect("other key starts");
+        assert_eq!(m1.id, harness);
+        assert_eq!(m2.directory.as_deref(), Some(dir_a.as_path()));
+        assert_eq!(m3.directory.as_deref(), Some(dir_b.as_path()));
+        assert_eq!(
+            gate.entered_rx.try_recv().is_err(),
+            true,
+            "only one adapter start per key was created"
+        );
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .expect("stop finishes after the starts settle")
+            .expect("stop joins");
+        assert!(stopped.is_ok(), "stop succeeds: {stopped:?}");
+        service.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A named login failure survives cleanup: status, the doctor and the
+    /// per-harness record all say `auth-required`, and an explicit stop clears
+    /// the record again.
+    #[tokio::test]
+    async fn auth_required_start_is_named_in_status_and_doctor() {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-auth-required-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch root");
+        let paths = RuntimePaths::under(root.clone());
+        let harness = HarnessId::new("auth-harness");
+        let mut registry = HarnessRegistry::new();
+        registry
+            .register(descriptor("auth-harness", auth_required_factory))
+            .expect("descriptor registers");
+        let service = RuntimeService::with_paths(registry, paths.clone());
+        let dir = root.join("workspace");
+        let error = service
+            .start_harness(&harness, Some(&dir))
+            .await
+            .expect_err("the adapter asks for a human login");
+        assert!(
+            matches!(error, ServiceError::Harness(HarnessError::AuthRequired(_))),
+            "named auth error, got: {error:?}"
+        );
+        assert!(
+            crate::doctor::auth_required_file(&root, "auth-harness").exists(),
+            "the login record is persisted for the doctor"
+        );
+        let metadata = service.harnesses().await.expect("metadata");
+        let row = metadata
+            .iter()
+            .find(|metadata| metadata.id == harness)
+            .expect("harness row");
+        assert_eq!(
+            row.health.state,
+            crate::harness::HealthState::AuthRequired,
+            "status reports auth-required instead of 'not running'"
+        );
+        let report = crate::doctor::run_at(&root, &paths, &root.join("logs"));
+        let check = report.get("harness_auth").expect("harness_auth check");
+        assert_eq!(check.level, crate::doctor::DoctorLevel::Warn);
+        assert!(
+            check.message.contains("auth-harness"),
+            "doctor names the waiting harness: {}",
+            check.message
+        );
+
+        service
+            .stop_harness(&harness, Some(&dir))
+            .await
+            .expect("an explicit stop clears the login state");
+        let metadata = service.harnesses().await.expect("metadata");
+        let row = metadata
+            .iter()
+            .find(|metadata| metadata.id == harness)
+            .expect("harness row");
+        assert_eq!(row.health.state, crate::harness::HealthState::Unavailable);
+        let report = crate::doctor::run_at(&root, &paths, &root.join("logs"));
+        assert_eq!(
+            report.get("harness_auth").expect("check").level,
+            crate::doctor::DoctorLevel::Ok
+        );
+        service.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

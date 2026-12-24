@@ -253,6 +253,7 @@ pub fn harness_metadata_json(metadata: &HarnessMetadata, executable: &str) -> Va
         HarnessAvailability::Available => match metadata.health.state {
             HealthState::Ready => "ready",
             HealthState::Starting => "starting",
+            HealthState::AuthRequired => "auth-required",
             HealthState::Unavailable => "stopped",
         },
     };
@@ -369,6 +370,7 @@ pub fn harness_event_frame(harness: &HarnessId, event: &HarnessEvent) -> Value {
                 "state": match health.state {
                     HealthState::Starting => "starting",
                     HealthState::Ready => "ready",
+                    HealthState::AuthRequired => "auth-required",
                     HealthState::Unavailable => "unavailable",
                 },
                 "detail": health.detail,

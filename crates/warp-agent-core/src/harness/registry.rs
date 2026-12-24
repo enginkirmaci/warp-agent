@@ -8,6 +8,7 @@ use super::dsh::DshHarness;
 use super::interface::Harness;
 use super::opencode::OpenCodeV1Harness;
 use super::opencode_v2::OpenCodeV2Harness;
+use super::opencode_v2_flow::FLOW_HARNESS_ID;
 use super::types::{
     ConnectionKind, HarnessCapabilities, HarnessConfig, HarnessError, HarnessId, InstanceScope,
     LaunchSpec,
@@ -55,6 +56,9 @@ impl HarnessRegistry {
                 opencode_descriptor(),
                 opencode_v2_descriptor(),
                 dsh_descriptor(),
+                // Last, so the default-harness fallback order of the existing
+                // harnesses is unchanged.
+                opencode_v2_flow_descriptor(),
             ],
         }
     }
@@ -225,6 +229,26 @@ fn opencode_v2_descriptor() -> HarnessDescriptor {
 
 fn opencode_v2_factory(config: HarnessConfig) -> Box<dyn Harness> {
     Box::new(OpenCodeV2Harness::new(config))
+}
+
+/// The flow-only opencode v2 profile: a private server with its own config
+/// directory (`~/.warp/agent/opencode-v2-flow`), which defines the strict
+/// read-only `flow-review` agent. Attached like `opencode-v2`, but never to
+/// the user's shared service.
+fn opencode_v2_flow_descriptor() -> HarnessDescriptor {
+    let mut descriptor = descriptor(
+        FLOW_HARNESS_ID,
+        "opencode v2 (flow)",
+        "opencode",
+        ConnectionKind::Attached,
+        HarnessCapabilities::OPENCODE_V2,
+    );
+    descriptor.factory = Some(opencode_v2_flow_factory);
+    descriptor
+}
+
+fn opencode_v2_flow_factory(config: HarnessConfig) -> Box<dyn Harness> {
+    Box::new(OpenCodeV2Harness::new_flow(config))
 }
 
 fn dsh_descriptor() -> HarnessDescriptor {

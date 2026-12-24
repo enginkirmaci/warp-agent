@@ -1554,6 +1554,12 @@ fn recovery_state_machine_has_no_adapter_specific_branches_or_names() {
     }
     let service =
         std::fs::read_to_string(root.join("src/runtime/service.rs")).expect("service source reads");
+    // Test modules may name concrete harness ids in their fakes; the runtime
+    // *recovery* logic must not. Only the production source is scanned.
+    let service = service
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or(service.as_str());
     let lower = service.to_ascii_lowercase();
     for forbidden in ["opencode", "dsh"] {
         assert!(

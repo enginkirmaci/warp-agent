@@ -778,12 +778,87 @@ fn request_timeout_is_named_and_does_not_resend() {
         .recv_blocking()
         .expect_err("status times out");
     assert!(matches!(error, ClientError::Timeout), "got {error:?}");
-    wait_state(&events, |state| matches!(state, ClientState::Timeout));
-    wait_state(&events, |state| matches!(state, ClientState::Attached));
+    // A request deadline is local to its request: the connection is still the
+    // attached one, so the adapter neither reconnects nor reports Timeout as a
+    // connection state. A slow answer is not mistaken for a dead door.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        door.request_count("ping"),
+        1,
+        "a request timeout does not tear down and re-handshake the door"
+    );
+    assert_eq!(door.attached_connection_count(), 1);
+    assert!(
+        sender.settings().recv_blocking().is_ok(),
+        "the same attachment keeps serving requests after one times out"
+    );
     assert_eq!(
         door.request_count("status"),
         1,
         "no automatic request retry"
+    );
+    stop_runtime(runtime, &events);
+}
+
+#[test]
+fn one_request_timeout_leaves_its_sibling_answered_and_drops_the_late_answer() {
+    let _home = home_lock();
+    let root = scratch("concurrent-request-timeout");
+    let endpoint = root.join("endpoint");
+    let door = FakeDoor::start(&endpoint);
+    let timing = Timing {
+        connect: Duration::from_millis(400),
+        call: Duration::from_millis(90),
+        retry: Duration::from_millis(20),
+    };
+    // `status` outlives its own deadline; `settings` is prompt. Both are in
+    // flight on the same attached connection when the deadline expires.
+    door.delay_command("status", Duration::from_millis(260));
+    let (runtime, sender, events) = attach_with_events(&door, timing);
+    let slow = sender.status();
+    let fast = sender.settings();
+    let fast_value = fast
+        .recv_blocking()
+        .expect("the concurrent request is not failed by its sibling's deadline");
+    assert_eq!(fast_value["settings"]["marker"], "settings-snapshot");
+    let error = slow.recv_blocking().expect_err("status times out");
+    assert!(matches!(error, ClientError::Timeout), "got {error:?}");
+    // The late answer arrives with an id the adapter no longer tracks: it must
+    // be dropped, never surfaced as an unsolicited push. Watch the event lane
+    // until the delayed answer has had time to land.
+    let watch_until = Instant::now() + Duration::from_millis(600);
+    let mut surfaced: Vec<Value> = Vec::new();
+    while Instant::now() < watch_until {
+        while let Ok(event) = events.try_recv() {
+            match event {
+                ClientEvent::Push { frame, .. } if frame.get("id").is_some() => {
+                    surfaced.push(frame)
+                }
+                ClientEvent::State(ClientState::Disconnected { .. }) => {
+                    surfaced.push(json!({"disconnected": true}))
+                }
+                ClientEvent::State(ClientState::Timeout) => surfaced.push(json!({"timeout": true})),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        surfaced.is_empty(),
+        "no late answer surfaced as a push and no connection teardown: {surfaced:?}"
+    );
+    // Still the one attached connection, still usable, and the timed-out
+    // request was never re-sent.
+    assert_eq!(door.request_count("ping"), 1, "no re-handshake");
+    assert_eq!(door.attached_connection_count(), 1);
+    assert_eq!(
+        door.request_count("status"),
+        1,
+        "no automatic request retry"
+    );
+    assert!(
+        sender.settings().recv_blocking().is_ok(),
+        "still attached after a sibling timed out"
     );
     stop_runtime(runtime, &events);
 }
@@ -1063,16 +1138,19 @@ fn handshake_timeout_is_one_absolute_bound_despite_pre_ping_pushes() {
     stop_runtime(runtime, &events);
 }
 
+/// A request deadline never reconnects, so the exclusive attachment is never
+/// released and re-taken: even when the door is slow to process an EOF (the
+/// race that used to end in a permanent `AttachRefused`), the one original
+/// attachment simply keeps serving. Only a broken socket (a write timeout)
+/// may drop the connection.
 #[test]
-fn request_timeout_closes_the_old_attachment_before_reconnecting() {
+fn request_timeout_keeps_the_one_exclusive_attachment() {
     let _home = home_lock();
-    let root = scratch("timeout-release-attachment");
+    let root = scratch("timeout-keeps-attachment");
     let endpoint = root.join("endpoint");
     let door = FakeDoor::start(&endpoint);
-    // The server keeps the exclusive attachment until it has processed EOF,
-    // and that processing takes a moment. The client must close the old socket
-    // before its backoff wait so the reconnect cannot race into
-    // gui-already-attached (which would be a permanent AttachRefused).
+    // The server would keep the exclusive attachment for a while after an EOF,
+    // so any reconnect here would race into `gui-already-attached`.
     door.delay_detach(Duration::from_millis(30));
     door.delay_command("status", Duration::from_millis(250));
     let timing = Timing {
@@ -1081,19 +1159,27 @@ fn request_timeout_closes_the_old_attachment_before_reconnecting() {
         retry: Duration::from_millis(70),
     };
     let (runtime, sender, events) = attach_with_events(&door, timing);
+    let attachments_before = door.attached_connection_count();
+    let attach_requests_before = door.request_count("gui-attach");
     let error = sender
         .status()
         .recv_blocking()
         .expect_err("status times out");
     assert!(matches!(error, ClientError::Timeout), "got {error:?}");
-    wait_state(&events, |state| matches!(state, ClientState::Timeout));
-    // Pre-fix this can only see AttachRefused forever; the old connection is
-    // alive during the backoff and its attachment slot is still held.
-    wait_state(&events, |state| matches!(state, ClientState::Attached));
-    assert_eq!(door.attached_connection_count(), 1);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        door.request_count("gui-attach"),
+        attach_requests_before,
+        "a request timeout never tears down and re-attaches the door"
+    );
+    assert_eq!(
+        door.attached_connection_count(),
+        attachments_before,
+        "the one exclusive attachment is still held by the same connection"
+    );
     assert!(
         sender.settings().recv_blocking().is_ok(),
-        "reattached client works"
+        "the original attachment still answers requests"
     );
     stop_runtime(runtime, &events);
 }

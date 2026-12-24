@@ -35,7 +35,7 @@ pub(crate) fn launch_spec() -> LaunchSpec {
         env: launch_env,
         readiness: Readiness::LaunchCredential,
         timeout: Duration::from_secs(40),
-        attach_healthy: false,
+        auth_timeout: Duration::ZERO,
         capture_line: Some(|line| crate::dsh::token_from_line(line).map(str::to_string)),
         timeout_message: "dsh web did not print its URL within 40 s.",
     }

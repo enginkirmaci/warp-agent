@@ -158,7 +158,7 @@ fn registry() -> (HarnessRegistry, HarnessId) {
                 env: fake_env,
                 readiness: Readiness::HttpHealth,
                 timeout: Duration::from_millis(50),
-                attach_healthy: false,
+                auth_timeout: Duration::ZERO,
                 capture_line: None,
                 timeout_message: "fake managed child did not start",
             }),

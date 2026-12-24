@@ -518,6 +518,12 @@ fn a_dead_backend_settles_the_run_instead_of_parking_the_client() {
         }),
     );
     let run = answer["run"].as_str().expect("run id").to_string();
+    // let the run reach the adapter before the fake child "dies": an
+    // accepted/sent run is attached to the dead instance, while a still-queued
+    // follow-up is deliberately reused on the replacement (ADR-style rule)
+    wait_run(&mut wire, &run, "a sent turn", |run| {
+        run["sent"].as_bool().unwrap_or(false)
+    });
     // the fake child dies under the running turn
     env.send(HarnessEvent::Exited);
     let snapshot = wait_run(&mut wire, &run, "a terminal failure", |run| {

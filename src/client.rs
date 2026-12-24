@@ -38,7 +38,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -57,13 +57,20 @@ pub fn endpoint_dir() -> PathBuf {
 
 /// Timing for one connection attempt and its requests. Probes pass fast
 /// clocks so retries and timeouts cost milliseconds rather than seconds.
+///
+/// The defaults are sized for a cold Windows machine on which the runtime's
+/// first harness start (and its interactive login) can take tens of seconds:
+/// a slow handshake or answer must not be mistaken for a dead door.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
     /// One absolute deadline for the whole connect/auth welcome/protocol-4
     /// ping/`gui-attach` handshake attempt (each operation gets the remaining
     /// time; pushes before the ping answer cannot extend it).
     pub connect: Duration,
-    /// One request/answer (including `gui-attach`).
+    /// One request/answer. A request that exceeds it fails **only that
+    /// request**; the attached connection stays up. Calls that can trigger a
+    /// cold harness start override it with one of the `*_CALL_TIMEOUT`
+    /// budgets below.
     pub call: Duration,
     /// Backoff before retrying a transient connect/auth/timeout loss.
     pub retry: Duration,
@@ -72,18 +79,27 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            connect: Duration::from_secs(2),
-            call: Duration::from_secs(10),
+            connect: Duration::from_secs(6),
+            call: Duration::from_secs(30),
             retry: Duration::from_millis(250),
         }
     }
 }
 
-/// Catalog reads may wait for an opencode v1 server to start (its own start
-/// deadline is 25 s). Give those two calls enough headroom that a new chat on
-/// a cold workspace does not tear down the GUI connection and cascade every
-/// status, ask and run snapshot into a timeout.
-pub const CATALOG_CALL_TIMEOUT: Duration = Duration::from_secs(35);
+/// The budget for one call that can trigger a harness cold start. A Windows
+/// machine whose opencode v1 waits for an interactive browser login can spend
+/// tens of seconds before the first answer, so the generic [`Timing::call`]
+/// (30 s) is not enough for the calls that are the first to wake a harness.
+pub const COLD_START_CALL_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The models/agents catalogue read. It is a cold-start call too: a v1 server
+/// that has not started yet is started by this request (its normal start
+/// deadline is 60 s, and an interactive login step adds its own grace).
+pub const CATALOG_CALL_TIMEOUT: Duration = COLD_START_CALL_TIMEOUT;
+
+/// `run-prompt` is a cold-start call: the runtime starts the harness before it
+/// can admit the turn, so a cold first message must not time out.
+pub const RUN_PROMPT_CALL_TIMEOUT: Duration = COLD_START_CALL_TIMEOUT;
 
 /// Named connection/lifecycle state of the adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,9 +120,11 @@ pub enum ClientState {
     /// The door rejected the published endpoint token; retried, re-reading the
     /// endpoint files, so a token rotation can recover.
     AuthRefused,
-    /// Connect/auth/ping/attach/request hit its deadline. Connection-attempt
-    /// timeouts retry; a request timeout fails that request and drops the
-    /// connection so a late answer cannot desynchronize the stream.
+    /// The connect/auth/ping/attach handshake (or a write to a broken socket)
+    /// hit its deadline. Handshake timeouts retry; a request that exceeds its
+    /// own deadline does **not** produce this state — it fails only that
+    /// request with [`ClientError::Timeout`] and the connection stays
+    /// attached.
     Timeout,
     /// The host sent `subscribe-closed` (graceful shutdown). Intentional:
     /// automatic retries stop until an explicit reconnect.
@@ -376,8 +394,9 @@ pub enum ClientCommand {
         command: String,
         params: Value,
         reply: async_channel::Sender<Result<Value, ClientError>>,
-        /// Per-request override of [`Timing::call`]; catalog reads use the
-        /// longer startup headroom without extending every other request.
+        /// Per-request override of [`Timing::call`]. Catalogue reads, harness
+        /// calls and prompts use the long cold-start budgets without extending
+        /// every other request.
         timeout: Option<Duration>,
     },
     /// Close the current connection and reconnect/reattach now (or retry
@@ -486,7 +505,11 @@ impl ClientSender {
     /// durable `run` id (and initial state). The adapter never retries or
     /// re-sends this request on reconnect.
     pub fn run_prompt(&self, request: RunPrompt) -> ClientReply {
-        self.request("run-prompt", request.to_params())
+        self.send_request_with_timeout(
+            "run-prompt",
+            request.to_params(),
+            Some(RUN_PROMPT_CALL_TIMEOUT),
+        )
     }
 
     pub fn cancel(&self, run: &str) -> ClientReply {
@@ -513,8 +536,14 @@ impl ClientSender {
     }
 
     /// Low-level harness-namespace call; the payload is the method's answer.
+    /// This is a cold-start budget call: a harness namespace request may be
+    /// the one that starts a stopped harness.
     pub fn harness_call(&self, method: &str, params: Value) -> ClientReply {
-        self.request("harness", json!({"method": method, "params": params}))
+        self.send_request_with_timeout(
+            "harness",
+            json!({"method": method, "params": params}),
+            Some(COLD_START_CALL_TIMEOUT),
+        )
     }
 
     /// A harness call that may wait for a cold harness start, such as the
@@ -532,6 +561,9 @@ impl ClientSender {
         )
     }
 
+    /// One harness-namespace call on the cold-start budget
+    /// ([`COLD_START_CALL_TIMEOUT`]): a session/transcript/permissions read is
+    /// often the first request that wakes a stopped harness.
     pub fn sessions(&self, harness: Option<&str>) -> ClientReply {
         let mut params = Map::new();
         if let Some(harness) = harness {
@@ -540,6 +572,7 @@ impl ClientSender {
         self.harness_call("sessions", Value::Object(params))
     }
 
+    /// See [`Self::sessions`]: a cold-start budget harness call.
     pub fn session(&self, session: &str, harness: Option<&str>) -> ClientReply {
         let mut params = Map::new();
         if let Some(harness) = harness {
@@ -549,6 +582,7 @@ impl ClientSender {
         self.harness_call("session", Value::Object(params))
     }
 
+    /// See [`Self::sessions`]: a cold-start budget harness call.
     pub fn permissions(&self, harness: &str, session: &str) -> ClientReply {
         self.harness_call(
             "permissions",
@@ -556,12 +590,14 @@ impl ClientSender {
         )
     }
 
+    /// See [`Self::sessions`]: a cold-start budget harness call.
     pub fn forms(&self, harness: &str, session: &str) -> ClientReply {
         self.harness_call("forms", json!({"harness": harness, "session": session}))
     }
 
     /// Manual permission reply through the harness namespace. The adapter
     /// never calls this on its own (no auto-answer/auto-allow/arming).
+    /// A cold-start budget harness call: the harness must be awake to answer.
     pub fn reply_permission(
         &self,
         harness: &str,
@@ -581,6 +617,7 @@ impl ClientSender {
     }
 
     /// Manual question/form reply through the harness namespace.
+    /// A cold-start budget harness call: the harness must be awake to answer.
     pub fn reply_form(
         &self,
         harness: &str,
@@ -720,6 +757,10 @@ enum SessionEnd {
 struct PendingRequest {
     reply: async_channel::Sender<Result<Value, ClientError>>,
     deadline: tokio::time::Instant,
+    /// Wire command (for timeout diagnostics).
+    command: String,
+    /// The request's own budget, for the timeout log line.
+    timeout: Duration,
 }
 
 async fn drive_with(
@@ -728,12 +769,28 @@ async fn drive_with(
     commands: async_channel::Receiver<ClientCommand>,
     timing: Timing,
 ) {
+    // A host that is down retries every `Timing::retry`; logging each attempt
+    // would flood the shared log. A failure is logged when it changes, or at
+    // most once per interval while the same failure repeats.
+    let mut last_failure: Option<(String, Instant)> = None;
+    let mut last_attach: Option<Instant> = None;
     loop {
         if !emit(&events, ClientEvent::State(ClientState::Connecting)).await {
             return;
         }
         match connect_and_attach(&endpoint, &timing).await {
             Ok(mut connection) => {
+                if last_attach.is_none_or(|at| at.elapsed() >= FAILURE_LOG_INTERVAL) {
+                    if last_failure.is_some() {
+                        tracing::info!("runtime client reattached");
+                    } else {
+                        tracing::info!("runtime client attached");
+                    }
+                    last_attach = Some(Instant::now());
+                }
+                // The recovery is logged; the next loss starts a fresh
+                // failure signature.
+                last_failure = None;
                 if !emit(&events, ClientEvent::State(ClientState::Attached)).await {
                     return;
                 }
@@ -744,12 +801,19 @@ async fn drive_with(
                 // the retry race into gui-already-attached.
                 connection.close().await;
                 match end {
-                    SessionEnd::Stopped => return,
+                    SessionEnd::Stopped => {
+                        tracing::debug!("runtime client stopped");
+                        return;
+                    }
                     SessionEnd::Reconnect => {
                         tokio::time::sleep(timing.retry.max(Duration::from_millis(1))).await;
                         continue;
                     }
                     SessionEnd::Shutdown { reason } => {
+                        tracing::info!(
+                            reason = reason.as_deref().unwrap_or("the host shut down"),
+                            "runtime host shut down"
+                        );
                         if !emit(&events, ClientEvent::State(ClientState::Shutdown)).await {
                             return;
                         }
@@ -770,6 +834,7 @@ async fn drive_with(
                     }
                     SessionEnd::Disconnected { reason } => {
                         let state = ClientState::Disconnected { reason };
+                        log_connect_failure(&mut last_failure, &state);
                         if !emit(&events, ClientEvent::State(state.clone())).await {
                             return;
                         }
@@ -779,6 +844,8 @@ async fn drive_with(
                     }
                     SessionEnd::TimedOut => {
                         let state = ClientState::Timeout;
+                        // The write timeout that ended the connection was
+                        // logged in `serve_attached` with its command/budget.
                         if !emit(&events, ClientEvent::State(state.clone())).await {
                             return;
                         }
@@ -789,6 +856,7 @@ async fn drive_with(
                 }
             }
             Err(state) => {
+                log_connect_failure(&mut last_failure, &state);
                 if !emit(&events, ClientEvent::State(state.clone())).await {
                     return;
                 }
@@ -814,6 +882,55 @@ async fn drive_with(
                 }
             }
         }
+    }
+}
+
+/// How often a repeated connect failure is re-logged.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Log a connect/handshake failure or an unexpected disconnect once per
+/// distinct failure, and at most once per [`FAILURE_LOG_INTERVAL`] while the
+/// same failure repeats. Retryable failures are warnings; refusals that stop
+/// the automatic retry are errors.
+fn log_connect_failure(last: &mut Option<(String, Instant)>, state: &ClientState) {
+    let now = Instant::now();
+    let detail = state_detail(state);
+    let signature = format!("{}:{detail}", state.name());
+    if last.as_ref().is_some_and(|(previous, at)| {
+        previous == &signature && now.duration_since(*at) < FAILURE_LOG_INTERVAL
+    }) {
+        return;
+    }
+    match state {
+        ClientState::Disconnected { .. } | ClientState::Timeout | ClientState::AuthRefused => {
+            tracing::warn!(
+                state = state.name(),
+                detail = %detail,
+                "runtime client connect/attach failed; retrying"
+            );
+        }
+        _ => {
+            tracing::error!(
+                state = state.name(),
+                detail = %detail,
+                "runtime client cannot attach"
+            );
+        }
+    }
+    *last = Some((signature, now));
+}
+
+/// The human/diagnostic detail of a state, including the reason fields that
+/// `ClientState`'s short `Display` intentionally omits.
+fn state_detail(state: &ClientState) -> String {
+    match state {
+        ClientState::Disconnected { reason } => format!("disconnected: {reason}"),
+        ClientState::AttachRefused { reason } => format!("attach-refused: {reason}"),
+        ClientState::OldOwner {
+            version: Some(version),
+        } => format!("old-owner: protocol {version}"),
+        ClientState::OldOwner { version: None } => "old-owner: unknown protocol".into(),
+        _ => state.name().to_string(),
     }
 }
 
@@ -1139,9 +1256,36 @@ async fn serve_attached(
         .call
         .min(Duration::from_millis(50))
         .max(Duration::from_millis(1));
+    // One persistent tick rather than a fresh sleep re-created after every
+    // frame: under a stream of pushes a re-created sleep could starve the
+    // deadline check. The tick is polled first, so a due deadline is honoured
+    // even while frames are ready.
+    let mut tick_deadline = tokio::time::Instant::now() + tick;
     loop {
         tokio::select! {
             biased;
+            _ = tokio::time::sleep_until(tick_deadline) => {
+                tick_deadline = tokio::time::Instant::now() + tick;
+                let now = tokio::time::Instant::now();
+                let expired: Vec<u64> = pending
+                    .iter()
+                    .filter(|(_, request)| now >= request.deadline)
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in expired {
+                    if let Some(request) = pending.remove(&id) {
+                        tracing::warn!(
+                            command = %request.command,
+                            timeout_ms = request.timeout.as_millis() as u64,
+                            "runtime request timed out; failing only that request"
+                        );
+                        let _ = request.reply.try_send(Err(ClientError::Timeout));
+                    }
+                }
+                // A request deadline is local to its request. The attached
+                // connection keeps serving every other pending request; a late
+                // answer for the expired id is dropped by handle_incoming.
+            }
             command = commands.recv() => {
                 let Ok(command) = command else {
                     fail_pending(&mut pending, ClientError::Disconnected("client runtime stopped".into()));
@@ -1149,6 +1293,10 @@ async fn serve_attached(
                 };
                 match command {
                     ClientCommand::Reconnect => {
+                        tracing::info!(
+                            pending = pending.len(),
+                            "runtime client reconnecting on request"
+                        );
                         fail_pending(&mut pending, ClientError::Disconnected("client reconnecting".into()));
                         return SessionEnd::Reconnect;
                     }
@@ -1169,10 +1317,20 @@ async fn serve_attached(
                                     (ClientError::Disconnected(reason.clone()), false)
                                 }
                             };
+                            if timed_out {
+                                // A write that cannot complete means the
+                                // socket is broken: unlike a request deadline
+                                // this still drops the connection.
+                                tracing::warn!(
+                                    command = %command,
+                                    timeout_ms = call_timeout.as_millis() as u64,
+                                    "runtime request write timed out; dropping the connection"
+                                );
+                            }
                             let _ = reply.try_send(Err(error));
                             fail_pending(
                                 &mut pending,
-                                ClientError::Disconnected("connection closed".into()),
+                                ClientError::Disconnected("door write failed".into()),
                             );
                             return if timed_out {
                                 SessionEnd::TimedOut
@@ -1185,6 +1343,8 @@ async fn serve_attached(
                         pending.insert(id, PendingRequest {
                             reply,
                             deadline: tokio::time::Instant::now() + call_timeout,
+                            command,
+                            timeout: call_timeout,
                         });
                     }
                 }
@@ -1202,23 +1362,6 @@ async fn serve_attached(
                 };
                 fail_pending(&mut pending, ClientError::Disconnected(reason.clone()));
                 return SessionEnd::Disconnected { reason };
-            }
-            _ = tokio::time::sleep(tick) => {
-                let now = tokio::time::Instant::now();
-                let expired: Vec<u64> = pending
-                    .iter()
-                    .filter(|(_, request)| now >= request.deadline)
-                    .map(|(id, _)| *id)
-                    .collect();
-                if !expired.is_empty() {
-                    for id in expired {
-                        if let Some(request) = pending.remove(&id) {
-                            let _ = request.reply.try_send(Err(ClientError::Timeout));
-                        }
-                    }
-                    fail_pending(&mut pending, ClientError::Disconnected("connection closed after request timeout".into()));
-                    return SessionEnd::TimedOut;
-                }
             }
         }
     }
@@ -1246,6 +1389,9 @@ async fn handle_incoming(
             };
             let _ = request.reply.try_send(result);
         }
+        // The id is unknown (typically a late answer to a request whose own
+        // deadline already expired). It is not a push: drop it silently so it
+        // can never desynchronize the event stream.
         return None;
     }
     value.get("event")?;

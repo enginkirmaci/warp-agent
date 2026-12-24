@@ -471,11 +471,19 @@ pub struct Store {
     runtime_opening_sessions: HashSet<String>,
     runtime_attached: bool,
     /// Snapshot reconciliation gate: live Push and Ask events are buffered in
-    /// wire order until the fresh status/settings/runs snapshots are applied,
-    /// then replayed (never dropped/reordered).
+    /// wire order until the fresh settings/status/asks/runs (fast state)
+    /// snapshot is applied, then replayed (never dropped/reordered). The
+    /// models/agents catalogues are deliberately outside this gate: they are
+    /// fetched afterwards on their own worker.
     runtime_reconciling: bool,
     runtime_pending_events: Vec<RuntimeBufferedEvent>,
     runtime_replaying_pushes: bool,
+    /// The independent initial catalogue fetch (models then agents) is in
+    /// flight; its two answers are tracked so a probe can wait for a
+    /// deterministic attach. Never gates live events.
+    runtime_catalogs_in_flight: bool,
+    runtime_catalogs_models: bool,
+    runtime_catalogs_agents: bool,
     /// Last runtime settings/ask failure, surfaced by the UI/tests.
     pub last_runtime_error: Option<String>,
     /// The UI's end of the Flow client on the GUI's own background runtime.
@@ -632,16 +640,18 @@ pub enum RuntimeBufferedEvent {
     },
 }
 
-/// Ordered protocol-4 snapshots fetched on one worker: status first (so
-/// external ownership is known before filtering), subscribe before the slow
-/// models/asks/runs fetches, and runs last (newest-first). Live Push/Ask
-/// events are buffered by the Store until this bundle is applied.
+/// The fast half of the protocol-4 snapshots, fetched on one worker: settings
+/// then status (so external ownership is known before filtering), subscribe
+/// before the asks/runs fetches, and runs last (newest-first). Live Push/Ask
+/// events are buffered by the Store until this bundle is applied. The models
+/// and agents catalogues are deliberately absent: they are fetched afterwards
+/// on an independent worker and delivered as
+/// `RuntimeOutcome::Models`/`Agents`, so a cold or failing harness cannot hold
+/// this state hostage.
 pub struct RuntimeSnapshots {
     pub subscribe: Result<serde_json::Value, crate::client::ClientError>,
     pub settings: Result<serde_json::Value, crate::client::ClientError>,
     pub status: Result<serde_json::Value, crate::client::ClientError>,
-    pub models: Result<serde_json::Value, crate::client::ClientError>,
-    pub agents: Result<serde_json::Value, crate::client::ClientError>,
     pub asks: Result<serde_json::Value, crate::client::ClientError>,
     pub runs: Result<serde_json::Value, crate::client::ClientError>,
 }
@@ -696,9 +706,16 @@ enum RuntimeOutcome {
     },
     Models {
         result: Result<serde_json::Value, crate::client::ClientError>,
+        /// Part of the attach/reconnect catalogue fetch rather than an
+        /// explicit refresh: it must not clear or overwrite a refresh the
+        /// person started while it was in flight.
+        initial: bool,
     },
     Agents {
         result: Result<serde_json::Value, crate::client::ClientError>,
+        /// Set alongside the models outcome's `initial` flag: part of the
+        /// attach/reconnect catalogue fetch, not a person's explicit refresh.
+        initial: bool,
     },
     AskReply {
         kind: &'static str,
@@ -730,7 +747,7 @@ enum RuntimeOutcome {
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
     Snapshots {
-        result: Result<RuntimeSnapshots, String>,
+        snapshots: RuntimeSnapshots,
     },
     Ensure {
         result: Result<(), String>,
@@ -892,6 +909,9 @@ impl Store {
             runtime_reconciling: false,
             runtime_pending_events: Vec::new(),
             runtime_replaying_pushes: false,
+            runtime_catalogs_in_flight: false,
+            runtime_catalogs_models: false,
+            runtime_catalogs_agents: false,
             last_runtime_error: None,
             flow_tx,
             flow_runtime: None,
@@ -4206,6 +4226,13 @@ mod harness_settings_tests {
         store.read_with(cx, |store, _| {
             assert!(!store.harness_id_enabled("opencode"));
             assert_eq!(store.settings.default_harness, HarnessId::from("dsh"));
+        });
+        store.update(cx, |store, cx| {
+            // the flow-only profile is enabled by default too; turn it off so
+            // dsh is the last enabled harness
+            store
+                .set_harness_enabled("opencode-v2-flow", false, cx)
+                .expect("the flow profile can be disabled while dsh is on");
         });
         store.update(cx, |store, cx| {
             assert!(store.set_harness_enabled("dsh", false, cx).is_err());

@@ -12,6 +12,7 @@ use anyhow::{Context as _, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -222,10 +223,12 @@ impl ServerProcess {
         }
     }
 
-    /// Launch the managed child (or attach to an already healthy one) and
-    /// wait for it to become reachable. The descriptor's [`LaunchSpec`] owns
-    /// everything harness-specific: arguments, environment, what "up" means
-    /// and how long to wait.
+    /// Launch the managed child and wait for it to become reachable. The
+    /// descriptor's [`LaunchSpec`] owns everything harness-specific: arguments,
+    /// environment, what "up" means and how long to wait. Each launch gets a
+    /// fresh loopback port of its own, so there is never an existing server to
+    /// attach to; a child whose endpoint reports an interactive login instead
+    /// keeps waiting inside `auth_timeout` rather than being killed.
     pub async fn start(
         spec: LaunchSpec,
         executable: &str,
@@ -234,26 +237,6 @@ impl ServerProcess {
         on_log: impl Fn(String) + Clone + Send + Sync + 'static,
     ) -> Result<Self> {
         let base_url = format!("http://127.0.0.1:{port}");
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()?;
-        // a launch credential is per-process: an existing server cannot be
-        // attached to (its credential is unknowable), always spawn our own
-        if spec.attach_healthy && is_healthy(&client, &base_url).await {
-            tracing::info!("attached to a healthy server at {base_url}");
-            on_log(format!("attaching to a healthy server at {base_url}"));
-            let child: Arc<Mutex<Option<tokio::process::Child>>> = Arc::new(Mutex::new(None));
-            let exit_probe = ExitProbe::new(Arc::clone(&child), None);
-            return Ok(ServerProcess {
-                base_url,
-                token: None,
-                child,
-                exit_probe,
-                identity: None,
-                adopted: None,
-            });
-        }
-
         let mut command = tokio::process::Command::new(executable);
         command.args((spec.args)(port)).envs((spec.env)());
         command
@@ -301,8 +284,17 @@ impl ServerProcess {
         // some children print a launch credential on stdout; the wait loop
         // below polls it
         let token_slot = Arc::new(Mutex::new(None::<String>));
-        // stream stdout/stderr into the log
-        let log = std::sync::Arc::new(on_log);
+        // stream stdout/stderr into the log; a line announcing a login page
+        // also latches the interactive-login hint the readiness loop uses to
+        // keep the still-alive child waiting for the human
+        let login_hint = Arc::new(AtomicBool::new(false));
+        let hint_sink = Arc::clone(&login_hint);
+        let log = std::sync::Arc::new(move |line: String| {
+            if looks_like_login(&line) {
+                hint_sink.store(true, Ordering::SeqCst);
+            }
+            on_log(line);
+        });
         if let Some(stdout) = child.stdout.take() {
             let log = log.clone();
             let token_slot = Arc::clone(&token_slot);
@@ -341,10 +333,36 @@ impl ServerProcess {
 
         let child = Arc::new(Mutex::new(Some(child)));
         let deadline = std::time::Instant::now() + spec.timeout;
+        let auth_grace = spec.auth_timeout;
+        let mut auth_deadline: Option<std::time::Instant> = None;
+        let mut login_detail: Option<String> = None;
         let token = loop {
-            if std::time::Instant::now() >= deadline {
-                tracing::warn!("{}", spec.timeout_message);
-                return Err(anyhow!("{}", spec.timeout_message));
+            let now = std::time::Instant::now();
+            if let Some(until) = auth_deadline {
+                if now >= until {
+                    let detail = login_detail.clone().unwrap_or_else(|| {
+                        "opencode requires an interactive login before it becomes healthy".into()
+                    });
+                    tracing::warn!(
+                        detail = %detail,
+                        "opencode login was not completed in time"
+                    );
+                    return Err(anyhow!(
+                        "auth-required: {detail} (waited {} s for the login page)",
+                        auth_grace.as_secs()
+                    ));
+                }
+            } else if now >= deadline {
+                if auth_grace > Duration::ZERO && login_hint.load(Ordering::SeqCst) {
+                    tracing::info!(
+                        "opencode is waiting for an interactive login; keeping the live child for up to {} s",
+                        auth_grace.as_secs()
+                    );
+                    auth_deadline = Some(now + auth_grace);
+                } else {
+                    tracing::warn!("{}", spec.timeout_message);
+                    return Err(anyhow!("{}", spec.timeout_message));
+                }
             }
             {
                 let mut guard = child.lock().expect("child lock");
@@ -356,11 +374,36 @@ impl ServerProcess {
                 }
             }
             match spec.readiness {
-                Readiness::HttpHealth => {
-                    if is_healthy(&client, &base_url).await {
-                        break None;
+                Readiness::HttpHealth => match probe_health(&base_url).await {
+                    HealthProbe::Ready => break None,
+                    HealthProbe::AuthRequired(detail) => {
+                        if auth_grace == Duration::ZERO {
+                            tracing::warn!(%detail, "opencode requires an interactive login");
+                            return Err(anyhow!("auth-required: {detail}"));
+                        }
+                        if auth_deadline.is_none() {
+                            tracing::info!(
+                                %detail,
+                                "opencode is waiting for an interactive login; keeping the live child for up to {} s",
+                                auth_grace.as_secs()
+                            );
+                            auth_deadline = Some(std::time::Instant::now() + auth_grace);
+                        }
+                        login_detail = Some(detail);
                     }
-                }
+                    HealthProbe::Unavailable => {
+                        if auth_grace > Duration::ZERO
+                            && auth_deadline.is_none()
+                            && login_hint.load(Ordering::SeqCst)
+                        {
+                            tracing::info!(
+                                "opencode is waiting for an interactive login; keeping the live child for up to {} s",
+                                auth_grace.as_secs()
+                            );
+                            auth_deadline = Some(std::time::Instant::now() + auth_grace);
+                        }
+                    }
+                },
                 Readiness::LaunchCredential => {
                     let found = token_slot.lock().expect("launch credential").clone();
                     if let Some(found) = found {
@@ -1868,15 +1911,115 @@ fn pidfd_signal(handle: &std::os::fd::OwnedFd, signal: libc::c_int) -> std::io::
     }
 }
 
-pub(crate) async fn is_healthy(client: &reqwest::Client, base_url: &str) -> bool {
-    matches!(
-        client
-            .get(format!("{base_url}/global/health"))
-            .timeout(std::time::Duration::from_secs(5))
-            .send()
-            .await,
-        Ok(resp) if resp.status().is_success()
-    )
+/// What one `/global/health` probe says about a managed server.
+///
+/// The company opencode build can send the browser through an interactive
+/// authentication page before it serves requests; while that is pending the
+/// health route is not a JSON health document (401/403, a redirect to the
+/// login page, or an HTML login page). Keeping this a named outcome lets the
+/// readiness loop wait for the human instead of treating the server as dead,
+/// and lets the adapter report `auth-required` instead of a generic failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HealthProbe {
+    Ready,
+    AuthRequired(String),
+    Unavailable,
+}
+
+/// A no-redirect probe client: the login redirect itself is the evidence, so
+/// following it would hide the difference between the health document and an
+/// HTML login page.
+fn health_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+/// Best-effort signal that a line announces an interactive login: the
+/// company opencode build may print or open an authentication URL before it
+/// serves health. Only used to extend the wait for a still-alive child, never
+/// to change a healthy result.
+pub(crate) fn looks_like_login(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "login",
+        "log in",
+        "sign in",
+        "signin",
+        "authenticate",
+        "authentication",
+        "oauth",
+        "authorize",
+        "authorization",
+        "not authenticated",
+        "unauthorized",
+        "auth-required",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// One low-cost `/global/health` probe, distinguishing a healthy JSON health
+/// document from an interactive login gate. Never panics or creates a child.
+pub(crate) async fn probe_health(base_url: &str) -> HealthProbe {
+    let response = match health_http_client()
+        .get(format!("{base_url}/global/health"))
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return HealthProbe::Unavailable,
+    };
+    let status = response.status();
+    if status.is_success() {
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.contains("json") || content_type.is_empty() {
+            return HealthProbe::Ready;
+        }
+        let body = response.text().await.unwrap_or_default();
+        if content_type.contains("html")
+            || body.to_ascii_lowercase().contains("<html")
+            || looks_like_login(&body)
+        {
+            return HealthProbe::AuthRequired(
+                "opencode redirected the health probe to an authentication page; finish the login page in the browser".into(),
+            );
+        }
+        return HealthProbe::Ready;
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return HealthProbe::AuthRequired(format!(
+            "opencode asked for authentication (HTTP {}) before serving requests; finish the login page in the browser",
+            status.as_u16()
+        ));
+    }
+    if status.is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if looks_like_login(location) || location.to_ascii_lowercase().contains("/auth") {
+            return HealthProbe::AuthRequired(
+                "opencode redirected the health probe to its authentication page; finish the login page in the browser".into(),
+            );
+        }
+    }
+    HealthProbe::Unavailable
 }
 
 /// The registry's per-workspace harness, which this client module serves.
@@ -1929,7 +2072,13 @@ impl ApiClient {
     /// One low-cost `/global/health` probe, used by the harness adapter's
     /// health poll and its reconnect gate.
     pub async fn healthy(&self) -> bool {
-        is_healthy(&self.rest, &self.base_url).await
+        matches!(self.health_probe().await, HealthProbe::Ready)
+    }
+
+    /// The named form of [`Self::healthy`]: healthy, waiting for an
+    /// interactive login, or unreachable.
+    pub(crate) async fn health_probe(&self) -> HealthProbe {
+        probe_health(&self.base_url).await
     }
 
     /// Create a server session. `title` rides only when the caller has a real
@@ -2650,6 +2799,252 @@ mod tests {
         assert_eq!(decode_base64("not*base64"), None);
     }
 
+    fn health_server(
+        status: &'static str,
+        headers: &'static str,
+        body: &'static str,
+    ) -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn the_health_probe_names_a_login_page_instead_of_calling_it_healthy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let ready = health_server(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"{"healthy":true}"#,
+            );
+            assert_eq!(probe_health(&ready).await, HealthProbe::Ready);
+
+            let unauthorized = health_server(
+                "401 Unauthorized",
+                "Content-Type: application/json\r\n",
+                r#"{"error":"login required"}"#,
+            );
+            assert!(
+                matches!(probe_health(&unauthorized).await, HealthProbe::AuthRequired(_)),
+                "401 means a human login is pending"
+            );
+
+            let redirect = health_server(
+                "302 Found",
+                "Location: https://login.example.test/signin\r\n",
+                "",
+            );
+            assert!(
+                matches!(probe_health(&redirect).await, HealthProbe::AuthRequired(_)),
+                "a redirect to a login page is not a health document"
+            );
+
+            let login_page = health_server(
+                "200 OK",
+                "Content-Type: text/html\r\n",
+                "<html><body>Sign in to continue</body></html>",
+            );
+            assert!(
+                matches!(probe_health(&login_page).await, HealthProbe::AuthRequired(_)),
+                "an HTML login page on the health route is not healthy"
+            );
+
+            let missing = format!("http://127.0.0.1:{}", find_free_port().expect("port"));
+            assert_eq!(probe_health(&missing).await, HealthProbe::Unavailable);
+        });
+    }
+
+    #[test]
+    fn login_hints_recognise_authentication_lines() {
+        for line in [
+            "Open http://127.0.0.1:4096/login to authenticate",
+            "Please sign in through the company SSO",
+            "login required: run `opencode auth login`",
+            "OAuth callback listening on http://127.0.0.1:4097",
+        ] {
+            assert!(looks_like_login(line), "expected a login hint: {line}");
+        }
+        for line in [
+            "listening on http://127.0.0.1:4096",
+            "GET /session 200",
+            "model catalog loaded",
+        ] {
+            assert!(!looks_like_login(line), "not a login hint: {line}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    static AUTH_NODE_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    #[cfg(target_os = "linux")]
+    static AUTH_NODE_NEVER_SCRIPT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    static AUTH_NODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    fn auth_node_args(port: u16) -> Vec<String> {
+        let script = AUTH_NODE_SCRIPT.get().expect("script path");
+        vec![
+            script.to_string_lossy().into_owned(),
+            "--port".into(),
+            port.to_string(),
+        ]
+    }
+
+    #[cfg(target_os = "linux")]
+    fn auth_node_never_args(port: u16) -> Vec<String> {
+        let script = AUTH_NODE_NEVER_SCRIPT.get().expect("script path");
+        vec![
+            script.to_string_lossy().into_owned(),
+            "--port".into(),
+            port.to_string(),
+        ]
+    }
+
+    /// A child whose health route answers 401 for a while and then becomes a
+    /// JSON health document survives the plain readiness deadline and starts
+    /// once the human "finishes the login". Without the auth grace the 100 ms
+    /// normal timeout would have killed it before it could ever become ready.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_interactive_login_keeps_the_live_child_past_the_normal_deadline() {
+        let _guard = AUTH_NODE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-auth-grace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-auth-fake.js");
+        std::fs::write(
+            &script,
+            "const http=require('http'); const p=Number(process.argv[process.argv.indexOf('--port')+1]); const t0=Date.now(); http.createServer((req,res)=>{ if(req.url==='/global/health'){ if(Date.now()-t0 < 1200){ res.writeHead(401,{'content-type':'application/json'}); res.end('{\"error\":\"login required\"}'); } else { res.writeHead(200,{'content-type':'application/json'}); res.end('{}'); } } else { res.writeHead(404); res.end(); } }).listen(p,'127.0.0.1'); setInterval(()=>{},1000);\n",
+        )
+        .expect("script");
+        let _ = AUTH_NODE_SCRIPT.set(script);
+        let port = find_free_port().expect("port");
+        let spec = LaunchSpec {
+            args: auth_node_args,
+            env: || Vec::new(),
+            readiness: Readiness::HttpHealth,
+            timeout: Duration::from_millis(800),
+            auth_timeout: Duration::from_secs(3),
+            capture_line: None,
+            timeout_message: "auth fake did not start",
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = std::time::Instant::now();
+        let mut process = runtime
+            .block_on(ServerProcess::start(
+                spec,
+                "node",
+                &root.to_string_lossy(),
+                port,
+                |_| {},
+            ))
+            .expect("the login page does not kill the child at the normal deadline");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "the child was waited for through the login page"
+        );
+        assert!(matches!(
+            runtime.block_on(probe_health(&process.base_url)),
+            HealthProbe::Ready
+        ));
+        process.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A child that never finishes its login is reported as `auth-required`
+    /// (not the generic readiness timeout), so status, the GUI and the doctor
+    /// can name the actionable state.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unfinished_login_surfaces_as_auth_required() {
+        let _guard = AUTH_NODE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        require_node_runtime();
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-oc-auth-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        let script = root.join("opencode-auth-never.js");
+        std::fs::write(
+            &script,
+            "const http=require('http'); const p=Number(process.argv[process.argv.indexOf('--port')+1]); http.createServer((req,res)=>{ if(req.url==='/global/health'){ res.writeHead(401,{'content-type':'application/json'}); res.end('{\"error\":\"login required\"}'); } else { res.writeHead(404); res.end(); } }).listen(p,'127.0.0.1'); setInterval(()=>{},1000);\n",
+        )
+        .expect("script");
+        let _ = AUTH_NODE_NEVER_SCRIPT.set(script);
+        let port = find_free_port().expect("port");
+        let spec = LaunchSpec {
+            args: auth_node_never_args,
+            env: || Vec::new(),
+            readiness: Readiness::HttpHealth,
+            timeout: Duration::from_millis(800),
+            auth_timeout: Duration::from_millis(400),
+            capture_line: None,
+            timeout_message: "auth fake did not start",
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let started = std::time::Instant::now();
+        let error = match runtime.block_on(ServerProcess::start(
+            spec,
+            "node",
+            &root.to_string_lossy(),
+            port,
+            |_| {},
+        )) {
+            Ok(_) => panic!("an unfinished login never becomes ready"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("auth-required:"),
+            "named auth failure, got: {text}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "waited for the login grace before failing"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_managed_child_outlives_the_spawn_blocking_worker() {
@@ -2670,7 +3065,7 @@ mod tests {
             env,
             readiness: crate::harness::Readiness::LaunchCredential,
             timeout: Duration::from_secs(5),
-            attach_healthy: false,
+            auth_timeout: Duration::ZERO,
             capture_line: Some(capture),
             timeout_message: "fake child did not print its token",
         };
@@ -3113,7 +3508,7 @@ mod tests {
             env: || Vec::new(),
             readiness: Readiness::HttpHealth,
             timeout: Duration::from_secs(5),
-            attach_healthy: false,
+            auth_timeout: Duration::ZERO,
             capture_line: None,
             timeout_message: "node fake health server did not start",
         };

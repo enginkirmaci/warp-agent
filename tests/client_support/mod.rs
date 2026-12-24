@@ -53,6 +53,7 @@ struct State {
     filter_subscriptions: bool,
     status_workspaces: Option<Value>,
     harness_errors: HashMap<String, String>,
+    harness_delays: HashMap<String, Duration>,
     harness_responses: HashMap<String, Value>,
     transcript_messages: Vec<Value>,
     settings_override: Option<Value>,
@@ -102,6 +103,7 @@ impl FakeDoor {
             filter_subscriptions: false,
             status_workspaces: None,
             harness_errors: HashMap::new(),
+            harness_delays: HashMap::new(),
             harness_responses: HashMap::new(),
             transcript_messages: Vec::new(),
             settings_override: None,
@@ -186,6 +188,19 @@ impl FakeDoor {
         lock(&self.state)
             .harness_errors
             .insert(method.to_string(), error.to_string());
+    }
+
+    /// Clear a delay injected by [`Self::delay_harness`].
+    pub fn clear_harness_delay(&self, method: &str) {
+        lock(&self.state).harness_delays.remove(method);
+    }
+
+    /// Hold one harness method's answer for this long, as a cold opencode v1
+    /// start (or its interactive login) would.
+    pub fn delay_harness(&self, method: &str, delay: Duration) {
+        lock(&self.state)
+            .harness_delays
+            .insert(method.to_string(), delay);
     }
 
     /// Make one harness method answer this exact payload.
@@ -587,7 +602,18 @@ fn handle_connection(stream: TcpStream, conn_id: u64, shared: Arc<Mutex<State>>)
                 });
             continue;
         }
-        let delay = lock(&shared).delay.get(&command).copied();
+        // A harness-method delay models a cold harness start (the method may
+        // be the first request that wakes it); `delay_command` still holds a
+        // whole command, which is how the client probes bound a deadline.
+        let method_delay = (command == "harness")
+            .then(|| {
+                frame
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .and_then(|method| lock(&shared).harness_delays.get(method).copied())
+            })
+            .flatten();
+        let delay = method_delay.or_else(|| lock(&shared).delay.get(&command).copied());
         let handler_shared = Arc::clone(&shared);
         let handler_tx = tx.clone();
         if let Some(delay) = delay {

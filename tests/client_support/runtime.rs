@@ -211,9 +211,25 @@ impl RuntimeProbe {
 
     /// Spawn a fresh `ClientRuntime`, attach it to this probe's fake door, and
     /// build the production `Store::new_runtime` over it, pumping the initial
-    /// snapshot bundle to completion. Use again after dropping an earlier store
-    /// to model a GUI reopen under the same HOME.
+    /// fast snapshot bundle and the independent models/agents catalogue to
+    /// completion. Waiting for both makes an attach deterministic: a probe that
+    /// reads a reopened tile's model/variant picker never races the catalogue.
+    /// Use again after dropping an earlier store to model a GUI reopen under
+    /// the same HOME.
     pub fn attach(&self, cx: &mut TestAppContext) -> Entity<Store> {
+        let (flow_tx, _flow_rx) = async_channel::unbounded();
+        let store = self.attach_with_flow(cx, FlowSender(flow_tx));
+        self.wait_until(cx, &store, "the runtime catalogue settles", |store| {
+            store.probe_runtime_catalogs_settled()
+        });
+        store
+    }
+
+    /// [`Self::attach`] without waiting for the models/agents catalogue. For
+    /// probes that assert the snapshot split itself (a slow or failing
+    /// catalogue must not gate the fast state) and for probes that only read
+    /// layout/predicates that do not depend on the catalogues.
+    pub fn attach_fast(&self, cx: &mut TestAppContext) -> Entity<Store> {
         let (flow_tx, _flow_rx) = async_channel::unbounded();
         self.attach_with_flow(cx, FlowSender(flow_tx))
     }

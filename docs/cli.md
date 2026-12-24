@@ -232,6 +232,7 @@ non-empty `hint`. Warnings do not change the exit status; any `fail` exits 1.
 | `permissions` | 0600 privacy of `ipc.token`, `runtime.json` and run files |
 | `endpoint` | endpoint files and whether a live owner speaks protocol 4 (old v3 fails; stale files warn) |
 | `harness_executables` | every enabled harness has an existing executable path |
+| `harness_auth` | a managed harness recorded an interactive-login requirement (`auth-required-<id>.json`); warns, naming the harness, until the login completes or an explicit stop clears the record |
 | `orphaned_children` | read-only report of orphan candidates and recorded managed children; nothing is signalled |
 | `data_dir` | `~/.warp/agent` exists and is usable, or its nearest parent is |
 | `log_dir` | `~/.warp/logs` exists and is usable, or its nearest parent is |

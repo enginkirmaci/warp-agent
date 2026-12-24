@@ -60,6 +60,14 @@ pub struct FakeSendGate {
     pub release: Receiver<()>,
 }
 
+/// A gate a fake's `start` waits on: it signals `entered` and returns only
+/// after the test sends on `release`, so a probe can hold one cold start in
+/// flight while other callers arrive.
+pub struct FakeStartGate {
+    pub entered: Sender<()>,
+    pub release: Receiver<()>,
+}
+
 /// A harness that records lifecycle calls, can be scripted with events and
 /// answers every unsupported operation with a typed `Unsupported`.
 ///
@@ -76,6 +84,7 @@ pub struct FakeHarness {
     start_error: Option<HarnessError>,
     stop_errors: Vec<HarnessError>,
     stop_gate: Option<FakeStopGate>,
+    start_gate: Option<FakeStartGate>,
     create_error: Option<HarnessError>,
     send_error: Option<HarnessError>,
     interrupt_error: Option<HarnessError>,
@@ -171,6 +180,12 @@ impl FakeHarness {
     /// after the gate so a probe can control when the attempt finishes.
     pub fn with_stop_gate(mut self, gate: FakeStopGate) -> Self {
         self.stop_gate = Some(gate);
+        self
+    }
+
+    /// Hold `start` until the probe releases it, signalling each entry.
+    pub fn with_start_gate(mut self, gate: FakeStartGate) -> Self {
+        self.start_gate = Some(gate);
         self
     }
 
@@ -394,6 +409,10 @@ macro_rules! impl_fake_harness {
 
             fn start(&mut self) -> Result<(), HarnessError> {
                 self.record_thread("start");
+                if let Some(gate) = &self.start_gate {
+                    let _ = gate.entered.send_blocking(());
+                    let _ = gate.release.recv_blocking();
+                }
                 if self.reattach_health == Some(false) {
                     return Err(HarnessError::Unavailable(
                         "adopted managed child failed health verification".into(),

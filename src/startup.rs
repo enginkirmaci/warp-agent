@@ -12,9 +12,16 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver;
 use gpui::prelude::*;
 use warp_agent_core::paths::AppPaths;
-use warpui_kit_platform::agent::{self, AgentError, START_DEADLINE};
+use warpui_kit_platform::agent::{self, AgentError};
 
 use crate::client::{ClientEvent, ClientRuntime, ClientSender, ClientState, Timing};
+
+/// How long the GUI waits for the headless host to start and attach on a cold
+/// (possibly slow Windows) machine. The shared kit helper's 15 s default is
+/// sized for a warm launch; a host that first adopts/reaps/recoveries extra
+/// seconds before publishing its endpoint should not fail the GUI startup.
+/// The whole start (ensure + handshake + attach) shares this one deadline.
+const GUI_START_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Clear named startup failure. Missing companion and an old/unknown owner are
 /// intentionally distinct and never fall back to an in-process runtime.
@@ -121,7 +128,7 @@ pub fn prepare(folders: &[String]) -> Result<StartupOutcome, StartupError> {
         &AppPaths::config_dir(),
         &warpui_kit_platform::registry::file(),
         folders,
-        START_DEADLINE,
+        GUI_START_DEADLINE,
     )
 }
 

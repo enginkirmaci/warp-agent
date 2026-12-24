@@ -20,8 +20,9 @@ use super::interface::Harness;
 use super::shared::{PendingApprovals, filediffs, form_answers, partition_commands};
 use super::types::*;
 use crate::oc::{
-    ApiClient, ExitProbe, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS,
-    RECONNECT_RESET_AFTER, ServerProcess, child_exited, find_free_port, read_question_request,
+    ApiClient, ExitProbe, HealthProbe, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS,
+    RECONNECT_RESET_AFTER, ServerProcess, child_exited, find_free_port, looks_like_login,
+    read_question_request,
 };
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
@@ -105,15 +106,20 @@ impl LadderStep {
 
 /// How the managed `opencode serve` child is launched. The registry carries
 /// this spec, so the registry and the adapter share one definition.
+///
+/// Cold starts on a slow Windows machine (npm shim, antivirus scanning, disk)
+/// need much more than the old 25 s; the company build may additionally stop
+/// at an interactive login page before it serves health, which the longer
+/// `auth_timeout` lets a person finish instead of killing the child.
 pub(crate) fn launch_spec() -> LaunchSpec {
     LaunchSpec {
         args: launch_args,
         env: launch_env,
         readiness: Readiness::HttpHealth,
-        timeout: Duration::from_secs(25),
-        attach_healthy: true,
+        timeout: Duration::from_secs(60),
+        auth_timeout: Duration::from_secs(240),
         capture_line: None,
-        timeout_message: "opencode serve did not become healthy within 25 s.",
+        timeout_message: "opencode serve did not become healthy within 60 s.",
     }
 }
 
@@ -387,9 +393,9 @@ impl OpenCodeV1Harness {
                 }
                 // the first probe runs before the wait: a start that already
                 // lost its child reports it, and the gauge fills immediately
-                let healthy = tokio::select! {
+                let probe = tokio::select! {
                     _ = stop_rx.recv() => return,
-                    healthy = client.healthy() => healthy,
+                    probe = client.health_probe() => probe,
                 };
                 if exited.load(Ordering::SeqCst) {
                     return;
@@ -399,10 +405,13 @@ impl OpenCodeV1Harness {
                 // the "connected but frozen" state the stream-down latch
                 // exists to prevent
                 let down = *stream_down.lock().expect("stream state");
-                let state = match (healthy, down) {
-                    (true, None) => HarnessHealth::ready(),
-                    (true, Some(reason)) => HarnessHealth::unavailable(reason),
-                    (false, _) => HarnessHealth::unavailable("opencode health check failed"),
+                let state = match (probe, down) {
+                    (HealthProbe::Ready, None) => HarnessHealth::ready(),
+                    (HealthProbe::Ready, Some(reason)) => HarnessHealth::unavailable(reason),
+                    (HealthProbe::AuthRequired(detail), _) => HarnessHealth::auth_required(detail),
+                    (HealthProbe::Unavailable, _) => {
+                        HarnessHealth::unavailable("opencode health check failed")
+                    }
                 };
                 {
                     let mut guard = health.lock().expect("health");
@@ -472,12 +481,23 @@ impl Harness for OpenCodeV1Harness {
                 &self.config.executable,
                 &folder,
                 port,
-                |line| tracing::debug!("opencode: {line}"),
+                |line| {
+                    if looks_like_login(&line) {
+                        tracing::info!("opencode: {line}");
+                    } else {
+                        tracing::debug!("opencode: {line}");
+                    }
+                },
             ));
             match result {
                 Ok(process) => process,
                 Err(err) => {
                     let detail = format!("{err:#}");
+                    if let Some(reason) = detail.strip_prefix("auth-required: ") {
+                        let reason = reason.trim().to_string();
+                        self.set_health(HarnessHealth::auth_required(reason.clone()));
+                        return Err(HarnessError::AuthRequired(reason));
+                    }
                     self.set_health(HarnessHealth::unavailable(detail.clone()));
                     return Err(HarnessError::Failed(detail));
                 }

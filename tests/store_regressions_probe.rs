@@ -18,7 +18,7 @@ mod client_support;
 use client_support::runtime::RuntimeProbe;
 use gpui::TestAppContext;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use warp_agent::store::{ChatItem, Store, WorktreeDraft};
 
 fn dir(probe: &RuntimeProbe, name: &str) -> String {
@@ -804,11 +804,22 @@ fn draft_double_enter_before_session_id_keeps_second_message(cx: &mut TestAppCon
         .count();
     assert_eq!(run.len(), 1);
     assert_eq!(run_id, 1);
+    // The run-prompt answer is admitted on the outcome lane; its durable run id
+    // must reach the tile before the run-state can bind the draft's session.
+    probe.wait_until(
+        cx,
+        &store,
+        "the draft's run-prompt admission is applied",
+        |store| store.probe_runtime_tile_run(&key).is_some(),
+    );
+    let admitted_run = store.read_with(cx, |store, _| {
+        store.probe_runtime_tile_run(&key).expect("admitted run")
+    });
     probe.push(
         cx,
         &store,
         json!({
-            "event": "run-state", "run": "run-1", "state": "running",
+            "event": "run-state", "run": admitted_run, "state": "running",
             "owner": "runtime", "harness": "opencode", "session": "s-draft",
             "workspace": alpha, "background": false,
             "accepted": true, "sent": true
@@ -1390,4 +1401,137 @@ fn queued_prompt_survives_a_disconnected_workspace_and_user_enter_wakes_it(
         );
         assert!(store.is_busy("s-alpha"));
     });
+}
+
+/// The snapshot split: a slow or failing harness catalogue (models/agents) is
+/// fetched on its own worker after the fast state bundle, so it can neither
+/// delay nor fail the subscribe/status/asks/runs snapshot, and
+/// `probe_runtime_settled` turns true when the fast state lands.
+#[gpui::test]
+fn slow_catalog_does_not_gate_the_fast_snapshot_bundle(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("snapshot-split-slow-catalog");
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-alpha", "Alpha chat")])
+    )]));
+    probe.door.set_asks(json!({
+        "asks": [{
+            "id": "perm-split", "kind": "permission", "harness": "opencode",
+            "directory": alpha, "session": "s-alpha", "owner_session": "s-alpha",
+            "auto_countdown": null,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}
+        }],
+        "auto_allow": {
+            "enabled": false, "instant": false,
+            "default_min_seconds": 12, "default_max_seconds": 20,
+            "away_min_seconds": 30, "away_max_seconds": 60,
+            "workday_start_hour": 8, "lunch_start_hour": 12,
+            "lunch_end_hour": 13, "off_hours_start_hour": 18
+        }
+    }));
+    // A cold opencode v1 start (or its interactive login) holds the agents
+    // call open, and the model catalogue fails outright. Neither may hold the
+    // fast state.
+    probe.door.delay_harness("agents", Duration::from_secs(2));
+    probe
+        .door
+        .fail_command("models", "unavailable: catalogue failed");
+    probe.door.set_runs(vec![json!({
+        "run": "run-live", "state": "running", "session": "s-alpha",
+        "workspace": alpha, "harness": "opencode", "background": false,
+        "error": null
+    })]);
+
+    let started = Instant::now();
+    // The whole point: this attach must not wait for the slow catalogue.
+    let store = probe.attach_fast(cx);
+    let settled_after = started.elapsed();
+    assert!(
+        settled_after < Duration::from_millis(1500),
+        "the fast state settled before the delayed agents answer: {settled_after:?}"
+    );
+    store.read_with(cx, |store, _| {
+        assert!(
+            store
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.folder_path() == alpha),
+            "the status snapshot landed without waiting for the catalogue"
+        );
+        assert!(
+            store
+                .workspaces
+                .iter()
+                .flat_map(|workspace| workspace.state.sessions.iter())
+                .any(|session| session == "s-alpha"),
+            "the workspace's session list landed"
+        );
+        assert!(
+            !store.auto_allow,
+            "the asks snapshot (auto-allow policy) landed before the catalogue settled"
+        );
+        assert_eq!(
+            store.probe_runtime_run_for("s-alpha").as_deref(),
+            Some("run-live"),
+            "the runs snapshot landed before the catalogue settled"
+        );
+    });
+    // The catalogue worker was started by the fast bundle's own outcome.
+    probe.wait_until(
+        cx,
+        &store,
+        "the independent catalogue worker asks for models and agents",
+        |_| {
+            probe.door.request_count("models") >= 1
+                && harness_method_count(&probe.door, "agents") >= 1
+        },
+    );
+
+    // Once the delayed answer lands the presets still apply, and the models
+    // failure is the one named error (not a wall of snapshot failures).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        probe.pump(cx, &store);
+        let loaded = store.read_with(cx, |store, _| {
+            store.agents.iter().any(|agent| agent == "build")
+        });
+        if loaded {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the delayed agent presets apply after the fast state"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    store.read_with(cx, |store, _| {
+        let errors: Vec<&str> = store.last_runtime_error.as_deref().into_iter().collect();
+        assert!(
+            errors.iter().all(|error| error.contains("models failed")),
+            "only the failing catalogue is reported, never the fast state: {errors:?}"
+        );
+        assert!(
+            !store
+                .open_tiles
+                .iter()
+                .any(|tile| tile.items.iter().any(|item| matches!(
+                    item.as_ref(),
+                    ChatItem::SystemNote { text, is_error: true, .. }
+                        if text.contains("status failed")
+                            || text.contains("asks failed")
+                            || text.contains("runs failed")
+                ))),
+            "no fast-state failure was announced"
+        );
+    });
+    store.update(cx, |store, _| store.shutdown());
+}
+
+fn harness_method_count(door: &client_support::FakeDoor, method: &str) -> usize {
+    door.requests()
+        .iter()
+        .filter(|frame| frame["cmd"] == "harness" && frame["method"] == method)
+        .count()
 }

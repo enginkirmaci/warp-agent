@@ -96,6 +96,11 @@ pub enum HarnessError {
     Unavailable(String),
     /// The harness is registered but disabled in settings.
     Disabled(HarnessId),
+    /// The harness is alive but requires a human to finish an interactive
+    /// login (the company opencode build's browser authentication page) before
+    /// it can serve requests. Distinct from `Unavailable` so callers, status
+    /// and the doctor can tell "log in" apart from "broken/not running".
+    AuthRequired(String),
     /// Anything else the adapter wants to report.
     Failed(String),
 }
@@ -111,6 +116,7 @@ impl fmt::Display for HarnessError {
             }
             Self::Unavailable(reason) => write!(f, "harness unavailable: {reason}"),
             Self::Disabled(id) => write!(f, "harness disabled: {id}"),
+            Self::AuthRequired(reason) => write!(f, "auth-required: {reason}"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -365,8 +371,10 @@ pub struct LaunchSpec {
     pub readiness: Readiness,
     /// Longest wait for readiness.
     pub timeout: Duration,
-    /// Attach to an already healthy server instead of spawning a second one.
-    pub attach_healthy: bool,
+    /// Extra wait allowed while the child is alive and either its endpoint
+    /// reports an interactive login is pending or its output asks for one.
+    /// Zero means the plain readiness `timeout` is the whole budget.
+    pub auth_timeout: Duration,
     /// Parser for a launch credential printed on stdout (dsh's token).
     pub capture_line: Option<fn(&str) -> Option<String>>,
     /// Failure sentence when readiness times out.
@@ -377,6 +385,8 @@ pub struct LaunchSpec {
 pub enum HealthState {
     Ready,
     Starting,
+    /// Alive but waiting for a human to finish an interactive login.
+    AuthRequired,
     Unavailable,
 }
 
@@ -397,6 +407,13 @@ impl HarnessHealth {
     pub fn starting(detail: impl Into<String>) -> Self {
         Self {
             state: HealthState::Starting,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn auth_required(detail: impl Into<String>) -> Self {
+        Self {
+            state: HealthState::AuthRequired,
             detail: Some(detail.into()),
         }
     }

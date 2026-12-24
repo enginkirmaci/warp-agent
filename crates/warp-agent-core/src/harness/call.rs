@@ -605,6 +605,7 @@ pub fn error_string(error: HarnessError) -> String {
         HarnessError::UnknownHarness(id) => format!("unknown: harness {id}"),
         HarnessError::Disabled(id) => format!("disabled: harness {id} is disabled"),
         HarnessError::Unavailable(reason) => format!("unavailable: {reason}"),
+        HarnessError::AuthRequired(reason) => format!("auth-required: {reason}"),
         HarnessError::Unsupported(operation) => {
             format!("unsupported: harness operation {operation}")
         }
@@ -630,6 +631,7 @@ pub fn health_json(health: &HarnessHealth) -> Value {
         "state": match health.state {
             crate::harness::HealthState::Ready => "ready",
             crate::harness::HealthState::Starting => "starting",
+            crate::harness::HealthState::AuthRequired => "auth-required",
             crate::harness::HealthState::Unavailable => "unavailable",
         },
         "detail": health.detail,

@@ -165,6 +165,7 @@ pub fn run_at(agent_dir: &Path, paths: &RuntimePaths, logs_dir: &Path) -> Doctor
     checks.push(check_permissions(agent_dir, paths));
     checks.push(check_endpoint(agent_dir));
     checks.push(check_harness_executables(&effective));
+    checks.push(check_harness_auth(agent_dir));
     checks.push(check_orphans(agent_dir, paths));
     checks.push(check_dir("data_dir", agent_dir, "agent data"));
     checks.push(check_dir("log_dir", logs_dir, "logs"));
@@ -467,6 +468,91 @@ fn check_harness_executables(settings: &AppSettings) -> DoctorCheck {
             "install the harness or set its executable in settings; the doctor never starts one",
         )
     }
+}
+
+/// The login record a harness start writes when it ended at an interactive
+/// authentication page: `<agent_dir>/auth-required-<harness>.json`.
+///
+/// The doctor stays read-only: it reports records the host wrote, never
+/// probes a harness process or opens a browser. No record means "no harness is
+/// waiting for a login", which is the normal case.
+fn check_harness_auth(agent_dir: &Path) -> DoctorCheck {
+    let mut waiting: Vec<String> = Vec::new();
+    let mut broken: Vec<String> = Vec::new();
+    let entries = match std::fs::read_dir(agent_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DoctorCheck::ok(
+                "harness_auth",
+                "no harness is waiting for an interactive login",
+                "a managed harness records this only after it stops at a login page",
+            );
+        }
+        Err(error) => {
+            return DoctorCheck::warn(
+                "harness_auth",
+                format!("cannot read {}: {error}", agent_dir.display()),
+                "check the Warp data folder permissions",
+            );
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with("auth-required-") && name.ends_with(".json")) {
+            continue;
+        }
+        match std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            Some(value) => {
+                let harness = value
+                    .get("harness")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name.trim_start_matches("auth-required-").trim_end_matches(".json"));
+                let detail = value
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .unwrap_or("it requires an interactive login");
+                waiting.push(format!("{harness}: {detail}"));
+            }
+            None => broken.push(name.to_string()),
+        }
+    }
+    if !waiting.is_empty() {
+        return DoctorCheck::warn(
+            "harness_auth",
+            format!(
+                "harness waiting for an interactive login: {}",
+                waiting.join("; ")
+            ),
+            "finish the harness login page in a browser, then start that harness again",
+        );
+    }
+    if !broken.is_empty() {
+        return DoctorCheck::warn(
+            "harness_auth",
+            format!(
+                "unreadable login record(s) under {}: {}",
+                agent_dir.display(),
+                broken.join(", ")
+            ),
+            "delete the unreadable auth-required record and start the harness again",
+        );
+    }
+    DoctorCheck::ok(
+        "harness_auth",
+        "no harness is waiting for an interactive login",
+        "a managed harness records this only after it stops at a login page",
+    )
+}
+
+/// The runtime-owned login record path for one harness.
+pub fn auth_required_file(agent_dir: &Path, harness: &str) -> PathBuf {
+    agent_dir.join(format!("auth-required-{harness}.json"))
 }
 
 fn resolve_executable(executable: &str) -> Option<PathBuf> {

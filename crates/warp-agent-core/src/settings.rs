@@ -641,7 +641,7 @@ mod tests {
         let id = HarnessId::new("opencode-v2");
         assert_eq!(registry.resolve(id.as_str()).unwrap().id, id);
         assert_eq!(registry.label_for(&id), "opencode v2");
-        assert_eq!(registry.iter().count(), 3);
+        assert_eq!(registry.iter().count(), 4);
 
         let mut settings = AppSettings::default();
         assert!(!settings.harness_enabled("opencode-v2"));

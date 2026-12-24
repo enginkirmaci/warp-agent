@@ -186,8 +186,14 @@ impl Store {
             .spawn(move || {
                 let result = sender.models(Some(&harness_name), true).recv_blocking();
                 let outcome = match result {
-                    Ok(value) => RuntimeOutcome::Models { result: Ok(value) },
-                    Err(error) => RuntimeOutcome::Models { result: Err(error) },
+                    Ok(value) => RuntimeOutcome::Models {
+                        result: Ok(value),
+                        initial: false,
+                    },
+                    Err(error) => RuntimeOutcome::Models {
+                        result: Err(error),
+                        initial: false,
+                    },
                 };
                 let _ = tx.send_blocking(outcome);
                 // The Chat defaults refresh control re-reads both catalogs:
@@ -201,7 +207,10 @@ impl Store {
                         crate::client::CATALOG_CALL_TIMEOUT,
                     )
                     .recv_blocking();
-                let _ = tx.send_blocking(RuntimeOutcome::Agents { result });
+                let _ = tx.send_blocking(RuntimeOutcome::Agents {
+                    result,
+                    initial: false,
+                });
             });
     }
 
@@ -209,10 +218,15 @@ impl Store {
         self.request_runtime_snapshots(cx);
     }
 
-    /// Fetch status and snapshots on one worker in deterministic order:
-    /// status first (external ownership known before filtering), subscribe
-    /// before slow models/asks/runs fetches, runs last. Live Push/Ask events
-    /// are buffered until the whole bundle is applied, then replayed in order.
+    /// Fetch the fast state bundle on one worker in deterministic order:
+    /// settings then status (external ownership known before filtering),
+    /// subscribe before the asks/runs fetches, runs last. Live Push/Ask events
+    /// are buffered until this bundle is applied, then replayed in order.
+    ///
+    /// The models and agents catalogues are not part of the bundle: once the
+    /// fast state is applied, [`Self::request_runtime_catalogs`] fetches them
+    /// on an independent worker. A cold or failing opencode v1 catalogue
+    /// therefore cannot delay or cascade into subscribe/status/asks/runs.
     pub(super) fn request_runtime_snapshots(&mut self, _cx: &mut Context<Self>) {
         let Some(sender) = self.client.clone() else {
             self.runtime_reconciling = false;
@@ -223,56 +237,67 @@ impl Store {
         let _ = std::thread::Builder::new()
             .name("runtime-snapshots".into())
             .spawn(move || {
-                let result: Result<RuntimeSnapshots, String> = {
-                    // Status first so external ownership is known before live
-                    // pushes; subscribe before the slow models/asks/runs fetches
-                    // so a run completing during reconciliation is not lost.
-                    // Live pushes are buffered by the Store until this bundle
-                    // (including runs) is applied and then replayed.
-                    let settings = sender.settings().recv_blocking();
-                    let status = sender.status().recv_blocking();
-                    let subscribe = sender
-                        .subscribe("gui", crate::client::SubscriptionFilter::default())
-                        .recv_blocking();
-                    // State that never needs a harness round trip comes before
-                    // the catalog reads. A slow v1 model/agent fetch must not
-                    // strand the queue, run and ask snapshots behind it.
-                    let asks = sender.asks().recv_blocking();
-                    let runs = sender.runs(Some(100)).recv_blocking();
-                    let models = sender.models(None, false).recv_blocking();
-                    // The agent picker reads the selected harness's presets; the
-                    // runtime owns them, so the initial bundle asks for them with
-                    // the settings snapshot's default harness.
-                    let default_harness = settings
-                        .as_ref()
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("settings")
-                                .unwrap_or(value)
-                                .get("default_harness")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .unwrap_or_else(|| "opencode".to_string());
-                    let agents = sender
-                        .harness_call_with_timeout(
-                            "agents",
-                            json!({"harness": default_harness}),
-                            crate::client::CATALOG_CALL_TIMEOUT,
-                        )
-                        .recv_blocking();
-                    Ok(RuntimeSnapshots {
-                        subscribe,
-                        settings,
-                        status,
-                        models,
-                        agents,
-                        asks,
-                        runs,
-                    })
+                // Status first so external ownership is known before live
+                // pushes; subscribe before the asks/runs fetches so a run
+                // completing during reconciliation is not lost. Live pushes
+                // are buffered by the Store until this bundle is applied and
+                // then replayed.
+                let settings = sender.settings().recv_blocking();
+                let status = sender.status().recv_blocking();
+                let subscribe = sender
+                    .subscribe("gui", crate::client::SubscriptionFilter::default())
+                    .recv_blocking();
+                let asks = sender.asks().recv_blocking();
+                let runs = sender.runs(Some(100)).recv_blocking();
+                let snapshots = RuntimeSnapshots {
+                    subscribe,
+                    settings,
+                    status,
+                    asks,
+                    runs,
                 };
-                let _ = tx.send_blocking(RuntimeOutcome::Snapshots { result });
+                let _ = tx.send_blocking(RuntimeOutcome::Snapshots { snapshots });
+            });
+    }
+
+    /// Fetch the two catalogues that can wait on a cold harness start on their
+    /// own worker, once the fast state bundle is in. Each answer is a separate
+    /// outcome, so the model list and the agent presets are applied as soon as
+    /// they arrive and a failure of one cannot strand the other or the status,
+    /// ask and run snapshots.
+    fn request_runtime_catalogs(&mut self) {
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let tx = self.runtime_tx.clone();
+        // Probes wait for this pair to answer so an attach is deterministic;
+        // each answer is still applied on its own outcome.
+        self.runtime_catalogs_in_flight = true;
+        self.runtime_catalogs_models = false;
+        self.runtime_catalogs_agents = false;
+        // The agent picker reads the selected harness's presets; the runtime
+        // owns them, so ask with the default harness from the settings
+        // snapshot that was just applied.
+        let default_harness = self.settings.default_harness_id().as_str().to_string();
+        let _ = std::thread::Builder::new()
+            .name("runtime-catalogs".into())
+            .spawn(move || {
+                let models = sender.models(None, false).recv_blocking();
+                let _ = tx.send_blocking(RuntimeOutcome::Models {
+                    result: models,
+                    initial: true,
+                });
+                let agents = sender
+                    .harness_call_with_timeout(
+                        "agents",
+                        json!({"harness": default_harness}),
+                        crate::client::CATALOG_CALL_TIMEOUT,
+                    )
+                    .recv_blocking();
+                let _ = tx.send_blocking(RuntimeOutcome::Agents {
+                    result: agents,
+                    initial: true,
+                });
             });
     }
 
@@ -300,8 +325,55 @@ impl Store {
         !self.runtime_reconciling
     }
 
+    /// Test seam: the durable run id the last runs snapshot mapped to a
+    /// session, so a probe can assert that snapshot landed independently of a
+    /// slow catalogue.
+    #[doc(hidden)]
+    pub fn probe_runtime_run_for(&self, session_id: &str) -> Option<String> {
+        self.runtime_session_runs.get(session_id).cloned()
+    }
+
+    /// Test seam: the independent initial catalogue fetch (models and agents)
+    /// has answered and been applied, so an attach can be asserted
+    /// deterministically without racing the cold-start calls.
+    #[doc(hidden)]
+    pub fn probe_runtime_catalogs_settled(&self) -> bool {
+        !self.runtime_catalogs_in_flight
+            && self.runtime_catalogs_models
+            && self.runtime_catalogs_agents
+    }
+
+    /// Record one initial catalogue answer. A person's explicit refresh
+    /// (`initial == false`) says nothing about whether the attach bundle has
+    /// settled yet, so it never opens that gate.
+    fn runtime_catalog_settled(&mut self, models: bool, initial: bool) {
+        if !initial || !self.runtime_catalogs_in_flight {
+            return;
+        }
+        if models {
+            self.runtime_catalogs_models = true;
+        } else {
+            self.runtime_catalogs_agents = true;
+        }
+        if self.runtime_catalogs_models && self.runtime_catalogs_agents {
+            self.runtime_catalogs_in_flight = false;
+        }
+    }
+
+    /// Test seam: the durable run id the last `run-prompt` answer mapped to a
+    /// tile, so a probe can wait for that admission before pushing the
+    /// run-state that binds the tile's session.
+    #[doc(hidden)]
+    pub fn probe_runtime_tile_run(&self, tile_key: &str) -> Option<String> {
+        self.runtime_latest_run_by_tile.get(tile_key).cloned()
+    }
+
     pub(super) fn runtime_fail(&mut self, detail: impl Into<String>, cx: &mut Context<Self>) {
         let detail = detail.into();
+        // Every user-visible runtime failure must leave a line in the shared
+        // ~/.warp/logs/warpagent-*.log: the alert alone is invisible to
+        // support once the window is gone.
+        tracing::warn!("Warp Agent runtime: {detail}");
         self.last_runtime_error = Some(detail.clone());
         self.announce(&format!("Warp Agent runtime: {detail}"), true, cx);
     }
@@ -441,13 +513,25 @@ impl Store {
                 Err(error) => self.handle_rejected_prompt(prompt, error.to_string(), cx),
             },
             RuntimeOutcome::Settings { result } => self.runtime_apply_settings_result(result, cx),
-            RuntimeOutcome::Models { result } => match result {
-                Ok(value) => self.runtime_apply_models(&value, cx),
-                Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
+            RuntimeOutcome::Models { result, initial } => match result {
+                Ok(value) => {
+                    self.runtime_apply_models(&value, initial, cx);
+                    self.runtime_catalog_settled(true, initial);
+                }
+                Err(error) => {
+                    self.runtime_fail(format!("models failed: {error}"), cx);
+                    self.runtime_catalog_settled(true, initial);
+                }
             },
-            RuntimeOutcome::Agents { result } => match result {
-                Ok(value) => self.runtime_apply_agents(&value, cx),
-                Err(error) => self.runtime_fail(format!("agents failed: {error}"), cx),
+            RuntimeOutcome::Agents { result, initial } => match result {
+                Ok(value) => {
+                    self.runtime_apply_agents(&value, initial, cx);
+                    self.runtime_catalog_settled(false, initial);
+                }
+                Err(error) => {
+                    self.runtime_fail(format!("agents failed: {error}"), cx);
+                    self.runtime_catalog_settled(false, initial);
+                }
             },
             RuntimeOutcome::AskReply {
                 kind,
@@ -559,65 +643,42 @@ impl Store {
                     }
                 }
             }
-            RuntimeOutcome::Snapshots { result } => match result {
-                Ok(snapshots) => {
-                    if let Err(error) = snapshots.subscribe {
-                        self.runtime_fail(format!("subscribe failed: {error}"), cx);
-                    }
-                    self.runtime_apply_settings_result(snapshots.settings, cx);
-                    match snapshots.status {
-                        Ok(value) => self.runtime_apply_status(&value, cx),
-                        Err(error) => self.runtime_fail(format!("status failed: {error}"), cx),
-                    }
-                    match snapshots.models {
-                        Ok(value) => self.runtime_apply_models(&value, cx),
-                        Err(error) => self.runtime_fail(format!("models failed: {error}"), cx),
-                    }
-                    match snapshots.agents {
-                        Ok(value) => self.runtime_apply_agents(&value, cx),
-                        Err(error) => self.runtime_fail(format!("agents failed: {error}"), cx),
-                    }
-                    match snapshots.asks {
-                        Ok(value) => self.runtime_apply_asks_snapshot(&value, cx),
-                        Err(error) => self.runtime_fail(format!("asks failed: {error}"), cx),
-                    }
-                    match snapshots.runs {
-                        Ok(value) => self.runtime_apply_runs_snapshot(&value, cx),
-                        Err(error) => self.runtime_fail(format!("runs failed: {error}"), cx),
-                    }
-                    self.runtime_reconciling = false;
-                    let pending = std::mem::take(&mut self.runtime_pending_events);
-                    self.runtime_replaying_pushes = true;
-                    for event in pending {
-                        match event {
-                            RuntimeBufferedEvent::Push(frame) => {
-                                self.runtime_on_push(&frame, cx);
-                            }
-                            RuntimeBufferedEvent::Ask { action, frame } => {
-                                self.runtime_on_ask(&action, &frame, cx);
-                            }
+            RuntimeOutcome::Snapshots { snapshots } => {
+                if let Err(error) = snapshots.subscribe {
+                    self.runtime_fail(format!("subscribe failed: {error}"), cx);
+                }
+                self.runtime_apply_settings_result(snapshots.settings, cx);
+                match snapshots.status {
+                    Ok(value) => self.runtime_apply_status(&value, cx),
+                    Err(error) => self.runtime_fail(format!("status failed: {error}"), cx),
+                }
+                match snapshots.asks {
+                    Ok(value) => self.runtime_apply_asks_snapshot(&value, cx),
+                    Err(error) => self.runtime_fail(format!("asks failed: {error}"), cx),
+                }
+                match snapshots.runs {
+                    Ok(value) => self.runtime_apply_runs_snapshot(&value, cx),
+                    Err(error) => self.runtime_fail(format!("runs failed: {error}"), cx),
+                }
+                self.runtime_reconciling = false;
+                let pending = std::mem::take(&mut self.runtime_pending_events);
+                self.runtime_replaying_pushes = true;
+                for event in pending {
+                    match event {
+                        RuntimeBufferedEvent::Push(frame) => {
+                            self.runtime_on_push(&frame, cx);
+                        }
+                        RuntimeBufferedEvent::Ask { action, frame } => {
+                            self.runtime_on_ask(&action, &frame, cx);
                         }
                     }
-                    self.runtime_replaying_pushes = false;
                 }
-                Err(error) => {
-                    self.runtime_reconciling = false;
-                    let pending = std::mem::take(&mut self.runtime_pending_events);
-                    self.runtime_replaying_pushes = true;
-                    for event in pending {
-                        match event {
-                            RuntimeBufferedEvent::Push(frame) => {
-                                self.runtime_on_push(&frame, cx);
-                            }
-                            RuntimeBufferedEvent::Ask { action, frame } => {
-                                self.runtime_on_ask(&action, &frame, cx);
-                            }
-                        }
-                    }
-                    self.runtime_replaying_pushes = false;
-                    self.runtime_fail(error, cx);
-                }
-            },
+                self.runtime_replaying_pushes = false;
+                // The catalogues are independent of the fast state and of each
+                // other: fetch them now, off this path, and apply each answer
+                // as its own outcome.
+                self.request_runtime_catalogs();
+            }
             RuntimeOutcome::UiEvent(event) => self.on_ui_event(event, cx),
             RuntimeOutcome::Call { call, result } => self.on_runtime_call(call, result, cx),
             RuntimeOutcome::Ensure { result } => {
@@ -745,6 +806,7 @@ impl Store {
         }
         self.last_runtime_error = Some(error.clone());
         if tile_open {
+            tracing::warn!("prompt was not accepted: {error}");
             self.tile_note(
                 &tile_key,
                 &format!("Prompt was not accepted: {error}"),
@@ -1431,7 +1493,11 @@ impl Store {
         self.repaint(cx);
     }
 
-    fn runtime_apply_models(&mut self, value: &Value, cx: &mut Context<Self>) {
+    /// Apply one models catalogue. `initial` marks the attach/reconnect
+    /// catalogue fetch (as opposed to a person's refresh): it installs its
+    /// list but must not clear a refresh spinner that began while it was in
+    /// flight.
+    fn runtime_apply_models(&mut self, value: &Value, initial: bool, cx: &mut Context<Self>) {
         let mut models = Vec::new();
         let mut infos = Vec::new();
         let mut variants = HashMap::new();
@@ -1482,8 +1548,18 @@ impl Store {
             self.model_infos = infos;
             self.variants_by_model = variants;
             self.context_limit_by_model = limits;
+            // The catalogue can land after a restored chat's tile (and its
+            // transcript) already exists: the picker must pick up the real
+            // variant list then, not keep the placeholder it was created with.
+            let variants_by_model = self.variants_by_model.clone();
+            let prefer_highest = self.settings.default_variant_highest;
+            for tile in &mut self.open_tiles {
+                tile.apply_variant_list(&variants_by_model, prefer_highest);
+            }
         }
-        self.models_refreshing = None;
+        if !initial {
+            self.models_refreshing = None;
+        }
         self.repaint(cx);
     }
 
@@ -2144,7 +2220,7 @@ impl Store {
             "health" => {
                 let healthy = match data.get("state").and_then(Value::as_str) {
                     Some("ready") => Some(true),
-                    Some("unavailable") | Some("starting") => Some(false),
+                    Some("unavailable") | Some("starting") | Some("auth-required") => Some(false),
                     _ => return,
                 };
                 if let Some(runtime) = self.runtimes.get_mut(&ws_key)
@@ -2273,10 +2349,18 @@ impl Store {
     pub fn on_runtime_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
         match event {
             ClientEvent::State(ClientState::Disconnected { reason }) => {
+                let was_attached = self.runtime_attached;
                 self.runtime_attached = false;
                 self.prompt_in_flight.clear();
                 self.pending_draft_runs.clear();
                 self.last_runtime_error = Some(reason.clone());
+                // This path announces directly instead of through
+                // `runtime_fail`, so log it here (once per lost attachment;
+                // the adapter logs the connect retries themselves so a host
+                // that stays down does not flood the shared log).
+                if was_attached {
+                    tracing::warn!("Warp Agent runtime disconnected: {reason}");
+                }
                 self.announce(
                     &format!("Warp Agent runtime disconnected: {reason}"),
                     true,
@@ -2309,8 +2393,12 @@ impl Store {
                 self.prompt_in_flight.clear();
                 self.pending_draft_runs.clear();
                 self.last_runtime_error = Some("the Warp Agent host shut down".into());
+                tracing::info!("Warp Agent runtime host shut down");
             }
             ClientEvent::State(ClientState::Timeout) => {
+                // The adapter already logged the handshake/write timeout that
+                // produced this state, with its command and budget; a retry
+                // state arriving every backoff tick must not repeat it here.
                 self.runtime_maybe_ensure(cx);
             }
             ClientEvent::State(_) => {}
@@ -2347,6 +2435,9 @@ impl Store {
                 self.pending_draft_runs.clear();
                 self.last_runtime_error =
                     Some(reason.unwrap_or_else(|| "the Warp Agent host shut down".into()));
+                if let Some(reason) = self.last_runtime_error.as_deref() {
+                    tracing::info!("Warp Agent runtime shutdown: {reason}");
+                }
             }
         }
     }
@@ -2431,7 +2522,10 @@ impl Store {
         self.repaint(cx);
     }
 
-    fn runtime_apply_agents(&mut self, value: &Value, cx: &mut Context<Self>) {
+    /// Apply one agent-preset catalogue. The `initial` flag is accepted for
+    /// symmetry with [`Self::runtime_apply_models`]; unlike models there is no
+    /// in-flight spinner to preserve.
+    fn runtime_apply_agents(&mut self, value: &Value, _initial: bool, cx: &mut Context<Self>) {
         let agents: Vec<crate::oc::AgentInfo> = value
             .get("agents")
             .and_then(Value::as_array)
@@ -2506,6 +2600,7 @@ impl Store {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!("could not start a chat: {error}");
                         self.runtime_pending_draft_command.remove(&tile_key);
                         if !ws_key.is_empty() {
                             self.commands_loading.remove(&ws_key);
@@ -2599,45 +2694,52 @@ impl Store {
             RuntimeCall::Compact { session_id } => {
                 match result {
                     Ok(_) => self.post_note_for_session(&session_id, "Context compacted.", false),
-                    Err(error) => self.post_note_for_session(
-                        &session_id,
-                        &format!("Compact failed: {error}"),
-                        true,
-                    ),
+                    Err(error) => {
+                        tracing::warn!("compact failed for {session_id}: {error}");
+                        self.post_note_for_session(
+                            &session_id,
+                            &format!("Compact failed: {error}"),
+                            true,
+                        );
+                    }
                 }
                 self.repaint(cx);
             }
             RuntimeCall::Command { session_id } => {
                 if let Err(error) = result {
+                    tracing::warn!("command failed for {session_id}: {error}");
                     self.post_note_for_session(&session_id, &error.to_string(), true);
                 }
                 self.repaint(cx);
             }
             RuntimeCall::McpNames { ws_key } => {
-                if let Ok(value) = result {
-                    let names: Vec<String> = value
-                        .get("servers")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|server| {
-                            server
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .collect();
-                    self.mcp_names.insert(ws_key.clone(), names.clone());
-                    // a fresh server starts every configured MCP server; keep
-                    // the user's toggle-off (or the settings master switch) in
-                    // force
-                    if (self.settings.mcp_disabled || self.mcp_disabled.contains(&ws_key))
-                        && !names.is_empty()
-                    {
-                        let harness = self.default_workspace_harness(&ws_key);
-                        self.runtime_mcp_toggle(&ws_key, &harness, names, true);
+                match result {
+                    Ok(value) => {
+                        let names: Vec<String> = value
+                            .get("servers")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|server| {
+                                server
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                            .collect();
+                        self.mcp_names.insert(ws_key.clone(), names.clone());
+                        // a fresh server starts every configured MCP server; keep
+                        // the user's toggle-off (or the settings master switch) in
+                        // force
+                        if (self.settings.mcp_disabled || self.mcp_disabled.contains(&ws_key))
+                            && !names.is_empty()
+                        {
+                            let harness = self.default_workspace_harness(&ws_key);
+                            self.runtime_mcp_toggle(&ws_key, &harness, names, true);
+                        }
+                        self.repaint(cx);
                     }
-                    self.repaint(cx);
+                    Err(error) => tracing::warn!("mcp list failed for {ws_key}: {error}"),
                 }
             }
             RuntimeCall::McpToggle { ws_key, disabling } => {
@@ -2662,6 +2764,7 @@ impl Store {
                         );
                     }
                     Err(error) => {
+                        tracing::warn!("harness {harness} did not start: {error}");
                         self.harness_errors.insert(harness, error.to_string());
                     }
                 }
@@ -2680,6 +2783,7 @@ impl Store {
                         );
                     }
                     Err(error) => {
+                        tracing::warn!("harness {harness} did not stop: {error}");
                         self.harness_errors.insert(harness, error.to_string());
                     }
                 }

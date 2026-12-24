@@ -17,6 +17,7 @@ mod observation;
 #[doc(hidden)]
 pub mod opencode;
 mod opencode_v2;
+mod opencode_v2_flow;
 #[doc(hidden)]
 pub mod patch;
 mod registry;
@@ -137,7 +138,10 @@ mod tests {
     fn builtin_registry_resolves_the_three_stable_ids() {
         let registry = HarnessRegistry::builtin();
         let ids: Vec<&str> = registry.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(ids, vec!["opencode", "opencode-v2", "dsh"]);
+        assert_eq!(
+            ids,
+            vec!["opencode", "opencode-v2", "dsh", "opencode-v2-flow"]
+        );
 
         for wire in ["opencode", "opencode-v2", "dsh"] {
             let descriptor = registry.resolve(wire).expect("builtin harness");

@@ -135,7 +135,12 @@ recoverable runtime-owned runs for the next start; explicit `cancel` stays
 cancelled. Verified surviving managed children are adopted before the exact-shape
 reaper runs. Auto-allow follows current settings headlessly; questions are never
 auto-answered; exactly-once tool side effects are not promised. Flow's harness
-sessions and workflow gates are external to all of this.
+sessions and workflow gates are external to all of this. An active or reattached
+turn on an adapter with a live probe is reconciled from transcript evidence; no
+harness activity for the stall window settles it explicitly `interrupted`, and a
+cancelled run settles within the bounded wait after its interrupt even when its
+`Idle` event never arrives. A freshly spawned child's stale busy status is not
+an active turn.
 
 ## The Flow surface
 

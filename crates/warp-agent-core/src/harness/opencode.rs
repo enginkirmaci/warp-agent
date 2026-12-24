@@ -27,6 +27,11 @@ use crate::oc::{
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
 
+/// End-to-end deadline for each HTTP call made by recovery/live probes. A
+/// wedged opencode server must not hold the adapter lock for the normal
+/// 60 s REST timeout and make Stop wait behind it.
+const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The draft placeholder the app gives a new tile before the server names it.
 /// opencode only auto-titles a session created without an explicit `title`, so
 /// this placeholder is left off the create request (B7).
@@ -40,6 +45,55 @@ fn create_title(title: Option<&str>) -> Option<&str> {
         let trimmed = title.trim();
         !trimmed.is_empty() && trimmed != DRAFT_TITLE
     })
+}
+
+/// Strict terminal proof for opencode v1's transcript. The last message in the
+/// session must be an assistant message after the recorded prompt with real
+/// text, a completed timestamp and no tool parts. A final answer has no tool
+/// call step of its own; stopping at an intermediate step message would cut a
+/// turn short when the service died between steps.
+fn terminal_assistant_proof(
+    history: &[HistoryMessage],
+    request: &TurnObservationRequest,
+) -> Option<(String, Option<String>)> {
+    let prompt_index = super::observation::matching_prompt_index(history, request)?;
+    let last = history.last()?;
+    if last.message.role != MessageRole::Assistant || last.message.completed_ms.is_none() {
+        return None;
+    }
+    if last.message.error.is_some() {
+        return None;
+    }
+    if last
+        .parts
+        .iter()
+        .any(|part| matches!(part.payload, PartPayload::Tool(_)))
+    {
+        return None;
+    }
+    let last_index = history.len() - 1;
+    if last_index <= prompt_index {
+        return None;
+    }
+    // A later user message belongs to a different turn.
+    if history[prompt_index + 1..last_index]
+        .iter()
+        .any(|message| message.message.role == MessageRole::User)
+    {
+        return None;
+    }
+    let text: String = last
+        .parts
+        .iter()
+        .filter_map(|part| match &part.payload {
+            PartPayload::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some((text, Some(last.message.id.clone())))
 }
 
 /// How often the exit watcher checks the owned child handle / verified
@@ -288,6 +342,7 @@ impl OpenCodeV1Harness {
                         *stream_down.lock().expect("stream state") = None;
                         *guard = HarnessHealth::ready();
                         drop(guard);
+                        tracing::info!("opencode v1 event stream attached");
                         let _ = tx.try_send(HarnessEvent::Connected);
                     }
                 };
@@ -435,6 +490,69 @@ impl OpenCodeV1Harness {
         let commands = self.block_on(client.get_commands())?;
         Ok(partition_commands(commands))
     }
+
+    /// Pull the server's pending questions for one session. The boolean is
+    /// true only when the server answered, so callers can distinguish "no
+    /// asks" from "the pull failed and only local SSE state is known".
+    fn fetch_forms(&mut self, session: &SessionId) -> (Vec<FormRequest>, bool) {
+        self.fetch_forms_within(session, Duration::from_secs(60))
+    }
+
+    fn fetch_forms_within(
+        &mut self,
+        session: &SessionId,
+        timeout: Duration,
+    ) -> (Vec<FormRequest>, bool) {
+        // the server is authoritative for pending asks: the tracked set can
+        // miss one that arrived while the event stream was down
+        let Some(client) = self.client.clone() else {
+            return (self.pending.forms_for(session), false);
+        };
+        match self.block_on(client.get_questions_within(timeout)) {
+            Ok(requests) => {
+                let forms: Vec<FormRequest> = super::bridge::form_requests(requests);
+                for form in &forms {
+                    self.pending.observe(&HarnessEvent::QuestionAsked {
+                        request: form.clone(),
+                    });
+                }
+                let mut forms: Vec<FormRequest> = forms
+                    .into_iter()
+                    .filter(|form| &form.session == session)
+                    .collect();
+                // keep any locally tracked ask the pull did not name
+                for tracked in self.pending.forms_for(session) {
+                    if !forms.iter().any(|form| form.id == tracked.id) {
+                        forms.push(tracked);
+                    }
+                }
+                (forms, true)
+            }
+            Err(_) => (self.pending.forms_for(session), false),
+        }
+    }
+
+    /// Verify a session exists with a bounded HTTP call for probe/observation
+    /// paths.
+    fn probe_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        let client = self.client()?;
+        let sessions = self.block_on(client.list_sessions_within(PROBE_HTTP_TIMEOUT))?;
+        if sessions.iter().any(|info| info.id == session.as_str()) {
+            Ok(())
+        } else {
+            Err(HarnessError::Unavailable(format!(
+                "session {session} not found"
+            )))
+        }
+    }
+
+    /// Read a session's stored transcript with the probe deadline.
+    fn probe_history(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
+        let client = self.client()?;
+        let messages =
+            self.block_on(client.get_messages_within(session.as_str(), PROBE_HTTP_TIMEOUT))?;
+        Ok(history_from_stored(session, messages))
+    }
 }
 
 impl Harness for OpenCodeV1Harness {
@@ -457,6 +575,10 @@ impl Harness for OpenCodeV1Harness {
         let process = if let Some(reattach) = self.config.reattach.clone() {
             // Adoption seam: attach to the verified existing child, never
             // spawn. Health is adapter-owned verification.
+            tracing::info!(
+                "opencode v1 adopting managed child at {}",
+                reattach.base_url
+            );
             let client = ApiClient::new(&reattach.base_url);
             if !self.runtime.block_on(client.healthy()) {
                 let detail = "adopted opencode endpoint is not healthy".to_string();
@@ -469,6 +591,14 @@ impl Harness for OpenCodeV1Harness {
                 reattach.identity,
             )
         } else {
+            tracing::info!(
+                "opencode v1 starting managed child for {}",
+                self.config
+                    .directory
+                    .as_ref()
+                    .map(|directory| directory.display().to_string())
+                    .unwrap_or_else(|| ".".into())
+            );
             let folder = self
                 .config
                 .directory
@@ -627,39 +757,109 @@ impl Harness for OpenCodeV1Harness {
         session: &SessionId,
         request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
-        let _summary = match self.session(session) {
-            Ok(summary) => summary,
+        match self.probe_session(session) {
+            Ok(()) => {}
             Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
                 return Ok(TurnObservation::MissingSession);
             }
             Err(error) => return Err(error),
-        };
+        }
         // Ensure the transcript is read on this attach before deciding. v1
         // exposes permissions only through its live event stream and has no
-        // pull that proves permission-absence after a restart, so empty ask
-        // lists are not sufficient to classify idle/completed/never-accepted.
-        let history = self.transcript(session)?;
+        // pull that proves permission-absence after a restart, so an empty
+        // permission list is not sufficient to classify idle/never-accepted.
+        let history = self.probe_history(session)?;
         let permissions = self.permissions(session)?;
-        let questions = self.forms(session)?;
+        let (questions, _questions_known) = self.fetch_forms_within(session, PROBE_HTTP_TIMEOUT);
         let status = self
             .session_status
             .lock()
             .expect("v1 session status")
             .get(session)
             .copied();
+        let cursor = history.last().map(|message| message.message.id.clone());
+        if !permissions.is_empty() || !questions.is_empty() {
+            return Ok(TurnObservation::Waiting {
+                permissions,
+                questions,
+                cursor,
+            });
+        }
+        let adopted = self.config.reattach.is_some();
         let active = status.map(|state| matches!(state, SessionState::Busy | SessionState::Retry));
+        if active == Some(true) && adopted {
+            return Ok(TurnObservation::Active { cursor });
+        }
+        if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
+            return Ok(TurnObservation::Completed { result, cursor });
+        }
+        // A freshly spawned server cannot still be executing a pre-restart
+        // turn: a live "busy" status from it is stale/orphaned state and must
+        // not turn recovery into an indefinite reattach.
+        if !adopted {
+            return Ok(TurnObservation::Indeterminate {
+                reason: "harness restarted; the recovered turn is incomplete and cannot be resumed safely"
+                    .into(),
+            });
+        }
+        let active = active;
         Ok(super::observation::classify_turn_observation(
             super::observation::TurnEvidence {
                 history: &history,
                 request,
                 active,
                 turn_completed: false,
-                permissions,
-                questions,
+                permissions: Vec::new(),
+                questions: Vec::new(),
                 allow_never_accepted: false,
                 ask_state_known: false,
             },
         ))
+    }
+
+    fn probe_active_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        match self.probe_session(session) {
+            Ok(()) => {}
+            Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
+                return Ok(TurnObservation::MissingSession);
+            }
+            Err(error) => return Err(error),
+        }
+        let history = self.probe_history(session)?;
+        let permissions = self.permissions(session)?;
+        let (questions, _questions_known) = self.fetch_forms_within(session, PROBE_HTTP_TIMEOUT);
+        let cursor = history.last().map(|message| message.message.id.clone());
+        if !permissions.is_empty() || !questions.is_empty() {
+            return Ok(TurnObservation::Waiting {
+                permissions,
+                questions,
+                cursor,
+            });
+        }
+        if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
+            return Ok(TurnObservation::Completed { result, cursor });
+        }
+        let status = self
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .get(session)
+            .copied();
+        if status.is_some_and(|state| matches!(state, SessionState::Busy | SessionState::Retry)) {
+            return Ok(TurnObservation::Active { cursor });
+        }
+        if status == Some(SessionState::Idle)
+            && super::observation::matching_prompt_index(&history, request).is_some()
+        {
+            return Ok(TurnObservation::IdleWithPrompt { cursor });
+        }
+        Ok(TurnObservation::Indeterminate {
+            reason: "turn activity is unknown and no terminal assistant message is recorded".into(),
+        })
     }
 
     fn managed_child(&self) -> Option<HarnessReattach> {
@@ -876,31 +1076,7 @@ impl Harness for OpenCodeV1Harness {
     }
 
     fn forms(&mut self, session: &SessionId) -> Result<Vec<FormRequest>, HarnessError> {
-        // the server is authoritative for pending asks: the tracked set can
-        // miss one that arrived while the event stream was down
-        let client = self.client()?;
-        match self.block_on(client.get_questions()) {
-            Ok(requests) => {
-                let forms: Vec<FormRequest> = super::bridge::form_requests(requests);
-                for form in &forms {
-                    self.pending.observe(&HarnessEvent::QuestionAsked {
-                        request: form.clone(),
-                    });
-                }
-                let mut forms: Vec<FormRequest> = forms
-                    .into_iter()
-                    .filter(|form| &form.session == session)
-                    .collect();
-                // keep any locally tracked ask the pull did not name
-                for tracked in self.pending.forms_for(session) {
-                    if !forms.iter().any(|form| form.id == tracked.id) {
-                        forms.push(tracked);
-                    }
-                }
-                Ok(forms)
-            }
-            Err(_) => Ok(self.pending.forms_for(session)),
-        }
+        Ok(self.fetch_forms(session).0)
     }
 
     fn reply_form(
@@ -2063,6 +2239,29 @@ mod tests {
 
     impl FakeV1Http {
         fn start() -> Self {
+            Self::start_with(
+                json!([
+                    {
+                        "info": {
+                            "id": "u1",
+                            "sessionID": "s1",
+                            "role": "user",
+                            "time": { "created": 1 }
+                        },
+                        "parts": [{
+                            "id": "p1",
+                            "sessionID": "s1",
+                            "messageID": "u1",
+                            "type": "text",
+                            "text": "original prompt"
+                        }]
+                    }
+                ]),
+                json!([]),
+            )
+        }
+
+        fn start_with(messages: Value, questions: Value) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fake v1 listener");
             listener.set_nonblocking(true).expect("nonblocking");
             let url = format!("http://{}", listener.local_addr().expect("addr"));
@@ -2070,6 +2269,8 @@ mod tests {
             let thread_stop = Arc::clone(&stop);
             let requests = Arc::new(std::sync::Mutex::new(Vec::<FakeV1Request>::new()));
             let thread_requests = Arc::clone(&requests);
+            let thread_messages = messages.clone();
+            let thread_questions = questions.clone();
             let thread = std::thread::spawn(move || {
                 let mut sessions = vec![json!({
                     "id": "s1",
@@ -2185,31 +2386,11 @@ mod tests {
                                     None => ("404 Not Found", "{}".to_string()),
                                 }
                             } else if path.starts_with("/session/s1/message") {
-                                (
-                                    "200 OK",
-                                    json!([
-                                        {
-                                            "info": {
-                                                "id": "u1",
-                                                "sessionID": "s1",
-                                                "role": "user",
-                                                "time": { "created": 1 }
-                                            },
-                                            "parts": [{
-                                                "id": "p1",
-                                                "sessionID": "s1",
-                                                "messageID": "u1",
-                                                "type": "text",
-                                                "text": "original prompt"
-                                            }]
-                                        }
-                                    ])
-                                    .to_string(),
-                                )
+                                ("200 OK", thread_messages.to_string())
                             } else if path.starts_with("/session") {
                                 ("200 OK", Value::Array(sessions.clone()).to_string())
                             } else if path.starts_with("/question") {
-                                ("200 OK", "[]".to_string())
+                                ("200 OK", thread_questions.to_string())
                             } else {
                                 ("404 Not Found", "{}".to_string())
                             };
@@ -2362,7 +2543,20 @@ mod tests {
     #[test]
     fn v1_observation_stays_conservative_without_live_status_or_ask_proof() {
         let server = FakeV1Http::start();
-        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig {
+            reattach: Some(HarnessReattach {
+                base_url: server.url.clone(),
+                token: None,
+                identity: ManagedChildIdentity {
+                    pid: 0,
+                    start_time: 0,
+                    argv: Vec::new(),
+                    executable: None,
+                    cwd: None,
+                },
+            }),
+            ..HarnessConfig::new("fake")
+        });
         harness.client = Some(ApiClient::new(&server.url));
         let s1 = SessionId::new("s1");
         let request = TurnObservationRequest::new(vec!["original prompt".into()]);
@@ -2428,6 +2622,239 @@ mod tests {
             .observe_turn(&SessionId::new("missing"), &request)
             .expect("missing session observation");
         assert_eq!(missing, TurnObservation::MissingSession);
+    }
+
+    fn completed_transcript() -> Value {
+        json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a1",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 2, "completed": 9 }
+                },
+                "parts": [{
+                    "id": "p2",
+                    "sessionID": "s1",
+                    "messageID": "a1",
+                    "type": "text",
+                    "text": "the final answer"
+                }]
+            }
+        ])
+    }
+
+    #[test]
+    fn v1_observation_recovers_a_completed_transcript_and_ignores_fresh_stale_busy() {
+        let server = FakeV1Http::start_with(completed_transcript(), json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        assert_eq!(
+            harness
+                .observe_turn(&s1, &request)
+                .expect("completed observation"),
+            TurnObservation::Completed {
+                result: "the final answer".into(),
+                cursor: Some("a1".into()),
+            },
+            "a completed transcript is authoritative even without live status"
+        );
+        assert_eq!(
+            harness
+                .probe_active_turn(&s1, &request)
+                .expect("completed live probe"),
+            TurnObservation::Completed {
+                result: "the final answer".into(),
+                cursor: Some("a1".into()),
+            }
+        );
+
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Busy);
+        assert_eq!(
+            harness
+                .observe_turn(&s1, &request)
+                .expect("fresh busy observation"),
+            TurnObservation::Completed {
+                result: "the final answer".into(),
+                cursor: Some("a1".into()),
+            },
+            "a fresh server cannot be executing the pre-restart turn, so its busy status is stale"
+        );
+        assert_eq!(
+            harness
+                .probe_active_turn(&s1, &request)
+                .expect("live probe with stale busy"),
+            TurnObservation::Completed {
+                result: "the final answer".into(),
+                cursor: Some("a1".into()),
+            },
+            "a terminal transcript wins over a stale live busy flag in the live probe"
+        );
+    }
+
+    #[test]
+    fn v1_observation_keeps_an_incomplete_turn_indeterminate() {
+        let messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a1",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 2 }
+                },
+                "parts": [{
+                    "id": "p2",
+                    "sessionID": "s1",
+                    "messageID": "a1",
+                    "type": "text",
+                    "text": "partial answer"
+                }]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        assert!(
+            matches!(
+                harness
+                    .observe_turn(&s1, &request)
+                    .expect("incomplete observation"),
+                TurnObservation::Indeterminate { .. }
+            ),
+            "an incomplete assistant message is not a completed turn"
+        );
+        assert!(
+            matches!(
+                harness
+                    .probe_active_turn(&s1, &request)
+                    .expect("incomplete probe"),
+                TurnObservation::Indeterminate { .. }
+            ),
+            "the live probe must not invent a terminal result"
+        );
+    }
+
+    #[test]
+    fn v1_observation_and_probe_report_pending_questions_and_idle() {
+        let questions = json!([{
+            "id": "q1",
+            "sessionID": "s1",
+            "questions": [{
+                "question": "Proceed?",
+                "header": "Confirm",
+                "options": []
+            }]
+        }]);
+        let messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, questions);
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        assert!(matches!(
+            harness
+                .observe_turn(&s1, &request)
+                .expect("waiting observation"),
+            TurnObservation::Waiting { ref questions, .. } if questions.len() == 1
+        ));
+        assert!(matches!(
+            harness
+                .probe_active_turn(&s1, &request)
+                .expect("waiting probe"),
+            TurnObservation::Waiting { ref questions, .. } if questions.len() == 1
+        ));
+
+        let idle_server = FakeV1Http::start_with(
+            json!([{
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            }]),
+            json!([]),
+        );
+        let mut idle = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        idle.client = Some(ApiClient::new(&idle_server.url));
+        idle.session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Idle);
+        assert_eq!(
+            idle.probe_active_turn(&s1, &request)
+                .expect("idle live probe"),
+            TurnObservation::IdleWithPrompt {
+                cursor: Some("u1".into()),
+            },
+            "an idle live probe with a recorded prompt lets cancel confirm the turn stopped"
+        );
+        assert_eq!(
+            idle.probe_active_turn(&SessionId::new("missing"), &request)
+                .expect("missing live probe"),
+            TurnObservation::MissingSession
+        );
     }
 
     #[test]

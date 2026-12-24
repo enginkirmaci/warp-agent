@@ -94,6 +94,15 @@ type InstanceKey = (HarnessId, Option<PathBuf>);
 /// so a freshly started host always gives its instances the configured window.
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
+/// How often an active run's adapter is asked whether its turn has ended.
+const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum time an active run may show no harness activity before the
+/// watchdog interrupts it and settles it explicitly.
+const DEFAULT_RUN_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum time a cancelled run waits for terminal evidence after its
+/// interrupt was issued before settling `cancelled` on its own.
+const DEFAULT_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Last observed use of one running instance, plus whether the idle sweep has
 /// committed to stopping it. Transient by design: a new host process starts
 /// counting each instance's idle time from its start/adoption again.
@@ -203,6 +212,15 @@ pub struct RuntimeServiceConfig {
     pub paths: RuntimePaths,
     /// Deterministic journal write-failure seam for crash-boundary probes.
     pub journal_faults: JournalFaults,
+    /// Cadence of the active-run transcript probe for adapters that support
+    /// `probe_active_turn`.
+    pub probe_interval: Duration,
+    /// Maximum silence on an active run before the runtime interrupts and
+    /// settles it explicitly instead of leaving it running forever.
+    pub run_stall_timeout: Duration,
+    /// Maximum time a cancelled run waits for a terminal event/probe before
+    /// settling cancelled after its interrupt was issued.
+    pub cancel_settle_timeout: Duration,
 }
 
 impl Default for RuntimeServiceConfig {
@@ -211,6 +229,9 @@ impl Default for RuntimeServiceConfig {
             disabled_harnesses: BTreeSet::new(),
             paths: RuntimePaths::app_defaults(),
             journal_faults: JournalFaults::new(),
+            probe_interval: DEFAULT_PROBE_INTERVAL,
+            run_stall_timeout: DEFAULT_RUN_STALL_TIMEOUT,
+            cancel_settle_timeout: DEFAULT_CANCEL_SETTLE_TIMEOUT,
         }
     }
 }
@@ -619,6 +640,10 @@ struct ServiceShared {
     /// outside `ServiceState` so staged journal drafts never carry or clobber
     /// a wall-clock observation.
     idle: Mutex<BTreeMap<InstanceKey, InstanceIdle>>,
+    /// Wall-clock of the last real harness activity for one session, used by
+    /// the active-run watchdog. Kept outside staged state for the same reason
+    /// as `idle`.
+    run_activity: Mutex<BTreeMap<(InstanceKey, SessionId), Instant>>,
     state: Mutex<ServiceState>,
 }
 
@@ -1682,6 +1707,45 @@ fn settle_run_entry_from_reconcile(
     }
 }
 
+/// Prompt-free diagnostic label for one adapter observation. Never print the
+/// `TurnObservation` itself: `Completed` carries the assistant result.
+fn observation_kind(observation: &TurnObservation) -> &'static str {
+    match observation {
+        TurnObservation::Completed { .. } => "completed",
+        TurnObservation::Active { .. } => "active",
+        TurnObservation::Waiting { .. } => "waiting",
+        TurnObservation::IdleWithPrompt { .. } => "idle-with-prompt",
+        TurnObservation::NeverAccepted => "never-accepted",
+        TurnObservation::MissingSession => "missing-session",
+        TurnObservation::Indeterminate { .. } => "indeterminate",
+    }
+}
+
+/// Prompt-free diagnostic label for one recovery decision.
+fn recovery_decision_kind(decision: &RecoveryDecision) -> &'static str {
+    match decision {
+        RecoveryDecision::Completed { .. } => "completed",
+        RecoveryDecision::Reattach => "reattach",
+        RecoveryDecision::RestoreWaiting { .. } => "restore-waiting",
+        RecoveryDecision::KeepWaiting { .. } => "keep-waiting",
+        RecoveryDecision::Continue { .. } => "continue",
+        RecoveryDecision::ResubmitOriginal => "resubmit-original",
+        RecoveryDecision::Interrupt { .. } => "interrupt",
+    }
+}
+
+/// Result of one live probe attempt for an active run.
+enum RunProbeTick {
+    /// The adapter was busy; the next tick retries without blocking it.
+    Busy,
+    /// This adapter has no live probe; the watchdog stops watching the run.
+    Unsupported,
+    /// The adapter supplied an observation.
+    Observation(TurnObservation),
+    /// The probe itself failed; the run remains active and is retried.
+    Error(String),
+}
+
 /// Keep run Waiting state in step with the pending ask set. An ask holds every
 /// active run rooted at its session (directly or through subagent lineage) in
 /// Waiting; resolving the last ask either resumes observation or completes a
@@ -1923,6 +1987,16 @@ impl ServiceShared {
         }
     }
 
+    /// Record that a real turn event arrived for one session; the active-run
+    /// watchdog uses this wall-clock instead of persisted progress markers,
+    /// which do not change while one text part streams many deltas.
+    fn note_run_activity(&self, key: &InstanceKey, session: &SessionId) {
+        self.run_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((key.clone(), session.clone()), Instant::now());
+    }
+
     /// Prepare a durable transition on a staging draft, persist the resulting
     /// batch off the state mutex, then apply and fan out. Nothing becomes
     /// visible (memory, watches, events, actions) until the journal commit
@@ -1993,6 +2067,7 @@ impl ServiceShared {
         event: HarnessEvent,
     ) -> Vec<RunAction> {
         let counts_as_activity = event_counts_as_activity(&event);
+        let event_session = event_session_id(&event).cloned();
         let key = key.clone();
         let result = self
             .transact(|state, updates| {
@@ -2274,6 +2349,9 @@ impl ServiceShared {
                 // a server alive forever.
                 if counts_as_activity {
                     self.note_event_activity(&key);
+                    if let Some(session) = event_session {
+                        self.note_run_activity(&key, &session);
+                    }
                 }
                 actions
             }
@@ -2442,6 +2520,7 @@ impl RuntimeService {
                 recovery: tokio::sync::Mutex::new(()),
                 closing: watch::channel(false).0,
                 idle: Mutex::new(BTreeMap::new()),
+                run_activity: Mutex::new(BTreeMap::new()),
                 state: Mutex::new(ServiceState {
                     sessions,
                     subscribers: Vec::new(),
@@ -3907,6 +3986,7 @@ impl RuntimeService {
                 }
             })
             .await?;
+        tracing::info!("cancel requested for run {run}");
         match decision {
             Decision::Return(_record) => {
                 self.reconcile_asks_now().await?;
@@ -3924,9 +4004,24 @@ impl RuntimeService {
                     let run_for_task = run.clone();
                     tokio::spawn(async move {
                         service
-                            .interrupt_session_with_error(&run_for_task, &handle, &session)
+                            .cancel_worker(&run_for_task, &handle, &session)
                             .await;
                     });
+                } else {
+                    // The instance is gone, so no interrupt can reach the
+                    // session; the cancelled run must not wait forever for an
+                    // event from an adapter that is no longer tracked.
+                    let _ = self
+                        .settle_probed_run(
+                            run,
+                            RunOutcome::Cancelled {
+                                error: Some(
+                                    "harness instance is no longer running; cancel settled without an interrupt"
+                                        .into(),
+                                ),
+                            },
+                        )
+                        .await;
                 }
                 self.reconcile_asks_now().await?;
                 self.get_run(run).await
@@ -4289,6 +4384,255 @@ impl RuntimeService {
             .map_err(ServiceError::from)
     }
 
+    /// Start the bounded active-run probe for one run. Safe to call more than
+    /// once: each loop stops at the first terminal state and probes are
+    /// idempotent.
+    fn spawn_active_probe(&self, run: &RunId, handle: &HarnessHandle) {
+        let service = self.clone();
+        let run = run.clone();
+        let handle = Arc::clone(handle);
+        tokio::spawn(async move {
+            service.watch_active_run(run, handle).await;
+        });
+    }
+
+    fn instance_handle_for(&self, record: &RunRecord) -> Option<HarnessHandle> {
+        let key = instance_key_for(
+            &self.shared.registry,
+            &record.harness,
+            record.directory.as_deref(),
+        );
+        let state = lock_state(&self.shared);
+        state
+            .instances
+            .get(&key)
+            .map(|entry| Arc::clone(&entry.handle))
+    }
+
+    async fn probe_run_turn(
+        &self,
+        handle: &HarnessHandle,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> RunProbeTick {
+        let handle = Arc::clone(handle);
+        let session = session.clone();
+        let request = request.clone();
+        match tokio::task::spawn_blocking(move || {
+            let Ok(mut harness) = handle.try_lock() else {
+                return RunProbeTick::Busy;
+            };
+            match harness.probe_active_turn(&session, &request) {
+                Ok(observation) => RunProbeTick::Observation(observation),
+                Err(HarnessError::Unsupported(_)) => RunProbeTick::Unsupported,
+                Err(error) => RunProbeTick::Error(error.to_string()),
+            }
+        })
+        .await
+        {
+            Ok(tick) => tick,
+            Err(error) => RunProbeTick::Error(format!("active probe task failed: {error}")),
+        }
+    }
+
+    /// Reconcile one active run until it settles. Event-driven adapters keep
+    /// their existing settlement; adapters with a live probe get a safety net
+    /// for lost stream events and a bounded silence timeout.
+    async fn watch_active_run(&self, run: RunId, handle: HarnessHandle) {
+        let interval = self
+            .shared
+            .config
+            .probe_interval
+            .max(Duration::from_millis(1));
+        let stall = self.shared.config.run_stall_timeout;
+        let mut last_activity = Instant::now();
+        let mut completed_confirm: Option<(String, Option<String>)> = None;
+        loop {
+            tokio::time::sleep(interval).await;
+            let record = {
+                let state = lock_state(&self.shared);
+                if state.phase != ServicePhase::Open {
+                    return;
+                }
+                match state.runs.get(&run) {
+                    Some(entry) if entry.record.is_terminal() || entry.settling => return,
+                    Some(entry) => entry.record.clone(),
+                    None => return,
+                }
+            };
+            let Some(session) = record.session.clone() else {
+                return;
+            };
+            let key = instance_key_for(
+                &self.shared.registry,
+                &record.harness,
+                record.directory.as_deref(),
+            );
+            let latest = self
+                .shared
+                .run_activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(key, session.clone()))
+                .copied();
+            if let Some(latest) = latest
+                && latest > last_activity
+            {
+                last_activity = latest;
+                completed_confirm = None;
+            }
+            if record.state == RunState::Waiting {
+                // A human-facing ask is not a stalled turn; restart the
+                // silence window once it resolves.
+                last_activity = Instant::now();
+                completed_confirm = None;
+                continue;
+            }
+            let request = recovery_observation_request(&record);
+            match self.probe_run_turn(&handle, &session, &request).await {
+                RunProbeTick::Busy => {}
+                RunProbeTick::Unsupported => return,
+                RunProbeTick::Error(error) => {
+                    tracing::warn!("active probe for run {run} failed: {error}");
+                }
+                RunProbeTick::Observation(observation) => match observation {
+                    TurnObservation::Completed { result, cursor } => {
+                        if record.cancel_requested {
+                            tracing::info!(
+                                "run {run} completed while cancel was pending; settling cancelled"
+                            );
+                            let _ = self
+                                .settle_probed_run(&run, RunOutcome::Completed(result))
+                                .await;
+                            return;
+                        }
+                        if completed_confirm.as_ref() == Some(&(result.clone(), cursor.clone())) {
+                            tracing::info!("run {run}: transcript probe confirmed turn completion");
+                            let _ = self
+                                .settle_probed_run(&run, RunOutcome::Completed(result))
+                                .await;
+                            return;
+                        }
+                        completed_confirm = Some((result, cursor));
+                    }
+                    TurnObservation::MissingSession => {
+                        let reason = format!(
+                            "session {session} is missing from harness {}",
+                            record.harness
+                        );
+                        tracing::warn!("run {run}: {reason}");
+                        let outcome = if record.cancel_requested {
+                            RunOutcome::Cancelled { error: None }
+                        } else {
+                            RunOutcome::Interrupted {
+                                error: Some(reason),
+                            }
+                        };
+                        let _ = self.settle_probed_run(&run, outcome).await;
+                        return;
+                    }
+                    TurnObservation::IdleWithPrompt { .. } => {
+                        completed_confirm = None;
+                        if record.cancel_requested {
+                            tracing::info!(
+                                "run {run}: session reported idle while cancel was pending"
+                            );
+                            let _ = self
+                                .settle_probed_run(&run, RunOutcome::Cancelled { error: None })
+                                .await;
+                            return;
+                        }
+                    }
+                    TurnObservation::Waiting { .. }
+                    | TurnObservation::Active { .. }
+                    | TurnObservation::Indeterminate { .. }
+                    | TurnObservation::NeverAccepted => {
+                        completed_confirm = None;
+                    }
+                },
+            }
+            if last_activity.elapsed() >= stall {
+                let seconds = stall.as_secs();
+                tracing::warn!(
+                    "run {run} produced no harness activity for {seconds}s; interrupting and settling"
+                );
+                let _ = self
+                    .interrupt_session_with_error(&run, &handle, &session)
+                    .await;
+                let outcome = if record.cancel_requested {
+                    RunOutcome::Cancelled { error: None }
+                } else {
+                    RunOutcome::Interrupted {
+                        error: Some(format!(
+                            "harness produced no activity for {seconds}s; interrupted"
+                        )),
+                    }
+                };
+                let _ = self.settle_probed_run(&run, outcome).await;
+                return;
+            }
+        }
+    }
+
+    /// Settle a run from live probe evidence, honoring a persisted cancel
+    /// intent and background-session retirement like the event path.
+    async fn settle_probed_run(
+        &self,
+        run: &RunId,
+        preferred: RunOutcome,
+    ) -> Result<(), ServiceError> {
+        let target = run.clone();
+        let actions = self
+            .transact(move |state, updates| {
+                if state.phase != ServicePhase::Open {
+                    return Ok(Vec::new());
+                }
+                let (record, action) = {
+                    let Some(entry) = state.runs.get_mut(&target) else {
+                        return Ok(Vec::new());
+                    };
+                    if entry.record.is_terminal() || entry.settling {
+                        return Ok(Vec::new());
+                    }
+                    let mut outcome = preferred.clone();
+                    if entry.record.cancel_requested
+                        && !matches!(outcome, RunOutcome::Cancelled { .. })
+                    {
+                        outcome = RunOutcome::Cancelled {
+                            error: entry.interrupt_error.clone(),
+                        };
+                    } else if matches!(outcome, RunOutcome::Cancelled { error: None })
+                        && entry.interrupt_error.is_some()
+                    {
+                        outcome = RunOutcome::Cancelled {
+                            error: entry.interrupt_error.clone(),
+                        };
+                    }
+                    if entry.needs_background_retirement() {
+                        let action = RunAction::Settlement(RunSettlement {
+                            run: target.clone(),
+                            outcome,
+                        });
+                        entry.settling = true;
+                        (None, Some(action))
+                    } else {
+                        let record = settle_entry_now(entry, outcome);
+                        (Some(record), None)
+                    }
+                };
+                if let Some(action) = action {
+                    return Ok(vec![action]);
+                }
+                let record = record.expect("non-background settlement produced a record");
+                updates.settled(record.clone());
+                clear_session_running_after_settle(state, &record, updates);
+                Ok(Vec::new())
+            })
+            .await?;
+        self.handle_run_actions(actions).await;
+        Ok(())
+    }
+
     /// Persist the terminal outcome of a recovered run, letting a persisted
     /// cancel intent win inside the same transaction. Background sessions
     /// created by the run are retired first, preserving T06 ordering.
@@ -4410,6 +4754,38 @@ impl RuntimeService {
             })
             .await?;
         if record.state == RunState::Running {
+            tracing::info!(
+                "recovery reattached run {} to session {}",
+                run_id,
+                record
+                    .session
+                    .as_ref()
+                    .map(SessionId::as_str)
+                    .unwrap_or("<none>")
+            );
+            if let Some(session) = record.session.clone() {
+                let key = instance_key_for(
+                    &self.shared.registry,
+                    &record.harness,
+                    record.directory.as_deref(),
+                );
+                let handle = {
+                    let state = lock_state(&self.shared);
+                    state
+                        .instances
+                        .get(&key)
+                        .map(|entry| Arc::clone(&entry.handle))
+                };
+                if let Some(handle) = handle {
+                    self.shared.note_run_activity(&key, &session);
+                    self.spawn_active_probe(run_id, &handle);
+                } else {
+                    tracing::warn!(
+                        "recovery reattached run {} but its harness instance is gone",
+                        run_id
+                    );
+                }
+            }
             Ok(RecoveryOutcome::Reattached {
                 run: run_id.clone(),
             })
@@ -4519,6 +4895,9 @@ impl RuntimeService {
             })
             .await?;
         if result.state == RunState::Waiting {
+            if let Some(handle) = self.instance_handle_for(&result) {
+                self.spawn_active_probe(&record.id, &handle);
+            }
             Ok(RecoveryOutcome::Waiting {
                 run: record.id.clone(),
                 reason: None,
@@ -4575,6 +4954,9 @@ impl RuntimeService {
             })
             .await?;
         if result.state == RunState::Waiting {
+            if let Some(handle) = self.instance_handle_for(&result) {
+                self.spawn_active_probe(&record.id, &handle);
+            }
             Ok(RecoveryOutcome::Waiting {
                 run: record.id.clone(),
                 reason: Some(reason),
@@ -4860,9 +5242,9 @@ impl RuntimeService {
             return Ok(terminal_recovery_outcome(&after_send));
         }
         if after_send.cancel_requested && !self.is_shutdown() {
-            self.interrupt_session_with_error(&record.id, handle, &session)
-                .await;
+            self.spawn_cancel_worker(&record.id, handle, &session);
         }
+        self.spawn_active_probe(&record.id, handle);
         let run = record.id.clone();
         Ok(if continuation {
             RecoveryOutcome::Continuation { run, attempt }
@@ -4896,6 +5278,12 @@ impl RuntimeService {
                 return Ok(terminal_recovery_outcome(&terminal));
             }
             let decision = decide_missing_session(&record, self.recovery_prompt_attempted(&run));
+            tracing::info!(
+                "recovery run {} harness {} has no session; decision {}",
+                run,
+                record.harness,
+                recovery_decision_kind(&decision)
+            );
             return match decision {
                 RecoveryDecision::Interrupt { reason } => {
                     let terminal = self
@@ -5022,12 +5410,28 @@ impl RuntimeService {
                 .await?;
             return Ok(terminal_recovery_outcome(&terminal));
         }
+        tracing::info!(
+            "recovery run {} harness {} session {} observation {}",
+            run,
+            record.harness,
+            record
+                .session
+                .as_ref()
+                .map(SessionId::as_str)
+                .unwrap_or("<none>"),
+            observation_kind(&observation)
+        );
         let current = self.get_run(&run).await?;
         if current.is_terminal() {
             return Ok(terminal_recovery_outcome(&current));
         }
         let decision =
             decide_recovery(&current, &observation, self.recovery_prompt_attempted(&run));
+        tracing::info!(
+            "recovery run {} decision {}",
+            run,
+            recovery_decision_kind(&decision)
+        );
         match decision {
             RecoveryDecision::Completed { result } => {
                 let terminal = self
@@ -6263,8 +6667,7 @@ impl RuntimeService {
                     handle,
                     session,
                 } => {
-                    self.interrupt_session_with_error(&run, &handle, &session)
-                        .await;
+                    self.spawn_cancel_worker(&run, &handle, &session);
                 }
             }
         }
@@ -6513,19 +6916,152 @@ impl RuntimeService {
         run: &RunId,
         handle: &HarnessHandle,
         session: &SessionId,
-    ) {
+    ) -> Result<(), String> {
         if self.is_shutdown() {
-            return;
+            return Err("runtime is closing".into());
         }
         let _gate = self.shared.journal_gate.lock().await;
-        if let Err(error) = self.interrupt_session(handle, session).await {
-            let message = ServiceError::from(error).to_string();
-            let mut state = lock_state(&self.shared);
-            if let Some(entry) = state.runs.get_mut(run)
-                && !entry.record.is_terminal()
-            {
-                entry.interrupt_error = Some(message);
+        let wait = self
+            .shared
+            .config
+            .cancel_settle_timeout
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(1));
+        let interrupted =
+            match tokio::time::timeout(wait, self.interrupt_session(handle, session)).await {
+                Ok(result) => result,
+                Err(_) => Err(HarnessError::Unavailable(format!(
+                    "harness interrupt did not answer within {} ms",
+                    wait.as_millis()
+                ))),
+            };
+        match interrupted {
+            Ok(()) => {
+                tracing::info!("interrupt issued for run {run} session {session}");
+                Ok(())
             }
+            Err(error) => {
+                let message = ServiceError::from(error).to_string();
+                tracing::warn!("interrupt for run {run} session {session} failed: {message}");
+                let mut state = lock_state(&self.shared);
+                if let Some(entry) = state.runs.get_mut(run)
+                    && !entry.record.is_terminal()
+                {
+                    entry.interrupt_error = Some(message.clone());
+                }
+                Err(message)
+            }
+        }
+    }
+
+    fn spawn_cancel_worker(&self, run: &RunId, handle: &HarnessHandle, session: &SessionId) {
+        let service = self.clone();
+        let run = run.clone();
+        let handle = Arc::clone(handle);
+        let session = session.clone();
+        tokio::spawn(async move {
+            service.cancel_worker(&run, &handle, &session).await;
+        });
+    }
+
+    /// Issue the interrupt for a cancelled run, then settle it within the
+    /// bounded wait even when the adapter's terminal event never arrives.
+    async fn cancel_worker(&self, run: &RunId, handle: &HarnessHandle, session: &SessionId) {
+        let interrupt = self
+            .interrupt_session_with_error(run, handle, session)
+            .await;
+        self.settle_cancel_bounded(run, handle, session, interrupt.is_ok())
+            .await;
+    }
+
+    async fn settle_cancel_bounded(
+        &self,
+        run: &RunId,
+        handle: &HarnessHandle,
+        session: &SessionId,
+        interrupt_ok: bool,
+    ) {
+        let interval = self
+            .shared
+            .config
+            .probe_interval
+            .max(Duration::from_millis(1));
+        let timeout = self.shared.config.cancel_settle_timeout;
+        let started = Instant::now();
+        let request = match self.get_run(run).await {
+            Ok(record) => recovery_observation_request(&record),
+            Err(_) => return,
+        };
+        let mut stable_indeterminate = 0u32;
+        loop {
+            if self.is_shutdown() {
+                return;
+            }
+            let record = match self.get_run(run).await {
+                Ok(record) => record,
+                Err(_) => return,
+            };
+            if record.is_terminal() {
+                return;
+            }
+            if started.elapsed() >= timeout {
+                tracing::warn!(
+                    "cancel for run {run} reached the bounded settle wait; settling cancelled"
+                );
+                let error = if interrupt_ok {
+                    Some(
+                        "cancel settled after the bounded wait; the harness did not confirm the turn stopped"
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                let _ = self
+                    .settle_probed_run(run, RunOutcome::Cancelled { error })
+                    .await;
+                return;
+            }
+            match self.probe_run_turn(handle, session, &request).await {
+                RunProbeTick::Busy => {
+                    stable_indeterminate = 0;
+                }
+                RunProbeTick::Unsupported => return,
+                RunProbeTick::Error(error) => {
+                    tracing::warn!("cancel probe for run {run} failed: {error}");
+                    stable_indeterminate = 0;
+                }
+                RunProbeTick::Observation(observation) => match observation {
+                    TurnObservation::Completed { .. }
+                    | TurnObservation::IdleWithPrompt { .. }
+                    | TurnObservation::MissingSession
+                    | TurnObservation::NeverAccepted => {
+                        tracing::info!("cancel for run {run} confirmed the turn stopped");
+                        let _ = self
+                            .settle_probed_run(run, RunOutcome::Cancelled { error: None })
+                            .await;
+                        return;
+                    }
+                    TurnObservation::Waiting { .. } | TurnObservation::Active { .. } => {
+                        stable_indeterminate = 0;
+                    }
+                    TurnObservation::Indeterminate { .. } => {
+                        if interrupt_ok {
+                            stable_indeterminate += 1;
+                            if stable_indeterminate >= 2 {
+                                tracing::info!(
+                                    "cancel for run {run}: interrupt accepted and probes stayed quiet; settling"
+                                );
+                                let _ = self
+                                    .settle_probed_run(run, RunOutcome::Cancelled { error: None })
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                },
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            tokio::time::sleep(interval.min(remaining).max(Duration::from_millis(1))).await;
         }
     }
 
@@ -6808,9 +7344,9 @@ impl RuntimeService {
                 cancel_after,
             } => {
                 if cancel_after {
-                    self.interrupt_session_with_error(&run_id, &handle, &session)
-                        .await;
+                    self.spawn_cancel_worker(&run_id, &handle, &session);
                 }
+                self.spawn_active_probe(&run_id, &handle);
             }
             SendFollowUp::Sent {
                 result: Err(error),
@@ -7799,5 +8335,269 @@ mod slow_start_tests {
         );
         service.shutdown().await.expect("shutdown");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn probe_service(interval: Duration, stall: Duration, cancel: Duration) -> RuntimeService {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-active-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        RuntimeService::with_config(
+            HarnessRegistry::new(),
+            RuntimeServiceConfig {
+                paths: RuntimePaths::under(root),
+                probe_interval: interval,
+                run_stall_timeout: stall,
+                cancel_settle_timeout: cancel,
+                ..RuntimeServiceConfig::default()
+            },
+        )
+    }
+
+    fn probe_run_state(
+        service: &RuntimeService,
+        harness: crate::harness::test_support::FakeHarness,
+    ) -> (RunId, HarnessHandle) {
+        use std::sync::Mutex as StdMutex;
+
+        let id = RunId::new("run-active-probe");
+        let handle: HarnessHandle = Arc::new(StdMutex::new(Box::new(harness) as Box<dyn Harness>));
+        let prompt = Prompt {
+            text: "original prompt".into(),
+            ..Prompt::default()
+        };
+        let prompt_fingerprint = prompt_fingerprint(&prompt);
+        let record = RunRecord {
+            id: id.clone(),
+            state: RunState::Running,
+            owner: RunOwnership::Runtime,
+            harness: HarnessId::new("fake"),
+            model: None,
+            variant: None,
+            agent: None,
+            directory: None,
+            session: Some(SessionId::new("s-probe")),
+            session_ownership: Some(SessionOwnership::Runtime),
+            new_session: NewSession::default(),
+            prompt,
+            prompt_fingerprint,
+            idempotency_key: None,
+            recovery_attempts: 0,
+            last_progress: None,
+            accepted: true,
+            sent: true,
+            session_created_by_run: false,
+            background: false,
+            cancel_requested: false,
+            result: None,
+            error: None,
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        let (watch, _) = watch::channel(record.clone());
+        let entry = RunEntry {
+            record,
+            watch,
+            task: None,
+            turn: TurnTracker::default(),
+            send_abort: Arc::new(AtomicBool::new(false)),
+            prompt_sending: false,
+            awaiting_turn_start: false,
+            interrupt_error: None,
+            idle_seen: false,
+            interrupt_issued: false,
+            suppress_next_busy_interrupt: false,
+            settling: false,
+        };
+        {
+            let mut state = lock_state(&service.shared);
+            state.runs.insert(id.clone(), entry);
+            state.instances.insert(
+                (HarnessId::new("fake"), None),
+                RunningInstance {
+                    handle: Arc::clone(&handle),
+                    pump: None,
+                },
+            );
+        }
+        (id, handle)
+    }
+
+    /// A live probe that confirms the same terminal transcript twice settles
+    /// the run with its real assistant text even when no Idle event arrives.
+    #[tokio::test]
+    async fn active_probe_settles_completed_with_transcript_text() {
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        let observation = TurnObservation::Completed {
+            result: "the real answer".into(),
+            cursor: Some("a1".into()),
+        };
+        let (id, handle) = probe_run_state(
+            &service,
+            FakeHarness::new("fake")
+                .with_probe_observations(vec![observation.clone(), observation]),
+        );
+        service.spawn_active_probe(&id, &handle);
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("probe settlement must not hang")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Completed);
+        assert_eq!(finished.result.as_deref(), Some("the real answer"));
+    }
+
+    /// A recovered active turn that is reattached settles from the transcript
+    /// probe with its real text even when the reattached stream never
+    /// delivers an Idle event.
+    #[tokio::test]
+    async fn reattached_recovery_run_settles_with_probe_text_without_idle_event() {
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+        );
+        let observation = TurnObservation::Completed {
+            result: "recovered text".into(),
+            cursor: Some("a1".into()),
+        };
+        let (id, _handle) = probe_run_state(
+            &service,
+            FakeHarness::new("fake")
+                .with_probe_observations(vec![observation.clone(), observation]),
+        );
+        let outcome = service
+            .reattach_recovery_run(&id)
+            .await
+            .expect("reattach succeeds");
+        assert_eq!(outcome, RecoveryOutcome::Reattached { run: id.clone() });
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("reattached run must not hang")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Completed);
+        assert_eq!(finished.result.as_deref(), Some("recovered text"));
+    }
+
+    /// Cancel settles within its bound when the adapter's terminal Idle event
+    /// never arrives, after the interrupt was accepted and probes stay quiet.
+    #[tokio::test]
+    async fn cancel_settles_within_bound_when_idle_event_is_lost() {
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            Duration::from_millis(300),
+        );
+        let fake = FakeHarness::new("fake").with_probe_observations(vec![
+            TurnObservation::indeterminate("ask state unknown"),
+            TurnObservation::indeterminate("ask state unknown"),
+            TurnObservation::indeterminate("ask state unknown"),
+            TurnObservation::indeterminate("ask state unknown"),
+        ]);
+        let interrupts = fake.interrupts.clone();
+        let (id, _handle) = probe_run_state(&service, fake);
+        let record = service.cancel_run(&id).await.expect("cancel accepted");
+        assert!(record.cancel_requested);
+        assert!(!record.is_terminal(), "cancel answers immediately");
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("bounded cancel must settle")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Cancelled);
+        assert!(
+            interrupts
+                .lock()
+                .expect("interrupt log")
+                .contains(&SessionId::new("s-probe")),
+            "the interrupt was issued before settlement"
+        );
+    }
+
+    /// A failed interrupt keeps its error and the run still settles at the
+    /// bounded deadline instead of waiting forever for a lost Idle event.
+    #[tokio::test]
+    async fn cancel_timeout_settles_cancelled_with_the_interrupt_error() {
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(
+            Duration::from_millis(10),
+            Duration::from_secs(2),
+            Duration::from_millis(80),
+        );
+        let observations = (0..80)
+            .map(|_| TurnObservation::active())
+            .collect::<Vec<_>>();
+        let fake = FakeHarness::new("fake")
+            .failing_interrupt(HarnessError::Unavailable("abort refused".into()))
+            .with_probe_observations(observations);
+        let (id, _handle) = probe_run_state(&service, fake);
+        let _ = service.cancel_run(&id).await.expect("cancel accepted");
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("cancel timeout must settle")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Cancelled);
+        assert!(
+            finished
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("abort refused")),
+            "the adapter interrupt failure is preserved: {:?}",
+            finished.error
+        );
+    }
+
+    /// An active run with no harness activity and no terminal evidence is
+    /// interrupted and settled explicitly instead of running forever.
+    #[tokio::test]
+    async fn silent_active_run_is_interrupted_after_the_stall_timeout() {
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(
+            Duration::from_millis(10),
+            Duration::from_millis(80),
+            Duration::from_millis(200),
+        );
+        let observations = (0..80)
+            .map(|_| TurnObservation::active())
+            .collect::<Vec<_>>();
+        let fake = FakeHarness::new("fake").with_probe_observations(observations);
+        let interrupts = fake.interrupts.clone();
+        let (id, handle) = probe_run_state(&service, fake);
+        service.spawn_active_probe(&id, &handle);
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("a silent run must not hang")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Interrupted);
+        assert!(
+            finished
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("no activity")),
+            "the interruption reason is explicit: {:?}",
+            finished.error
+        );
+        assert!(
+            interrupts
+                .lock()
+                .expect("interrupt log")
+                .contains(&SessionId::new("s-probe")),
+            "the stalled turn is interrupted before settlement"
+        );
     }
 }

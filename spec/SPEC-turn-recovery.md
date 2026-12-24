@@ -105,7 +105,8 @@ durable mechanism and the safety limits.
      subscribers, and do not send a prompt.
    - **Still active:** the turn is running (or the adopted child is still
      attached and working). Reattach/follow it. Never send another prompt while
-     it is active.
+     it is active. A freshly spawned harness child cannot still be executing a
+     pre-restart turn: its stale `busy` status is not proof of an active turn.
    - **Waiting on a human:** the session has a pending permission or question.
      Restore the waiting state and re-expose the ask. Auto-allow permissions
      only under the runtime's current auto-allow policy; never auto-answer a
@@ -138,6 +139,15 @@ durable mechanism and the safety limits.
    re-submitted. A cancellation that arrives before or during recovery wins:
    check the persisted cancel intent immediately before any continuation
    prompt.
+8. **Live reconciliation and bounded stop:** an active or reattached turn on
+   an adapter whose terminal notification travels over a lossy stream is
+   reconciled from the adapter's live probe. A completed transcript settles
+   the run with its real assistant text even when the stream's `Idle` event was
+   lost. A recovered active turn that produces no harness activity for the
+   configured stall window is interrupted and settled `interrupted` explicitly
+   rather than left `running` forever. After a cancel's interrupt is issued,
+   the runtime settles the run `cancelled` within the configured bounded wait
+   even if the terminal event never arrives, preserving any interrupt error.
 
 ### Adapter observation requirement
 
@@ -145,12 +155,16 @@ The harness interface has a narrow, optional observation capability that lets
 recovery establish whether a session's current turn is active, waiting,
 terminal or indeterminate and where its transcript cursor is. Adapters that
 provide it implement `observe_turn` (dsh's follow/active-attempt state and
-opencode-v2's attached service are the first targets; opencode v1 uses
-transcript/quiet-window evidence where available). Where an adapter cannot
-provide sufficient evidence, recovery falls back to the conservative
-`interrupted` outcome above rather than guessing. Observation stays behind the
-same `Harness` interface and error vocabulary, with no adapter-specific
-branches in the runtime's recovery state machine.
+opencode-v2's attached service are the first targets; opencode v1 proves a
+terminal answer from the stored transcript, uses adopted-vs-fresh child
+identity, and keeps ambiguous or orphaned turns conservative). A second
+optional capability, `probe_active_turn`, lets the runtime reconcile an
+already-owned active run: opencode v1 answers from bounded transcript
+requests so a lost `Idle` event cannot leave the turn running forever. Where
+an adapter cannot provide sufficient evidence, recovery falls back to the
+conservative `interrupted` outcome above rather than guessing. Observation
+stays behind the same `Harness` interface and error vocabulary, with no
+adapter-specific branches in the runtime's recovery state machine.
 
 ### External harness sessions
 
@@ -297,6 +311,9 @@ match observation {
 - Clean stop stops managed children and preserves recoverable runs; abnormal
   exits adopt only verified children and reap the rest.
 - All recovery tests and the full Warp Agent/core gate pass.
+- Active and recovered opencode v1 runs settle from transcript evidence or
+  explicitly interrupt after the stall window; lost `Idle` events and lost
+  interrupt confirmations cannot leave a run silently `running` forever.
 
 ## Out of Scope
 

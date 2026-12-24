@@ -20,7 +20,7 @@ fn history_text(message: &HistoryMessage) -> String {
     text
 }
 
-fn matching_prompt_index(
+pub(super) fn matching_prompt_index(
     history: &[HistoryMessage],
     request: &TurnObservationRequest,
 ) -> Option<usize> {

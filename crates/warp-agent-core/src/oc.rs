@@ -2100,9 +2100,17 @@ impl ApiClient {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
+        self.list_sessions_within(Duration::from_secs(60)).await
+    }
+
+    /// Session list with an explicit end-to-end deadline, for recovery and
+    /// active-run probes that must never hold an adapter lock for a minute on
+    /// a wedged server.
+    pub async fn list_sessions_within(&self, timeout: Duration) -> Result<Vec<SessionInfo>> {
         let resp = self
             .rest
             .get(format!("{}/session", self.base_url))
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2113,9 +2121,19 @@ impl ApiClient {
     }
 
     pub async fn get_messages(&self, session_id: &str) -> Result<Vec<StoredMessage>> {
+        self.get_messages_within(session_id, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn get_messages_within(
+        &self,
+        session_id: &str,
+        timeout: Duration,
+    ) -> Result<Vec<StoredMessage>> {
         let resp = self
             .rest
             .get(format!("{}/session/{}/message", self.base_url, session_id))
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2326,9 +2344,17 @@ impl ApiClient {
     /// asks that arrived while its event stream was down, so a pull is
     /// authoritative when it answers.
     pub async fn get_questions(&self) -> Result<Vec<QuestionRequestInfo>> {
+        self.get_questions_within(Duration::from_secs(60)).await
+    }
+
+    pub async fn get_questions_within(
+        &self,
+        timeout: Duration,
+    ) -> Result<Vec<QuestionRequestInfo>> {
         let resp = self
             .rest
             .get(format!("{}/question", self.base_url))
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;

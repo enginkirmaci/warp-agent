@@ -97,6 +97,7 @@ pub struct FakeHarness {
     observe_gate: Option<FakeObserveGate>,
     send_gate: Option<FakeSendGate>,
     turn_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
+    probe_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
     managed_child: Option<HarnessReattach>,
     reattach_health: Option<bool>,
     call_threads: Option<FakeCallThreadLog>,
@@ -301,6 +302,38 @@ impl FakeHarness {
         self
     }
 
+    /// Script the next live `probe_active_turn` result.
+    pub fn with_probe_observation(self, observation: TurnObservation) -> Self {
+        self.probe_observations
+            .lock()
+            .expect("probe observations")
+            .push_back(Ok(observation));
+        self
+    }
+
+    /// Script several live `probe_active_turn` results in order.
+    pub fn with_probe_observations(
+        self,
+        observations: impl IntoIterator<Item = TurnObservation>,
+    ) -> Self {
+        {
+            let mut queue = self.probe_observations.lock().expect("probe observations");
+            for observation in observations {
+                queue.push_back(Ok(observation));
+            }
+        }
+        self
+    }
+
+    /// Script the next live `probe_active_turn` error.
+    pub fn with_probe_observation_error(self, error: HarnessError) -> Self {
+        self.probe_observations
+            .lock()
+            .expect("probe observations")
+            .push_back(Err(error));
+        self
+    }
+
     /// Record the thread every health/events/start/stop call ran on.
     pub fn record_call_threads(mut self, log: FakeCallThreadLog) -> Self {
         self.call_threads = Some(log);
@@ -494,6 +527,20 @@ macro_rules! impl_fake_harness {
                     .expect("turn observations")
                     .pop_front();
                 next.unwrap_or_else(|| Ok(TurnObservation::indeterminate("no scripted turn observation")))
+            }
+
+            fn probe_active_turn(
+                &mut self,
+                _session: &SessionId,
+                _request: &TurnObservationRequest,
+            ) -> Result<TurnObservation, HarnessError> {
+                self.record_thread("probe_active_turn");
+                let next = self
+                    .probe_observations
+                    .lock()
+                    .expect("probe observations")
+                    .pop_front();
+                next.unwrap_or_else(|| Err(HarnessError::Unsupported("probe_active_turn")))
             }
 
             fn managed_child(&self) -> Option<HarnessReattach> {

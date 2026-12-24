@@ -77,6 +77,23 @@ pub trait Harness: Send + Sync {
         Err(HarnessError::Unsupported("observe_turn"))
     }
 
+    /// Evidence about an already-active run's turn for live reconciliation.
+    ///
+    /// Unlike [`Self::observe_turn`], which decides how recovery may resume a
+    /// turn after a restart, this probe only answers whether a turn that the
+    /// runtime already owns is still active, has completed with its final
+    /// assistant text, is waiting on an ask, or can no longer be determined.
+    /// It is the safety net for adapters whose terminal notifications travel
+    /// over a lossy stream. Adapters without a safe live probe return
+    /// `Unsupported` and keep their event-driven settlement.
+    fn probe_active_turn(
+        &mut self,
+        _session: &SessionId,
+        _request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        Err(HarnessError::Unsupported("probe_active_turn"))
+    }
+
     /// The identity/endpoint/auth of this instance's managed child, when it
     /// started or was adopted as a reattachable managed process. Optional:
     /// adapters with no managed child (and test doubles) return None.

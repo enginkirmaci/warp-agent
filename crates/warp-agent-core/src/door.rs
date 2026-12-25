@@ -1114,6 +1114,9 @@ async fn gui_attach_command(
         return Err(GUI_ALREADY_ATTACHED.to_string());
     }
     notify_status(shared);
+    if let Err(error) = shared.runtime.heal_orphaned_running_sessions().await {
+        tracing::warn!("could not heal orphaned running sessions after GUI attach: {error}");
+    }
     Ok(json!({"attached": true, "gui_attached": true}))
 }
 
@@ -2092,6 +2095,15 @@ mod tests {
             HarnessRegistry::new(),
             RuntimePaths::under(root.join("state")),
         );
+        test_shared_from_runtime(root, runtime, ui_timeout, gui)
+    }
+
+    fn test_shared_from_runtime(
+        root: PathBuf,
+        runtime: RuntimeService,
+        ui_timeout: Duration,
+        gui: GuiState,
+    ) -> Arc<DoorShared> {
         let (shutdown_tx, _) = watch::channel(false);
         let (closing_tx, _) = watch::channel(false);
         let (closed_tx, _) = watch::channel(false);
@@ -2114,6 +2126,114 @@ mod tests {
             ui_timeout,
             next_connection: AtomicU64::new(1),
         })
+    }
+
+    #[tokio::test]
+    async fn gui_attach_heals_an_orphaned_running_session() {
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-door-heal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let state_root = root.join("state");
+        std::fs::create_dir_all(state_root.join("runs")).expect("scratch runs dir");
+        std::fs::write(
+            state_root.join("runtime.json"),
+            json!({
+                "schema_version": 1,
+                "workspaces": [],
+                "sessions": [{
+                    "id": "s-stale",
+                    "harness": "fake",
+                    "workspace": null,
+                    "title": "Stale chat",
+                    "running": true,
+                    "ownership": "runtime",
+                    "created_ms": 1,
+                    "updated_ms": 2
+                }],
+                "runs": [{
+                    "run": "run-stale",
+                    "owner": "runtime",
+                    "harness": "fake",
+                    "workspace": null,
+                    "session": "s-stale",
+                    "state": "failed",
+                    "background": false,
+                    "cancel_requested": false,
+                    "created_ms": 1,
+                    "updated_ms": 2
+                }],
+                "idempotency": {}
+            })
+            .to_string(),
+        )
+        .expect("runtime fixture");
+        std::fs::write(
+            state_root.join("runs").join("run-stale.json"),
+            json!({
+                "schema_version": 1,
+                "run": "run-stale",
+                "owner": "runtime",
+                "harness": "fake",
+                "prompt": {
+                    "text": "",
+                    "choice": {},
+                    "background": false,
+                    "attachments": [],
+                    "command": null
+                },
+                "state": "failed",
+                "session": "s-stale",
+                "new_session": {
+                    "title": null,
+                    "parent": null,
+                    "directory": null,
+                    "choice": {}
+                },
+                "created_ms": 1,
+                "updated_ms": 2,
+                "error": "send timeout"
+            })
+            .to_string(),
+        )
+        .expect("run fixture");
+
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-stale");
+        let runtime =
+            RuntimeService::with_paths(HarnessRegistry::new(), RuntimePaths::under(state_root));
+        assert!(
+            runtime
+                .get_session(&harness, &session)
+                .await
+                .expect("loaded session")
+                .running,
+            "the fixture starts with a stale running row"
+        );
+        let shared = test_shared_from_runtime(
+            root,
+            runtime,
+            Duration::from_millis(40),
+            GuiState::default(),
+        );
+        let alive = Arc::new(AtomicBool::new(true));
+        let (lines, _rx) = mpsc::channel(1);
+        gui_attach_command(&shared, 1, alive, &lines)
+            .await
+            .expect("attach succeeds");
+        assert!(
+            !shared
+                .runtime
+                .get_session(&harness, &session)
+                .await
+                .expect("session after attach")
+                .running,
+            "a successful attach heals a row referenced only by terminal runs"
+        );
     }
 
     #[test]

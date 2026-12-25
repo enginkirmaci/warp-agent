@@ -966,16 +966,41 @@ fn clear_running_sessions_for_instance(
     }
 }
 
+/// Clear one session's indexed `running` flag, publishing one durable
+/// `SessionEvent::Updated` (running=false) through the transaction that
+/// persists the rest of the staged runtime state.
+fn clear_session_running(
+    state: &mut ServiceState,
+    harness: &HarnessId,
+    session: &SessionId,
+    updates: &mut StateUpdates,
+) {
+    let Some(current) = state.sessions.get(harness, session) else {
+        return;
+    };
+    if !current.running {
+        return;
+    }
+    let directory = current.directory.clone();
+    if let Some(event) = state.sessions.record_event(
+        harness,
+        directory.as_deref(),
+        &HarnessEvent::SessionStatus {
+            session: session.clone(),
+            state: SessionState::Idle,
+        },
+    ) {
+        updates.event(RuntimeEvent::Session(event));
+    }
+}
+
 /// Clear one session's indexed `running` flag after a run for that session has
 /// settled terminal, unless another nonterminal run still targets the same
 /// harness and session. Recovery can interrupt or fail a persisted run whose
 /// session row was durably recorded as `running=true`; leaving that row set
 /// would reject the next follow-up as busy and show a stale spinner forever.
-/// Recording the Idle status through the session index emits one durable
-/// `SessionEvent::Updated` (running=false) that the transaction publishes and
-/// persists with the rest of the staged runtime state. Call only after the
-/// settled run's record is terminal, so the run itself is not counted as
-/// another active owner.
+/// Call only after the settled run's record is terminal, so the run itself is
+/// not counted as another active owner.
 fn clear_session_running_after_settle(
     state: &mut ServiceState,
     record: &RunRecord,
@@ -992,22 +1017,41 @@ fn clear_session_running_after_settle(
     if another_active_run {
         return;
     }
-    let Some(current) = state.sessions.get(&record.harness, session) else {
-        return;
-    };
-    if !current.running {
-        return;
+    clear_session_running(state, &record.harness, session, updates);
+}
+
+/// Clear stale `running` rows whose session is referenced by durable runs but
+/// has no nonterminal, nonsettling run left. A settling run already committed
+/// to a terminal outcome, so its session must not keep rejecting follow-ups.
+/// Rows with no referencing run are harness-reported busy/subagent state and
+/// stay untouched; the `a busy session refuses a follow up` contract owns them.
+fn clear_orphaned_running_sessions(state: &mut ServiceState, updates: &mut StateUpdates) {
+    let mut referenced_active: BTreeMap<(HarnessId, SessionId), bool> = BTreeMap::new();
+    for entry in state.runs.values() {
+        let Some(session) = &entry.record.session else {
+            continue;
+        };
+        let active = !entry.record.is_terminal() && !entry.settling;
+        referenced_active
+            .entry((entry.record.harness.clone(), session.clone()))
+            .and_modify(|any_active| *any_active |= active)
+            .or_insert(active);
     }
-    let directory = current.directory.clone();
-    if let Some(event) = state.sessions.record_event(
-        &record.harness,
-        directory.as_deref(),
-        &HarnessEvent::SessionStatus {
-            session: session.clone(),
-            state: SessionState::Idle,
-        },
-    ) {
-        updates.event(RuntimeEvent::Session(event));
+    let orphaned: Vec<(HarnessId, SessionId)> = state
+        .sessions
+        .list()
+        .into_iter()
+        .filter(|record| record.running)
+        .filter_map(|record| {
+            let key = (record.harness.clone(), record.id.clone());
+            referenced_active
+                .get(&key)
+                .is_some_and(|active| !*active)
+                .then_some(key)
+        })
+        .collect();
+    for (harness, session) in orphaned {
+        clear_session_running(state, &harness, &session, updates);
     }
 }
 
@@ -1491,6 +1535,7 @@ fn settle_active_runs(
 ) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
     let mut hidden = Vec::new();
+    let mut settled = Vec::new();
     for entry in state.runs.values_mut() {
         if entry.record.is_terminal() || !matches(&entry.record) {
             continue;
@@ -1503,7 +1548,8 @@ fn settle_active_runs(
             hidden.push((entry.record.harness.clone(), session.clone()));
         }
         let record = settle_entry_now(entry, outcome.clone());
-        updates.settled(record);
+        updates.settled(record.clone());
+        settled.push(record);
         if let Some(task) = entry.task.take() {
             tasks.push(task);
         }
@@ -1512,6 +1558,9 @@ fn settle_active_runs(
         if let Some(event) = tombstone_session(state, &harness, &session) {
             updates.event(RuntimeEvent::Session(event));
         }
+    }
+    for record in &settled {
+        clear_session_running_after_settle(state, record, updates);
     }
     tasks
 }
@@ -1694,6 +1743,7 @@ fn settle_run_entry_from_reconcile(
     outcome: RunOutcome,
     actions: &mut Vec<RunAction>,
     updates: &mut StateUpdates,
+    settled: &mut Vec<RunRecord>,
 ) {
     if entry.needs_background_retirement() {
         entry.settling = true;
@@ -1703,7 +1753,8 @@ fn settle_run_entry_from_reconcile(
         }));
     } else {
         let record = settle_entry_now(entry, outcome);
-        updates.settled(record);
+        updates.settled(record.clone());
+        settled.push(record);
     }
 }
 
@@ -1758,6 +1809,7 @@ fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> V
     }
     let pending = pending_ask_roots(&state.asks);
     let mut actions = Vec::new();
+    let mut settled = Vec::new();
     for entry in state.runs.values_mut() {
         if entry.record.is_terminal() || entry.settling || !entry.prompt_active() {
             continue;
@@ -1772,7 +1824,7 @@ fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> V
             let outcome = RunOutcome::Cancelled {
                 error: entry.interrupt_error.clone(),
             };
-            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates);
+            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates, &mut settled);
             continue;
         }
         let blocked = pending.contains(&(entry.record.harness.clone(), run_session));
@@ -1795,13 +1847,16 @@ fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> V
             updates.updated(record);
         } else if entry.idle_seen {
             let outcome = RunOutcome::Completed(entry.turn.final_text());
-            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates);
+            settle_run_entry_from_reconcile(entry, outcome, &mut actions, updates, &mut settled);
         } else {
             entry.record.state = RunState::Running;
             entry.record.updated_ms = now_ms();
             let record = entry.record.clone();
             updates.updated(record);
         }
+    }
+    for record in &settled {
+        clear_session_running_after_settle(state, record, updates);
     }
     actions
 }
@@ -2119,6 +2174,7 @@ impl ServiceShared {
                     withdraw_asks_for_instance(state, key, updates);
                 }
                 let pending_roots = pending_ask_roots(&state.asks);
+                let mut settled = Vec::new();
                 for entry in state.runs.values_mut() {
                     if entry.record.is_terminal() || entry.settling {
                         continue;
@@ -2142,7 +2198,8 @@ impl ServiceShared {
                             }));
                         } else {
                             let record = settle_entry_now(entry, outcome);
-                            updates.settled(record);
+                            updates.settled(record.clone());
+                            settled.push(record);
                         }
                         continue;
                     }
@@ -2315,8 +2372,12 @@ impl ServiceShared {
                         }));
                     } else {
                         let record = settle_entry_now(entry, outcome);
-                        updates.settled(record);
+                        updates.settled(record.clone());
+                        settled.push(record);
                     }
+                }
+                for record in &settled {
+                    clear_session_running_after_settle(state, record, updates);
                 }
                 if instance_outcome.is_some() {
                     // After this instance's own runs settled above (or were
@@ -4051,6 +4112,22 @@ impl RuntimeService {
         }
     }
 
+    /// Clear durable `running` session rows whose session is referenced by
+    /// runs but has no nonterminal, nonsettling run left. Rows with no
+    /// referencing run are harness-reported busy/subagent state and stay
+    /// untouched. The GUI calls this after attaching so a stale spinner from
+    /// an older host lifetime is repaired without waiting for a restart.
+    pub async fn heal_orphaned_running_sessions(&self) -> Result<(), ServiceError> {
+        self.transact(|state, updates| {
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            clear_orphaned_running_sessions(state, updates);
+            Ok(())
+        })
+        .await
+    }
+
     /// Explicit recovery entry point for the host (T14 calls this after a
     /// fresh runtime load). It reconciles every eligible durable nonterminal
     /// runtime-owned run through the adapter's turn observation capability:
@@ -4061,6 +4138,14 @@ impl RuntimeService {
     /// sent from this call when the turn already completed or is still active.
     pub async fn recover(&self) -> Result<RecoveryReport, ServiceError> {
         let _recovery = self.shared.recovery.lock().await;
+        self.transact(|state, updates| {
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            clear_orphaned_running_sessions(state, updates);
+            Ok(())
+        })
+        .await?;
         let candidates: Vec<RunRecord> = {
             let state = lock_state(&self.shared);
             if state.phase != ServicePhase::Open {
@@ -6714,7 +6799,8 @@ impl RuntimeService {
                 let entry = state.runs.get_mut(&run).expect("run was looked up");
                 entry.record = candidate.clone();
                 entry.settling = false;
-                updates.settled(candidate);
+                updates.settled(candidate.clone());
+                clear_session_running_after_settle(state, &candidate, updates);
                 Ok(())
             })
             .await
@@ -6772,6 +6858,7 @@ impl RuntimeService {
                 entry.record = record.clone();
                 entry.settling = false;
                 updates.settled(record.clone());
+                clear_session_running_after_settle(state, &record, updates);
                 Ok(Some(record))
             })
             .await;
@@ -6808,6 +6895,7 @@ impl RuntimeService {
                 entry.record = record.clone();
                 entry.settling = false;
                 updates.settled(record.clone());
+                clear_session_running_after_settle(state, &record, updates);
                 Ok(record)
             })
             .await;
@@ -7909,6 +7997,236 @@ mod tests {
                 .expect("session row")
                 .running,
             "with no other instance the directory-less row is cleared"
+        );
+    }
+
+    fn stale_running_summary(id: &str) -> crate::harness::SessionSummary {
+        crate::harness::SessionSummary {
+            id: SessionId::new(id),
+            title: id.into(),
+            parent: None,
+            directory: None,
+            updated_ms: 1,
+            created_ms: 1,
+            running: true,
+            origin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn heal_clears_a_running_row_whose_referenced_run_is_terminal() {
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("s-race"), None);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("harness-busy"), None);
+            let entry = state.runs.get_mut(&id).expect("run");
+            entry.record.state = RunState::Failed;
+            entry.record.error = Some("send timeout".into());
+            entry.prompt_sending = false;
+        }
+
+        service
+            .heal_orphaned_running_sessions()
+            .await
+            .expect("heal succeeds");
+
+        assert!(
+            !service
+                .get_session(&harness, &session)
+                .await
+                .expect("session row")
+                .running,
+            "a row referenced only by terminal runs must be cleared"
+        );
+        assert!(
+            service
+                .get_session(&harness, &SessionId::new("harness-busy"))
+                .await
+                .expect("no-run session row")
+                .running,
+            "a no-run row is harness-reported busy state and stays untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_cleanup_keeps_an_active_run_and_clears_a_settling_run() {
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("s-race"), None);
+            let mut updates = StateUpdates::default();
+            clear_orphaned_running_sessions(&mut state, &mut updates);
+            assert!(
+                state.sessions.get(&harness, &session).expect("row").running,
+                "a nonterminal run keeps the row running"
+            );
+            assert!(updates.events.is_empty());
+
+            state.runs.get_mut(&id).expect("run").settling = true;
+            clear_orphaned_running_sessions(&mut state, &mut updates);
+            assert!(
+                !state.sessions.get(&harness, &session).expect("row").running,
+                "a settling run has already committed to a terminal outcome"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_run_clears_the_running_session_row() {
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("s-race"), None);
+        }
+
+        let record = service
+            .settle_run(&id, RunOutcome::Failed("send timeout".into()), false)
+            .await
+            .expect("settle succeeds");
+        assert_eq!(record.state, RunState::Failed);
+        assert!(
+            !service
+                .get_session(&harness, &session)
+                .await
+                .expect("session row")
+                .running,
+            "settling a failed send must clear the stale running row"
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_clears_an_orphaned_running_row_before_reconciling() {
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("s-race"), None);
+            let entry = state.runs.get_mut(&id).expect("run");
+            entry.record.state = RunState::Failed;
+            entry.record.error = Some("send timeout".into());
+            entry.prompt_sending = false;
+        }
+
+        service.recover().await.expect("recovery succeeds");
+        assert!(
+            !service
+                .get_session(&harness, &session)
+                .await
+                .expect("session row")
+                .running,
+            "recovery must repair a persisted stale row before reconciling runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn settle_active_runs_clears_the_running_session_row() {
+        let (service, _id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        let mut state = lock_state(&service.shared);
+        state
+            .sessions
+            .record_summary(&harness, stale_running_summary("s-race"), None);
+        let mut updates = StateUpdates::default();
+        let tasks = settle_active_runs(
+            &mut state,
+            &RunOutcome::Failed("send timeout".into()),
+            |_| true,
+            &mut updates,
+        );
+        assert!(tasks.is_empty());
+        assert!(
+            !state.sessions.get(&harness, &session).expect("row").running,
+            "settling every active run must clear the session row"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_clears_the_running_row_when_an_idle_run_settles() {
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        let mut state = lock_state(&service.shared);
+        state
+            .sessions
+            .record_summary(&harness, stale_running_summary("s-race"), None);
+        let entry = state.runs.get_mut(&id).expect("run");
+        entry.record.state = RunState::Waiting;
+        entry.record.sent = true;
+        entry.prompt_sending = false;
+        entry.idle_seen = true;
+        let mut updates = StateUpdates::default();
+        let actions = reconcile_run_asks(&mut state, &mut updates);
+        assert!(actions.is_empty());
+        assert_eq!(state.runs[&id].record.state, RunState::Completed);
+        assert!(
+            !state.sessions.get(&harness, &session).expect("row").running,
+            "reconciling a completed idle run must clear the session row"
+        );
+    }
+
+    #[tokio::test]
+    async fn harness_session_error_settlement_clears_the_running_row() {
+        use crate::harness::test_support::FakeHarness;
+
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let harness = HarnessId::new("fake");
+        let session = SessionId::new("s-race");
+        let key = (harness.clone(), None);
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .sessions
+                .record_summary(&harness, stale_running_summary("s-race"), None);
+            let handle: HarnessHandle = Arc::new(std::sync::Mutex::new(Box::new(FakeHarness::new(
+                "fake",
+            ))
+                as Box<dyn Harness>));
+            state
+                .instances
+                .insert(key.clone(), RunningInstance { handle, pump: None });
+        }
+        let actions = service
+            .shared
+            .publish_harness_event(
+                &key,
+                HarnessEvent::Error {
+                    session: Some(session.clone()),
+                    message: "send timeout".into(),
+                    retryable: false,
+                },
+            )
+            .await;
+        assert!(actions.is_empty());
+        assert_eq!(
+            service.get_run(&id).await.expect("run").state,
+            RunState::Failed
+        );
+        assert!(
+            !service
+                .get_session(&harness, &session)
+                .await
+                .expect("row")
+                .running,
+            "a session-scoped harness error must clear the session row"
         );
     }
 

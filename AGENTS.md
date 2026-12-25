@@ -140,7 +140,10 @@ turn on an adapter with a live probe is reconciled from transcript evidence; no
 harness activity for the stall window settles it explicitly `interrupted`, and a
 cancelled run settles within the bounded wait after its interrupt even when its
 `Idle` event never arrives. A freshly spawned child's stale busy status is not
-an active turn.
+an active turn. A session `running` row is cleared when its last referenced run
+settles, and a stale row referenced only by terminal or settling runs is healed
+at recovery and GUI attach; rows the harness reports busy without a run are
+left alone.
 
 ## The Flow surface
 

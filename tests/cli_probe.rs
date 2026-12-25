@@ -1813,7 +1813,10 @@ fn t15_chat_list_and_harness_list_health_human_and_json() {
     assert_eq!(first["title"], "Runtime chat");
     assert_eq!(first["harness"], fixture.enabled);
     assert_eq!(first["workspace"], fixture.workspace_a);
-    assert_eq!(first["running"], true);
+    // The fixture persists chat-runtime as running=true with only terminal
+    // runs. Start recovery must heal that stale row instead of leaving a
+    // permanent spinner and SessionBusy refusals.
+    assert_eq!(first["running"], false);
     let chat_human = stdout(&env.run(&["chat", "list"]));
     assert!(chat_human.contains("chat-runtime"), "{chat_human}");
     assert!(chat_human.contains("Runtime chat"), "{chat_human}");

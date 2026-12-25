@@ -13,13 +13,22 @@
 //! The profile defines the strict read-only reviewer agent `flow-review`
 //! (K08): every tool is denied except `read`, `glob`, `grep` and `list`,
 //! `edit` is allowed only under `.scratch/` (both the worktree copy and the
-//! run's issue folder, which an `external_directory` allow reaches), and
-//! `shell` is limited to the read-only git commands the review skill needs
+//! run's issue folder), and `shell` is limited to the read-only git commands
+//! the review skill needs
 //! (`rev-parse`, `branch --show-current`, `diff`, `status`, `log`, `show`).
 //! `edit` is the permission action opencode 2.6.7 checks for the `edit`,
 //! `write` and `patch` tools; every other shell command, the code-mode
 //! `execute` tool, subagents, worktrees and automations fall under the
 //! deny-all rule.
+//!
+//! Both agents may reach files outside the working directory: a per-task
+//! session runs in its task worktree, while the issue folder, the repository
+//! and any sibling project or kit it depends on live above it.
+//! `external_directory` is therefore allowed without a resource restriction.
+//! For `flow-review` the read-only shape still holds because its `read`,
+//! `glob`, `grep` and `list` are read-only and its only `edit` target stays
+//! `.scratch/`; for `flow`, `external_directory` opens the same `read`,
+//! `edit` and `write` tools outside the worktree.
 //!
 //! The profile also isolates every flow session from the context the shared
 //! service loads and flow never uses (K03): `mcp.servers` is empty and
@@ -71,7 +80,8 @@ pub const FLOW_CONFIG: &str = r###"{
         { "action": "shell", "resource": "*", "effect": "allow" },
         { "action": "read", "resource": "*", "effect": "allow" },
         { "action": "edit", "resource": "*", "effect": "allow" },
-        { "action": "write", "resource": "*", "effect": "allow" }
+        { "action": "write", "resource": "*", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "allow" }
       ]
     },
     "flow-review": {
@@ -85,7 +95,7 @@ pub const FLOW_CONFIG: &str = r###"{
         { "action": "list", "resource": "*", "effect": "allow" },
         { "action": "edit", "resource": ".scratch/*", "effect": "allow" },
         { "action": "edit", "resource": "*/.scratch/*", "effect": "allow" },
-        { "action": "external_directory", "resource": "*/.scratch/*", "effect": "allow" },
+        { "action": "external_directory", "resource": "*", "effect": "allow" },
         { "action": "shell", "resource": "git rev-parse *", "effect": "allow" },
         { "action": "shell", "resource": "git branch --show-current", "effect": "allow" },
         { "action": "shell", "resource": "git diff *", "effect": "allow" },
@@ -381,7 +391,7 @@ mod tests {
                     );
                 }
                 if action == "external_directory" {
-                    assert_eq!(rule["resource"], "*/.scratch/*");
+                    assert_eq!(rule["resource"], "*");
                 }
                 if action == "shell" {
                     let resource = rule["resource"].as_str().unwrap_or_default();
@@ -444,7 +454,10 @@ mod tests {
         assert_eq!(rules[0]["effect"], "deny");
         let mut allowed = allows(&rules[1..]);
         allowed.sort();
-        assert_eq!(allowed, ["edit", "read", "shell", "write"]);
+        assert_eq!(
+            allowed,
+            ["edit", "external_directory", "read", "shell", "write"]
+        );
         assert!(
             !allowed
                 .iter()

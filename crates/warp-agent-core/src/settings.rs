@@ -362,6 +362,15 @@ impl AppSettings {
                 changed = true;
             }
         }
+        // Internal harnesses (the flow engine's profile) are resolved by the
+        // runtime but are not settings a person can see or enable. Drop one a
+        // previous build may have persisted.
+        let registry = HarnessRegistry::builtin();
+        let before = self.harnesses.len();
+        self.harnesses.retain(|id, _| !registry.is_hidden(id));
+        if self.harnesses.len() != before {
+            changed = true;
+        }
         if !self.harnesses.values().any(|entry| entry.enabled) {
             if let Some(entry) = self.harnesses.get_mut("opencode") {
                 entry.enabled = true;
@@ -370,7 +379,6 @@ impl AppSettings {
             }
             changed = true;
         }
-        let registry = HarnessRegistry::builtin();
         if !registry
             .iter()
             .any(|descriptor| self.harness_enabled(descriptor.id.as_str()))
@@ -620,6 +628,25 @@ mod tests {
     }
 
     #[test]
+    fn a_persisted_flow_profile_row_is_dropped_from_settings() {
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{
+                "harnesses": {
+                    "opencode-v2-flow": {"enabled": true, "executable": "opencode"}
+                },
+                "default_harness": "opencode-v2-flow"
+            }"#,
+        )
+        .unwrap();
+        assert!(settings.normalize_harnesses());
+        assert!(
+            !settings.harnesses.contains_key("opencode-v2-flow"),
+            "the internal flow profile is not a settings row"
+        );
+        assert_ne!(settings.default_harness, HarnessId::new("opencode-v2-flow"));
+    }
+
+    #[test]
     fn the_last_enabled_harness_and_default_fallback_are_kept() {
         let mut settings = AppSettings::default();
         for entry in settings.harnesses.values_mut() {
@@ -641,7 +668,7 @@ mod tests {
         let id = HarnessId::new("opencode-v2");
         assert_eq!(registry.resolve(id.as_str()).unwrap().id, id);
         assert_eq!(registry.label_for(&id), "opencode v2");
-        assert_eq!(registry.iter().count(), 4);
+        assert_eq!(registry.iter().count(), 3);
 
         let mut settings = AppSettings::default();
         assert!(!settings.harness_enabled("opencode-v2"));

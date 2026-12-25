@@ -138,15 +138,22 @@ mod tests {
     fn builtin_registry_resolves_the_three_stable_ids() {
         let registry = HarnessRegistry::builtin();
         let ids: Vec<&str> = registry.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["opencode", "opencode-v2", "dsh", "opencode-v2-flow"]
-        );
+        assert_eq!(ids, vec!["opencode", "opencode-v2", "dsh"]);
 
         for wire in ["opencode", "opencode-v2", "dsh"] {
             let descriptor = registry.resolve(wire).expect("builtin harness");
             assert_eq!(descriptor.id.as_str(), wire);
         }
+        // The flow engine still creates its private profile by id, but it is
+        // not a choice the pickers or settings offer.
+        assert!(
+            registry.resolve("opencode-v2-flow").is_ok(),
+            "the flow profile stays resolvable internally"
+        );
+        assert!(
+            registry.is_hidden("opencode-v2-flow"),
+            "the flow profile is not user-facing"
+        );
     }
 
     #[test]

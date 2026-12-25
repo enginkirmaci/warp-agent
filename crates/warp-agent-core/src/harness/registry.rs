@@ -37,6 +37,9 @@ pub struct HarnessDescriptor {
 #[derive(Clone, Debug, Default)]
 pub struct HarnessRegistry {
     entries: Vec<HarnessDescriptor>,
+    /// Harnesses the runtime resolves for an internal caller but never
+    /// advertises to people (the flow engine's private profile).
+    hidden: Vec<HarnessDescriptor>,
 }
 
 impl HarnessRegistry {
@@ -56,16 +59,21 @@ impl HarnessRegistry {
                 opencode_descriptor(),
                 opencode_v2_descriptor(),
                 dsh_descriptor(),
-                // Last, so the default-harness fallback order of the existing
-                // harnesses is unchanged.
-                opencode_v2_flow_descriptor(),
             ],
+            // The flow engine names this id on its harness create request; it is
+            // not a harness a person may pick.
+            hidden: vec![opencode_v2_flow_descriptor()],
         }
     }
 
     /// Add one descriptor; a duplicate id is a typed error.
     pub fn register(&mut self, descriptor: HarnessDescriptor) -> Result<(), HarnessError> {
-        if self.entries.iter().any(|entry| entry.id == descriptor.id) {
+        if self
+            .entries
+            .iter()
+            .chain(self.hidden.iter())
+            .any(|entry| entry.id == descriptor.id)
+        {
             return Err(HarnessError::DuplicateHarness(descriptor.id.clone()));
         }
         self.entries.push(descriptor);
@@ -81,13 +89,20 @@ impl HarnessRegistry {
     pub fn resolve(&self, wire: &str) -> Result<&HarnessDescriptor, HarnessError> {
         self.entries
             .iter()
+            .chain(self.hidden.iter())
             .find(|entry| entry.id.as_str() == wire)
             .ok_or_else(|| HarnessError::UnknownHarness(wire.to_string()))
     }
 
-    /// Every registered descriptor, in registration order.
+    /// Every user-facing registered descriptor, in registration order.
     pub fn iter(&self) -> impl Iterator<Item = &HarnessDescriptor> {
         self.entries.iter()
+    }
+
+    /// Whether `id` is an internal harness that is resolved but not offered
+    /// to people in harness pickers or settings.
+    pub fn is_hidden(&self, id: &str) -> bool {
+        self.hidden.iter().any(|entry| entry.id.as_str() == id)
     }
 
     /// The first registered harness: the app's fallback backend.
@@ -234,7 +249,9 @@ fn opencode_v2_factory(config: HarnessConfig) -> Box<dyn Harness> {
 /// The flow-only opencode v2 profile: a private server with its own config
 /// directory (`~/.warp/agent/opencode-v2-flow`), which defines the strict
 /// read-only `flow-review` agent. Attached like `opencode-v2`, but never to
-/// the user's shared service.
+/// the user's shared service. It stays in the registry's hidden list so the
+/// flow engine can create sessions by id without exposing a fourth picker
+/// choice.
 fn opencode_v2_flow_descriptor() -> HarnessDescriptor {
     let mut descriptor = descriptor(
         FLOW_HARNESS_ID,

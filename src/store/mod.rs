@@ -4251,13 +4251,6 @@ mod harness_settings_tests {
             assert_eq!(store.settings.default_harness, HarnessId::from("dsh"));
         });
         store.update(cx, |store, cx| {
-            // the flow-only profile is enabled by default too; turn it off so
-            // dsh is the last enabled harness
-            store
-                .set_harness_enabled("opencode-v2-flow", false, cx)
-                .expect("the flow profile can be disabled while dsh is on");
-        });
-        store.update(cx, |store, cx| {
             assert!(store.set_harness_enabled("dsh", false, cx).is_err());
             assert!(store.harness_id_enabled("dsh"));
         });

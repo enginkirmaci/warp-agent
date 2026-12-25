@@ -56,6 +56,7 @@ struct State {
     harness_delays: HashMap<String, Duration>,
     harness_responses: HashMap<String, Value>,
     transcript_messages: Vec<Value>,
+    models_override: Option<Value>,
     settings_override: Option<Value>,
     persist_settings: bool,
     runs_override: Option<Vec<Value>>,
@@ -106,6 +107,7 @@ impl FakeDoor {
             harness_delays: HashMap::new(),
             harness_responses: HashMap::new(),
             transcript_messages: Vec::new(),
+            models_override: None,
             settings_override: None,
             persist_settings: false,
             runs_override: None,
@@ -218,6 +220,11 @@ impl FakeDoor {
     /// Serve this transcript from the harness `transcript` method.
     pub fn set_transcript(&self, messages: Vec<Value>) {
         lock(&self.state).transcript_messages = messages;
+    }
+
+    /// Serve this document from the door's `models` command.
+    pub fn set_models(&self, models: Value) {
+        lock(&self.state).models_override = Some(models);
     }
 
     /// Use a custom `asks` snapshot (asks pending across a GUI reconnect).
@@ -803,6 +810,9 @@ fn handle_request(
             }
         }
         "models" => {
+            if let Some(response) = lock(shared).models_override.clone() {
+                return send_answer(tx, id, Ok(response));
+            }
             let harness = frame
                 .get("harness")
                 .and_then(Value::as_str)

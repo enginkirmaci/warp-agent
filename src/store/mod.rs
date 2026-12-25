@@ -1086,6 +1086,29 @@ impl Store {
             .collect()
     }
 
+    /// The selectable model keys for a harness in the picker's order: provider
+    /// then name, case-folded, deduped. The composer's model picker and the
+    /// wheel's step read this one list, so a click and a tick can never land
+    /// on different catalog entries.
+    pub fn model_choices_for(&self, harness: &HarnessId) -> Vec<String> {
+        let mut models: Vec<String> = self
+            .model_keys_for(harness)
+            .into_iter()
+            .filter(|model| {
+                let model = model.trim();
+                !model.is_empty() && !model.starts_with('(')
+            })
+            .collect();
+        models.sort_by(|a, b| {
+            warpui_kit_picker::model_provider(a)
+                .to_lowercase()
+                .cmp(&warpui_kit_picker::model_provider(b).to_lowercase())
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+        });
+        models.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        models
+    }
+
     /// The variants one harness/model pair reports. Empty until that
     /// harness's catalog lands (or when the model has no tiers), which the
     /// settings Variant picker explains instead of showing an empty list.

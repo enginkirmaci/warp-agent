@@ -891,6 +891,30 @@ impl Store {
         self.repaint(cx);
     }
 
+    /// Step one model up or down the tile's harness catalog, wrapping through
+    /// the server default. It reads the picker's own ordered list
+    /// ([`Store::model_choices_for`]), so a wheel and a click agree on the
+    /// order. A harness with an empty catalog has nothing to step to and is a
+    /// no-op (the server default stays selected).
+    pub fn step_tile_model(&mut self, tile_key: &str, step: i32, cx: &mut Context<Self>) {
+        if step == 0 {
+            return;
+        }
+        let Some(tile) = self.tile_by_key(tile_key) else {
+            return;
+        };
+        let harness = tile.harness.clone();
+        let models = self.model_choices_for(&harness);
+        let Some(next) = next_model(&models, tile.selected_model.as_deref(), step) else {
+            return;
+        };
+        if tile.selected_model.as_deref() == Some(next.as_str()) {
+            return;
+        }
+        self.set_tile_model(tile_key, Some(next));
+        self.repaint(cx);
+    }
+
     pub fn cycle_agent(&mut self, tile_key: &str) {
         if !self.has_agents() {
             return;
@@ -930,6 +954,29 @@ fn next_variant(variants: &[String], current: Option<&str>, step: i32) -> Option
             None => variants[len as usize - 1].clone(),
         },
     )
+}
+
+/// The model a wheel step lands on: the picker's list is the server default
+/// first, then the catalog in picker order. `None` means the catalog is empty
+/// and there is nothing to choose; the current value is returned as the
+/// `(server default)` sentinel when the step lands back on the default row.
+fn next_model(models: &[String], current: Option<&str>, step: i32) -> Option<String> {
+    if models.is_empty() || step == 0 {
+        return None;
+    }
+    let len = models.len() as i32 + 1;
+    let index = current
+        .filter(|model| *model != DEFAULT_MODEL_ENTRY)
+        .and_then(|model| models.iter().position(|candidate| candidate == model))
+        .map(|position| position as i32 + 1)
+        // Server default, or a stale model the catalog no longer lists.
+        .unwrap_or(0);
+    let next = ((index + step) % len + len) % len;
+    Some(if next == 0 {
+        DEFAULT_MODEL_ENTRY.to_string()
+    } else {
+        models[next as usize - 1].clone()
+    })
 }
 
 /// The most prompts the composer's ↑ history keeps, in memory and in
@@ -1121,5 +1168,39 @@ mod variant_step_tests {
         assert_eq!(next_variant(&["only".into()], Some("only"), 1), None);
         assert_eq!(next_variant(&[], None, 1), None);
         assert_eq!(next_variant(&tiers(), Some("medium"), 0), None);
+    }
+}
+
+#[cfg(test)]
+mod model_step_tests {
+    use super::next_model;
+    use crate::store::DEFAULT_MODEL_ENTRY;
+
+    fn catalog() -> Vec<String> {
+        vec!["p1/a".into(), "p1/b".into(), "p2/c".into()]
+    }
+
+    /// A step walks the picker's list, whose first row is the server default.
+    #[test]
+    fn a_step_walks_the_catalog_with_the_server_default_first() {
+        let list = catalog();
+        assert_eq!(next_model(&list, None, 1).as_deref(), Some("p1/a"));
+        assert_eq!(
+            next_model(&list, Some(DEFAULT_MODEL_ENTRY), -1).as_deref(),
+            Some("p2/c"),
+            "back from the server default wraps to the last catalog row"
+        );
+        assert_eq!(
+            next_model(&list, Some("p2/c"), 1).as_deref(),
+            Some(DEFAULT_MODEL_ENTRY)
+        );
+        assert_eq!(next_model(&list, Some("p1/b"), -1).as_deref(), Some("p1/a"));
+        // A stale selection the catalog no longer carries reads as the default.
+        assert_eq!(
+            next_model(&list, Some("gone/model"), -1).as_deref(),
+            Some("p2/c")
+        );
+        // An empty catalog leaves the server default alone.
+        assert_eq!(next_model(&[], Some("p1/a"), 1), None);
     }
 }

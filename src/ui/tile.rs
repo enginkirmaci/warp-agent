@@ -1238,6 +1238,24 @@ fn state_ring(color: gpui::Rgba) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// One wheel notch's step over a composer pill: a positive delta moves to the
+/// next entry, a negative one to the previous. The sign is flipped from the
+/// transcript's own scroll direction so a tick over the effort or the model
+/// reads as moving the selection down its list.
+fn wheel_step(event: &gpui::ScrollEvent) -> i32 {
+    let delta = match event.delta {
+        gpui::ScrollDelta::Pixels(delta) => delta.y.as_f32(),
+        gpui::ScrollDelta::Lines(delta) => delta.y,
+    };
+    if delta > 0. {
+        1
+    } else if delta < 0. {
+        -1
+    } else {
+        0
+    }
+}
+
 /// Miniature context-usage gauge: a ring of dots whose arc fills clockwise
 /// from 12 o'clock in proportion to the context window consumed. Green below
 /// 60%, amber below 85%, salmon at the danger line. Absolutely-positioned dot
@@ -4989,6 +5007,17 @@ impl TileView {
                     AccessibleAction::Click,
                     TileView::a11y_activator(cx, TileView::toggle_model_picker),
                 )
+                // A wheel over the model pill steps one catalog entry in the
+                // wheel's direction, through the picker's own list and order.
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                    let step = wheel_step(event);
+                    if step == 0 {
+                        return;
+                    }
+                    let key = this.key.clone();
+                    this.store
+                        .update(cx, |s, cx| s.step_tile_model(&key, step, cx));
+                }))
                 // A row of 161 px cannot name three pills — measured, they ask
                 // for 271. So this width names **one**: the effort, the fact
                 // that changes per reply. The harness, the agent and the model
@@ -5065,17 +5094,10 @@ impl TileView {
                 // one notch, so a step per sign keeps either from spinning
                 // through the list.
                 .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                    let delta = match event.delta {
-                        gpui::ScrollDelta::Pixels(delta) => delta.y.as_f32(),
-                        gpui::ScrollDelta::Lines(delta) => delta.y,
-                    };
-                    let step = if delta > 0. {
-                        -1
-                    } else if delta < 0. {
-                        1
-                    } else {
+                    let step = wheel_step(event);
+                    if step == 0 {
                         return;
-                    };
+                    }
                     let key = this.key.clone();
                     this.store
                         .update(cx, |s, cx| s.step_tile_variant(&key, step, cx));
@@ -7570,24 +7592,12 @@ fn composer_model_data(
         .tile_by_key(key)
         .map(|tile| tile.harness.clone())
         .unwrap_or_default();
-    let mut models: Vec<String> = store
+    let models: Vec<String> = store
         .read(cx)
-        .model_keys_for(&harness)
+        .model_choices_for(&harness)
         .into_iter()
-        .filter(|model| {
-            let model = model.trim();
-            !model.is_empty()
-                && !model.starts_with('(')
-                && (filter.is_empty() || model.to_lowercase().contains(&filter))
-        })
+        .filter(|model| filter.is_empty() || model.to_lowercase().contains(&filter))
         .collect();
-    models.sort_by(|a, b| {
-        model_provider(a)
-            .to_lowercase()
-            .cmp(&model_provider(b).to_lowercase())
-            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
-    });
-    models.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
 
     let mut rows = Vec::with_capacity(models.len() + 4);
     rows.push(PickerRow::Item(PickerItem {

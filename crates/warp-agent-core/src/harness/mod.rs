@@ -17,7 +17,6 @@ mod observation;
 #[doc(hidden)]
 pub mod opencode;
 mod opencode_v2;
-mod opencode_v2_flow;
 #[doc(hidden)]
 pub mod patch;
 mod registry;
@@ -144,16 +143,6 @@ mod tests {
             let descriptor = registry.resolve(wire).expect("builtin harness");
             assert_eq!(descriptor.id.as_str(), wire);
         }
-        // The flow engine still creates its private profile by id, but it is
-        // not a choice the pickers or settings offer.
-        assert!(
-            registry.resolve("opencode-v2-flow").is_ok(),
-            "the flow profile stays resolvable internally"
-        );
-        assert!(
-            registry.is_hidden("opencode-v2-flow"),
-            "the flow profile is not user-facing"
-        );
     }
 
     #[test]

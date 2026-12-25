@@ -362,13 +362,10 @@ impl AppSettings {
                 changed = true;
             }
         }
-        // Internal harnesses (the flow engine's profile) are resolved by the
-        // runtime but are not settings a person can see or enable. Drop one a
-        // previous build may have persisted.
+        // The retired flow profile is not a harness any more. Drop a row a
+        // previous build persisted so it cannot outlive the profile.
         let registry = HarnessRegistry::builtin();
-        let before = self.harnesses.len();
-        self.harnesses.retain(|id, _| !registry.is_hidden(id));
-        if self.harnesses.len() != before {
+        if self.harnesses.remove("opencode-v2-flow").is_some() {
             changed = true;
         }
         if !self.harnesses.values().any(|entry| entry.enabled) {

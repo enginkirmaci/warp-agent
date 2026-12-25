@@ -47,9 +47,6 @@ pub struct OpenCodeV2Harness {
     pump_stop: Option<Arc<AtomicBool>>,
     /// Latest live session status observed from the v2 event stream.
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
-    /// The flow-only profile (`opencode-v2-flow`): its own private server
-    /// and registration file instead of the user's shared service.
-    flow_profile: bool,
 }
 
 impl OpenCodeV2Harness {
@@ -77,30 +74,10 @@ impl OpenCodeV2Harness {
             pump: None,
             pump_stop: None,
             session_status: Arc::new(Mutex::new(HashMap::new())),
-            flow_profile: false,
         }
-    }
-
-    /// The `opencode-v2-flow` adapter: the same v2 protocol over the private
-    /// flow profile server (see [`super::opencode_v2_flow`]).
-    pub fn new_flow(config: HarnessConfig) -> Self {
-        let mut harness = Self::new(config);
-        harness.id = HarnessId::new(super::opencode_v2_flow::FLOW_HARNESS_ID);
-        harness.flow_profile = true;
-        harness
-    }
-
-    /// The registration file this instance reads its URL and password from.
-    fn registration(&self) -> Option<PathBuf> {
-        self.flow_profile
-            .then(super::opencode_v2_flow::registration_path)
     }
 
     fn discover_service(&self) -> Result<(String, String), HarnessError> {
-        if self.flow_profile {
-            let path = super::opencode_v2_flow::ensure_started(&self.config.executable)?;
-            return read_registration_file(&path);
-        }
         discover(&self.config.executable)
     }
 
@@ -164,7 +141,6 @@ impl OpenCodeV2Harness {
         let tx = self.tx.clone();
         let session_status = Arc::clone(&self.session_status);
         let health = Arc::clone(&self.health);
-        let registration = self.registration();
         let handle = self.runtime.spawn(async move {
             event_pump(
                 http,
@@ -174,7 +150,6 @@ impl OpenCodeV2Harness {
                 thread_stop,
                 session_status,
                 health,
-                registration,
             )
             .await;
         });
@@ -224,8 +199,7 @@ impl OpenCodeV2Harness {
                     // authority, and a connection failure never reaches the
                     // 401 path below, so re-read it here once
                     if !retried
-                        && let Ok((next_base, next_password)) =
-                            read_registration_from(self.registration().as_deref())
+                        && let Ok((next_base, next_password)) = read_registration()
                         && (next_base != base || next_password != password)
                     {
                         self.set_credentials(next_base, next_password);
@@ -239,10 +213,7 @@ impl OpenCodeV2Harness {
             };
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                if !retried
-                    && let Ok((base, password)) =
-                        read_registration_from(self.registration().as_deref())
-                {
+                if !retried && let Ok((base, password)) = read_registration() {
                     self.set_credentials(base, password);
                     retried = true;
                     continue;
@@ -1166,23 +1137,6 @@ struct Registration {
     pid: Option<u64>,
 }
 
-/// The shared service's registration, or the flow profile's when `profile`
-/// names its registration file.
-fn read_registration_from(
-    profile: Option<&std::path::Path>,
-) -> Result<(String, String), HarnessError> {
-    match profile {
-        Some(path) => read_registration_file(path),
-        None => read_registration(),
-    }
-}
-
-pub(super) fn read_registration_file(
-    path: &std::path::Path,
-) -> Result<(String, String), HarnessError> {
-    read_registration_at(&path.to_path_buf())
-}
-
 fn read_registration() -> Result<(String, String), HarnessError> {
     let path = registration_path();
     read_registration_at(&path)
@@ -1546,14 +1500,13 @@ async fn event_pump(
     stop: Arc<AtomicBool>,
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
     health: Arc<Mutex<HarnessHealth>>,
-    registration: Option<PathBuf>,
 ) {
     let mut state = V2StreamState::default();
     while !stop.load(Ordering::SeqCst) {
         // the service may have been restarted on a new port or rotated its
         // password; re-read the registration for every attach attempt so the
         // pump is not pinned to a dead endpoint forever
-        if let Ok((next_base, next_password)) = read_registration_from(registration.as_deref()) {
+        if let Ok((next_base, next_password)) = read_registration() {
             base = next_base;
             password = next_password;
         }
@@ -1612,9 +1565,7 @@ async fn event_pump(
                 }
             }
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                if let Ok((new_base, new_password)) =
-                    read_registration_from(registration.as_deref())
-                {
+                if let Ok((new_base, new_password)) = read_registration() {
                     base = new_base;
                     password = new_password;
                 }

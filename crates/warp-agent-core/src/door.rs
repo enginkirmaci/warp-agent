@@ -1399,20 +1399,11 @@ async fn ensure_harness(
     harness: &HarnessId,
 ) -> Result<(HarnessMetadata, Vec<HarnessMetadata>), String> {
     let (metadata, _) = harness_metadata_list(shared).await?;
-    let found = match metadata
+    let found = metadata
         .iter()
         .find(|metadata| &metadata.id == harness)
         .cloned()
-    {
-        Some(found) => found,
-        // A hidden harness (the flow engine's private profile) is resolvable
-        // by an internal caller even though it is not in the advertised list.
-        None => shared
-            .runtime
-            .harness_metadata(harness, None)
-            .await
-            .map_err(|_| format!("unknown: harness {harness}"))?,
-    };
+        .ok_or_else(|| format!("unknown: harness {harness}"))?;
     if matches!(found.availability, HarnessAvailability::Disabled) {
         return Err(format!("disabled: harness {harness} is disabled"));
     }

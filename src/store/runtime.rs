@@ -680,6 +680,26 @@ impl Store {
                 self.request_runtime_catalogs();
             }
             RuntimeOutcome::UiEvent(event) => self.on_ui_event(event, cx),
+            RuntimeOutcome::PromptOptimize {
+                tile_key,
+                token,
+                outcome,
+            } => self.on_prompt_optimize_outcome(&tile_key, token, outcome, cx),
+            RuntimeOutcome::PromptTemplateLoaded {
+                id,
+                content,
+                customized,
+            } => {
+                self.prompt_template_loaded = Some(prompt_template_worker::PromptTemplateLoaded {
+                    id,
+                    content,
+                    customized,
+                });
+                self.repaint(cx);
+            }
+            RuntimeOutcome::PromptTemplateFailed { error } => {
+                self.announce(&error, true, cx);
+            }
             RuntimeOutcome::Call { call, result } => self.on_runtime_call(call, result, cx),
             RuntimeOutcome::Ensure { result } => {
                 self.runtime_ensuring = false;
@@ -3059,6 +3079,7 @@ impl Store {
         {
             if let Some(tile) = self.tile_by_key_mut(tile_key) {
                 tile.input.clear();
+                tile.prompt_optimize_undo = None;
                 tile.history_index = 0;
             }
             self.record_prompt(text);
@@ -3109,6 +3130,7 @@ impl Store {
     ) {
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.input.clear();
+            tile.prompt_optimize_undo = None;
             tile.history_index = 0;
         }
         self.record_prompt(text);
@@ -3460,6 +3482,9 @@ impl Store {
             self.repaint(cx);
             return;
         }
+        // Sending the draft ends any optimizer run for it; its late result
+        // must never overwrite what is being sent.
+        self.cancel_prompt_optimize_for(tile_key);
         if self.worktree_guard(tile_key, cx) {
             return;
         }
@@ -3494,6 +3519,7 @@ impl Store {
             .unwrap_or_default();
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.input.clear();
+            tile.prompt_optimize_undo = None;
             tile.history_index = 0;
         }
         if !text.is_empty() {
@@ -3838,6 +3864,7 @@ impl Store {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RuntimeOutcomeTag {
     Prompt {
         prompt: PendingPrompt,

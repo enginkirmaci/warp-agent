@@ -1496,8 +1496,7 @@ impl TileView {
                     if let Some(tile) = s.tile_by_key_mut(&key)
                         && tile.input != text
                     {
-                        tile.input = text;
-                        tile.reset_history();
+                        tile.set_input_from_user(text);
                     }
                 });
             }
@@ -1738,8 +1737,7 @@ impl TileView {
         let key = self.key.clone();
         self.store.update(cx, |s, _| {
             if let Some(tile) = s.tile_by_key_mut(&key) {
-                tile.input = text.clone();
-                tile.reset_history();
+                tile.set_input_from_user(text.clone());
             }
         });
         // Position is line/col: the caret goes after the last character
@@ -2028,8 +2026,7 @@ impl TileView {
                             let text = text.clone();
                             move |store, _| {
                                 if let Some(tile) = store.tile_by_key_mut(&key) {
-                                    tile.input = text.to_string();
-                                    tile.reset_history();
+                                    tile.set_input_from_user(text.to_string());
                                 }
                             }
                         });
@@ -3735,6 +3732,18 @@ struct TileSnap {
     /// aborting a paused turn is a real move, animating one is not.
     working: bool,
     is_connected: bool,
+    /// The composer's prompt optimizer has a run in flight for this tile.
+    prompt_optimizing: bool,
+    /// The optimizer's master switch in Settings: off hides the wand.
+    prompt_optimizer_enabled: bool,
+    /// The wand can start an optimization now: draft present, connected and
+    /// an optimizer model selected in Settings.
+    prompt_optimize_ready: bool,
+    /// The wand's tooltip: the target when ready, or the reason it is not.
+    prompt_optimize_tooltip: String,
+    /// The composer still holds the last optimizer rewrite, so its slot offers
+    /// one-click undo instead of the wand.
+    prompt_optimize_undo: bool,
     is_reconnecting: bool,
     /// The event stream has no live connection: the head says so even when the
     /// server answers its health poll, which is exactly the frozen case.
@@ -5227,6 +5236,139 @@ impl TileView {
 
     /// Stop while a turn runs, beside Send: text sent then lands in the queue.
     /// Send mutes out while the workspace is disconnected.
+    fn prompt_wand_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        let (optimizing, ready) = {
+            let store = self.store.read(cx);
+            let ready = store
+                .tile_by_key(&key)
+                .is_some_and(|tile| !tile.input.trim().is_empty())
+                && store.prompt_optimizer_ready().is_ok();
+            (store.prompt_optimizing(&key), ready)
+        };
+        if !optimizing && !ready {
+            return;
+        }
+        self.store.update(cx, |s, cx| {
+            if s.prompt_optimizing(&key) {
+                s.cancel_prompt_optimize(&key, cx);
+            } else {
+                s.optimize_prompt(&key, cx);
+            }
+        });
+    }
+
+    /// One-click undo of the last optimizer rewrite.
+    fn prompt_undo_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.key.clone();
+        self.store
+            .update(cx, |s, cx| s.undo_prompt_optimize(&key, cx));
+    }
+
+    /// The wand inside the composer well: optimize the draft, or cancel the
+    /// in-flight optimization. It never sends the prompt.
+    fn render_prompt_wand(&self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fonts = snap.fonts;
+        let busy = snap.prompt_optimizing;
+        let ready = snap.prompt_optimize_ready;
+        let enabled = busy || ready;
+        let accent = snap.accent;
+        let button = div()
+            .id("prompt-wand")
+            .debug_selector(|| "prompt-wand".into())
+            .role(Role::Button)
+            .aria_label(if busy {
+                "Cancel prompt optimization"
+            } else {
+                "Optimize prompt"
+            })
+            .flex_shrink_0()
+            .size(px(28.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if busy {
+                accent
+            } else if ready {
+                theme::text_muted()
+            } else {
+                theme::text_dim()
+            })
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(theme::raised()).text_color(accent))
+            })
+            .when(!enabled, |d| d.opacity(0.45).cursor_default())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if enabled {
+                    this.prompt_wand_action(window, cx);
+                }
+            }))
+            .on_a11y_action(
+                AccessibleAction::Click,
+                TileView::a11y_activator(cx, TileView::prompt_wand_action),
+            );
+        let icon = if busy {
+            motion::spinner(
+                "prompt-wand-spinner",
+                "icons/icon-spinner.svg",
+                px(fonts.icon_small),
+                accent,
+            )
+        } else {
+            crate::ui::icon(
+                "icons/icon-wand.svg",
+                px(fonts.icon_small),
+                if ready {
+                    theme::text_muted()
+                } else {
+                    theme::text_dim()
+                },
+            )
+            .into_any_element()
+        };
+        tip(button.child(icon), snap.prompt_optimize_tooltip.clone()).into_any_element()
+    }
+
+    /// The undo affordance in the wand's slot: restore the draft the optimizer
+    /// replaced. It is shown only while the composer still holds that rewrite.
+    fn render_prompt_undo(&self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let fonts = snap.fonts;
+        let accent = snap.accent;
+        let button = div()
+            .id("prompt-wand-undo")
+            .debug_selector(|| "prompt-wand-undo".into())
+            .role(Role::Button)
+            .aria_label("Undo prompt optimization")
+            .flex_shrink_0()
+            .size(px(28.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_muted())
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::raised()).text_color(accent))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.prompt_undo_action(window, cx);
+            }))
+            .on_a11y_action(
+                AccessibleAction::Click,
+                TileView::a11y_activator(cx, TileView::prompt_undo_action),
+            );
+        let icon = crate::ui::icon(
+            "icons/icon-undo.svg",
+            px(fonts.icon_small),
+            theme::text_muted(),
+        );
+        tip(
+            button.child(icon),
+            "Undo prompt optimization — restore the original draft".to_string(),
+        )
+        .into_any_element()
+    }
+
     fn render_send_button(&self, snap: &TileSnap) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let accent = snap.accent;
@@ -5970,6 +6112,15 @@ impl TileView {
         let accent_text = snap.accent_text;
         let attachments_el = self.render_attachments(snap);
         let pills = self.render_pills(snap, cx);
+        let prompt_action = if snap.prompt_optimizing {
+            Some(self.render_prompt_wand(snap, cx))
+        } else if snap.prompt_optimize_undo {
+            Some(self.render_prompt_undo(snap, cx))
+        } else if snap.prompt_optimizer_enabled {
+            Some(self.render_prompt_wand(snap, cx))
+        } else {
+            None
+        };
         let composer_focus_is = self.composer_focused;
         // (pad top, pad bottom, field height, field pad) — the room's ladder,
         // so a short pane closes the composer up before the transcript pays
@@ -6253,8 +6404,18 @@ impl TileView {
                         }
                     })
                     // the leaf view owns the kit element: keystrokes re-render
-                    // it alone, never this tile (see ComposerField)
-                    .child(div().flex_1().min_h_0().child(self.composer_field.clone())),
+                    // it alone, never this tile (see ComposerField). The wand
+                    // sits inside the same well, at the field's right edge.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().flex_1().min_h_0().child(self.composer_field.clone()))
+                            .when_some(prompt_action, |row, action| row.child(action)),
+                    ),
             )
             .child(bottom_row)
             .child(slash_el)
@@ -6515,6 +6676,37 @@ impl Render for TileView {
             // Every surface that turns on "the agent is working" reads this one
             // answer — the beat, its row, and the transcript's rebuild.
             let working = tile.is_busy(store) && !tile.is_waiting();
+            let is_connected = store.tile_connected(tile);
+            let prompt_optimizing = store.prompt_optimizing(&self.key);
+            let optimizer = store.prompt_optimizer_ready();
+            let prompt_optimizer_enabled = store.settings.prompt_optimizer.enabled;
+            let prompt_optimize_undo = tile.prompt_optimize_undo_available();
+            let draft_empty = tile.input.trim().is_empty();
+            let prompt_optimize_ready =
+                !draft_empty && is_connected && !prompt_optimizing && optimizer.is_ok();
+            let prompt_optimize_tooltip = if prompt_optimizing {
+                "Cancel prompt optimization".to_string()
+            } else if draft_empty {
+                "Optimize prompt — write something first".to_string()
+            } else if !is_connected {
+                "Optimize prompt — not connected to the runtime".to_string()
+            } else {
+                match &optimizer {
+                    Ok(_) => {
+                        let model = tile.selected_model_short();
+                        let model = if model.is_empty() || model == DEFAULT_MODEL_ENTRY {
+                            "server default".to_string()
+                        } else {
+                            model
+                        };
+                        format!(
+                            "Optimize prompt for {model} · {} · effort off",
+                            tile.harness.label()
+                        )
+                    }
+                    Err(reason) => (*reason).to_string(),
+                }
+            };
             TileSnap {
                 fonts: store.fonts,
                 accent: store.accent.accent,
@@ -6522,11 +6714,12 @@ impl Render for TileView {
                 input: tile.input.clone(),
                 is_busy: tile.is_busy(store),
                 working,
-                is_connected: tile
-                    .session_id
-                    .as_ref()
-                    .map(|id| store.has_runtime(id))
-                    .unwrap_or(store.is_server_running),
+                is_connected,
+                prompt_optimizing,
+                prompt_optimizer_enabled,
+                prompt_optimize_ready,
+                prompt_optimize_tooltip,
+                prompt_optimize_undo,
                 is_reconnecting: store.stream_reconnecting(tile.session_id.as_deref()),
                 is_stream_down: store.stream_down(tile.session_id.as_deref()),
                 is_focused: tile.is_focused,
@@ -7476,6 +7669,7 @@ impl Render for ComposerField {
         // image paste → attachment instead of text insertion
         div()
             .id("composer-field")
+            .debug_selector(|| "composer-field".into())
             .self_start()
             .w_full()
             .child(

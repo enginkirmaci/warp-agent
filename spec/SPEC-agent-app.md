@@ -3,6 +3,9 @@
 Status: accepted (implemented 2026-12-21)
 Parent spec: [`SPEC.md`](../SPEC.md)
 Capability map: [`spec/capability-map.md`](capability-map.md)
+Follow-up delta: [`SPEC-prompt-wand.md`](SPEC-prompt-wand.md) — composer prompt
+wand, optimizer settings and the shared prompt-template kit (implemented
+2026-12-26).
 
 ## Objective
 

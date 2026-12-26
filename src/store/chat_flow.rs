@@ -116,16 +116,19 @@ impl Store {
         if !self.harness_enabled(&harness) {
             return;
         }
-        if let Some(tile) = self.tile_by_key_mut(tile_key)
+        if let Some(tile) = self.tile_by_key(tile_key)
             && tile.session_id.is_none()
             && tile.harness != harness
         {
-            tile.harness = harness.clone();
-            // the two catalogs name different models (dsh's deepseek-flash is
-            // not opencode's deepseek-v4.1-flash) — a draft must not carry a
-            // model the new harness never listed; back to server default
-            tile.selected_model = None;
-            tile.selected_variant = None;
+            self.cancel_prompt_optimize_for(tile_key);
+            if let Some(tile) = self.tile_by_key_mut(tile_key) {
+                tile.harness = harness.clone();
+                // the two catalogs name different models (dsh's deepseek-flash is
+                // not opencode's deepseek-v4.1-flash) — a draft must not carry a
+                // model the new harness never listed; back to server default
+                tile.selected_model = None;
+                tile.selected_variant = None;
+            }
         }
         // the runtime owns every harness: a switch asks it for nothing here;
         // the catalog refresh control and attach snapshot supply the pickers
@@ -196,6 +199,8 @@ impl Store {
     }
 
     pub(super) fn detach_tile(&mut self, key: &str, cx: &mut Context<Self>) {
+        // a closed tile owns no composer optimizer run anymore
+        self.cancel_prompt_optimize_for(key);
         // A closed tile cannot receive a prompt outcome: drop its in-flight
         // marker so reopening a fresh draft is never gated by a stale key.
         self.prompt_in_flight.remove(key);
@@ -881,10 +886,11 @@ impl Store {
         let Some(next) = next else {
             return;
         };
+        if tile.selected_variant.as_deref() == Some(next.as_str()) {
+            return;
+        }
+        self.cancel_prompt_optimize_for(tile_key);
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
-            if tile.selected_variant.as_deref() == Some(next.as_str()) {
-                return;
-            }
             tile.selected_variant = Some(next);
         }
         self.persist_composer_for(Some(tile_key));
@@ -928,6 +934,7 @@ impl Store {
             .map(|i| i as isize)
             .unwrap_or(-1);
         let next = self.agents[((index + 1) as usize) % self.agents.len()].clone();
+        self.cancel_prompt_optimize_for(tile_key);
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_agent = Some(next);
         }

@@ -18,6 +18,7 @@ pub mod host;
 pub mod logging;
 pub mod oc;
 pub mod paths;
+pub mod prompt_optimize;
 pub mod protocol;
 pub mod query;
 pub mod recovery;

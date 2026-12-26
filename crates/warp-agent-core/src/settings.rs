@@ -82,6 +82,33 @@ impl Default for NotificationSettings {
     }
 }
 
+/// The composer prompt optimizer: whether the wand is offered, and the harness
+/// and model that rewrite a draft.
+///
+/// `enabled` is the master switch: when off, the wand is hidden from the
+/// composer. When on, the model is the explicit switch: the wand stays
+/// disabled until one is selected. Changing the harness clears the model
+/// because model keys belong to the harness that listed them. The effort is
+/// not a setting: the optimizer uses `off` when the model supports it,
+/// otherwise its lowest tier.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", default)]
+pub struct PromptOptimizerSettings {
+    pub enabled: bool,
+    pub harness: HarnessId,
+    pub model: Option<String>,
+}
+
+impl Default for PromptOptimizerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            harness: HarnessId::default(),
+            model: None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", default)]
 pub struct AppSettings {
@@ -92,6 +119,8 @@ pub struct AppSettings {
     pub harnesses: BTreeMap<String, HarnessEntry>,
     /// The silent-agent alerts: which events reach the desktop and the chime.
     pub notifications: NotificationSettings,
+    /// The composer prompt optimizer's harness/model selection.
+    pub prompt_optimizer: PromptOptimizerSettings,
     /// Harness new chats start on (the composer pill can switch per chat).
     pub default_harness: HarnessId,
     pub default_model: Option<String>,
@@ -266,6 +295,7 @@ impl Default for AppSettings {
         Self {
             harnesses: default_harnesses(),
             notifications: NotificationSettings::default(),
+            prompt_optimizer: PromptOptimizerSettings::default(),
             default_harness: default_harness_id(),
             default_model: None,
             default_variant: None,
@@ -550,6 +580,39 @@ mod tests {
         let written = serde_json::to_string(&parsed).expect("it serializes");
         let reread: AppSettings = serde_json::from_str(&written).expect("it reads back");
         assert_eq!(reread.notifications, parsed.notifications);
+    }
+
+    /// The optimizer switch is newer than every shipped settings file: a
+    /// document without `prompt_optimizer` reads as enabled, and a disabled
+    /// document round-trips so the switch survives a restart.
+    #[test]
+    fn the_prompt_optimizer_switch_defaults_on_and_round_trips() {
+        let without_optimizer = r#"{
+            "default_harness": "dsh",
+            "show_tooltips": true,
+            "reduce_motion": false,
+            "mcp_disabled": false
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(without_optimizer).expect("the file parses");
+        assert!(parsed.prompt_optimizer.enabled);
+
+        let disabled: AppSettings = serde_json::from_value(serde_json::json!({
+            "prompt_optimizer": {
+                "enabled": false,
+                "harness": "dsh",
+                "model": "openkodo/deepseek-v4.1-flash"
+            }
+        }))
+        .expect("a disabled optimizer parses");
+        assert!(!disabled.prompt_optimizer.enabled);
+        assert_eq!(
+            disabled.prompt_optimizer.model.as_deref(),
+            Some("openkodo/deepseek-v4.1-flash")
+        );
+
+        let written = serde_json::to_string(&disabled).expect("it serializes");
+        let reread: AppSettings = serde_json::from_str(&written).expect("it reads back");
+        assert_eq!(reread.prompt_optimizer, disabled.prompt_optimizer);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

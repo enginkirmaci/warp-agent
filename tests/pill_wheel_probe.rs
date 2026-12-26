@@ -98,8 +98,8 @@ fn mount<'a>(
         WarpWindow::new(store.clone(), cx)
     });
     let _window = handle.root(cx).expect("root view");
-    let mut vcx = VisualTestContext::from_window(handle.into(), cx).into_mut();
-    draw(&mut vcx);
+    let vcx = VisualTestContext::from_window(handle.into(), cx).into_mut();
+    draw(vcx);
     (home, store, vcx)
 }
 

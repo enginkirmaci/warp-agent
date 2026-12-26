@@ -20,7 +20,7 @@ use warp_agent_core::runtime::{
     AskRecord, AutoAllowClock, AutoAllowPolicy, HarnessAvailability, RuntimePaths, RuntimeService,
     RuntimeServiceConfig, ServiceError,
 };
-use warp_agent_core::settings::{AppSettings, HarnessEntry, ModelInfo};
+use warp_agent_core::settings::{AppSettings, HarnessEntry, ModelInfo, PromptOptimizerSettings};
 
 const WORKSPACE: &str = "fake-settings";
 const CUSTOM: &str = "settings-harness";
@@ -263,6 +263,11 @@ async fn settings_round_trip_and_live_defaults() {
         show_tooltips: false,
         sidebar_chats_per_workspace: 7,
         server_idle_stop_minutes: 9,
+        prompt_optimizer: PromptOptimizerSettings {
+            enabled: false,
+            harness: HarnessId::new("dsh"),
+            model: Some("dsh/optimizer".into()),
+        },
         ..AppSettings::default()
     };
     candidate.notifications.sound_volume = 42;
@@ -297,6 +302,9 @@ async fn settings_round_trip_and_live_defaults() {
     assert_eq!(document["auto_allow_instant"], true);
     assert_eq!(document["auto_allow_default_min_seconds"], 3);
     assert_eq!(document["notifications"]["sound_volume"], 42);
+    assert_eq!(document["prompt_optimizer"]["enabled"], false);
+    assert_eq!(document["prompt_optimizer"]["harness"], "dsh");
+    assert_eq!(document["prompt_optimizer"]["model"], "dsh/optimizer");
     assert!(
         !root.join("ui.json").exists(),
         "runtime settings never create or touch ui.json"

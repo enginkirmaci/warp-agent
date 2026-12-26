@@ -131,7 +131,7 @@ fn bound_follow_up_routes_to_its_own_workspace_or_worktree(cx: &mut TestAppConte
     store.update(cx, |store, cx| {
         store.select_workspace(&beta, cx);
         assert_eq!(store.selected_workspace.as_deref(), Some(beta.as_str()));
-        assert!(store.is_busy("s-alpha") == false);
+        assert!(!store.is_busy("s-alpha"));
         let tile = store.tile_by_key_mut(&key).expect("bound tile");
         tile.input = "continue alpha".into();
         store.send_from_tile(&key, cx);

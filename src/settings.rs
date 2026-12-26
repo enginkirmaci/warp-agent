@@ -357,10 +357,12 @@ mod tests {
         assert!(legacy.handled_runs.is_empty());
         assert!(legacy.composer_by_session.is_empty());
 
-        let mut oversized = UiState::default();
-        oversized.handled_runs = (0..(HANDLED_RUNS_CAP + 20))
-            .map(|index| format!("run-{index}"))
-            .collect();
+        let mut oversized = UiState {
+            handled_runs: (0..(HANDLED_RUNS_CAP + 20))
+                .map(|index| format!("run-{index}"))
+                .collect(),
+            ..Default::default()
+        };
         oversized.composer_by_session.insert(
             "ses_UPPER".into(),
             SessionComposerChoice {

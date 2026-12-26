@@ -14,7 +14,7 @@ use gpui::{
     ScrollStrategy, SharedString, StyleRefinement, UniformListScrollHandle, Window,
     WindowControlArea, canvas, div, img, px, uniform_list,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{EditorState, InputEvent, InputState};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use warpui_kit_core::A11y as _;
 use warpui_kit_core::about;
 use warpui_kit_core::list_nav;
 use warpui_kit_core::pane_nav::{self, PaneNav};
+use warpui_kit_core::prompt_template::{PromptTemplateAction, PromptTemplateManager};
 use warpui_kit_core::settings as kit;
 use warpui_kit_core::shell;
 use warpui_kit_core::text_menu::{self, TextMenuAnchor};
@@ -261,15 +262,17 @@ fn summary_words(need: usize, running: usize, open: usize) -> Vec<String> {
 enum SettingsSection {
     Appearance,
     ChatDefaults,
+    PromptOptimizer,
     Permissions,
     Notifications,
     Server,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 5] = [
+    const ALL: [SettingsSection; 6] = [
         SettingsSection::Appearance,
         SettingsSection::ChatDefaults,
+        SettingsSection::PromptOptimizer,
         SettingsSection::Permissions,
         SettingsSection::Notifications,
         SettingsSection::Server,
@@ -279,6 +282,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::ChatDefaults => "Chat defaults",
+            SettingsSection::PromptOptimizer => "Prompt optimizer",
             SettingsSection::Permissions => "Permissions",
             SettingsSection::Notifications => "Notifications",
             SettingsSection::Server => "Server",
@@ -289,6 +293,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "Palette, type and text size",
             SettingsSection::ChatDefaults => "Harness, model and variant",
+            SettingsSection::PromptOptimizer => "Enable, model and skill",
             SettingsSection::Permissions => "Auto-allow and working hours",
             SettingsSection::Notifications => "Alerts for a silent agent",
             SettingsSection::Server => "Executables and idle stop",
@@ -795,6 +800,9 @@ pub struct WarpWindow {
     /// The harness the Chat defaults page is configuring: the segmented
     /// control writes it and the model picker scopes its catalog to it.
     settings_harness: Entity<crate::ui::settings::HarnessChoice>,
+    /// The Prompt optimizer section's harness scope (separate from Chat
+    /// defaults so the two pickers can show different catalogs).
+    optimizer_harness: Entity<crate::ui::settings::HarnessChoice>,
     /// E2E hook: WARP_AGENT_PAGE=settings[-chat|-permissions|-server] opens
     /// the rail's Settings section after the first window exists (the pointer
     /// cannot reach a hidden window, and probes need the page).
@@ -820,6 +828,13 @@ pub struct WarpWindow {
     /// The Chat defaults page's agent (preset) picker; present only while the
     /// page is open, like the model and variant pickers.
     settings_agent_picker: Option<Entity<FilteredPicker>>,
+    /// The Prompt optimizer section's model picker.
+    optimizer_model_picker: Option<Entity<FilteredPicker>>,
+    /// The shared prompt-template manager for the optimizer skill.
+    prompt_template_manager: Option<Entity<PromptTemplateManager>>,
+    /// The last settled template state fed to the manager (id, content,
+    /// customized), so a render does not re-seed the editor every frame.
+    last_prompt_template_loaded: Option<(String, String, bool)>,
     /// session being renamed + its edit field (state for the Enter
     /// subscription, leaf for the per-keystroke renderer)
     rename: Option<(String, Entity<InputState>, Entity<InputLeaf>)>,
@@ -934,6 +949,9 @@ impl WarpWindow {
         let settings_buffers = SettingsBuffers::from_settings(&store.read(cx).settings);
         let settings_harness =
             cx.new(|_| crate::ui::settings::HarnessChoice(settings_buffers.harness()));
+        let optimizer_harness = cx.new(|_| {
+            crate::ui::settings::HarnessChoice(settings_buffers.optimizer_harness.clone())
+        });
         let font_meta = store.read(cx).fonts.font_meta;
         let tooltip_overlay = tooltip::install(cx, font_meta);
         let text_menu = text_menu::install(cx);
@@ -973,9 +991,11 @@ impl WarpWindow {
             about_license_open: false,
             about_license: None,
             settings_harness,
+            optimizer_harness,
             open_settings_on_first_render: match std::env::var("WARP_AGENT_PAGE").as_deref() {
                 Ok("settings") => Some(SettingsSection::Appearance),
                 Ok("settings-chat") => Some(SettingsSection::ChatDefaults),
+                Ok("settings-optimizer") => Some(SettingsSection::PromptOptimizer),
                 Ok("settings-permissions") => Some(SettingsSection::Permissions),
                 Ok("settings-notifications") => Some(SettingsSection::Notifications),
                 Ok("settings-server") => Some(SettingsSection::Server),
@@ -992,6 +1012,9 @@ impl WarpWindow {
             settings_model_picker: None,
             settings_variant_picker: None,
             settings_agent_picker: None,
+            optimizer_model_picker: None,
+            prompt_template_manager: None,
+            last_prompt_template_loaded: None,
             rename: None,
             sidebar_filter: String::new(),
             sidebar_scope: SidebarScope::All,
@@ -1578,6 +1601,7 @@ struct SettingsFields {
     fields: Vec<(String, Entity<InputState>)>,
     leafs: Vec<(String, Entity<InputLeaf>)>,
     model_picker: Option<Entity<FilteredPicker>>,
+    optimizer_model_picker: Option<Entity<FilteredPicker>>,
     variant_picker: Option<Entity<FilteredPicker>>,
     agent_picker: Option<Entity<FilteredPicker>>,
 }
@@ -1660,12 +1684,19 @@ impl WarpWindow {
             scope.0 = harness.clone();
             cx.notify();
         });
+        let optimizer_harness = self.settings_buffers.optimizer_harness.clone();
+        self.optimizer_harness.update(cx, |scope, cx| {
+            scope.0 = optimizer_harness;
+            cx.notify();
+        });
         let settings = self.make_settings_fields(window, cx);
         self.settings_fields = settings.fields;
         self.settings_leafs = settings.leafs;
         self.settings_model_picker = settings.model_picker;
+        self.optimizer_model_picker = settings.optimizer_model_picker;
         self.settings_variant_picker = settings.variant_picker;
         self.settings_agent_picker = settings.agent_picker;
+        self.store.update(cx, |s, _| s.refresh_prompt_template());
         cx.notify();
     }
 
@@ -4317,6 +4348,7 @@ impl WarpWindow {
         rows.extend(
             [
                 ("model", b.default_model),
+                ("optimizer_model", b.optimizer_model),
                 ("variant", b.default_variant),
                 ("agent", b.default_agent),
                 ("min", b.auto_allow_default_min),
@@ -4337,6 +4369,7 @@ impl WarpWindow {
         let mut fields = Vec::new();
         let mut leafs = Vec::new();
         let mut model_picker = None;
+        let mut optimizer_model_picker = None;
         let mut model_state = None;
         let mut variant_state = None;
         let mut agent_state = None;
@@ -4357,10 +4390,55 @@ impl WarpWindow {
                 .detach();
                 let store = self.store.clone();
                 let harness = self.settings_harness.clone();
-                let picker = settings_model_picker(state.clone(), store, harness, window, cx);
+                let picker = settings_model_picker(
+                    state.clone(),
+                    store,
+                    harness,
+                    SettingsPickerIds {
+                        key: "default",
+                        trigger_label: "Default model",
+                        trigger_id: "model-dd-toggle",
+                        filter_selector: "model-dd-filter",
+                        list_id: "model-dd-list",
+                        variant_field: Some("variant"),
+                    },
+                    window,
+                    cx,
+                );
                 model_state = Some(state.clone());
                 fields.push((key.clone(), state));
                 model_picker = Some(picker);
+            } else if key == "optimizer_model" {
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("")
+                        .default_value(value)
+                });
+                cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.schedule_settings_commit(cx);
+                    }
+                })
+                .detach();
+                let store = self.store.clone();
+                let harness = self.optimizer_harness.clone();
+                let picker = settings_model_picker(
+                    state.clone(),
+                    store,
+                    harness,
+                    SettingsPickerIds {
+                        key: "optimizer",
+                        trigger_label: "Optimizer model",
+                        trigger_id: "optimizer-model-dd-toggle",
+                        filter_selector: "optimizer-model-dd-filter",
+                        list_id: "optimizer-model-dd-list",
+                        variant_field: None,
+                    },
+                    window,
+                    cx,
+                );
+                fields.push((key.clone(), state));
+                optimizer_model_picker = Some(picker);
             } else if key == "variant" {
                 let state = cx.new(|cx| {
                     InputState::new(window, cx)
@@ -4435,6 +4513,7 @@ impl WarpWindow {
             fields,
             leafs,
             model_picker,
+            optimizer_model_picker,
             variant_picker,
             agent_picker,
         }
@@ -4974,11 +5053,7 @@ impl WarpWindow {
 
     // ---- settings page ----
 
-    fn render_settings(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fonts = self.store.read(cx).fonts;
         let active = self.settings_section;
         let width = self.store.read(cx).sidebar_shown_width;
@@ -5073,7 +5148,7 @@ impl WarpWindow {
         // no Save on the page: every section applies as its controls change
         // (toggles commit at once, fields commit a beat after the last
         // keystroke), so the head stays just the section title
-        let rows = self.settings_rows(active, &fonts, cx);
+        let rows = self.settings_rows(active, &fonts, window, cx);
 
         shell::panes()
             .child(list)
@@ -5108,6 +5183,7 @@ impl WarpWindow {
         &mut self,
         active: SettingsSection,
         fonts: &theme::FontTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let buffers = self.settings_buffers.clone();
@@ -5301,6 +5377,51 @@ impl WarpWindow {
                     )),
                     None => field!("Agent", "agent", None::<&str>),
                 }
+            }
+            SettingsSection::PromptOptimizer => {
+                toggle!(
+                    "Enabled",
+                    Some("Show the wand in the composer. When off, the wand is hidden."),
+                    buffers.optimizer_enabled,
+                    optimizer_enabled
+                );
+                rows.push(kit::row(
+                    "settings-row-OptimizerHarness",
+                    "Harness",
+                    self.optimizer_harness_control(fonts, cx),
+                    rows.is_empty(),
+                ));
+                match self.optimizer_model_picker.clone() {
+                    Some(picker) => rows.push(kit::row(
+                        "settings-row-OptimizerModel",
+                        "Model",
+                        div().w(px(440.)).flex_shrink_0().child(picker),
+                        rows.is_empty(),
+                    )),
+                    None => rows.push(kit::row(
+                        "settings-row-OptimizerModel",
+                        "Model",
+                        div()
+                            .text_size(px(fonts.font_meta))
+                            .text_color(theme::text_muted())
+                            .child("Choose a model"),
+                        rows.is_empty(),
+                    )),
+                }
+                rows.push(kit::row_with_desc(
+                    "settings-row-OptimizerEffort",
+                    "Effort",
+                    "Always off when the selected model supports it, otherwise the lowest available tier.",
+                    div()
+                        .text_size(px(fonts.font_meta))
+                        .text_color(theme::text_muted())
+                        .child("Off / lowest"),
+                    rows.is_empty(),
+                ));
+                rows.push(kit::subhead("Skill"));
+                let manager = self.ensure_prompt_template_manager(window, cx);
+                self.sync_prompt_template_manager(cx);
+                rows.push(div().w_full().child(manager).into_any_element());
             }
             SettingsSection::Permissions => {
                 // The two auto-allow switches are shared with the composer's
@@ -5744,6 +5865,140 @@ impl WarpWindow {
         )
     }
 
+    /// The Prompt optimizer section's harness picker. It is a separate scope
+    /// from Chat defaults: a model belongs to the harness that listed it, and
+    /// switching the optimizer harness clears its model.
+    fn optimizer_harness_control(
+        &self,
+        _fonts: &theme::FontTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let current = self.settings_buffers.optimizer_harness.clone();
+        let enabled: Vec<crate::harness::HarnessId> = self
+            .store
+            .read(cx)
+            .settings
+            .enabled_harness_ids()
+            .iter()
+            .filter_map(|id| crate::harness::HarnessId::from_wire(id))
+            .collect();
+        let choices = harness_choices(current, &enabled);
+        let entity = cx.entity();
+        let scope = self.optimizer_harness.clone();
+        kit::segmented(
+            "settings-optimizer-harness",
+            choices,
+            move |key, window, cx: &mut gpui::App| {
+                let picked = crate::harness::HarnessId::from_wire(key.as_ref()).unwrap_or_default();
+                entity.update(cx, |this, cx| {
+                    if this.settings_buffers.optimizer_harness == picked {
+                        return;
+                    }
+                    this.settings_buffers.optimizer_harness = picked.clone();
+                    if let Some((_, field)) = this
+                        .settings_fields
+                        .iter()
+                        .find(|(name, _)| name == "optimizer_model")
+                    {
+                        field.update(cx, |state, cx| state.set_value("", window, cx));
+                    }
+                    this.settings_buffers.optimizer_model.clear();
+                    this.commit_settings(cx);
+                    scope.update(cx, |scope, cx| {
+                        scope.0 = picked.clone();
+                        cx.notify();
+                    });
+                    cx.notify();
+                });
+            },
+        )
+    }
+
+    /// Builds the shared prompt-template manager on first render of the
+    /// Prompt optimizer section. The app owns the editor and the action
+    /// callback; the manager owns the rows, badges and editor state.
+    fn ensure_prompt_template_manager(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<PromptTemplateManager> {
+        if let Some(manager) = &self.prompt_template_manager {
+            return manager.clone();
+        }
+        let store = self.store.clone();
+        let page = cx.entity().downgrade();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(false)
+                .folding(false)
+                .auto_close(false)
+                .smart_indent(false)
+                .placeholder("loading…")
+        });
+        let manager = cx.new(|cx| {
+            PromptTemplateManager::new(
+                warp_agent_core::prompt_optimize::PROMPT_OPTIMIZER_TEMPLATES,
+                editor.clone(),
+                move |action, _window, cx| {
+                    if let PromptTemplateAction::Read(_) = &action {
+                        // A new Edit round-trip must be fed the settled
+                        // content even when the file did not change since the
+                        // last load; the manager seeds its blank editor on the
+                        // next render.
+                        if let Some(page) = page.upgrade() {
+                            page.update(cx, |this, _| {
+                                this.last_prompt_template_loaded = None;
+                            });
+                        }
+                    }
+                    match action {
+                        PromptTemplateAction::Read(_) => {
+                            store.update(cx, |s, _| s.prompt_template_read())
+                        }
+                        PromptTemplateAction::Write { content, .. } => {
+                            store.update(cx, |s, _| s.prompt_template_write(content))
+                        }
+                        PromptTemplateAction::Reset(_) => {
+                            store.update(cx, |s, _| s.prompt_template_reset())
+                        }
+                        PromptTemplateAction::Open(_) => {
+                            store.update(cx, |s, _| s.prompt_template_open())
+                        }
+                    }
+                },
+                cx,
+            )
+        });
+        self.prompt_template_manager = Some(manager.clone());
+        self.sync_prompt_template_manager(cx);
+        manager
+    }
+
+    /// Feeds the manager the store's settled template state once per change.
+    fn sync_prompt_template_manager(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = self.store.read(cx).prompt_template_loaded().cloned() else {
+            return;
+        };
+        if loaded.id != warp_agent_core::prompt_optimize::PROMPT_OPTIMIZER_ID {
+            return;
+        }
+        let current = (loaded.id.clone(), loaded.content.clone(), loaded.customized);
+        if self.last_prompt_template_loaded.as_ref() == Some(&current) {
+            return;
+        }
+        if let Some(manager) = &self.prompt_template_manager {
+            manager.update(cx, |manager, cx| {
+                manager.set_loaded(
+                    warp_agent_core::prompt_optimize::PROMPT_OPTIMIZER_ID,
+                    loaded.content.clone(),
+                    loaded.customized,
+                    cx,
+                );
+            });
+            self.last_prompt_template_loaded = Some(current);
+        }
+    }
+
     /// The Chat defaults catalog refresh: one control beside the Harness
     /// selector, because Model, Variant and Agent are all read from the
     /// selected harness's catalog. Spins while the re-read is in flight.
@@ -5844,6 +6099,7 @@ impl WarpWindow {
             }
             match key.as_str() {
                 "model" => buffers.default_model = text,
+                "optimizer_model" => buffers.optimizer_model = text,
                 "variant" => buffers.default_variant = text,
                 "agent" => buffers.default_agent = text,
                 "min" => buffers.auto_allow_default_min = text,
@@ -5939,16 +6195,27 @@ const PICKER_ICONS: PickerIcons = PickerIcons {
 
 /// The settings "model" slot: a shared FilteredPicker whose pick writes the
 /// model into `state`; the catalog comes from the store.
+struct SettingsPickerIds {
+    key: &'static str,
+    trigger_label: &'static str,
+    trigger_id: &'static str,
+    filter_selector: &'static str,
+    list_id: &'static str,
+    /// The dependent field a pick clears (the Chat defaults variant), if any.
+    variant_field: Option<&'static str>,
+}
+
 fn settings_model_picker(
     state: Entity<InputState>,
     store: Entity<Store>,
     harness: Entity<crate::ui::settings::HarnessChoice>,
+    ids: SettingsPickerIds,
     window: &mut Window,
     cx: &mut Context<WarpWindow>,
 ) -> Entity<FilteredPicker> {
     let spec = PickerSpec {
-        key: "default",
-        trigger_label: "Default model",
+        key: ids.key,
+        trigger_label: ids.trigger_label,
         filter_placeholder: "Filter models",
         icons: PICKER_ICONS,
         trigger_icon: None,
@@ -5966,10 +6233,10 @@ fn settings_model_picker(
         trigger_rounded_lg: false,
         trigger_min_h: None,
         panel_chrome: PanelChrome::Menus,
-        trigger_id: Some("model-dd-toggle"),
+        trigger_id: Some(ids.trigger_id),
         panel_id: None,
-        filter_selector: Some("model-dd-filter"),
-        list_id: Some("model-dd-list"),
+        filter_selector: Some(ids.filter_selector),
+        list_id: Some(ids.list_id),
     };
     // the page that owns the field: a pick must commit through it, since
     // set_value emits no Change event for the field's subscription. Weak, so
@@ -5997,13 +6264,15 @@ fn settings_model_picker(
                         return;
                     };
                     page.update(cx, |this, cx| {
-                        let variant = this
-                            .settings_fields
-                            .iter()
-                            .find(|(key, _)| key == "variant")
-                            .map(|(_, field)| field.clone());
-                        if let Some(variant) = variant {
-                            variant.update(cx, |state, cx| state.set_value("", window, cx));
+                        if let Some(field_key) = ids.variant_field {
+                            let variant = this
+                                .settings_fields
+                                .iter()
+                                .find(|(key, _)| key == field_key)
+                                .map(|(_, field)| field.clone());
+                            if let Some(variant) = variant {
+                                variant.update(cx, |state, cx| state.set_value("", window, cx));
+                            }
                         }
                         this.commit_settings(cx);
                         cx.notify();

@@ -91,6 +91,15 @@ pub struct WorktreeDraft {
     pub missing: bool,
 }
 
+/// The last successful prompt-optimizer rewrite, kept so one click can put the
+/// draft back. It is live only while the composer still holds `after`: once the
+/// person edits the rewritten text, the undo affordance goes away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptOptimizeUndo {
+    pub before: String,
+    pub after: String,
+}
+
 pub struct ChatTile {
     /// Grid-stable key; differs from the session id so unsent drafts are addressable.
     pub key: String,
@@ -122,6 +131,8 @@ pub struct ChatTile {
     pub background: bool,
     /// The draft's worktree choice; `None` until the toggle is first used.
     pub worktree: Option<WorktreeDraft>,
+    /// The last optimizer rewrite this tile can undo in one click.
+    pub prompt_optimize_undo: Option<PromptOptimizeUndo>,
     /// Notified only when THIS tile's content changed: its cached view
     /// (Entity::cached) re-renders on this and nothing else, so one tile's
     /// stream doesn't rebuild every open transcript. None on the with_tile
@@ -224,6 +235,7 @@ impl ChatTile {
             is_focused: false,
             background: false,
             worktree: None,
+            prompt_optimize_undo: None,
             rev: None,
             role_by_message: HashMap::new(),
             created_by_message: HashMap::new(),
@@ -332,6 +344,14 @@ impl ChatTile {
         self.history_draft.clear();
     }
 
+    /// Whether the composer is still holding the last optimizer rewrite, so
+    /// the wand's slot should offer one-click undo instead of the wand.
+    pub fn prompt_optimize_undo_available(&self) -> bool {
+        self.prompt_optimize_undo
+            .as_ref()
+            .is_some_and(|undo| self.input == undo.after)
+    }
+
     /// How many user messages this tile itself has sent — the ↑/↓ recall source.
     pub fn sent_prompt_count(&self) -> usize {
         self.items
@@ -426,9 +446,30 @@ impl ChatTile {
     }
 
     pub(super) fn set_input_direct(&mut self, text: String) {
+        if self
+            .prompt_optimize_undo
+            .as_ref()
+            .is_some_and(|undo| undo.after != text)
+        {
+            self.prompt_optimize_undo = None;
+        }
         self.suppress_history_reset = true;
         self.input = text;
         self.suppress_history_reset = false;
+    }
+
+    /// A draft edit from the composer: typing past the rewritten text drops the
+    /// undo affordance, because one click would otherwise discard those edits.
+    pub fn set_input_from_user(&mut self, text: String) {
+        if self
+            .prompt_optimize_undo
+            .as_ref()
+            .is_some_and(|undo| undo.after != text)
+        {
+            self.prompt_optimize_undo = None;
+        }
+        self.input = text;
+        self.reset_history();
     }
 
     pub(super) fn update_context_text(&mut self) {

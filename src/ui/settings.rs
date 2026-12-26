@@ -21,6 +21,12 @@ pub struct SettingsBuffers {
     pub default_variant: String,
     pub variant_highest: bool,
     pub default_agent: String,
+    /// The composer prompt optimizer's master switch, harness and model; the
+    /// model is the explicit switch while enabled (empty until the person
+    /// picks one).
+    pub optimizer_enabled: bool,
+    pub optimizer_harness: crate::harness::HarnessId,
+    pub optimizer_model: String,
     pub auto_allow: bool,
     pub auto_allow_instant: bool,
     pub show_tooltips: bool,
@@ -92,6 +98,9 @@ impl SettingsBuffers {
             default_variant: s.default_variant.clone().unwrap_or_default(),
             variant_highest: s.default_variant_highest,
             default_agent: s.default_agent.clone().unwrap_or_default(),
+            optimizer_enabled: s.prompt_optimizer.enabled,
+            optimizer_harness: s.prompt_optimizer.harness.clone(),
+            optimizer_model: s.prompt_optimizer.model.clone().unwrap_or_default(),
             auto_allow: s.auto_allow_always.unwrap_or(true),
             auto_allow_instant: s.auto_allow_instant,
             show_tooltips: s.show_tooltips,
@@ -128,6 +137,7 @@ impl SettingsBuffers {
     /// Writes the buffers into the shared settings and pushes them into live state.
     pub fn save(&self, store: &Entity<Store>, cx: &mut gpui::App) {
         store.update(cx, |s, cx| {
+            let before_optimizer = s.settings.prompt_optimizer.clone();
             let set = &mut s.settings;
             let executable = |text: &str, fallback: &str| {
                 let text = text.trim();
@@ -166,6 +176,13 @@ impl SettingsBuffers {
             set.default_variant = null_if_blank(&self.default_variant);
             set.default_variant_highest = self.variant_highest;
             set.default_agent = null_if_blank(&self.default_agent);
+            set.prompt_optimizer.enabled = self.optimizer_enabled;
+            set.prompt_optimizer.harness = if set.harness_enabled(self.optimizer_harness.as_str()) {
+                self.optimizer_harness.clone()
+            } else {
+                set.default_harness_id()
+            };
+            set.prompt_optimizer.model = null_if_blank(&self.optimizer_model);
             set.auto_allow_always = Some(self.auto_allow);
             set.auto_allow_instant = self.auto_allow_instant;
             set.show_tooltips = self.show_tooltips;
@@ -217,6 +234,9 @@ impl SettingsBuffers {
                 Self::parse_int(&self.off_hours_start, set.off_hours_start_hour, 18);
             set.workday_start_hour =
                 Self::parse_int(&self.workday_start, set.workday_start_hour, 8);
+            if s.settings.prompt_optimizer != before_optimizer {
+                s.cancel_all_prompt_optimizes(cx);
+            }
             s.apply_saved_settings(cx);
         });
     }

@@ -34,6 +34,12 @@ impl AppPaths {
     pub fn runs_dir() -> PathBuf {
         Self::config_dir().join("runs")
     }
+    /// The assistant folder: user-editable prompt templates (the prompt
+    /// optimizer skill) live here, one file each. General to the app's AI
+    /// surface, like Warp Station's assistant folder.
+    pub fn assistant_dir() -> PathBuf {
+        Self::config_dir().join("assistant")
+    }
     /// Cwd of the built-in General workspace: general-purpose chats that belong
     /// to no project folder. The server still needs a directory; this one is ours.
     pub fn general_workspace_path() -> PathBuf {
@@ -55,6 +61,10 @@ mod tests {
         assert_eq!(
             AppPaths::models_cache_file(),
             AppPaths::config_dir().join("cache").join("models.json")
+        );
+        assert_eq!(
+            AppPaths::assistant_dir(),
+            AppPaths::config_dir().join("assistant")
         );
     }
 }

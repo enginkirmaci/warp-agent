@@ -19,6 +19,9 @@ mod items;
 mod notes;
 mod parsing;
 mod permissions;
+mod prompt_optimize;
+mod prompt_optimize_worker;
+mod prompt_template_worker;
 mod runs;
 mod runtime;
 mod sessions;
@@ -424,6 +427,14 @@ pub struct Store {
     // event handling maps (MainViewModel fields)
     /// The GUI-owned worker for repository probes and git worktrees.
     worktree_tx: async_channel::Sender<worktree_worker::WorktreeCommand>,
+    /// The GUI-owned worker for the Settings prompt-template manager.
+    prompt_template_tx: async_channel::Sender<prompt_template_worker::PromptTemplateCommand>,
+    /// The settled prompt-template state the Settings skill manager reads.
+    prompt_template_loaded: Option<prompt_template_worker::PromptTemplateLoaded>,
+    /// Active composer prompt optimizations, keyed by tile key.
+    prompt_optimizes: HashMap<String, PendingPromptOptimize>,
+    /// Monotonic token for one optimizer request; late outcomes compare it.
+    next_prompt_optimize: u64,
     /// Runtime-reported harness metadata (status snapshot `harnesses`): the GUI
     /// reads Start/Stop state from here, never from an in-process adapter.
     runtime_harnesses: BTreeMap<HarnessId, RuntimeHarness>,
@@ -694,6 +705,15 @@ struct PendingPrompt {
     from_queue: bool,
 }
 
+/// One active composer prompt optimization.
+struct PendingPromptOptimize {
+    token: u64,
+    draft: String,
+    target: warp_agent_core::prompt_optimize::PromptTarget,
+    config: prompt_optimize_worker::OptimizerRunConfig,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// One asynchronous protocol-4 result delivered back to the GPUI store.
 #[allow(clippy::large_enum_variant)]
 enum RuntimeOutcome {
@@ -755,6 +775,22 @@ enum RuntimeOutcome {
     /// One GUI-owned worker result (currently the worktree worker) applied on
     /// the UI thread like any other store event.
     UiEvent(UiEvent),
+    /// One composer prompt-optimizer worker result.
+    PromptOptimize {
+        tile_key: String,
+        token: u64,
+        outcome: prompt_optimize_worker::PromptOptimizeOutcome,
+    },
+    /// The prompt-template worker settled a read/write/reset/open.
+    PromptTemplateLoaded {
+        id: String,
+        content: String,
+        customized: bool,
+    },
+    /// The prompt-template worker could not finish an operation.
+    PromptTemplateFailed {
+        error: String,
+    },
     /// One protocol-4 harness/catalog/control call's answer.
     Call {
         call: RuntimeCall,
@@ -834,6 +870,7 @@ impl Store {
         let model_infos = Vec::new();
         let (runtime_tx_init, runtime_rx_init) = async_channel::unbounded();
         let worktree_tx = worktree_worker::spawn(runtime_tx_init.clone());
+        let prompt_template_tx = prompt_template_worker::spawn(runtime_tx_init.clone());
         let variants_by_model = HashMap::new();
         let context_limit_by_model = HashMap::new();
         if let Some(model) = settings
@@ -880,6 +917,10 @@ impl Store {
             next_key: 1,
             next_tile_key: 1,
             worktree_tx,
+            prompt_template_tx,
+            prompt_template_loaded: None,
+            prompt_optimizes: HashMap::new(),
+            next_prompt_optimize: 1,
             runtime_harnesses: BTreeMap::new(),
             harness_pending: HashSet::new(),
             harness_errors: BTreeMap::new(),
@@ -1049,6 +1090,8 @@ impl Store {
             }
         }
 
+        // Seed the Settings skill manager with the on-disk template state.
+        store.prompt_template_io(prompt_template_worker::PromptTemplateCommand::Read);
         cx.new(|_| store)
     }
 
@@ -1815,6 +1858,23 @@ impl Store {
         self.net_key_for_session(session_id)
             .map(|p| self.runtimes.contains_key(&p))
             .unwrap_or(false)
+    }
+
+    /// Whether a tile's composer has a live runtime to send to or optimize for.
+    ///
+    /// A bound chat follows its session's runtime. A fresh draft follows its
+    /// harness: the app-scoped harnesses (dsh's managed server, opencode v2's
+    /// attached service) have no per-workspace `runtimes` entry, so their
+    /// ready status row is the connection fact; a workspace-scoped draft
+    /// follows the selected workspace's runtime.
+    pub fn tile_connected(&self, tile: &ChatTile) -> bool {
+        if let Some(session_id) = tile.session_id.as_deref() {
+            return self.has_runtime(session_id);
+        }
+        if crate::harness::app_scope(&tile.harness) {
+            return self.harness_server(&tile.harness).live;
+        }
+        self.is_server_running
     }
 
     /// The workspace folder a session belongs to, following its subagent
@@ -2765,6 +2825,7 @@ impl Store {
     // ---- composer pickers ----
 
     pub fn set_tile_model(&mut self, tile_key: &str, model: Option<String>) {
+        self.cancel_prompt_optimize_for(tile_key);
         let variants_by_model = self.variants_by_model.clone();
         let highest = if self.settings.default_variant_highest {
             model
@@ -2784,6 +2845,7 @@ impl Store {
     }
 
     pub fn set_tile_variant(&mut self, tile_key: &str, variant: Option<String>) {
+        self.cancel_prompt_optimize_for(tile_key);
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_variant = variant;
         }
@@ -2791,6 +2853,7 @@ impl Store {
     }
 
     pub fn set_tile_agent(&mut self, tile_key: &str, agent: Option<String>) {
+        self.cancel_prompt_optimize_for(tile_key);
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_agent = agent;
         }

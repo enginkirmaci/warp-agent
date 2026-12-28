@@ -142,9 +142,10 @@ necessary labels, launch resolution and error text.
 ## Commands
 
 ```sh
-cargo test --locked -p warp-station-core
+cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml
 cargo test --locked -p warp-station
-cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings
+cargo clippy --locked --all-targets --manifest-path crates/warp-station-core/Cargo.toml -- -D warnings
+cargo clippy --locked --all-targets -p warp-station -- -D warnings
 cargo fmt --all --check
 ```
 

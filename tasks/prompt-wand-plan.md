@@ -7,6 +7,11 @@ Task list: [`tasks/prompt-wand-todo.md`](prompt-wand-todo.md)
 > the shipped runtime V1 and are left untouched. This plan is the plan of record
 > for the prompt-wand delta.
 
+> **Completed 2026-12-26.** Superseded by
+> [`tasks/prompt-wand-todo.md`](prompt-wand-todo.md) (T1–T8 checked with
+> verification evidence) and [`spec/SPEC-prompt-wand.md`](../spec/SPEC-prompt-wand.md);
+> every task and checkpoint below is done.
+
 ## Overview
 
 Add a wand button inside the Warp Agent composer that rewrites the draft with
@@ -26,10 +31,10 @@ Warp Station into the shared kit and used by both apps.
   assistant folders and off-UI-thread IO workers. Warp Station's existing
   prompt templates migrate with unchanged bodies, file names and behavior.
 - **AD-2 — Optimizer settings are explicit.** `AppSettings.prompt_optimizer`
-  holds `harness` and `model`; the wand is disabled until `model` is selected.
-  Changing the harness clears the model. The effort is not a setting: the
-  optimizer run uses `off` when supported, otherwise the lowest variant by
-  `variant_rank`.
+  holds `enabled`, `harness` and `model`; `enabled` is the master switch
+  (default on) and the wand is disabled until `model` is selected. Changing the
+  harness clears the model. The effort is not a setting: the optimizer run uses
+  `off` when supported, otherwise the lowest variant by `variant_rank`.
 - **AD-3 — Target effort is always off.** The skill receives the tile's
   harness, model and agent, and `effort = off`, regardless of the tile's effort
   pill. The skill is told to write explicit, self-contained prompts because no
@@ -50,52 +55,52 @@ Warp Station into the shared kit and used by both apps.
 
 ### Phase 1: Shared kit foundation
 
-- [ ] **Task 1 — Headless prompt-template kit.** Add
+- [x] **Task 1 — Headless prompt-template kit.** Add
   `warpui-kit-platform::prompt_template` with the descriptor, registry lookup,
   template path, read/write/reset, customized detection, seed-once load,
   one-pass placeholder filling and `NO_TOOLS_SUFFIX`. Add temp-dir tests.
-- [ ] **Task 2 — GPUI prompt-template manager.** Add
+- [x] **Task 2 — GPUI prompt-template manager.** Add
   `warpui-kit-core::prompt_template` with the list/editor component: rows,
   customized badge, placeholder chips, Edit/Open/Reset (two-click armed),
   embedded editor with Save/Cancel and loading state, matching Warp Station's
   element ids. The app supplies templates, state and action callbacks.
-- [ ] **Checkpoint A:** kit tests pass; the component compiles with no app
+- [x] **Checkpoint A:** kit tests pass; the component compiles with no app
   dependency.
 
 ### Phase 2: Shared editor adoption and Warp Agent core
 
-- [ ] **Task 3 — Migrate Warp Station.** Replace its template registry, file IO,
+- [x] **Task 3 — Migrate Warp Station.** Replace its template registry, file IO,
   placeholder filling and settings manager with the kit; keep template bodies,
   file names, defaults, element ids and probe behavior. Run Warp Station
   tests/clippy.
-- [ ] **Task 4 — Warp Agent core prompt optimizer.** Add
+- [x] **Task 4 — Warp Agent core prompt optimizer.** Add
   `AppPaths::assistant_dir`, `PromptOptimizerSettings` in `AppSettings`, the
   default prompt-optimizer template, target/prompt builder, answer extractor
   and optimizer effort derivation. Add unit tests.
-- [ ] **Checkpoint B:** Warp Station migration and core tests pass; the
+- [x] **Checkpoint B:** Warp Station migration and core tests pass; the
   default template and effort policy are pinned.
 
 ### Phase 3: Warp Agent settings and composer
 
-- [ ] **Task 5 — Settings → Prompt optimizer.** Add the section with optimizer
+- [x] **Task 5 — Settings → Prompt optimizer.** Add the section with optimizer
   harness/model pickers, read-only effort policy and the kit skill manager.
   Wire template read/write/reset/open through a store worker off the UI thread.
   Changing settings cancels active optimizer runs.
-- [ ] **Task 6 — Optimizer run flow.** Add the store worker: load/fill the skill,
+- [x] **Task 6 — Optimizer run flow.** Add the store worker: load/fill the skill,
   submit the hidden background run, poll `run`, cancel, extract and deliver the
   result; apply only when draft/target/settings are unchanged.
-- [ ] **Task 7 — Composer wand button.** Add the wand icon inside the composer
+- [x] **Task 7 — Composer wand button.** Add the wand icon inside the composer
   well with enabled/disabled/busy/cancel states, tooltip, and write-back
   without sending. Add the wand icon asset.
-- [ ] **Checkpoint C:** Settings editor, optimizer run and composer button work
+- [x] **Checkpoint C:** Settings editor, optimizer run and composer button work
   together headlessly; no chat row or transcript item appears.
 
 ### Phase 4: Verification
 
-- [ ] **Task 8 — Probes and gates.** Add core unit tests and a headless
+- [x] **Task 8 — Probes and gates.** Add core unit tests and a headless
   UI/store probe for settings, skill edit/reset and the wand flow; run kit,
   Warp Station and Warp Agent test/clippy/fmt gates.
-- [ ] **Checkpoint D:** all acceptance criteria in the delta spec pass; no live
+- [x] **Checkpoint D:** all acceptance criteria in the delta spec pass; no live
   model, network or real window.
 
 ## Risks and Mitigations

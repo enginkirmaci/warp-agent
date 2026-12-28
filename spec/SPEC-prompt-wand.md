@@ -136,8 +136,9 @@ apps.
   metadata for the skill still comes from the tile and always says effort
   `off`.
 - Deriving the optimizer effort: use `off` when it is in the model's variant
-  list; otherwise the lowest variant by the core `variant_rank` ordering; when
-  the model has no variants, omit the variant (no reasoning-effort setting).
+  list; otherwise the lowest variant by the core `variant_rank` ordering; if no
+  variant has a known rank, fall back to the first listed variant; when the
+  model has no variants, omit the variant (no reasoning-effort setting).
 
 ### Prompt-optimizer skill
 
@@ -328,7 +329,8 @@ apps.
 # run in ../warp-suite
 cargo test --locked -p warpui-kit-platform -p warpui-kit-core
 # run in ../warp-station
-cargo test --locked -p warp-station-core -p warp-station
+cd ../warp-station && cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml
+cd ../warp-station && cargo test --locked -p warp-station
 # run in this checkout
 cargo build --locked --bins
 cargo test --locked -p warp-agent-core

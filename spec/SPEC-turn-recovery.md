@@ -251,13 +251,20 @@ outcomes and an injectable clock, not a live backend.
 Example transition rule:
 
 ```rust
+// Illustrative mapping over the real `harness::types::TurnObservation`
+// variants; the `run.*` calls are shorthand for the recovery decisions.
 match observation {
-    TurnObservation::Terminal(result) => run.complete(result)?,
-    TurnObservation::Active => run.reattach()?,
-    TurnObservation::Waiting(ask) => run.wait_for(ask)?,
-    TurnObservation::IdleWithPrompt => run.continue_once(MAX_ATTEMPTS)?,
+    TurnObservation::Completed { result, .. } => run.complete(result)?,
+    TurnObservation::Active { .. } => run.reattach()?,
+    TurnObservation::Waiting {
+        permissions,
+        questions,
+        ..
+    } => run.wait_for(permissions, questions)?,
+    TurnObservation::IdleWithPrompt { .. } => run.continue_once(MAX_ATTEMPTS)?,
     TurnObservation::NeverAccepted => run.resubmit_once()?,
-    TurnObservation::Indeterminate(reason) => run.interrupt(reason)?,
+    TurnObservation::MissingSession => run.interrupt("missing session".into())?,
+    TurnObservation::Indeterminate { reason } => run.interrupt(reason)?,
 }
 ```
 

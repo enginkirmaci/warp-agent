@@ -1595,7 +1595,10 @@ plus focus/second-instance behavior.
   models→asks→runs with reconciliation buffering both Push and Ask events in
   wire order and replaying after the snapshot bundle; snapshots apply even if
   subscribe fails; status/external ownership applied before event/run
-  filtering. Subscribe-before-slow-fetch; no prompt resend.
+  filtering. Subscribe-before-slow-fetch; no prompt resend. (That order is from
+  the time, 2026-12-21: a later change kept the fast bundle at
+  settings→status→subscribe→asks→runs and moved the models and default-harness
+  agents catalogues to a separate worker after it.)
 - Initial attach and relaunch reconcile runs; runtime restore of saved
   `open_sessions` works in runtime mode with running/no-terminal/absent runs
   and waiting asks; newest-first run mapping keeps active latest run per

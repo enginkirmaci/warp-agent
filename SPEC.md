@@ -138,9 +138,10 @@ The default run still opens the desktop app:
 ### Warp Station
 
 ```sh
-cargo test --locked -p warp-station-core
+cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml
 cargo test --locked -p warp-station
-cargo clippy --locked --all-targets -p warp-station -p warp-station-core -- -D warnings
+cargo clippy --locked --all-targets --manifest-path crates/warp-station-core/Cargo.toml -- -D warnings
+cargo clippy --locked --all-targets -p warp-station -- -D warnings
 cargo fmt --all --check
 ```
 
@@ -181,9 +182,9 @@ crates/warp-agent-core/              UI-free runtime crate (new)
   src/lib.rs
   src/harness/                       moved adapters, trait, registry, host
   src/oc.rs, src/dsh.rs              transport and managed children
-  src/runtime/                       service, state, sessions, runs, permissions
+  src/runtime/                       service, state, journal, sessions, runs, permissions
   src/door.rs, src/protocol.rs       CLI-owned door and wire helpers
-  src/recovery/                      journal, adoption, reconciliation
+  src/recovery/                      adoption, reconciliation
   tests/                             core integration and multi-process probes
 src/
   lib.rs, main.rs                    GPUI startup and window
@@ -217,7 +218,7 @@ explicit states, and errors keep the existing named prefixes plus the new
 `gui-required:` and `gui-disconnected:` prefixes.
 
 ```rust
-// crates/warp-agent-core/src/runtime/run.rs
+// crates/warp-agent-core/src/runtime/runs.rs
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
@@ -326,7 +327,8 @@ Conventions:
 ## Success Criteria
 
 - `warp-agent-cli` builds and ships on Linux and Windows beside the GUI, is
-  registered in the suite's app registry as a companion binary, and answers
+  staged beside the registered `warp-agent` executable and resolved from its
+  directory (not a separate suite-app registry entry), and answers
   `--help`/`--version` without starting the runtime.
 - `warp-agent-cli start` starts one headless host on demand; repeated/client
   starts converge on the same endpoint; `stop` gracefully shuts down children,

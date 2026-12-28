@@ -105,8 +105,9 @@ T01–T24 ───────────────────────�
 ```
 
 Notes: T08 depends on T04/T05; T09 depends on T06; T10 needs T07 and T09; T11
-needs T05/T10. T17–T20 need T12/T13 and T02 (the CLI host and companion
-helper); T21–T24 need the runtime/door/CLI tasks and T08. T25 depends on all
+needs T05/T10. T17 and T19 need T12/T14/T02 (the CLI host and companion
+helper); T18 needs T17 and T20 needs T19 (T13 is not required by T17–T20).
+T21–T24 need the runtime/door/CLI tasks and T08. T25 depends on all
 implementation tasks.
 
 ## Task List

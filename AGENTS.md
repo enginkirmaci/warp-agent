@@ -252,8 +252,10 @@ and the player is `warpui_kit_platform::alert`; neither grows here.
   arrives without the notice that explains it. Turning sound off silences the
   bell only, never the bubble.
 - `only_when_unfocused` is the family's rule and needs a focus poll. It rides
-  the existing 1 Hz countdown loop, **above** `tick_countdowns`'s early return —
-  a store with no auto-allow countdown has no tick at all otherwise.
+  the unconditional 1 Hz `Store::tick` loop: each tick calls `tick_notices`
+  (focus poll and toast TTL) and then `drain_runtime` (`src/lib.rs`,
+  `src/store/permissions.rs`). There is no countdown-gated early return; the
+  runtime owns auto-allow countdowns and the GUI only renders them.
 - Two filters are load-bearing: a subagent's `session.idle` is not its own
   event (its parent is still working), and a permission the runtime's
   auto-allow countdown owns is not an ask (the runtime is already answering

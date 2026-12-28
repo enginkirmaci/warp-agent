@@ -96,9 +96,10 @@ settings manager to the kit; keep its templates and behavior unchanged.
 - [x] Existing Warp Station template/settings probes pass.
 
 **Verification:**
-- [x] `cd ../warp-station && cargo test -p warp-station-core`
-- [x] `cd ../warp-station && cargo test -p warp-station`
-- [x] `cd ../warp-station && cargo clippy --all-targets -p warp-station-core -p warp-station -- -D warnings`
+- [x] `cd ../warp-station && cargo test --locked --manifest-path crates/warp-station-core/Cargo.toml`
+- [x] `cd ../warp-station && cargo test --locked -p warp-station`
+- [x] `cd ../warp-station && cargo clippy --locked --all-targets --manifest-path crates/warp-station-core/Cargo.toml -- -D warnings`
+- [x] `cd ../warp-station && cargo clippy --locked --all-targets -p warp-station -- -D warnings`
 
 **Dependencies:** T1, T2.
 **Files:** `../warp-station/crates/warp-station-core/src/opencode.rs`,
@@ -117,17 +118,19 @@ derivation.
 
 **Acceptance criteria:**
 - [x] `AppPaths::assistant_dir()` is `~/.warp/agent/assistant`.
-- [x] `AppSettings` gains `prompt_optimizer { harness, model }` with defaults
-      (default harness, model None) and additive deserialization.
+- [x] `AppSettings` gains `prompt_optimizer { enabled, harness, model }` with
+      defaults (enabled true, default harness, model None) and additive
+      deserialization.
 - [x] The default template uses `{harness}`, `{model}`, `{effort}`, `{agent}`,
-      `{draft}` and instructs effort-off, explicit rewriting, no tools, output
-      only.
+      `{context}`, `{draft}` and instructs effort-off, explicit rewriting, no
+      tools, output only.
 - [x] `build_prompt` fills one-pass, appends `NO_TOOLS_SUFFIX`, enforces the
       draft/total cap and returns a named error.
 - [x] `extract_prompt` trims and unwraps at most one outer code fence; empty is
       rejected.
-- [x] Optimizer effort derivation prefers `off`, else the lowest variant by
-      `variant_rank`, else None.
+- [x] Optimizer effort derivation prefers `off`, else the lowest ranked
+      variant, else the first listed variant; None only when the model has no
+      variants.
 - [x] Unit tests cover all of the above.
 
 **Verification:**

@@ -26,8 +26,9 @@ cargo run            # debug build
 cargo run --release  # release build (LTO, stripped)
 ```
 
-The first build fetches GPUI from the zed git repository and takes a while. It
-needs the usual Wayland/Vulkan development packages.
+The first build fetches GPUI (`gpui`, `gpui_platform`, `gpui-kit`) from
+crates.io and the `warpui-kit-*` crates from the warp-suite git repository, and
+takes a while. It needs the usual Wayland/Vulkan development packages.
 
 The console companion `warp-agent-cli` is built from the same package, links
 only the headless core and suite platform crates, and never launches the GUI.
@@ -61,7 +62,7 @@ door.
 
 - **Workspaces**: the sidebar lists folders; the runtime starts or attaches a
   harness for each workspace — several run at once. A built-in **General**
-  workspace leads the list.
+  workspace (shown as **Tasks** in the sidebar) leads the list.
 - **A shared tile grid**: chats from different workspaces sit side by side, and
   switching workspaces never clears the grid.
 - **Streaming replies** through the family's markdown renderer: headings,
@@ -80,10 +81,11 @@ door.
   place to answer; a card whose chat closes is re-parked and comes back when
   the chat reopens.
 - **Worktree chats**: the composer's worktree toggle creates
-  `<repo>/.worktrees/<branch>` on the first send and runs the chat there, so
-  the main checkout stays where its owner left it. The runtime accepts the
-  worktree folder as the prompt workspace; the GUI's worktree kit owns the git
-  rules. A tile's head names its repository and branch — `repo · branch` in a
+  `<repo>/.worktrees/<slug>` (a flattened slug of the branch name) on the
+  first send and runs the chat there, so the main checkout stays where its
+  owner left it. The runtime accepts the worktree folder as the prompt
+  workspace; the GUI's worktree kit owns the git rules. A tile's head names
+  its repository and branch — `repo · branch` in a
   main checkout, `repo › worktree · branch` for a linked worktree.
 - **Model, variant and agent pickers** fed by the runtime's catalogs, with a
   context-usage readout in the tile corner.

@@ -71,11 +71,14 @@ rode the agent net thread.
   runtime-owned session). The store receives typed client events through
   channels; the adapter never auto-retries a request, never re-sends a pending
   prompt after reconnect, and never creates a session for an event.
-- **Ownership reconciliation:** on attach/reconnect the client fetches one
-  bundle in deterministic order — settings, status, a subscription, models, the
-  default harness's agent presets (`harness agents`), the `asks` snapshot and
-  recent runs — while live pushes are buffered and replayed after the bundle
-  applies. Status is authoritative: external sessions are remembered and never
+- **Ownership reconciliation:** on attach/reconnect the client fetches a fast
+  state bundle in deterministic order — settings, status, a subscription, the
+  `asks` snapshot and recent runs — while live pushes (including asks) are
+  buffered and replayed after the bundle applies. Once that bundle is applied,
+  an independent worker fetches the models catalogue and the default harness's
+  agent presets (`harness agents`), applying each answer as its own outcome, so
+  a cold or failing harness catalogue cannot delay or fail the fast bundle.
+  Status is authoritative: external sessions are remembered and never
   shown as chats; rows whose harness is disabled are dropped; subagent rows
   (non-empty `parent` or `origin: subagent`) are filed under their parent
   instead of the sidebar; visible runtime rows refresh the workspace/session

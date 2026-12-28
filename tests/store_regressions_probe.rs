@@ -627,6 +627,65 @@ fn stopping_a_busy_session_without_a_run_interrupts_its_harness(cx: &mut TestApp
     );
 }
 
+/// Stop must not target a mapped run that is already terminal. A late Busy
+/// can re-mark the chat running after its only run completed; Stop then has to
+/// fall back to the harness interrupt instead of sending `cancel` to a dead run
+/// id (which the host answers with `cancelled: false`).
+#[gpui::test]
+fn stopping_a_busy_session_whose_mapped_run_is_terminal_interrupts_the_harness(
+    cx: &mut TestAppContext,
+) {
+    let probe = RuntimeProbe::begin("store-stop-terminal-run");
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-child", "Child chat")])
+    )]));
+    let store = probe.attach(cx);
+    store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-child", "Child chat", Vec::new(), true, cx);
+    });
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state",
+            "run": "run-done",
+            "state": "completed",
+            "session": "s-child",
+            "workspace": alpha,
+            "harness": "opencode",
+            "background": false,
+            "result": "finished"
+        }),
+    );
+    probe.push(cx, &store, harness_status("s-child", "busy"));
+    probe.wait_until(cx, &store, "the late busy re-marks the chat", |store| {
+        store.is_busy("s-child")
+    });
+    store.update(cx, |store, cx| store.stop_running("s-child", cx));
+    probe.wait_until(cx, &store, "stop interrupts the harness", |_| {
+        probe
+            .door
+            .requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "harness" && frame["method"] == "interrupt")
+    });
+    let interrupt = probe
+        .door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "harness" && frame["method"] == "interrupt")
+        .expect("interrupt request");
+    assert_eq!(interrupt["params"]["session"], "s-child");
+    assert_eq!(
+        probe.door.request_count("cancel"),
+        0,
+        "a terminal mapped run is never the cancel target"
+    );
+}
+
 /// B5 concurrency: if the runtime still answers `already running` when a
 /// queued prompt is drained, the message returns to the front of the queue,
 /// the optimistic bubble is retracted, the Running state stays truthful, and

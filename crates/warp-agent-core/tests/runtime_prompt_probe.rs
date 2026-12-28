@@ -394,6 +394,99 @@ async fn a_new_session_run_streams_events_collects_final_text_and_records_runtim
     service.shutdown().await.expect("service shuts down");
 }
 
+/// A late Busy frame from a cancelled turn must not refuse the next follow-up:
+/// the session row is referenced only by a terminal run, so submit_prompt
+/// heals it before deciding the session is busy.
+#[tokio::test]
+async fn a_late_busy_after_the_terminal_run_does_not_refuse_the_next_follow_up() {
+    let directory = workspace_dir("late-busy-followup");
+    let (registry, workspace) = workspace_registry();
+    let service = RuntimeService::with_paths(registry, scratch_paths());
+    let session = SessionId::new("s-late-busy");
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-late-busy", "Late busy chat", Some(&directory)));
+    let sender = fake.event_sender();
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    service
+        .refresh_sessions(&workspace, Some(&directory))
+        .await
+        .expect("the seeded session is indexed");
+
+    let submitted = service
+        .submit_prompt(RunPromptRequest::follow_up(
+            workspace.clone(),
+            Some(directory.clone()),
+            session.clone(),
+            prompt("first", ModelChoice::default()),
+        ))
+        .await
+        .expect("first follow-up is accepted");
+    wait_until(|| records.prompt_calls().len() == 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if service.get_run(&submitted.id).await.expect("run").sent {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first prompt is recorded as sent");
+
+    let _ = service.cancel_run(&submitted.id).await.expect("cancel");
+    wait_until(|| records.interrupts().len() == 1).await;
+    sender
+        .try_send(HarnessEvent::SessionStatus {
+            session: session.clone(),
+            state: SessionState::Idle,
+        })
+        .expect("cancel idle queued");
+    let first = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&submitted.id))
+        .await
+        .expect("the cancelled run settles")
+        .expect("run record");
+    assert_eq!(first.state, RunState::Cancelled);
+
+    // The old turn's late Busy re-marks the durable session row running.
+    sender
+        .try_send(HarnessEvent::SessionStatus {
+            session: session.clone(),
+            state: SessionState::Busy,
+        })
+        .expect("late busy queued");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if service
+                .get_session(&workspace, &session)
+                .await
+                .expect("session")
+                .running
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the late Busy reaches the session row");
+
+    let second = service
+        .submit_prompt(RunPromptRequest::follow_up(
+            workspace.clone(),
+            Some(directory.clone()),
+            session.clone(),
+            prompt("second", ModelChoice::default()),
+        ))
+        .await
+        .expect("the steered follow-up is accepted despite the stale Busy");
+    assert_ne!(second.id, submitted.id);
+    service.shutdown().await.expect("service shuts down");
+}
+
 #[tokio::test]
 async fn a_follow_up_adopts_an_unmanaged_session_and_keeps_runtime_ownership() {
     let directory = workspace_dir("follow-up");
@@ -834,10 +927,10 @@ async fn cancel_before_session_creation_latches_and_never_sends_the_prompt() {
         .cancel_run(&submitted.id)
         .await
         .expect("cancel latches while session creation is in flight");
-    assert!(
-        matches!(latched.state, RunState::Queued | RunState::Running),
-        "the run stays active until the latched cancel is legal: {:?}",
-        latched.state
+    assert_eq!(
+        latched.state,
+        RunState::Cancelled,
+        "an unsent run settles cancelled immediately instead of waiting on a slow session creation"
     );
     assert!(records.prompt_calls().is_empty());
 
@@ -853,7 +946,13 @@ async fn cancel_before_session_creation_latches_and_never_sends_the_prompt() {
     assert_eq!(terminal.state, RunState::Cancelled);
     assert_eq!(terminal.result, None);
     assert_eq!(terminal.error, None);
-    assert_eq!(terminal.session, Some(SessionId::new("s-cancel")));
+    assert_eq!(
+        terminal.session, None,
+        "the cancelled prompt never binds a chat session"
+    );
+    // The in-flight session creation finishes after the run already settled
+    // cancelled and retires the just-created chat on its own worker.
+    wait_until(|| records.deleted_sessions().len() == 1).await;
     assert!(
         records.prompt_calls().is_empty(),
         "no prompt is sent after a latched cancel"

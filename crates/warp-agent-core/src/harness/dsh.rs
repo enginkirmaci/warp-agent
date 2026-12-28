@@ -265,6 +265,7 @@ fn dsh_turn_observation(
         request,
         active: Some(active),
         turn_completed,
+        message_completion_is_terminal: true,
         permissions,
         questions,
         allow_never_accepted,

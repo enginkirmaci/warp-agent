@@ -676,6 +676,8 @@ struct RuntimeRun {
     tile_key: String,
     session: Option<String>,
     workspace: Option<String>,
+    /// The durable run has reported (or was snapshotted as) a terminal state.
+    terminal: bool,
 }
 
 /// One recovered terminal note queued for a closed-but-visible chat. It is
@@ -703,6 +705,13 @@ struct PendingPrompt {
     /// A queued entry was drained into this dispatch: a concurrent-busy
     /// rejection puts it back at the front of that session's queue.
     from_queue: bool,
+    /// The run this dispatch replaced on the tile. A busy refusal must undo
+    /// its superseded marker so the older run's terminal frame still drains
+    /// the queue.
+    previous_run: Option<String>,
+    /// This dispatch came from an explicit Steer: a busy refusal restores the
+    /// user-drain intent so the prompt is retried as soon as the turn ends.
+    steer: bool,
 }
 
 /// One active composer prompt optimization.
@@ -745,6 +754,7 @@ enum RuntimeOutcome {
     },
     Cancelled {
         run: String,
+        session: Option<String>,
         result: Result<serde_json::Value, crate::client::ClientError>,
     },
     Interrupted {

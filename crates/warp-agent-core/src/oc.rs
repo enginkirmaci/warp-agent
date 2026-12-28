@@ -2189,10 +2189,18 @@ impl ApiClient {
     }
 
     pub async fn abort(&self, session_id: &str) -> Result<()> {
+        self.abort_within(session_id, Duration::from_secs(60)).await
+    }
+
+    /// Abort a session's running turn with an explicit end-to-end deadline.
+    /// The runtime bounds its interrupt too, so a wedged server must not make
+    /// the adapter hold its mutex for the rest client's whole 60 s timeout.
+    pub async fn abort_within(&self, session_id: &str, timeout: Duration) -> Result<()> {
         let resp = self
             .rest
             .post(format!("{}/session/{}/abort", self.base_url, session_id))
             .json(&json!({}))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())

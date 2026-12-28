@@ -701,6 +701,10 @@ impl Store {
             return;
         };
         let Some(session_id) = tile.session_id.clone() else {
+            // A draft's first prompt has no bound session yet: its run id is
+            // still mapped by tile key, so Stop can cancel the queued/harness
+            // starting run instead of being a no-op.
+            self.runtime_cancel_draft_run(tile_key, cx);
             return;
         };
         let _ = self.runtime_cancel_session(&session_id, cx);

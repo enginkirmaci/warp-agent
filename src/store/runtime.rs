@@ -131,9 +131,11 @@ impl Store {
                         is_auto,
                         result,
                     },
-                    RuntimeOutcomeTag::Cancelled { run } => {
-                        RuntimeOutcome::Cancelled { run, result }
-                    }
+                    RuntimeOutcomeTag::Cancelled { run, session } => RuntimeOutcome::Cancelled {
+                        run,
+                        session,
+                        result,
+                    },
                     RuntimeOutcomeTag::Interrupted { session } => {
                         RuntimeOutcome::Interrupted { session, result }
                     }
@@ -545,11 +547,48 @@ impl Store {
                 },
                 Err(error) => self.runtime_ask_reply_failed(kind, &id, &error.to_string(), cx),
             },
-            RuntimeOutcome::Cancelled { run, result } => {
-                if let Err(error) = result {
+            RuntimeOutcome::Cancelled {
+                run,
+                session,
+                result,
+            } => match result {
+                Err(error) => {
+                    if let Some(session_id) = session.as_deref() {
+                        self.user_stopped_by_session.remove(session_id);
+                        self.quiet_stop_by_session.remove(session_id);
+                    }
                     self.runtime_fail(format!("cancel {run} failed: {error}"), cx);
                 }
-            }
+                Ok(value) => {
+                    let cancelled = value
+                        .get("cancelled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    if !cancelled {
+                        // The durable run was already terminal: cancel was a
+                        // no-op. If the chat still looks busy (a late Busy or
+                        // an aborted turn that kept running on the server),
+                        // stop it through the harness interrupt instead of
+                        // leaving Stop permanently dead.
+                        let still_current = session.as_deref().is_some_and(|session_id| {
+                            self.runtime_session_runs
+                                .get(session_id)
+                                .map(String::as_str)
+                                == Some(run.as_str())
+                        });
+                        match session.as_deref() {
+                            Some(session_id) if still_current && self.is_busy(session_id) => {
+                                self.runtime_interrupt_session(session_id, cx);
+                            }
+                            Some(session_id) => {
+                                self.user_stopped_by_session.remove(session_id);
+                                self.quiet_stop_by_session.remove(session_id);
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            },
             RuntimeOutcome::Interrupted { session, result } => {
                 if let Err(error) = result {
                     self.runtime_fail(format!("stop {session} failed: {error}"), cx);
@@ -738,7 +777,14 @@ impl Store {
             prior_payload,
             prior_turn_start,
             from_queue,
+            previous_run,
+            steer,
         } = prompt;
+        // The dispatch did not replace the older run: its terminal frame must
+        // still be honoured, or a refused prompt can leave the queue parked.
+        if let Some(previous) = previous_run.as_deref() {
+            self.runtime_superseded_runs.remove(previous);
+        }
         // The runtime refuses a follow-up while it still owns a running turn.
         // That refusal is not a lost message and not the end of the original
         // turn: its spinner, Stop button, retry payload and turn start stay.
@@ -769,6 +815,10 @@ impl Store {
                 self.turn_start_by_session
                     .insert(session_id.clone(), prior_start);
             }
+            if steer {
+                // Keep the explicit-drain intent for the retried prompt.
+                self.steer_requested_by_session.insert(session_id.clone());
+            }
             self.prompt_in_flight.remove(&tile_key);
             self.enqueue_prompt(
                 &tile_key,
@@ -777,6 +827,24 @@ impl Store {
                 payload.attachments,
                 from_queue,
             );
+            if previous_run
+                .as_deref()
+                .is_some_and(|previous| self.run_is_terminal(previous))
+            {
+                // The older run had already settled while its terminal frame
+                // was suppressed as superseded. It will not report again, so
+                // close the optimistic running state and drain the re-queued
+                // prompt now (the stale busy row heals on the next submit).
+                self.user_stopped_by_session.remove(&session_id);
+                self.quiet_stop_by_session.remove(&session_id);
+                self.set_running(Some(&session_id), false);
+                let steer_now = self.steer_requested_by_session.remove(&session_id);
+                if steer_now {
+                    self.resume_user_queue(&session_id, cx);
+                } else {
+                    self.try_drain_queue(&session_id, cx);
+                }
+            }
             self.repaint(cx);
             return;
         }
@@ -839,6 +907,15 @@ impl Store {
         self.repaint(cx);
     }
 
+    /// Whether a durable run is known to have reached a terminal state in this
+    /// GUI process (live run-state frame or the runs snapshot).
+    pub(super) fn run_is_terminal(&self, run: &str) -> bool {
+        self.runtime_runs
+            .get(run)
+            .is_some_and(|entry| entry.terminal)
+            || self.runtime_seen_runs.contains(run)
+    }
+
     /// Fetch the runs snapshot after (re)attach and recover visible terminal
     /// results / active run mappings without resending prompts. Runs arrive
     /// newest-first: the first occurrence of a session owns its latest run.
@@ -867,6 +944,15 @@ impl Store {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let terminal = matches!(
+                state.as_str(),
+                "completed" | "failed" | "interrupted" | "cancelled"
+            );
+            let entry = self.runtime_runs.entry(id.to_string()).or_default();
+            entry.terminal = terminal;
+            if !session.is_empty() {
+                entry.session = Some(session.clone());
+            }
             if !session.is_empty() && seen_sessions.insert(session.clone()) {
                 self.runtime_session_runs
                     .insert(session.clone(), id.to_string());
@@ -874,6 +960,12 @@ impl Store {
                     self.runtime_latest_run_by_tile
                         .insert(tile_key.clone(), id.to_string());
                     self.runtime_tile_runs.insert(id.to_string(), tile_key);
+                }
+                // A recovered/reattached turn may never have delivered its
+                // Busy frame to this GUI process; the durable run itself is
+                // authoritative for showing Running/Stop and allowing Steer.
+                if !terminal {
+                    self.set_running(Some(&session), true);
                 }
             }
             let quiet_cancel = state == "cancelled"
@@ -888,10 +980,8 @@ impl Store {
                 self.runtime_seen_runs.insert(id.to_string());
                 self.persist_handled_run(id);
             }
-            if matches!(
-                state.as_str(),
-                "completed" | "failed" | "interrupted" | "cancelled"
-            ) && !quiet_cancel
+            if terminal
+                && !quiet_cancel
                 && !session.is_empty()
                 && !self.runtime_seen_runs.contains(id)
                 && !self.runtime_recovered_runs.contains(id)
@@ -1278,6 +1368,18 @@ impl Store {
             let mut chats = Vec::new();
             for row in &rows {
                 let id = &row.id;
+                // A durable nonterminal run is authoritative proof the chat
+                // is working even when the harness status row never saw Busy
+                // (recovered/reattached turns, a lost SSE frame, a first send
+                // from a draft). Never let a stale running=false status clear
+                // it, and show Stop/Steer for it.
+                let active_run = self
+                    .runtime_session_runs
+                    .get(id)
+                    .is_some_and(|run| !self.run_is_terminal(run))
+                    || self.runtime_runs.values().any(|entry| {
+                        !entry.terminal && entry.session.as_deref() == Some(id.as_str())
+                    });
                 if !ids.contains(id) {
                     ids.push(id.clone());
                 }
@@ -1293,12 +1395,14 @@ impl Store {
                         .and_then(|key| self.tile_by_key(key))
                         .and_then(|tile| tile.session_id.as_deref())
                         == Some(id.as_str()),
-                    is_running: row.running || self.running_by_session.contains(id),
+                    is_running: row.running || active_run || self.running_by_session.contains(id),
                     is_editing: false,
                     draft_title: String::new(),
                 });
                 // Seed the running set from the authoritative list as well.
-                if !self.turn_start_by_session.contains_key(id) {
+                if active_run {
+                    self.set_running(Some(id), true);
+                } else if !self.turn_start_by_session.contains_key(id) {
                     self.set_running(Some(id), row.running);
                 }
             }
@@ -1737,6 +1841,28 @@ impl Store {
                 self.persist_handled_run(run);
             }
         }
+        let terminal = matches!(state, "completed" | "failed" | "interrupted" | "cancelled");
+        let session_was_running = session.is_some_and(|sid| self.is_busy(sid));
+        if self.runtime_superseded_runs.contains(run) {
+            // A newer prompt already replaced this run on the tile. None of
+            // its late frames may re-map the session, clear the new prompt's
+            // optimistic Running state or drain another queue entry.
+            return;
+        }
+        {
+            let entry = self.runtime_runs.entry(run.to_string()).or_default();
+            entry.terminal = terminal;
+            if let Some(session) = session {
+                entry.session = Some(session.to_string());
+                self.runtime_session_runs
+                    .insert(session.to_string(), run.to_string());
+                if let Some(workspace) = workspace {
+                    entry.workspace = Some(workspace.to_string());
+                    self.runtime_session_workspace
+                        .insert(session.to_string(), workspace.to_string());
+                }
+            }
+        }
         // A reopened chat has a new live tile: prefer it over the tile key a
         // run remembered, which may belong to the closed tile behind it.
         let tile_key = session
@@ -1749,14 +1875,6 @@ impl Store {
             })
             .filter(|key| !key.is_empty());
         if let Some(tile_key) = tile_key {
-            if self.runtime_superseded_runs.contains(run) {
-                // A newer prompt already replaced this run on the tile. Its
-                // late terminal frame must not clear the new prompt's
-                // optimistic Running state or trigger the next queue drain.
-                return;
-            }
-            let terminal = matches!(state, "completed" | "failed" | "interrupted" | "cancelled");
-            let session_was_running = session.is_some_and(|sid| self.is_busy(sid));
             self.runtime_tile_runs
                 .insert(run.to_string(), tile_key.clone());
             self.runtime_latest_run_by_tile
@@ -1831,45 +1949,39 @@ impl Store {
                     );
                 }
             }
-            self.set_running(session, matches!(state, "queued" | "running" | "waiting"));
+        }
+        if let Some(session) = session {
+            self.set_running(
+                Some(session),
+                matches!(state, "queued" | "running" | "waiting"),
+            );
             if terminal {
-                let steer = session.is_some_and(|sid| self.steer_requested_by_session.remove(sid));
-                let stopped = session.is_some_and(|sid| {
-                    let was_stopped = self.user_stopped_by_session.remove(sid);
-                    if was_stopped {
-                        // The SSE idle (and its "stopped in …" note) may still
-                        // follow this terminal frame; remember the stop until
-                        // that turn-duration note consumes it.
-                        self.stopped_note_by_session.insert(sid.to_string());
-                    }
-                    was_stopped
-                });
+                let steer = self.steer_requested_by_session.remove(session);
+                let was_stopped = self.user_stopped_by_session.remove(session);
+                if was_stopped {
+                    // The SSE idle (and its "stopped in …" note) may still
+                    // follow this terminal frame; remember the stop until
+                    // that turn-duration note consumes it.
+                    self.stopped_note_by_session.insert(session.to_string());
+                }
                 // A terminal run with no following idle (dead child, cancel
                 // while queued, lost SSE idle) is still the turn boundary:
-                // drain the next queued prompt, unless an explicit plain Stop
-                // parked the queue. Only Steer's cancellation bypasses that.
-                if session_was_running
-                    && (!stopped || steer)
-                    && let Some(session) = session
-                {
+                // drain the next queued prompt unless an explicit plain Stop
+                // parked the queue. A steer is an explicit send, so it also
+                // drains when a stale status had already cleared `running`.
+                if steer || (session_was_running && !was_stopped) {
                     if steer {
-                        // Steer is an explicit user send: like any user Drain it
-                        // may wake a harness whose ready map has not caught up.
+                        // Like any user Drain it may wake a harness whose ready
+                        // map has not caught up.
                         self.resume_user_queue(session, cx);
                     } else {
                         self.try_drain_queue(session, cx);
                     }
                 }
             }
-            self.sync_run_rows();
-            self.repaint(cx);
-        } else if let Some(session) = session {
-            let entry = self.runtime_runs.entry(run.to_string()).or_default();
-            entry.session = Some(session.to_string());
-            if let Some(workspace) = workspace {
-                entry.workspace = Some(workspace.to_string());
-            }
         }
+        self.sync_run_rows();
+        self.repaint(cx);
     }
 
     fn runtime_on_ask(&mut self, action: &str, frame: &Value, cx: &mut Context<Self>) {
@@ -3670,6 +3782,8 @@ impl Store {
                 prior_payload: None,
                 prior_turn_start: None,
                 from_queue,
+                previous_run: None,
+                steer: false,
             };
             self.handle_rejected_prompt(pending, "not connected to the runtime".into(), cx);
             return;
@@ -3690,13 +3804,17 @@ impl Store {
         // A new prompt on this tile supersedes the run that was mapped there:
         // a late terminal frame for that older run must not clear this
         // prompt's optimistic state or drain another queue entry.
-        if let Some(previous_run) = self.runtime_latest_run_by_tile.get(tile_key).cloned() {
-            self.runtime_superseded_runs.insert(previous_run);
+        let previous_run = self.runtime_latest_run_by_tile.get(tile_key).cloned();
+        if let Some(previous) = previous_run.as_deref() {
+            self.runtime_superseded_runs.insert(previous.to_string());
         }
+        let steer = session
+            .as_ref()
+            .is_some_and(|session_id| self.steer_requested_by_session.remove(session_id));
         if let Some(session_id) = &session {
             // A direct user send resumes a queue that an explicit Stop parked.
             self.drain_parked_by_session.remove(session_id);
-            self.steer_requested_by_session.remove(session_id);
+            self.user_stopped_by_session.remove(session_id);
             self.quiet_stop_by_session.remove(session_id);
             self.stopped_note_by_session.remove(session_id);
         }
@@ -3726,6 +3844,8 @@ impl Store {
             prior_payload,
             prior_turn_start,
             from_queue,
+            previous_run,
+            steer,
         };
         let tx = self.runtime_tx.clone();
         Self::spawn_reply(
@@ -3784,7 +3904,11 @@ impl Store {
             .tile_by_session
             .get(session_id)
             .and_then(|tile| self.runtime_latest_run_by_tile.get(tile).cloned());
-        if let Some(run) = latest.or_else(|| self.runtime_session_runs.get(session_id).cloned()) {
+        let cancelable = [latest, self.runtime_session_runs.get(session_id).cloned()]
+            .into_iter()
+            .flatten()
+            .find(|run| !self.run_is_terminal(run) && !self.runtime_superseded_runs.contains(run));
+        if let Some(run) = cancelable {
             self.user_stopped_by_session.insert(session_id.to_string());
             self.quiet_stop_by_session.insert(session_id.to_string());
             if let Some(sender) = self.client.clone() {
@@ -3794,7 +3918,10 @@ impl Store {
                     cx,
                     sender,
                     tx,
-                    RuntimeOutcomeTag::Cancelled { run: run_for_tag },
+                    RuntimeOutcomeTag::Cancelled {
+                        run: run_for_tag,
+                        session: Some(session_id.to_string()),
+                    },
                     move |sender| sender.cancel(&run),
                 );
             }
@@ -3802,12 +3929,56 @@ impl Store {
             return true;
         }
         // A busy session with no mapped durable run (a running subagent, or a
-        // turn the GUI attached to without a run record) stops through the
-        // harness itself. The runtime interrupt routes a dsh child through
-        // subagents/interruptByUser and a chat through session/cancel.
+        // turn the GUI attached to without a run record, or a terminal run
+        // whose session is still busy) stops through the harness itself. The
+        // runtime interrupt routes a dsh child through subagents/interruptByUser
+        // and a chat through session/cancel.
         if !self.is_busy(session_id) {
             return false;
         }
+        self.runtime_interrupt_session(session_id, cx)
+    }
+
+    /// Cancel the run of a draft tile that has no session id yet. The durable
+    /// run (once admitted) is mapped by tile key; cancelling it settles before
+    /// its session is even created when the harness start is still in flight.
+    pub(super) fn runtime_cancel_draft_run(
+        &mut self,
+        tile_key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(run) = self
+            .runtime_latest_run_by_tile
+            .get(tile_key)
+            .cloned()
+            .filter(|run| {
+                !self.run_is_terminal(run) && !self.runtime_superseded_runs.contains(run)
+            })
+        else {
+            return false;
+        };
+        if let Some(sender) = self.client.clone() {
+            let tx = self.runtime_tx.clone();
+            let run_for_tag = run.clone();
+            Self::spawn_reply(
+                cx,
+                sender,
+                tx,
+                RuntimeOutcomeTag::Cancelled {
+                    run: run_for_tag,
+                    session: None,
+                },
+                move |sender| sender.cancel(&run),
+            );
+        }
+        self.repaint(cx);
+        true
+    }
+
+    /// Stop one busy session through the harness interrupt when no cancelable
+    /// durable run is mapped. Also the fallback after a cancel reply reported
+    /// `cancelled: false` for an already-terminal run.
+    fn runtime_interrupt_session(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
         self.user_stopped_by_session.insert(session_id.to_string());
         self.quiet_stop_by_session.insert(session_id.to_string());
         if let Some(sender) = self.client.clone() {
@@ -3826,9 +3997,10 @@ impl Store {
                 },
                 move |sender| sender.harness_call("interrupt", params),
             );
+            self.repaint(cx);
+            return true;
         }
-        self.repaint(cx);
-        true
+        false
     }
 
     /// Explicit manual ask replies used by the runtime-mode UI branches.
@@ -3877,6 +4049,7 @@ enum RuntimeOutcomeTag {
     },
     Cancelled {
         run: String,
+        session: Option<String>,
     },
     Interrupted {
         session: String,
@@ -4123,6 +4296,8 @@ mod prompt_rollback_tests {
                 prior_payload: Some(prior_payload),
                 prior_turn_start: Some(prior_start),
                 from_queue: true,
+                previous_run: None,
+                steer: false,
             };
             store.handle_rejected_prompt(
                 pending,

@@ -148,6 +148,10 @@ durable mechanism and the safety limits.
    rather than left `running` forever. After a cancel's interrupt is issued,
    the runtime settles the run `cancelled` within the configured bounded wait
    even if the terminal event never arrives, preserving any interrupt error.
+   An interrupt the adapter accepted settles at a short confirmation grace
+   (2 s) even when probes still report the turn active; the full fallback
+   bound applies when the interrupt itself failed. A stream disconnect is not
+   a dead child: a latched cancel settles `cancelled`, never `failed`.
 
 ### Adapter observation requirement
 
@@ -156,15 +160,23 @@ recovery establish whether a session's current turn is active, waiting,
 terminal or indeterminate and where its transcript cursor is. Adapters that
 provide it implement `observe_turn` (dsh's follow/active-attempt state and
 opencode-v2's attached service are the first targets; opencode v1 proves a
-terminal answer from the stored transcript, uses adopted-vs-fresh child
-identity, and keeps ambiguous or orphaned turns conservative). A second
+terminal answer from the stored transcript and uses adopted-vs-fresh child
+identity). A fresh opencode v1 child cannot still run the pre-restart turn and
+its old pending permissions died with the old process, so once the questions
+pull answered, a recorded prompt with no terminal answer, unfinished tool or
+assistant error is a safe continuation point (`IdleWithPrompt` -> one
+continuation prompt). Adopted or ambiguous/orphaned turns stay conservative. A second
 optional capability, `probe_active_turn`, lets the runtime reconcile an
 already-owned active run: opencode v1 answers from bounded transcript
 requests so a lost `Idle` event cannot leave the turn running forever. Where
 an adapter cannot provide sufficient evidence, recovery falls back to the
 conservative `interrupted` outcome above rather than guessing. Observation
 stays behind the same `Harness` interface and error vocabulary, with no
-adapter-specific branches in the runtime's recovery state machine.
+adapter-specific branches in the runtime's recovery state machine. An adapter
+may also implement the optional `release_recovered_turn` cleanup, called
+best-effort before an unrecoverable turn is settled `interrupted` (opencode v1
+uses it to abort a stale server-side busy session so the next prompt is not
+queued behind it).
 
 ### External harness sessions
 

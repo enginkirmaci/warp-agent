@@ -90,6 +90,20 @@ impl PendingApprovals {
     pub(crate) fn remove_form(&self, id: &str) {
         self.forms.lock().expect("pending forms").remove(id);
     }
+
+    /// Drop every locally tracked approval/question for one session. Used
+    /// after an accepted interrupt: the aborted turn's asks are dead on the
+    /// server, and keeping them would let a probe keep reporting Waiting.
+    pub(crate) fn clear_session(&self, session: &SessionId) {
+        self.permissions
+            .lock()
+            .expect("pending permissions")
+            .retain(|_, request| &request.session != session);
+        self.forms
+            .lock()
+            .expect("pending forms")
+            .retain(|_, form| &form.session != session);
+    }
 }
 
 /// The opencode `Vec<Vec<String>>` answer shape from a typed form answer.

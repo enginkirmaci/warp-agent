@@ -18,10 +18,12 @@ use crate::client::{ClientEvent, ClientRuntime, ClientSender, ClientState, Timin
 
 /// How long the GUI waits for the headless host to start and attach on a cold
 /// (possibly slow Windows) machine. The shared kit helper's 15 s default is
-/// sized for a warm launch; a host that first adopts/reaps/recoveries extra
-/// seconds before publishing its endpoint should not fail the GUI startup.
-/// The whole start (ensure + handshake + attach) shares this one deadline.
-const GUI_START_DEADLINE: Duration = Duration::from_secs(30);
+/// sized for a warm launch; the host publishes its endpoint only after
+/// adoption/recovery, and a recovered opencode v1 turn may cold-start its
+/// managed child (60 s readiness on Windows). A 30 s deadline failed the GUI
+/// while the host was still legitimately recovering, so the whole start
+/// (ensure + handshake + attach) shares this longer deadline instead.
+const GUI_START_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Clear named startup failure. Missing companion and an old/unknown owner are
 /// intentionally distinct and never fall back to an in-process runtime.

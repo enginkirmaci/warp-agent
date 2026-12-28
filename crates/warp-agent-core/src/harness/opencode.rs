@@ -32,6 +32,12 @@ const HEALTH_POLL: Duration = Duration::from_secs(10);
 /// 60 s REST timeout and make Stop wait behind it.
 const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The abort request's own deadline. It stays below the runtime's interrupt
+/// wait (5 s): when the abort times out the blocking worker releases the
+/// adapter mutex before the runtime's timeout orphans it, so Stop/Steer cannot
+/// end up queued behind a leaked 60 s REST call.
+const ABORT_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// The draft placeholder the app gives a new tile before the server names it.
 /// opencode only auto-titles a session created without an explicit `title`, so
 /// this placeholder is left off the create request (B7).
@@ -227,6 +233,10 @@ pub struct OpenCodeV1Harness {
     /// adapters start unknown; v1 has no server pull that proves a session
     /// idle, so recovery treats unknown conservatively.
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
+    /// Per-session send generation. `interrupt` bumps it, so an old message
+    /// POST that fails after the abort drops its error instead of failing the
+    /// next (steered) turn in the same session.
+    send_epochs: Arc<Mutex<HashMap<SessionId, u64>>>,
 }
 
 impl OpenCodeV1Harness {
@@ -256,6 +266,7 @@ impl OpenCodeV1Harness {
             pending: PendingApprovals::new(),
             last_model: Arc::new(Mutex::new(HashMap::new())),
             session_status: Arc::new(Mutex::new(HashMap::new())),
+            send_epochs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -534,9 +545,13 @@ impl OpenCodeV1Harness {
 
     /// Verify a session exists with a bounded HTTP call for probe/observation
     /// paths.
-    fn probe_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+    fn probe_session(
+        &mut self,
+        session: &SessionId,
+        timeout: Duration,
+    ) -> Result<(), HarnessError> {
         let client = self.client()?;
-        let sessions = self.block_on(client.list_sessions_within(PROBE_HTTP_TIMEOUT))?;
+        let sessions = self.block_on(client.list_sessions_within(timeout))?;
         if sessions.iter().any(|info| info.id == session.as_str()) {
             Ok(())
         } else {
@@ -546,13 +561,25 @@ impl OpenCodeV1Harness {
         }
     }
 
-    /// Read a session's stored transcript with the probe deadline.
-    fn probe_history(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
+    /// Read a session's stored transcript within the probe deadline.
+    fn probe_history(
+        &mut self,
+        session: &SessionId,
+        timeout: Duration,
+    ) -> Result<Vec<HistoryMessage>, HarnessError> {
         let client = self.client()?;
-        let messages =
-            self.block_on(client.get_messages_within(session.as_str(), PROBE_HTTP_TIMEOUT))?;
+        let messages = self.block_on(client.get_messages_within(session.as_str(), timeout))?;
         Ok(history_from_stored(session, messages))
     }
+}
+
+/// Time left before a probe's shared HTTP deadline, always leaving a small
+/// positive slice so a spent budget fails fast instead of bouncing on reqwest's
+/// zero-timeout rules.
+fn remaining_until(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(50))
 }
 
 impl Harness for OpenCodeV1Harness {
@@ -757,7 +784,11 @@ impl Harness for OpenCodeV1Harness {
         session: &SessionId,
         request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
-        match self.probe_session(session) {
+        // All HTTP work for one observation shares a single deadline: the
+        // adapter mutex must never be held for three serial 3 s timeouts on a
+        // wedged server while Stop/Steer wait behind it.
+        let deadline = Instant::now() + PROBE_HTTP_TIMEOUT;
+        match self.probe_session(session, remaining_until(deadline)) {
             Ok(()) => {}
             Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
                 return Ok(TurnObservation::MissingSession);
@@ -768,9 +799,10 @@ impl Harness for OpenCodeV1Harness {
         // exposes permissions only through its live event stream and has no
         // pull that proves permission-absence after a restart, so an empty
         // permission list is not sufficient to classify idle/never-accepted.
-        let history = self.probe_history(session)?;
+        let history = self.probe_history(session, remaining_until(deadline))?;
         let permissions = self.permissions(session)?;
-        let (questions, _questions_known) = self.fetch_forms_within(session, PROBE_HTTP_TIMEOUT);
+        let (questions, questions_known) =
+            self.fetch_forms_within(session, remaining_until(deadline));
         let status = self
             .session_status
             .lock()
@@ -794,13 +826,26 @@ impl Harness for OpenCodeV1Harness {
             return Ok(TurnObservation::Completed { result, cursor });
         }
         // A freshly spawned server cannot still be executing a pre-restart
-        // turn: a live "busy" status from it is stale/orphaned state and must
-        // not turn recovery into an indefinite reattach.
+        // turn, and any permission ask from the old process died with it. The
+        // questions pull is the only ask evidence left, so when it answered a
+        // recorded prompt with no terminal response is a safe continuation
+        // point (IdleWithPrompt) instead of an unconditional interrupt. An
+        // unfinished tool or assistant error still stays Indeterminate inside
+        // the shared classifier.
         if !adopted {
-            return Ok(TurnObservation::Indeterminate {
-                reason: "harness restarted; the recovered turn is incomplete and cannot be resumed safely"
-                    .into(),
-            });
+            return Ok(super::observation::classify_turn_observation(
+                super::observation::TurnEvidence {
+                    history: &history,
+                    request,
+                    active: Some(false),
+                    turn_completed: false,
+                    message_completion_is_terminal: false,
+                    permissions: Vec::new(),
+                    questions: Vec::new(),
+                    allow_never_accepted: false,
+                    ask_state_known: questions_known,
+                },
+            ));
         }
         let active = active;
         Ok(super::observation::classify_turn_observation(
@@ -809,6 +854,7 @@ impl Harness for OpenCodeV1Harness {
                 request,
                 active,
                 turn_completed: false,
+                message_completion_is_terminal: true,
                 permissions: Vec::new(),
                 questions: Vec::new(),
                 allow_never_accepted: false,
@@ -822,16 +868,18 @@ impl Harness for OpenCodeV1Harness {
         session: &SessionId,
         request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
-        match self.probe_session(session) {
+        let deadline = Instant::now() + PROBE_HTTP_TIMEOUT;
+        match self.probe_session(session, remaining_until(deadline)) {
             Ok(()) => {}
             Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
                 return Ok(TurnObservation::MissingSession);
             }
             Err(error) => return Err(error),
         }
-        let history = self.probe_history(session)?;
+        let history = self.probe_history(session, remaining_until(deadline))?;
         let permissions = self.permissions(session)?;
-        let (questions, _questions_known) = self.fetch_forms_within(session, PROBE_HTTP_TIMEOUT);
+        let (questions, _questions_known) =
+            self.fetch_forms_within(session, remaining_until(deadline));
         let cursor = history.last().map(|message| message.message.id.clone());
         if !permissions.is_empty() || !questions.is_empty() {
             return Ok(TurnObservation::Waiting {
@@ -864,6 +912,25 @@ impl Harness for OpenCodeV1Harness {
 
     fn managed_child(&self) -> Option<HarnessReattach> {
         self.process.as_ref().and_then(ServerProcess::reattach)
+    }
+
+    fn release_recovered_turn(&mut self, session: &SessionId) -> Result<(), HarnessError> {
+        // A fresh server may have loaded a session whose stored turn is still
+        // marked running; a best-effort abort clears that state so the next
+        // prompt is not queued behind it forever. Failure is not fatal.
+        if let Some(client) = self.client.clone() {
+            let _ = self.block_on(client.abort_within(session.as_str(), ABORT_HTTP_TIMEOUT));
+        }
+        let mut epochs = self.send_epochs.lock().expect("send epochs");
+        if let Some(slot) = epochs.get_mut(session) {
+            *slot = slot.wrapping_add(1);
+        }
+        self.pending.clear_session(session);
+        self.session_status
+            .lock()
+            .expect("v1 session status")
+            .remove(session);
+        Ok(())
     }
 
     fn create_session(&mut self, spec: NewSession) -> Result<SessionSummary, HarnessError> {
@@ -930,6 +997,13 @@ impl Harness for OpenCodeV1Harness {
         let session_id = session.as_str().to_string();
         let error_session = session.clone();
         let tx = self.tx.clone();
+        let send_epochs = Arc::clone(&self.send_epochs);
+        let epoch = {
+            let mut epochs = send_epochs.lock().expect("send epochs");
+            let slot = epochs.entry(session.clone()).or_insert(0);
+            *slot = slot.wrapping_add(1);
+            *slot
+        };
         let wire_attachments: Vec<(String, String, std::sync::Arc<Vec<u8>>)> = attachments
             .into_iter()
             .map(|attachment| (attachment.filename, attachment.mime, attachment.bytes))
@@ -982,11 +1056,21 @@ impl Harness for OpenCodeV1Harness {
                 }
             };
             if let Err(err) = result {
-                let _ = tx.try_send(HarnessEvent::Error {
-                    session: Some(error_session),
-                    message: format!("{err:#}"),
-                    retryable: false,
-                });
+                // An interrupt bumps the epoch: the aborted POST's own failure
+                // belongs to the turn that was stopped, not to the next
+                // (steered) turn in this session.
+                let current = send_epochs
+                    .lock()
+                    .expect("send epochs")
+                    .get(&error_session)
+                    .copied();
+                if current == Some(epoch) {
+                    let _ = tx.try_send(HarnessEvent::Error {
+                        session: Some(error_session),
+                        message: format!("{err:#}"),
+                        retryable: false,
+                    });
+                }
             }
         });
         Ok(())
@@ -994,7 +1078,24 @@ impl Harness for OpenCodeV1Harness {
 
     fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError> {
         let client = self.client()?;
-        self.block_on(client.abort(session.as_str()))
+        let result = self.block_on(client.abort_within(session.as_str(), ABORT_HTTP_TIMEOUT));
+        if result.is_ok() {
+            // The accepted abort ends this session's current turn: its old
+            // send POST is no longer allowed to surface an error into the
+            // next turn, its pending asks are dead, and its cached live status
+            // must not keep probes reporting Active until the 20 s cancel
+            // bound.
+            let mut epoch = self.send_epochs.lock().expect("send epochs");
+            if let Some(slot) = epoch.get_mut(session) {
+                *slot = slot.wrapping_add(1);
+            }
+            self.pending.clear_session(session);
+            self.session_status
+                .lock()
+                .expect("v1 session status")
+                .remove(session);
+        }
+        result
     }
 
     fn compact(&mut self, session: &SessionId, model: Option<&str>) -> Result<(), HarnessError> {
@@ -2714,7 +2815,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_observation_keeps_an_incomplete_turn_indeterminate() {
+    fn v1_fresh_incomplete_turn_is_a_safe_continuation_point() {
         let messages = json!([
             {
                 "info": {
@@ -2752,14 +2853,14 @@ mod tests {
         harness.client = Some(ApiClient::new(&server.url));
         let s1 = SessionId::new("s1");
         let request = TurnObservationRequest::new(vec!["original prompt".into()]);
-        assert!(
-            matches!(
-                harness
-                    .observe_turn(&s1, &request)
-                    .expect("incomplete observation"),
-                TurnObservation::Indeterminate { .. }
-            ),
-            "an incomplete assistant message is not a completed turn"
+        assert_eq!(
+            harness
+                .observe_turn(&s1, &request)
+                .expect("incomplete observation"),
+            TurnObservation::IdleWithPrompt {
+                cursor: Some("a1".into()),
+            },
+            "a fresh server with a recorded prompt and no terminal answer is safe to continue"
         );
         assert!(
             matches!(
@@ -2769,6 +2870,130 @@ mod tests {
                 TurnObservation::Indeterminate { .. }
             ),
             "the live probe must not invent a terminal result"
+        );
+    }
+
+    #[test]
+    fn v1_fresh_unfinished_tool_keeps_recovery_conservative() {
+        let messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a1",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 2 }
+                },
+                "parts": [
+                    {
+                        "id": "p2",
+                        "sessionID": "s1",
+                        "messageID": "a1",
+                        "type": "text",
+                        "text": "running the build"
+                    },
+                    {
+                        "id": "p3",
+                        "sessionID": "s1",
+                        "messageID": "a1",
+                        "type": "tool",
+                        "tool": "bash",
+                        "state": { "status": "running", "input": {} }
+                    }
+                ]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        let observation = harness
+            .observe_turn(&s1, &request)
+            .expect("unfinished tool observation");
+        assert!(
+            matches!(observation, TurnObservation::Indeterminate { ref reason } if reason.contains("tool")),
+            "an unfinished tool must not be auto-continued, got {observation:?}"
+        );
+    }
+
+    #[test]
+    fn v1_fresh_intermediate_completed_step_is_not_a_final_answer() {
+        let messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a1",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 2, "completed": 3 }
+                },
+                "parts": [{
+                    "id": "p2",
+                    "sessionID": "s1",
+                    "messageID": "a1",
+                    "type": "text",
+                    "text": "let me check the build first"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a2",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 4 }
+                },
+                "parts": [{
+                    "id": "p3",
+                    "sessionID": "s1",
+                    "messageID": "a2",
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": { "status": "completed", "input": {}, "output": "ok" }
+                }]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        assert_eq!(
+            harness
+                .observe_turn(&s1, &request)
+                .expect("intermediate step observation"),
+            TurnObservation::IdleWithPrompt {
+                cursor: Some("a2".into()),
+            },
+            "a completed intermediate step is not the turn's final answer"
         );
     }
 
@@ -2854,6 +3079,52 @@ mod tests {
             idle.probe_active_turn(&SessionId::new("missing"), &request)
                 .expect("missing live probe"),
             TurnObservation::MissingSession
+        );
+    }
+
+    #[test]
+    fn v1_interrupt_clears_stale_status_and_pending_asks() {
+        let server = FakeV1Http::start();
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Busy);
+        harness.pending.observe(&HarnessEvent::PermissionAsked {
+            request: PermissionRequest {
+                id: "p1".into(),
+                session: s1.clone(),
+                action: "bash".into(),
+                resources: vec!["ls".into()],
+                message: None,
+                diff: None,
+            },
+        });
+        harness.interrupt(&s1).expect("abort accepted");
+        assert!(
+            !harness
+                .session_status
+                .lock()
+                .expect("v1 session status")
+                .contains_key(&s1),
+            "an accepted abort invalidates the cached busy status"
+        );
+        assert!(
+            harness
+                .permissions(&s1)
+                .expect("pending permissions")
+                .is_empty(),
+            "the aborted turn's local asks are dropped"
+        );
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.method == "POST" && request.path == "/session/s1/abort"),
+            "interrupt reaches the server's abort route"
         );
     }
 

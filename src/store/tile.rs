@@ -327,9 +327,18 @@ impl ChatTile {
     }
 
     pub fn is_busy(&self, store: &Store) -> bool {
-        self.session_id
-            .as_ref()
-            .is_some_and(|id| store.running_by_session.contains(id))
+        match &self.session_id {
+            Some(id) => store.running_by_session.contains(id),
+            // A draft's first prompt has no session id yet; its run still
+            // needs a visible Stop instead of freezing behind a cold harness.
+            None => {
+                store.prompt_in_flight.contains(&self.key)
+                    || store
+                        .runtime_latest_run_by_tile
+                        .get(&self.key)
+                        .is_some_and(|run| !store.run_is_terminal(run))
+            }
+        }
     }
 
     pub fn is_untouched(&self) -> bool {

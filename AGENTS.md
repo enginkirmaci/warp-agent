@@ -139,8 +139,11 @@ sessions and workflow gates are external to all of this. An active or reattached
 turn on an adapter with a live probe is reconciled from transcript evidence; no
 harness activity for the stall window settles it explicitly `interrupted`, and a
 cancelled run settles within the bounded wait after its interrupt even when its
-`Idle` event never arrives. A freshly spawned child's stale busy status is not
-an active turn. A session `running` row is cleared when its last referenced run
+`Idle` event never arrives; an interrupt the adapter accepted settles at a
+short confirmation grace (2 s). A freshly spawned child's stale busy status is
+not an active turn; a fresh opencode v1 child with a recorded prompt and no
+unfinished tool or assistant error continues once (questions pull answered)
+instead of being interrupted. A session `running` row is cleared when its last referenced run
 settles, and a stale row referenced only by terminal or settling runs is healed
 at recovery and GUI attach; rows the harness reports busy without a run are
 left alone.

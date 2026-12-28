@@ -94,6 +94,14 @@ pub trait Harness: Send + Sync {
         Err(HarnessError::Unsupported("probe_active_turn"))
     }
 
+    /// Best-effort cleanup of server-side state left by a recovered turn the
+    /// runtime has decided not to continue (an orphaned busy flag, a stale
+    /// running tool). Called before the run is settled `interrupted`; the
+    /// default is a no-op and errors are ignored by the runtime.
+    fn release_recovered_turn(&mut self, _session: &SessionId) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
     /// The identity/endpoint/auth of this instance's managed child, when it
     /// started or was adopted as a reattachable managed process. Optional:
     /// adapters with no managed child (and test doubles) return None.

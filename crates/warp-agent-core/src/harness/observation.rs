@@ -59,6 +59,11 @@ pub(super) struct TurnEvidence<'a> {
     pub request: &'a TurnObservationRequest,
     pub active: Option<bool>,
     pub turn_completed: bool,
+    /// Whether an assistant message's own `completed_ms` proves the whole turn
+    /// ended. Some multi-step adapters finish an intermediate tool-step
+    /// message while the turn continues, so they supply their own strict
+    /// terminal proof instead.
+    pub message_completion_is_terminal: bool,
     pub permissions: Vec<PermissionRequest>,
     pub questions: Vec<FormRequest>,
     pub allow_never_accepted: bool,
@@ -80,6 +85,7 @@ pub(super) fn classify_turn_observation(evidence: TurnEvidence<'_>) -> TurnObser
         request,
         active,
         turn_completed,
+        message_completion_is_terminal,
         permissions,
         questions,
         allow_never_accepted,
@@ -137,8 +143,9 @@ pub(super) fn classify_turn_observation(evidence: TurnEvidence<'_>) -> TurnObser
         }
         let message_complete =
             last_text.is_some_and(|message| message.message.completed_ms.is_some());
-        let terminal_evidence =
-            last_text.is_some() && (message_complete || turn_completed) && ask_state_known;
+        let terminal_evidence = last_text.is_some()
+            && ((message_complete && message_completion_is_terminal) || turn_completed)
+            && ask_state_known;
         if terminal_evidence {
             return TurnObservation::Completed {
                 result: last_text_body,
@@ -291,6 +298,7 @@ mod tests {
             request: &request,
             active,
             turn_completed,
+            message_completion_is_terminal: true,
             permissions,
             questions,
             allow_never_accepted,

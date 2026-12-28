@@ -366,3 +366,42 @@ tekrar üretilemez.
   `cargo test --locked -p warp-agent`, clippy ve fmt yeşil.
 - **Kalan:** Windows'ta gerçek OpenCode v1 ile T5.3 manuel kabul testi ve
   takılma anında log/kanıt paketinin toplanması.
+
+## Takip (2026-12-28): Stop/Steer gecikmesi ve kapat-aç devamlılığı
+
+Kullanıcı geri bildirimi: Stop hâlâ her zaman çalışmıyor, Steer hemen
+olmuyor, uygulama tamamen kapatılıp açılınca turn kaldığı yerden devam
+etmekte zorlanıyor. Yapılan düzeltmeler:
+
+- **v1 abort artık kilit tutmuyor:** `interrupt` `/session/{id}/abort`
+  çağrısını 4 sn kendi timeout'uyla yapar; kabul edilen abort oturumun
+  önbellekli `Busy` durumunu ve yerel ask'lerini temizler, eski send
+  POST'unun hata üretmesini engeller (send epoch'u).
+- **Hızlı cancel settlement:** interrupt kabul edildiyse cancel, 2 ardışık
+  probe veya 2 sn onay penceresinde `cancelled` olur; probe'u olmayan
+  adapter'lar da artık bounded wait sonunda kapanır. Accept edilmeyen
+  interrupt için 20 sn sınırı korunur; abort hatası `error` alanında kalır.
+  Cancel, `Disconnected`/`Exited`/sunucu hatasına karşı kazanır; kapanan
+  run'ın ask'leri geri çekilir.
+- **Gönderilmemiş run'da Stop anında:** hazırlık/oturum oluşturma sırasında
+  iptal edilen run beklemeden `cancelled` olur; yarıda oluşturulan oturum
+  emekliye ayrılır. GUI'de taslak ilk prompt'u için de Stop görünür ve
+  çalışır.
+- **GUI bayat run/kuyruk düzeltmeleri:** terminal run'a `cancel`
+  gönderilmez, harness interrupt'a düşülür; `cancelled:false` yanıtı
+  fallback yapar. Busy reddi önceki run'ın "superseded" işaretini ve steer
+  niyetini geri alır. Terminal çerçeve açık tile yokken de running/kuyruk
+  durumunu temizler. Durable nonterminal run ve erken Busy status'u GUI'de
+  running/Stop durumunu doğru tutar. Geç Busy, terminal run'a bağlı oturum
+  satırını bir sonraki follow-up'ı reddettirmez.
+- **v1 restart devamlılığı:** Fresh v1 child'da kayıtlı prompt + terminal
+  cevap yok, yarım tool/assistant error yok ve `/question` cevabı biliniyorsa
+  gözlem `IdleWithPrompt` olur; runtime aynı oturuma tek bir continuation
+  prompt'u gönderir. Ara adımın `completed_ms`'i terminal kanıt sayılmaz.
+- **GUI açılış sınırı:** host recovery sırasında opencode v1'in 60 sn'lik
+  soğuk açılışı için GUI startup beklemesi 120 sn'ye çıkarıldı.
+
+Spec/AGENTS bu davranışlarla güncellendi. Windows manuel kabulü hâlâ
+kullanıcı tarafından yapılmalı; kalan risk: v1 sunucusunun restart sonrası
+oturumu kalıcı busy bırakması (upstream) ve recover sırasında sessiz kalan
+adopted child için sınırlı doğrulama penceresinin henüz eklenmemesi.

@@ -778,6 +778,8 @@ pub struct SurfaceHarness {
     pub new_sessions: Arc<std::sync::Mutex<Vec<NewSession>>>,
     /// Every slash command the fake ran, in order.
     pub commands_run: Arc<std::sync::Mutex<Vec<CommandRun>>>,
+    mcp_servers_override: Option<Vec<McpServer>>,
+    mcp_fail_name: Option<String>,
 }
 
 impl SurfaceHarness {
@@ -791,7 +793,23 @@ impl SurfaceHarness {
             prompts: Arc::default(),
             new_sessions: Arc::default(),
             commands_run: Arc::default(),
+            mcp_servers_override: None,
+            mcp_fail_name: None,
         }
+    }
+
+    /// Give the surface harness a mutable MCP server list that
+    /// `connect_mcp`/`disconnect_mcp` update like a real adapter does.
+    pub fn with_mcp_servers(mut self, servers: Vec<McpServer>) -> Self {
+        self.mcp_servers_override = Some(servers);
+        self
+    }
+
+    /// Make `connect_mcp`/`disconnect_mcp` fail for one server name after
+    /// recording the call, so batch rollback can be tested.
+    pub fn failing_mcp_server(mut self, name: &str) -> Self {
+        self.mcp_fail_name = Some(name.to_owned());
+        self
     }
 
     /// The last prompt this fake accepted.
@@ -1129,10 +1147,12 @@ impl Harness for SurfaceHarness {
 
     fn mcp_servers(&mut self) -> Result<Vec<McpServer>, HarnessError> {
         self.record("mcp_servers");
-        Ok(vec![McpServer {
-            name: "docs".into(),
-            status: McpStatus::Connected,
-        }])
+        Ok(self.mcp_servers_override.clone().unwrap_or_else(|| {
+            vec![McpServer {
+                name: "docs".into(),
+                status: McpStatus::Connected,
+            }]
+        }))
     }
 
     fn add_mcp(&mut self, config: McpConfig) -> Result<(), HarnessError> {
@@ -1142,11 +1162,31 @@ impl Harness for SurfaceHarness {
 
     fn connect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
         self.record(format!("connect_mcp:{name}"));
+        if self.mcp_fail_name.as_deref() == Some(name) {
+            return Err(HarnessError::Failed(format!(
+                "mcp connect failure on {name}"
+            )));
+        }
+        if let Some(servers) = self.mcp_servers_override.as_mut()
+            && let Some(server) = servers.iter_mut().find(|server| server.name == name)
+        {
+            server.status = McpStatus::Connected;
+        }
         Ok(())
     }
 
     fn disconnect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
         self.record(format!("disconnect_mcp:{name}"));
+        if self.mcp_fail_name.as_deref() == Some(name) {
+            return Err(HarnessError::Failed(format!(
+                "mcp disconnect failure on {name}"
+            )));
+        }
+        if let Some(servers) = self.mcp_servers_override.as_mut()
+            && let Some(server) = servers.iter_mut().find(|server| server.name == name)
+        {
+            server.status = McpStatus::Disabled;
+        }
         Ok(())
     }
 

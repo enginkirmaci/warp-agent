@@ -1670,6 +1670,7 @@ async fn harness_command(shared: &DoorShared, request: &Value) -> Result<Value, 
             | "health"
             | "start"
             | "stop"
+            | "mcp_set"
             | "create"
             | "fork"
             | "rename"
@@ -1761,6 +1762,23 @@ async fn harness_command(shared: &DoorShared, request: &Value) -> Result<Value, 
                 .await
                 .map_err(door_error)?;
             Ok(json!({"ok": true}))
+        }
+        "mcp_set" => {
+            let harness = required_harness(&params)?;
+            let enabled = optional_bool(&params, "enabled")?
+                .ok_or_else(|| invalid("enabled is required for mcp_set"))?;
+            ensure_harness(shared, &harness).await?;
+            let directory = command_directory(shared, &harness, &params).await?;
+            let report = shared
+                .runtime
+                .set_mcp_enabled(&harness, directory.as_deref(), enabled)
+                .await
+                .map_err(door_error)?;
+            Ok(json!({
+                "ok": true,
+                "servers": report.servers,
+                "changed": report.changed,
+            }))
         }
         "create" => {
             let harness = required_harness(&params)?;
@@ -2362,5 +2380,33 @@ mod tests {
         let (lines, _rx) = mpsc::channel(1);
         assert!(gui_attach_command(&shared, 1, alive, &lines).await.is_err());
         assert!(shared.gui.lock().unwrap().attached.is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_set_requires_enabled_before_ensuring_a_harness_and_accepts_hyphen_alias() {
+        let shared = test_shared(
+            "mcp-set-invalid",
+            Duration::from_millis(40),
+            GuiState::default(),
+        );
+        for method in ["mcp_set", "mcp-set"] {
+            let error = harness_command(
+                &shared,
+                &json!({"method": method, "params": {"harness": "missing"}}),
+            )
+            .await
+            .expect_err("missing enabled must be refused");
+            assert!(
+                error.contains("invalid:") && error.contains("enabled"),
+                "{method}: {error}"
+            );
+        }
+        let error = harness_command(
+            &shared,
+            &json!({"method": "mcp_set", "params": {"harness": "missing", "enabled": true}}),
+        )
+        .await
+        .expect_err("an unknown harness still fails after valid params");
+        assert!(error.contains("unknown: harness missing"), "{error}");
     }
 }

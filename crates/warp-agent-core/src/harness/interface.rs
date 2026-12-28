@@ -206,6 +206,11 @@ pub trait Harness: Send + Sync {
     /// The MCP server list.
     fn mcp_servers(&mut self) -> Result<Vec<McpServer>, HarnessError>;
 
+    /// Scope runtime MCP list/connect/disconnect calls to a workspace on an
+    /// App-scoped multi-location adapter (such as opencode v2's shared
+    /// service). Per-workspace adapters ignore it. Default no-op.
+    fn set_mcp_location(&mut self, _directory: Option<PathBuf>) {}
+
     /// Add an MCP server.
     fn add_mcp(&mut self, config: McpConfig) -> Result<(), HarnessError>;
 

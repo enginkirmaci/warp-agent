@@ -93,6 +93,19 @@ requests/answers and unsolicited pushes.
   idempotency keys dedupe before any prompt is sent. `run`/`runs`/`cancel` and
   run subscriptions use the durable id; snapshots never include prompts or
   transcripts. A prompt into an external session is refused with `invalid:`.
+- Runtime MCP switch: `harness mcp_set` (`params`: `harness`, optional
+  `directory`/`workspace`/`session` resolved by `command_directory`, required
+  boolean `enabled`) turns a workspace's configured runtime MCP servers off or
+  back on as one batch in `RuntimeService::set_mcp_enabled`. It reuses
+  `mcp_servers`/`disconnect_mcp`/`connect_mcp` (`enabled: false` disconnects
+  non-disabled servers and rolls back its own changes on failure;
+  `enabled: true` reconnects currently disabled ones) and answers `{ok,
+  servers, changed}`. It touches no config file and never calls
+  `settings-set`. Adapters without runtime MCP management (e.g. `dsh`) fail
+  with `unsupported:`. For App-scoped multi-location `opencode-v2`,
+  `Harness::set_mcp_location` scopes `mcp_servers`/`connect_mcp`/
+  `disconnect_mcp` to `location[directory]` on the shared service so one
+  workspace's toggle does not sever another workspace's servers.
 - Ownership: `harness create` records an **external** session by default; the
   GUI's draft slash/catalog path passes `"ownership": "runtime"`. `fork`
   inherits the parent's ownership; `harness send_prompt` turns are client-owned.

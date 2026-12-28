@@ -76,7 +76,7 @@ use crate::harness::call::Call;
 use crate::harness::{
     ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessConfig, HarnessError,
     HarnessEvent, HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry,
-    InstanceScope, ManagedChildRecord, MessageRole, Model, ModelChoice, NewSession,
+    InstanceScope, ManagedChildRecord, McpStatus, MessageRole, Model, ModelChoice, NewSession,
     PermissionDecision, Prompt, SessionId, SessionState, TurnObservation, TurnObservationRequest,
 };
 use crate::recovery::{
@@ -814,6 +814,83 @@ async fn abort_pump(pump: Option<JoinHandle<()>>) {
         pump.abort();
         let _ = pump.await;
     }
+}
+
+/// Which MCP servers a [`RuntimeService::set_mcp_enabled`] call saw and toggled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSetReport {
+    /// Every configured MCP server name reported for the workspace.
+    pub servers: Vec<String>,
+    /// The names this call actually disconnected (disabling) or reconnected
+    /// (enabling); servers already in the requested state are left alone.
+    pub changed: Vec<String>,
+}
+
+/// Toggle a workspace's MCP servers through the adapter's own runtime MCP
+/// methods, on its locked instance. A first `mcp_servers` read on a cold
+/// workspace can come back empty while its location initializes, so an empty
+/// list gets a short bounded retry before being read as "no MCP servers".
+fn set_mcp_on_instance(
+    harness: &mut dyn Harness,
+    directory: Option<&Path>,
+    enabled: bool,
+) -> Result<McpSetReport, HarnessError> {
+    harness.set_mcp_location(directory.map(Path::to_path_buf));
+    let result = set_mcp_batch(harness, enabled);
+    harness.set_mcp_location(None);
+    result
+}
+
+fn set_mcp_batch(harness: &mut dyn Harness, enabled: bool) -> Result<McpSetReport, HarnessError> {
+    let mut servers = harness.mcp_servers()?;
+    for _ in 0..2 {
+        if !servers.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        servers = harness.mcp_servers()?;
+    }
+    let names: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
+    let targets: Vec<String> = servers
+        .into_iter()
+        .filter(|server| {
+            if enabled {
+                server.status == McpStatus::Disabled
+            } else {
+                server.status != McpStatus::Disabled
+            }
+        })
+        .map(|server| server.name)
+        .collect();
+    let mut changed = Vec::new();
+    let mut failures = Vec::new();
+    for name in targets {
+        let result = if enabled {
+            harness.connect_mcp(&name)
+        } else {
+            harness.disconnect_mcp(&name)
+        };
+        match result {
+            Ok(()) => changed.push(name),
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    if !failures.is_empty() {
+        if !enabled && !changed.is_empty() {
+            for name in &changed {
+                let _ = harness.connect_mcp(name);
+            }
+        }
+        return Err(HarnessError::Failed(format!(
+            "MCP {} failed: {}",
+            if enabled { "enable" } else { "disable" },
+            failures.join("; ")
+        )));
+    }
+    Ok(McpSetReport {
+        servers: names,
+        changed,
+    })
 }
 
 fn task_failure(operation: &str, error: &tokio::task::JoinError) -> ServiceError {
@@ -3397,6 +3474,38 @@ impl RuntimeService {
         .await
         .map_err(|error| task_failure("call", &error))?;
         result.map_err(ServiceError::Call)
+    }
+
+    /// Connect or disconnect a workspace's configured MCP servers as one
+    /// batch on its harness instance.
+    ///
+    /// Uses the adapter's own `mcp_servers` / `connect_mcp` / `disconnect_mcp`
+    /// surface (the same operations the composer's MCP toggle drives), so a
+    /// client can run one step with MCP off and turn it back
+    /// on afterwards without touching configuration files. For an adapter
+    /// that does not manage MCP at runtime, `mcp_servers`
+    /// answers `Unsupported` and nothing is toggled.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError`] when the harness cannot start, does not expose runtime
+    /// MCP management, or fails to list, disconnect or connect its servers.
+    pub async fn set_mcp_enabled(
+        &self,
+        harness: &HarnessId,
+        directory: Option<&Path>,
+        enabled: bool,
+    ) -> Result<McpSetReport, ServiceError> {
+        let key = self.resolve_key(harness, directory, true)?;
+        let handle = self.ensure_started_key(key).await?;
+        let location = directory.map(Path::to_path_buf);
+        let report = tokio::task::spawn_blocking(move || {
+            let mut instance = lock_harness(&handle);
+            set_mcp_on_instance(instance.as_mut(), location.as_deref(), enabled)
+        })
+        .await
+        .map_err(|error| task_failure("mcp_set", &error))?;
+        report.map_err(ServiceError::from)
     }
 
     /// Create a session through the harness namespace and record it in the
@@ -8574,6 +8683,127 @@ mod tests {
             );
             service.shutdown().await.expect("shutdown");
         }
+    }
+    fn mcp_server_entry(name: &str, status: McpStatus) -> crate::harness::McpServer {
+        crate::harness::McpServer {
+            name: name.to_owned(),
+            status,
+        }
+    }
+
+    fn track_surface(
+        service: &RuntimeService,
+        surface: crate::harness::test_support::SurfaceHarness,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let calls = Arc::clone(&surface.calls);
+        let handle: HarnessHandle =
+            Arc::new(std::sync::Mutex::new(Box::new(surface) as Box<dyn Harness>));
+        let mut state = lock_state(&service.shared);
+        state.instances.insert(
+            (HarnessId::new("dsh"), None),
+            RunningInstance { handle, pump: None },
+        );
+        calls
+    }
+
+    #[tokio::test]
+    async fn mcp_set_enables_only_disabled_servers_and_disables_only_enabled_ones() {
+        use crate::harness::test_support::SurfaceHarness;
+        let service = scratch_service(HarnessRegistry::builtin());
+
+        let enable_calls = track_surface(
+            &service,
+            SurfaceHarness::new("dsh").with_mcp_servers(vec![
+                mcp_server_entry("alpha", McpStatus::Connected),
+                mcp_server_entry("beta", McpStatus::Disabled),
+            ]),
+        );
+        let report = service
+            .set_mcp_enabled(&HarnessId::new("dsh"), None, true)
+            .await
+            .expect("enable mcp");
+        assert_eq!(report.servers, vec!["alpha", "beta"]);
+        assert_eq!(report.changed, vec!["beta"]);
+        {
+            let calls = enable_calls.lock().expect("calls");
+            assert!(calls.iter().any(|c| c == "connect_mcp:beta"), "{calls:?}");
+            assert!(!calls.iter().any(|c| c == "connect_mcp:alpha"), "{calls:?}");
+        }
+
+        let disable_calls = track_surface(
+            &service,
+            SurfaceHarness::new("dsh").with_mcp_servers(vec![
+                mcp_server_entry("alpha", McpStatus::Connected),
+                mcp_server_entry("beta", McpStatus::Disabled),
+            ]),
+        );
+        let report = service
+            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .await
+            .expect("disable mcp");
+        assert_eq!(report.changed, vec!["alpha"]);
+        {
+            let calls = disable_calls.lock().expect("calls");
+            assert!(
+                calls.iter().any(|c| c == "disconnect_mcp:alpha"),
+                "{calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|c| c == "disconnect_mcp:beta"),
+                "{calls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_set_disable_rolls_back_servers_it_already_disconnected_on_failure() {
+        use crate::harness::test_support::SurfaceHarness;
+        let service = scratch_service(HarnessRegistry::builtin());
+        let calls = track_surface(
+            &service,
+            SurfaceHarness::new("dsh")
+                .with_mcp_servers(vec![
+                    mcp_server_entry("alpha", McpStatus::Connected),
+                    mcp_server_entry("beta", McpStatus::Connected),
+                ])
+                .failing_mcp_server("beta"),
+        );
+        let error = service
+            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .await
+            .expect_err("a partial failure must fail closed");
+        assert!(error.to_string().contains("beta"), "{error}");
+        let calls = calls.lock().expect("calls");
+        assert!(
+            calls.iter().any(|c| c == "disconnect_mcp:alpha"),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c == "connect_mcp:alpha"),
+            "rollback: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_set_with_no_configured_servers_is_a_clean_noop() {
+        use crate::harness::test_support::FakeHarness;
+        let service = scratch_service(HarnessRegistry::builtin());
+        let handle: HarnessHandle = Arc::new(std::sync::Mutex::new(
+            Box::new(FakeHarness::new("dsh")) as Box<dyn Harness>,
+        ));
+        {
+            let mut state = lock_state(&service.shared);
+            state.instances.insert(
+                (HarnessId::new("dsh"), None),
+                RunningInstance { handle, pump: None },
+            );
+        }
+        let report = service
+            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .await
+            .expect("no mcp servers is not an error");
+        assert!(report.servers.is_empty());
+        assert!(report.changed.is_empty());
     }
 }
 

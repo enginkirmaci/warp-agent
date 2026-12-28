@@ -47,6 +47,8 @@ pub struct OpenCodeV2Harness {
     pump_stop: Option<Arc<AtomicBool>>,
     /// Latest live session status observed from the v2 event stream.
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
+    /// Per-batch workspace override for MCP calls on the shared service.
+    mcp_location: Option<PathBuf>,
 }
 
 impl OpenCodeV2Harness {
@@ -74,7 +76,14 @@ impl OpenCodeV2Harness {
             pump: None,
             pump_stop: None,
             session_status: Arc::new(Mutex::new(HashMap::new())),
+            mcp_location: None,
         }
+    }
+
+    fn mcp_location_dir(&self) -> Option<PathBuf> {
+        self.mcp_location
+            .clone()
+            .or_else(|| self.config.directory.clone())
     }
 
     fn discover_service(&self) -> Result<(String, String), HarnessError> {
@@ -171,6 +180,26 @@ impl OpenCodeV2Harness {
         location: bool,
         body: Option<Value>,
     ) -> Result<Value, HarnessError> {
+        self.request_at(
+            method,
+            path,
+            if location {
+                self.config.directory.clone()
+            } else {
+                None
+            },
+            body,
+        )
+        .await
+    }
+
+    async fn request_at(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        location_dir: Option<PathBuf>,
+        body: Option<Value>,
+    ) -> Result<Value, HarnessError> {
         let mut retried = false;
         loop {
             let Some((base, password)) = self.credentials() else {
@@ -180,7 +209,7 @@ impl OpenCodeV2Harness {
             };
             let mut url = reqwest::Url::parse(&format!("{}{}", base.trim_end_matches('/'), path))
                 .map_err(|err| HarnessError::Failed(format!("invalid v2 URL: {err}")))?;
-            if location && let Some(directory) = self.config.directory.as_ref() {
+            if let Some(directory) = location_dir.as_ref() {
                 url.query_pairs_mut()
                     .append_pair("location[directory]", &directory.to_string_lossy());
             }
@@ -957,8 +986,17 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn mcp_servers(&mut self) -> Result<Vec<McpServer>, HarnessError> {
-        let value = self.get("/api/mcp", true)?;
+        let value = self.block_on(self.request_at(
+            reqwest::Method::GET,
+            "/api/mcp",
+            self.mcp_location_dir(),
+            None,
+        ))?;
         Ok(data_array(&value).filter_map(mcp_server).collect())
+    }
+
+    fn set_mcp_location(&mut self, directory: Option<PathBuf>) {
+        self.mcp_location = directory;
     }
 
     fn add_mcp(&mut self, config: McpConfig) -> Result<(), HarnessError> {
@@ -987,20 +1025,20 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn connect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
-        self.block_on(self.request(
+        self.block_on(self.request_at(
             reqwest::Method::POST,
             &format!("/api/experimental/mcp/{name}/connect"),
-            false,
+            self.mcp_location_dir(),
             None,
         ))
         .map(|_| ())
     }
 
     fn disconnect_mcp(&mut self, name: &str) -> Result<(), HarnessError> {
-        self.block_on(self.request(
+        self.block_on(self.request_at(
             reqwest::Method::POST,
             &format!("/api/experimental/mcp/{name}/disconnect"),
-            false,
+            self.mcp_location_dir(),
             None,
         ))
         .map(|_| ())

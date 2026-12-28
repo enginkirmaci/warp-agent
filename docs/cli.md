@@ -113,6 +113,7 @@ otherwise surface the door's `gui-required:` error (exit 1).
 | `harness start <ID> [--json]` | yes | Door `harness` method `start`; JSON `{harness, action: "start", ok, ...}` and human fields. |
 | `harness stop <ID> [--json]` | no | Door `harness` method `stop`; same report shape with `action: "stop"`; passive. |
 | `harness call <METHOD> [--params JSON] [--json]` | no | Low-level door `harness` namespace call. `--params` must be a valid JSON object (local usage exit 2 otherwise); omitted means `{}`. `--json` prints the method payload with the door framing (`id`/`ok`) stripped, human prints its fields. Unknown/refused methods exit 1 with the door prefix. |
+  Example runtime MCP toggle for one workspace: `warp-agent-cli harness call mcp_set --params '{"harness":"opencode-v2","directory":"/path/to/ws","enabled":false}'` (`enabled:true` reconnects).
 
 `run` while waiting uses the durable run id/idempotency key. If the connection
 drops after submission or mid-wait, the CLI reconnects passively (bounded to a

@@ -21,12 +21,15 @@ use super::interface::Harness;
 use super::shared::{PendingApprovals, filediffs, form_answers, partition_commands};
 use super::types::*;
 use crate::oc::{
-    ApiClient, ExitProbe, HealthProbe, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS,
-    RECONNECT_RESET_AFTER, ServerProcess, child_exited, find_free_port, looks_like_login,
-    read_question_request,
+    ApiClient, EventStreamExit, ExitProbe, HealthProbe, RECONNECT_INITIAL, RECONNECT_MAX,
+    RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER, ServerProcess, child_exited, find_free_port,
+    looks_like_login, read_question_request,
 };
 
 const HEALTH_POLL: Duration = Duration::from_secs(10);
+/// Pause after a pre-attach header timeout before re-issuing `/event`. Unlike
+/// a dropped stream this does not escalate backoff or touch health/stream_down.
+const HEADER_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// End-to-end deadline for each HTTP call made by recovery/live probes. A
 /// wedged opencode server must not hold the adapter lock for the normal
@@ -442,6 +445,13 @@ impl OpenCodeV1Harness {
                     let session_status = Arc::clone(&session_status);
                     let stream_state = Arc::clone(&stream_state);
                     move |event: Value| {
+                        if event.get("type").and_then(Value::as_str)
+                            == Some("server.instance.disposed")
+                        {
+                            tracing::info!(
+                                "opencode instance disposed event received (instance reload/dispose closes event stream)"
+                            );
+                        }
                         let typed = {
                             let mut state = stream_state.lock().expect("v1 stream state");
                             translate_stream_event(&event, &mut state)
@@ -482,13 +492,44 @@ impl OpenCodeV1Harness {
                         let _ = tx.try_send(HarnessEvent::Connected);
                     }
                 };
-                let result = tokio::select! {
+                let outcome = tokio::select! {
                     _ = stop_rx.recv() => return,
                     result = client.stream_events(on_event, on_attached, cancel_rx) => result,
                 };
                 drop(cancel_tx);
-                if let Err(err) = result {
-                    tracing::warn!("opencode event stream dropped: {err:#}");
+                match outcome {
+                    Ok(EventStreamExit::Stopped) => return,
+                    Ok(EventStreamExit::EndedCleanly) => {
+                        if exited.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tracing::info!(
+                            "opencode event stream closed cleanly; reconnecting without failure ladder"
+                        );
+                        attempts = 0;
+                        delay = RECONNECT_INITIAL;
+                        tokio::select! {
+                            _ = stop_rx.recv() => return,
+                            _ = tokio::time::sleep(RECONNECT_INITIAL) => {}
+                        }
+                        continue;
+                    }
+                    Ok(EventStreamExit::HeaderTimeout) => {
+                        if exited.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        tracing::info!(
+                            "opencode event stream attach awaiting headers while instance loads; retrying quietly"
+                        );
+                        tokio::select! {
+                            _ = stop_rx.recv() => return,
+                            _ = tokio::time::sleep(HEADER_RETRY_PAUSE) => {}
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::warn!("opencode event stream dropped: {err:#}");
+                    }
                 }
                 if exited.load(Ordering::SeqCst) {
                     return;
@@ -3340,6 +3381,89 @@ mod tests {
 
         service.shutdown().await.expect("service shuts down");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pump_header_timeout_does_not_flip_health_or_emit_reconnect_events() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let event_requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&event_requests);
+        let server_thread = std::thread::spawn(move || {
+            let mut open = Vec::new();
+            while !server_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.starts_with("GET /event") {
+                            server_requests.fetch_add(1, Ordering::SeqCst);
+                            open.push(stream);
+                        } else {
+                            let body = "{}";
+                            let _ = stream.write_all(
+                                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body)
+                                    .as_bytes(),
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.set_health(crate::harness::HarnessHealth::ready());
+        let events = harness.events();
+        let client = ApiClient::new(&url)
+            .with_sse_timeouts(Duration::from_secs(5), Duration::from_millis(40));
+        let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+        harness.spawn_pump(client, stop_rx);
+
+        std::thread::sleep(Duration::from_millis(180));
+        let mut reconnect_events = 0;
+        while let Ok(event) = events.try_recv() {
+            if matches!(
+                event,
+                HarnessEvent::Reconnecting { .. } | HarnessEvent::Disconnected { .. }
+            ) {
+                reconnect_events += 1;
+            }
+        }
+        assert!(
+            event_requests.load(Ordering::SeqCst) >= 1,
+            "pump attempted /event"
+        );
+        assert_eq!(
+            harness.health().state,
+            HealthState::Ready,
+            "pre-attach header timeout must not mark healthy harness unavailable"
+        );
+        assert!(
+            harness.stream_down.lock().expect("stream_down").is_none(),
+            "header timeout before attach must not latch stream_down"
+        );
+        assert_eq!(
+            reconnect_events, 0,
+            "header timeout before attach must not emit Reconnecting/Disconnected events"
+        );
+
+        let _ = stop_tx.try_send(());
+        stop.store(true, Ordering::SeqCst);
+        server_thread.join().expect("server thread");
     }
 
     #[test]

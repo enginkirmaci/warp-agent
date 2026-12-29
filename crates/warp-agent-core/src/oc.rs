@@ -2041,24 +2041,41 @@ pub fn find_free_port() -> Result<u16> {
 // a fresh pool + TLS config per request.
 #[derive(Clone)]
 pub struct ApiClient {
-    /// The `/event` SSE connection: no total timeout (it lives as long as the
-    /// session), only a bounded connect phase.
+    /// The `/event` SSE connection: long-lived, with bounded TCP connect and
+    /// bounded header/idle-read liveness windows instead of a total timeout.
     stream_http: reqwest::Client,
     /// Short REST calls: bounded end to end so a wedged server cannot leave a
-    /// tile loading forever (audit B11). The two long POSTs override this with
-    /// their own 600 s timeout.
+    /// tile loading forever (audit B11). Long POSTs override this with
+    /// their own explicit timeout.
     rest: reqwest::Client,
     pub base_url: String,
+    sse_idle_timeout: Duration,
+    sse_header_timeout: Duration,
 }
 
-/// Header deadline for the `/event` SSE attach itself: `.send()` resolves once
-/// response headers arrive, so a hung pre-attach server cannot pin the pump.
-const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Header deadline for the `/event` SSE attach itself. opencode v1 resolves
+/// `InstanceStore.load` (plugin/LSP/snapshot bootstrap) before writing SSE
+/// headers, so slow Windows instance bootstraps can legitimately take well
+/// over 15 s. The window is generous and Stop/shutdown cancels the wait at once.
+const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Byte-level idle timeout on an attached `/event` stream. opencode emits
-/// periodic `server.heartbeat` frames, so 90 s of complete silence means a
-/// half-open connection that must drop back into the pump's reconnect ladder.
+/// periodic `server.heartbeat` frames (10 s tick), so 90 s of complete silence
+/// means a half-open connection that must drop back into the pump's reconnect ladder.
 const SSE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How one `/event` call ended without an unrecoverable transport error.
+/// Separating pre-attach header timeouts and clean server EOF from mid-stream
+/// drops lets the pump avoid treating an instance bootstrap as a dead stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventStreamExit {
+    /// Caller sent the stop signal; do not reconnect.
+    Stopped,
+    /// Server closed the stream cleanly (for example on instance reload).
+    EndedCleanly,
+    /// Response headers did not arrive within `header_timeout` before attach.
+    HeaderTimeout,
+}
 
 impl ApiClient {
     pub fn new(base_url: &str) -> Self {
@@ -2075,7 +2092,16 @@ impl ApiClient {
             stream_http,
             rest,
             base_url: base_url.trim_end_matches('/').to_string(),
+            sse_idle_timeout: SSE_READ_IDLE_TIMEOUT,
+            sse_header_timeout: SSE_HEADER_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sse_timeouts(mut self, idle: Duration, header: Duration) -> Self {
+        self.sse_idle_timeout = idle;
+        self.sse_header_timeout = header;
+        self
     }
 
     /// One low-cost `/global/health` probe, used by the harness adapter's
@@ -2677,10 +2703,10 @@ impl ApiClient {
         on_event: impl Fn(Value),
         on_attached: impl Fn(),
         stop: async_channel::Receiver<()>,
-    ) -> Result<()> {
+    ) -> Result<EventStreamExit> {
         self.stream_events_with_idle(
-            SSE_READ_IDLE_TIMEOUT,
-            SSE_HEADER_TIMEOUT,
+            self.sse_idle_timeout,
+            self.sse_header_timeout,
             on_event,
             on_attached,
             stop,
@@ -2695,22 +2721,18 @@ impl ApiClient {
         on_event: impl Fn(Value),
         on_attached: impl Fn(),
         stop: async_channel::Receiver<()>,
-    ) -> Result<()> {
+    ) -> Result<EventStreamExit> {
         use futures_util::StreamExt as _;
         let send = self
             .stream_http
             .get(format!("{}/event", self.base_url))
             .send();
         let resp = tokio::select! {
-            _ = stop.recv() => return Ok(()),
+            _ = stop.recv() => return Ok(EventStreamExit::Stopped),
             result = tokio::time::timeout(header_timeout, send) => match result {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => return Err(err.into()),
-                Err(_) => {
-                    return Err(anyhow!(
-                        "opencode event stream headers timed out after {header_timeout:?}"
-                    ));
-                }
+                Err(_) => return Ok(EventStreamExit::HeaderTimeout),
             },
         };
         let resp = error_for_status(resp).await?;
@@ -2719,12 +2741,12 @@ impl ApiClient {
         let mut buffer = Vec::new();
         loop {
             tokio::select! {
-                _ = stop.recv() => return Ok(()),
+                _ = stop.recv() => return Ok(EventStreamExit::Stopped),
                 chunk = tokio::time::timeout(idle_timeout, stream.next()) => {
                     match chunk {
                         Ok(Some(Ok(bytes))) => buffer.extend_from_slice(&bytes),
                         Ok(Some(Err(err))) => return Err(err.into()),
-                        Ok(None) => return Ok(()),
+                        Ok(None) => return Ok(EventStreamExit::EndedCleanly),
                         Err(_) => {
                             return Err(anyhow!(
                                 "opencode event stream idle for {idle_timeout:?}"
@@ -4630,10 +4652,62 @@ mod tests {
             )
             .await
             .expect("header timeout must return before outer deadline");
-            assert!(result.is_err(), "hung headers must return an error");
+            assert_eq!(
+                result.as_ref().ok().copied(),
+                Some(EventStreamExit::HeaderTimeout),
+                "hung headers must report HeaderTimeout distinctly: {result:?}"
+            );
             assert!(started.elapsed() < Duration::from_millis(800));
             assert!(!attached.load(Ordering::SeqCst), "never attached");
         });
+    }
+
+    #[test]
+    fn sse_stream_clean_eof_reports_ended_cleanly() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let frame = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"type\":\"server.connected\"}\n\n";
+            stream.write_all(frame.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+            // Drop stream socket here: clean TCP EOF after the first frame.
+        });
+        let client = ApiClient::new(&url);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let attached = Arc::new(AtomicBool::new(false));
+            let attached_flag = Arc::clone(&attached);
+            let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let sink = Arc::clone(&events);
+            let (_stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.stream_events_with_idle(
+                    Duration::from_secs(5),
+                    Duration::from_secs(2),
+                    move |value| sink.lock().expect("events").push(value),
+                    move || attached_flag.store(true, Ordering::SeqCst),
+                    stop_rx,
+                ),
+            )
+            .await
+            .expect("clean EOF returns before deadline");
+            assert_eq!(
+                result.as_ref().ok().copied(),
+                Some(EventStreamExit::EndedCleanly),
+                "got {result:?}"
+            );
+            assert!(attached.load(Ordering::SeqCst));
+            assert_eq!(events.lock().expect("events").len(), 1);
+        });
+        server.join().expect("server thread");
     }
 
     #[test]
@@ -4665,7 +4739,11 @@ mod tests {
             )
             .await
             .expect("stop must interrupt idle wait promptly");
-            assert!(result.is_ok(), "stop is a clean stream end: {result:?}");
+            assert_eq!(
+                result.as_ref().ok().copied(),
+                Some(EventStreamExit::Stopped),
+                "stop reports Stopped: {result:?}"
+            );
             assert!(started.elapsed() < Duration::from_millis(800));
         });
     }

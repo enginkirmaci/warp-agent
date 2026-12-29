@@ -3048,6 +3048,20 @@ fn read_error(data: &serde_json::Value) -> String {
         if message.is_empty() {
             message = "Session error.".into();
         }
+        let trimmed = message.trim();
+        if trimmed.len() >= 2
+            && trimmed.starts_with('"')
+            && trimmed.ends_with('"')
+            && let Ok(unwrapped) = serde_json::from_str::<String>(trimmed)
+            && !unwrapped.trim().is_empty()
+        {
+            message = unwrapped;
+        }
+        if message.contains("Failed to buffer the request body: length limit exceeded") {
+            message = format!(
+                "{message} — model provider rejected the request body size; reduce image sizes/count or compact the session and retry"
+            );
+        }
         let text = if message.starts_with("Error:") {
             message
         } else {
@@ -3296,6 +3310,30 @@ mod suggest_tests {
         let auth = json!({"error": {"name": "ProviderAuthError", "message": "invalid api key"}});
         assert!(!read_error_info(&auth).1);
         assert!(!read_error_info(&json!({})).1);
+    }
+
+    #[test]
+    fn body_limit_error_unwraps_quotes_and_explains_request_size() {
+        let body_limit = json!({
+            "error": {
+                "name": "APIError",
+                "data": {
+                    "message": "\"Failed to buffer the request body: length limit exceeded\"",
+                    "isRetryable": false
+                }
+            }
+        });
+        let (text, _) = read_error_info(&body_limit);
+        assert!(
+            text.starts_with("Error: Failed to buffer the request body")
+                && !text.contains("\"Failed")
+                && !text.ends_with('"'),
+            "JSON-string quotes are unwrapped, not doubled: {text:?}"
+        );
+        assert!(
+            text.contains("image") && text.contains("compact"),
+            "body-limit hint points at large context/images and compaction: {text:?}"
+        );
     }
 }
 

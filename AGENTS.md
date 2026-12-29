@@ -226,8 +226,13 @@ a harness format.
   `GET /permission` 404 latches pull off for that adapter instance and falls
   back to cache; other pull errors never wipe `pending`. Permission error/warn
   child lines are logged at WARN.
-- opencode v1 `/event` has a 15 s header timeout and a 90 s byte-read idle timeout
-  (server heartbeats keep quiet streams alive). `V1StreamState` clears on every
+- opencode v1 `/event` has a 120 s header timeout and a 90 s byte-read idle timeout
+  (server heartbeats keep quiet streams alive). opencode v1 waits on instance
+  bootstrap before sending headers and closes SSE cleanly on instance reload:
+  pre-attach header timeouts retry quietly on a fixed pause without touching
+  `stream_down`/health/ladder counters or `session_status`, clean EOF reconnects
+  without failure-ladder penalties, and `server.instance.disposed` / clean EOF
+  are logged at info. `V1StreamState` clears on every
   attach so post-reconnect deltas never splice onto pre-drop text, and part/session
   removal prunes it. Turn POST (`/message`, `/command`) client timeouts log WARN
   and leave settlement to probes/SSE instead of failing a possibly-running turn;

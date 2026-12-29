@@ -167,25 +167,26 @@ recoverable runtime-owned runs for the next start; explicit `cancel` stays
 cancelled. Verified surviving managed children are adopted before the exact-shape
 reaper runs. Auto-allow follows current settings headlessly; questions are never
 auto-answered; exactly-once tool side effects are not promised. Flow's harness
-sessions and workflow gates are external to all of this. An active or reattached
-turn on an adapter with a live probe is reconciled from transcript evidence; the
-stall window (default 180 s) counts SSE activity and fresh probe-observed
-transcript progress (never a cached Busy status alone) and pauses on human
-asks. `MissingSession` settles only after two consecutive probes. Silence past
-the window is interrupted before settling explicitly `interrupted`; a failed
-abort is retried and probe-verified within a bounded window (10 s max, capped by
-`cancel_settle_timeout`) and, if still unconfirmed, settles `interrupted` with
-an explicit turn-may-still-be-running reason. Runs settled without confirmed
-stop evidence quarantine their session (in memory) against `SessionBusy`
-follow-ups until SSE `Idle` or probe stop evidence releases it; accepted aborts
-never quarantine, and quarantined rows are skipped by running-row healing.
+sessions and workflow gates are external to all of this. An active run is never
+interrupted or settled for silence alone (matching the pre-split GUI behavior):
+quiet tools and slow model turns run undisturbed. A live probe reconciles an
+active run only on positive evidence — two consecutive matching `Completed`
+transcript observations settle it with that result, two consecutive
+`MissingSession` observations settle it `interrupted`, and observed asks are
+reconciled into `state.asks`. Runs settled by an explicit cancel whose abort
+could not be confirmed (never by silence) quarantine their session in memory
+against `SessionBusy` follow-ups until SSE `Idle` or `SessionDeleted` releases
+it; accepted aborts never quarantine, and quarantined rows are skipped by
+running-row healing. Door `cancel` requests log their `connection_id` and
+`client_kind` (`attached-gui` vs `non-gui-door-client`) so external cancel
+sources are identifiable in logs.
 Interrupts never hold `journal_gate` across HTTP, timed-out interrupt/release
 blocking closures check a validity flag after acquiring the adapter lock and
 never fire late `/abort` calls, `Busy`/`Retry` events do not spawn parallel
 cancel workers once `interrupt_issued` is set, and `IdleWithPrompt` alone does
 not confirm a turn stopped for cancel. Live probes keep running while `Waiting`
-(so server-side ask pulls still clear asks whose SSE resolution was lost) while
-the stall check stays paused. A cancelled run settles within the bounded wait
+(so server-side ask pulls still clear asks whose SSE resolution was lost) without
+stopping or interrupting the run. A cancelled run settles within the bounded wait
 from cancel start even when its `Idle` event never arrives; an interrupt the
 adapter accepted settles at a short confirmation grace (2 s). A freshly spawned
 child's stale busy status is not an active turn; a fresh opencode v1 child with a

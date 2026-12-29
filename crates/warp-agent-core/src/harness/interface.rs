@@ -9,10 +9,10 @@ use async_channel::Receiver;
 use std::path::PathBuf;
 
 use super::types::{
-    ActiveTurnProbe, Agent, Command, CommandRun, FileDiff, FormAnswer, FormRequest, HarnessError,
-    HarnessEvent, HarnessHealth, HarnessId, HarnessReattach, HistoryMessage, InboxDelivery,
-    InboxItem, McpConfig, McpServer, Model, NewSession, PermissionDecision, PermissionRequest,
-    Prompt, Provider, SessionId, SessionSummary, Skill, TurnObservation, TurnObservationRequest,
+    Agent, Command, CommandRun, FileDiff, FormAnswer, FormRequest, HarnessError, HarnessEvent,
+    HarnessHealth, HarnessId, HarnessReattach, HistoryMessage, InboxDelivery, InboxItem, McpConfig,
+    McpServer, Model, NewSession, PermissionDecision, PermissionRequest, Prompt, Provider,
+    SessionId, SessionSummary, Skill, TurnObservation, TurnObservationRequest,
 };
 
 /// One harness instance: its lifecycle, its catalogs, its sessions and turns,
@@ -92,18 +92,6 @@ pub trait Harness: Send + Sync {
         _request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
         Err(HarnessError::Unsupported("probe_active_turn"))
-    }
-
-    /// Same live probe as [`Self::probe_active_turn`], plus fresh transcript
-    /// progress evidence when the adapter can prove progress from a read it
-    /// already made. Defaults to the plain observation with no progress token.
-    fn probe_active_turn_with_progress(
-        &mut self,
-        session: &SessionId,
-        request: &TurnObservationRequest,
-    ) -> Result<ActiveTurnProbe, HarnessError> {
-        self.probe_active_turn(session, request)
-            .map(ActiveTurnProbe::from)
     }
 
     /// Best-effort cleanup of server-side state left by a recovered turn the

@@ -100,7 +100,6 @@ pub struct FakeHarness {
     turn_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
     probe_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
     probe_fallback: Arc<Mutex<Option<Result<TurnObservation, HarnessError>>>>,
-    probe_progress: Arc<Mutex<VecDeque<Option<String>>>>,
     managed_child: Option<HarnessReattach>,
     reattach_health: Option<bool>,
     call_threads: Option<FakeCallThreadLog>,
@@ -355,17 +354,6 @@ impl FakeHarness {
         self
     }
 
-    /// Script the fresh transcript progress token paired with each live probe.
-    pub fn with_probe_progress(self, progress: impl IntoIterator<Item = Option<String>>) -> Self {
-        {
-            let mut queue = self.probe_progress.lock().expect("probe progress");
-            for token in progress {
-                queue.push_back(token);
-            }
-        }
-        self
-    }
-
     /// Record the thread every health/events/start/stop call ran on.
     pub fn record_call_threads(mut self, log: FakeCallThreadLog) -> Self {
         self.call_threads = Some(log);
@@ -578,24 +566,6 @@ macro_rules! impl_fake_harness {
                         .expect("probe fallback")
                         .clone()
                         .unwrap_or_else(|| Err(HarnessError::Unsupported("probe_active_turn")))
-                })
-            }
-
-            fn probe_active_turn_with_progress(
-                &mut self,
-                session: &SessionId,
-                request: &TurnObservationRequest,
-            ) -> Result<ActiveTurnProbe, HarnessError> {
-                let observation = self.probe_active_turn(session, request)?;
-                let progress = self
-                    .probe_progress
-                    .lock()
-                    .expect("probe progress")
-                    .pop_front()
-                    .flatten();
-                Ok(ActiveTurnProbe {
-                    observation,
-                    progress,
                 })
             }
 

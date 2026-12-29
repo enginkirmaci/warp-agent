@@ -8,7 +8,6 @@
 //! the transport module.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -119,49 +118,6 @@ fn terminal_assistant_proof(
         return None;
     }
     Some((text, Some(last.message.id.clone())))
-}
-
-/// Opaque token of the stored transcript's content shape. It advances when
-/// text/reasoning grows, a tool changes state or output, a part is added, or a
-/// message completes, so the live watchdog can tell a quiet-but-working server
-/// apart from one repeating the exact same stored state. File URLs (which may be
-/// multi-megabyte base64 payloads) are represented by their filename only.
-fn transcript_progress_token(history: &[HistoryMessage]) -> Option<String> {
-    if history.is_empty() {
-        return None;
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    history.len().hash(&mut hasher);
-    for entry in history {
-        let message = &entry.message;
-        message.id.hash(&mut hasher);
-        message.role.as_wire().hash(&mut hasher);
-        message.completed_ms.hash(&mut hasher);
-        message.error.hash(&mut hasher);
-        entry.parts.len().hash(&mut hasher);
-        for part in &entry.parts {
-            part.id.hash(&mut hasher);
-            part.payload.as_wire().hash(&mut hasher);
-            match &part.payload {
-                PartPayload::Text(text) | PartPayload::Reasoning(text) => text.hash(&mut hasher),
-                PartPayload::Tool(tool) => {
-                    tool.name.hash(&mut hasher);
-                    tool.state.status().as_wire().hash(&mut hasher);
-                    match &tool.state {
-                        ToolState::Completed { output } => output.hash(&mut hasher),
-                        ToolState::Failed { message } => message.hash(&mut hasher),
-                        ToolState::Pending | ToolState::Running => {}
-                    }
-                    if let Some(input) = &tool.input {
-                        input.to_string().hash(&mut hasher);
-                    }
-                }
-                PartPayload::File(file) => file.filename.hash(&mut hasher),
-                PartPayload::StepStart | PartPayload::StepFinish => {}
-            }
-        }
-    }
-    Some(format!("{:016x}", hasher.finish()))
 }
 
 /// How often the exit watcher checks the owned child handle / verified
@@ -1121,23 +1077,11 @@ impl Harness for OpenCodeV1Harness {
         session: &SessionId,
         request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
-        self.probe_active_turn_with_progress(session, request)
-            .map(|probe| probe.observation)
-    }
-
-    fn probe_active_turn_with_progress(
-        &mut self,
-        session: &SessionId,
-        request: &TurnObservationRequest,
-    ) -> Result<ActiveTurnProbe, HarnessError> {
         let deadline = Instant::now() + PROBE_HTTP_TIMEOUT;
         match self.probe_session(session, remaining_until(deadline)) {
             Ok(()) => {}
             Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
-                return Ok(ActiveTurnProbe {
-                    observation: TurnObservation::MissingSession,
-                    progress: None,
-                });
+                return Ok(TurnObservation::MissingSession);
             }
             Err(error) => return Err(error),
         }
@@ -1145,41 +1089,33 @@ impl Harness for OpenCodeV1Harness {
         let permissions = self.fetch_permissions_within(session, remaining_until(deadline));
         let (questions, _questions_known) =
             self.fetch_forms_within(session, remaining_until(deadline));
-        let progress = transcript_progress_token(&history);
         let cursor = history.last().map(|message| message.message.id.clone());
-        let observation = if !permissions.is_empty() || !questions.is_empty() {
-            TurnObservation::Waiting {
+        if !permissions.is_empty() || !questions.is_empty() {
+            return Ok(TurnObservation::Waiting {
                 permissions,
                 questions,
                 cursor,
-            }
-        } else if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
-            TurnObservation::Completed { result, cursor }
-        } else {
-            let status = self
-                .session_status
-                .lock()
-                .expect("v1 session status")
-                .get(session)
-                .copied();
-            if status.is_some_and(|state| matches!(state, SessionState::Busy | SessionState::Retry))
-            {
-                TurnObservation::Active { cursor }
-            } else if status == Some(SessionState::Idle)
-                && super::observation::matching_prompt_index(&history, request).is_some()
-            {
-                TurnObservation::IdleWithPrompt { cursor }
-            } else {
-                TurnObservation::Indeterminate {
-                    reason:
-                        "turn activity is unknown and no terminal assistant message is recorded"
-                            .into(),
-                }
-            }
-        };
-        Ok(ActiveTurnProbe {
-            observation,
-            progress,
+            });
+        }
+        if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
+            return Ok(TurnObservation::Completed { result, cursor });
+        }
+        let status = self
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .get(session)
+            .copied();
+        if status.is_some_and(|state| matches!(state, SessionState::Busy | SessionState::Retry)) {
+            return Ok(TurnObservation::Active { cursor });
+        }
+        if status == Some(SessionState::Idle)
+            && super::observation::matching_prompt_index(&history, request).is_some()
+        {
+            return Ok(TurnObservation::IdleWithPrompt { cursor });
+        }
+        Ok(TurnObservation::Indeterminate {
+            reason: "turn activity is unknown and no terminal assistant message is recorded".into(),
         })
     }
 
@@ -2245,14 +2181,13 @@ fn read_strings(value: Option<&Value>) -> Vec<String> {
 mod tests {
     use super::{
         DRAFT_TITLE, LadderStep, OpenCodeV1Harness, V1StreamState, emit_send_error_if_current,
-        is_child_warning_line, is_timeout_error, transcript_progress_token, translate_event,
-        translate_stream_event,
+        is_child_warning_line, is_timeout_error, translate_event, translate_stream_event,
     };
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessReattach, HealthState,
-        HistoryMessage, HistoryPart, ManagedChildIdentity, MessageRole, MessageSnapshot,
-        NewSession, PartPayload, PermissionDecision, PermissionRequest, SessionId, SessionState,
-        TaskStatus, Todo, ToolSnapshot, ToolState, TurnObservation, TurnObservationRequest,
+        ManagedChildIdentity, MessageRole, NewSession, PartPayload, PermissionDecision,
+        PermissionRequest, SessionId, SessionState, TaskStatus, Todo, ToolState, TurnObservation,
+        TurnObservationRequest,
     };
     use crate::oc::{
         ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
@@ -3205,42 +3140,6 @@ mod tests {
             }
         ])
     }
-
-    fn in_progress_history(text: &str, tool_state: Option<ToolState>) -> Vec<HistoryMessage> {
-        let session = SessionId::new("s1");
-        let mut parts = vec![HistoryPart {
-            id: "part-text".into(),
-            payload: PartPayload::Text(text.into()),
-        }];
-        if let Some(state) = tool_state {
-            parts.push(HistoryPart {
-                id: "part-tool".into(),
-                payload: PartPayload::Tool(ToolSnapshot {
-                    name: "bash".into(),
-                    state,
-                    input: None,
-                    title: None,
-                    metadata: None,
-                }),
-            });
-        }
-        vec![HistoryMessage {
-            message: MessageSnapshot {
-                id: "a1".into(),
-                session,
-                role: MessageRole::Assistant,
-                created_ms: 2,
-                completed_ms: None,
-                provider: None,
-                model: None,
-                error: None,
-                tokens: None,
-                cost_micros: None,
-            },
-            parts,
-        }]
-    }
-
     #[tokio::test]
     async fn probe_pulled_questions_sync_runtime_asks_and_pause_stall_until_server_clears() {
         use crate::harness::{HarnessId, HarnessRegistry, Prompt};
@@ -3289,7 +3188,6 @@ mod tests {
             RuntimeServiceConfig {
                 paths: RuntimePaths::under(root.clone()),
                 probe_interval: Duration::from_millis(25),
-                run_stall_timeout: Duration::from_millis(600),
                 cancel_settle_timeout: Duration::from_millis(200),
                 ..RuntimeServiceConfig::default()
             },
@@ -3476,70 +3374,6 @@ mod tests {
         assert!(!is_child_warning_line("INFO listening on 127.0.0.1:4096"));
         assert!(!is_child_warning_line("error-count: 0 healthy"));
     }
-
-    #[test]
-    fn transcript_progress_token_tracks_fresh_transcript_progress() {
-        assert_eq!(transcript_progress_token(&[]), None);
-
-        let baseline = in_progress_history("thinking", None);
-        let same = baseline.clone();
-        assert_eq!(
-            transcript_progress_token(&baseline),
-            transcript_progress_token(&same),
-            "an unchanged transcript poll must produce the same token"
-        );
-
-        let grown = in_progress_history("thinking longer", None);
-        assert_ne!(
-            transcript_progress_token(&baseline),
-            transcript_progress_token(&grown),
-            "growing text inside the same message is fresh progress"
-        );
-
-        let pending_tool = in_progress_history("run", Some(ToolState::Pending));
-        let running_tool = in_progress_history("run", Some(ToolState::Running));
-        let finished_tool = in_progress_history(
-            "run",
-            Some(ToolState::Completed {
-                output: "ok".into(),
-            }),
-        );
-        let tokens = [
-            transcript_progress_token(&pending_tool),
-            transcript_progress_token(&running_tool),
-            transcript_progress_token(&finished_tool),
-        ];
-        assert!(tokens.iter().all(Option::is_some));
-        assert_ne!(tokens[0], tokens[1], "pending to running is progress");
-        assert_ne!(tokens[1], tokens[2], "running to completed is progress");
-        assert_ne!(tokens[0], tokens[2]);
-    }
-
-    #[test]
-    fn live_probe_reports_transcript_progress_alongside_observation() {
-        let server = FakeV1Http::start_with(completed_transcript(), json!([]));
-        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
-        harness.client = Some(ApiClient::new(&server.url));
-        let s1 = SessionId::new("s1");
-        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
-
-        let probe = harness
-            .probe_active_turn_with_progress(&s1, &request)
-            .expect("live probe with progress");
-        assert!(matches!(
-            probe.observation,
-            TurnObservation::Completed { .. }
-        ));
-        assert_eq!(
-            probe.observation,
-            harness.probe_active_turn(&s1, &request).unwrap()
-        );
-        assert!(
-            probe.progress.is_some(),
-            "a non-empty stored transcript yields a progress token"
-        );
-    }
-
     #[test]
     fn v1_observation_recovers_a_completed_transcript_and_ignores_fresh_stale_busy() {
         let server = FakeV1Http::start_with(completed_transcript(), json!([]));

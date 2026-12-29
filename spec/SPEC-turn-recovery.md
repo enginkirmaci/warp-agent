@@ -147,29 +147,25 @@ durable mechanism and the safety limits.
    re-submitted. A cancellation that arrives before or during recovery wins:
    check the persisted cancel intent immediately before any continuation
    prompt.
-8. **Live reconciliation and bounded stop:** an active or reattached turn on
-   an adapter whose terminal notification travels over a lossy stream is
-   reconciled from the adapter's live probe. A completed transcript settles
-   the run with its real assistant text even when the stream's `Idle` event was
-   lost. The stall window (default 180 s) is driven by real activity and fresh
-   probe-observed transcript progress (`probe_active_turn_with_progress`), not
-   a cached Busy flag alone, and pauses on human-facing asks. A turn that shows
-   none of these for the window is interrupted and settled `interrupted`
-   explicitly rather than left `running` forever. When that interrupt fails, a
-   bounded verification window retries abort and checks probe evidence (a turn
-   already stopped settles without an unconfirmed warning; a probe-observed ask
-   keeps the run); if still unconfirmed the run still settles bounded with the
-   abort failure and a turn-may-still-be-running note. That unconfirmed path
-   (and a failed cancel interrupt) quarantines the session against follow-up
-   prompts with `SessionBusy` until an SSE `Idle` or fresh probe stop evidence
-   proves the server turn ended; accepted aborts never quarantine. `MissingSession`
-   requires two consecutive probes. Interrupt HTTP runs outside `journal_gate`,
-   timed-out interrupt/release closures cannot execute after lock release once
-   invalidated, cancel intents coalesce `Busy`/`Retry` interrupts, and a cancel's
-   bounded wait is measured from cancel start with `IdleWithPrompt` not counting
-   as sole stop proof. After a cancel's interrupt is issued,
-   the runtime settles the run `cancelled` within the configured bounded wait
-   even if the terminal event never arrives, preserving any interrupt error.
+8. **Live reconciliation without silence kills:** an active or reattached turn
+   on an adapter whose terminal notification travels over a lossy stream is
+   reconciled from the adapter's live probe. A completed transcript confirmed
+   by two consecutive matching observations settles the run with its real
+   assistant text even when the stream's `Idle` event was lost. Two consecutive
+   `MissingSession` observations settle it `interrupted`. Silence alone never
+   interrupts or settles an active run: a quiet tool command or a slow model
+   turn is left running until it finishes or the caller explicitly cancels
+   (matching pre-split GUI behavior). A failed explicit-cancel interrupt
+   quarantines the session in memory against follow-up prompts (`SessionBusy`)
+   until SSE `Idle` or `SessionDeleted` releases it; accepted aborts never
+   quarantine. Interrupt HTTP runs outside `journal_gate`, timed-out
+   interrupt/release closures cannot execute after lock release once
+   invalidated, and cancel intents coalesce `Busy`/`Retry` interrupts. After a
+   cancel's interrupt is issued, the runtime settles the run `cancelled` within
+   the configured bounded wait measured from cancel start (with `IdleWithPrompt`
+   not counting as sole stop proof) even if the terminal event never arrives,
+   preserving any interrupt error. Door `cancel` logs `connection_id` and
+   `client_kind` (`attached-gui` or `non-gui-door-client`).
    An interrupt the adapter accepted settles at a short confirmation grace
    (2 s) even when probes still report the turn active; the full fallback
    bound applies when the interrupt itself failed. A stream disconnect is not
@@ -190,11 +186,9 @@ assistant error is a safe continuation point (`IdleWithPrompt` -> one
 continuation prompt). Adopted or ambiguous/orphaned turns stay conservative. A second
 optional capability, `probe_active_turn`, lets the runtime reconcile an
 already-owned active run: opencode v1 answers from bounded transcript
-requests so a lost `Idle` event cannot leave the turn running forever. Its
-optional `probe_active_turn_with_progress` extension also returns a transcript
-progress token (text/tool/part/message-completion changes) from the same HTTP
-read; `cursor` remains the last transcript message id. Its live probe and
-observation pulls reconcile `/question` and (when the server exposes it)
+requests so a lost `Idle` event cannot hide a completed turn, never to abort
+a turn for silence. Its live probe and observation pulls reconcile `/question`
+and (when the server exposes it)
 `/permission` as authoritative on success and emit typed ask/resolution events
 so lost SSE ask events cannot leave a run `Waiting` without a visible card or
 keep a ghost ask forever. Where
@@ -359,9 +353,11 @@ match observation {
 - Clean stop stops managed children and preserves recoverable runs; abnormal
   exits adopt only verified children and reap the rest.
 - All recovery tests and the full Warp Agent/core gate pass.
-- Active and recovered opencode v1 runs settle from transcript evidence or
-  explicitly interrupt after the stall window; lost `Idle` events and lost
-  interrupt confirmations cannot leave a run silently `running` forever.
+- Active and recovered opencode v1 runs settle from positive transcript
+  evidence (two matching `Completed` observations or SSE terminal events) and
+  are never interrupted for silence alone; lost `Idle` events cannot hide a
+  completed turn and lost cancel-interrupt confirmations still settle cancelled
+  within the bounded cancel wait.
 
 ## Out of Scope
 

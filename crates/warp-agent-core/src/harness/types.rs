@@ -784,28 +784,6 @@ impl TurnObservation {
     }
 }
 
-/// One live active-turn probe result plus optional fresh progress evidence read
-/// from the harness during that same probe.
-///
-/// `observation` keeps its existing meaning (in particular `cursor` stays the
-/// last transcript message id). `progress` is an opaque token that changes only
-/// when fresh transcript work is observed, such as a part growing or a tool
-/// changing state; adapters that cannot measure that set it to `None`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActiveTurnProbe {
-    pub observation: TurnObservation,
-    pub progress: Option<String>,
-}
-
-impl From<TurnObservation> for ActiveTurnProbe {
-    fn from(observation: TurnObservation) -> Self {
-        Self {
-            observation,
-            progress: None,
-        }
-    }
-}
-
 /// What a harness instance reports on its event stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum HarnessEvent {

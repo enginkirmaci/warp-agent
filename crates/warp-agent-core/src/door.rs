@@ -972,7 +972,7 @@ async fn dispatch_command(
         cmd::RUN_PROMPT => run_prompt(shared, request).await,
         cmd::RUN => run_snapshot_command(shared, request).await,
         cmd::RUNS => runs_command(shared, request).await,
-        cmd::CANCEL => cancel_command(shared, request).await,
+        cmd::CANCEL => cancel_command(shared, request, connection_id).await,
         cmd::HARNESS => harness_command(shared, request).await,
         cmd::SUBSCRIBE => subscribe_command(id, request, subscriptions),
         cmd::UNSUBSCRIBE => unsubscribe_command(id, request, subscriptions),
@@ -1631,8 +1631,25 @@ async fn runs_command(shared: &DoorShared, request: &Value) -> Result<Value, Str
     Ok(json!({"runs": summaries}))
 }
 
-async fn cancel_command(shared: &DoorShared, request: &Value) -> Result<Value, String> {
+async fn cancel_command(
+    shared: &DoorShared,
+    request: &Value,
+    connection_id: u64,
+) -> Result<Value, String> {
     let run = required_string(request, "run")?;
+    let client_kind = {
+        let gui = shared.gui.lock().unwrap_or_else(|p| p.into_inner());
+        if gui
+            .attached
+            .as_ref()
+            .is_some_and(|g| g.connection_id == connection_id)
+        {
+            "attached-gui"
+        } else {
+            "non-gui-door-client"
+        }
+    };
+    tracing::info!(run = %run, connection_id, client_kind, "door cancel command received");
     let record = shared
         .runtime
         .cancel_run(&RunId::new(run))

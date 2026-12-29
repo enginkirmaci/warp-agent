@@ -571,7 +571,8 @@ pub struct Store {
     /// open parent can offer them even though the sidebar cannot.
     subagent_chats: HashMap<String, Vec<SubagentChat>>,
     /// The composer's ↑ history, oldest first; one global list seeded from
-    /// `ui.prompt_history` and mirrored back there on every send.
+    /// `prompt_history.jsonl` and appended there on every send (never written
+    /// to `ui.json`).
     prompt_history: Vec<String>,
     /// Whether a workspace folder is a git repository, for the worktree
     /// toggle's visibility: filled by the worktree worker, cached per folder.
@@ -995,9 +996,8 @@ impl Store {
             context_limit_by_model,
             subagent_by_session: HashMap::new(),
             subagent_chats: HashMap::new(),
-            prompt_history: chat_flow::seed_prompt_history(
-                ui.prompt_history.clone(),
-                chat_flow::PROMPT_HISTORY_CAP,
+            prompt_history: crate::prompt_history::load(
+                &crate::paths::AppPaths::prompt_history_file(),
             ),
             repository_probes: HashMap::new(),
             repository_probing: HashSet::new(),

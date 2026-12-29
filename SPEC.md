@@ -201,14 +201,16 @@ Runtime data paths after this change:
 |---|---|---|
 | `~/.warp/agent/settings.json` | runtime (single writer; GUI/mutators through door) | versioned settings, including auto-allow and harness choices |
 | `~/.warp/agent/ui.json` | GUI | window, layout and presentation state |
+| `~/.warp/agent/prompt_history.jsonl` | GUI | append-only composer prompt history, bounded |
 | `~/.warp/agent/cache/models.json` | runtime | versioned model catalog cache |
-| `~/.warp/agent/runtime.json` | runtime | versioned workspace/session/run index and ownership |
+| `~/.warp/agent/runtime.json` | runtime | versioned workspace/session index, ownership and managed children (no run index/idempotency) |
 | `~/.warp/agent/runs/<run-id>.json` | runtime | one durable runtime-owned run record |
 | `~/.warp/agent/ipc.port`, `ipc.token` | runtime | CLI-owned loopback door endpoint |
 | `~/.warp/logs/` | suite | rolling logs; never tokens or transcripts |
 
 Existing current-schema documents keep their format. No old-schema importer is
-added. GUI state that is not runtime state stays in `ui.json`.
+added. GUI state that is not runtime state stays in `ui.json`; the composer's
+prompt history lives in its own append-only `prompt_history.jsonl`.
 
 ## Code Style
 

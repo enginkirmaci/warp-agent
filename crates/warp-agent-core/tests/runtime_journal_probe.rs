@@ -17,7 +17,7 @@ use warp_agent_core::harness::{
     SessionSummary,
 };
 use warp_agent_core::runtime::{
-    AutoAllowPolicy, JournalFaults, RunPromptRequest, RunState, RuntimeDiagnosticKind,
+    AutoAllowPolicy, JournalFaults, RunId, RunPromptRequest, RunState, RuntimeDiagnosticKind,
     RuntimePaths, RuntimeService, RuntimeServiceConfig, ServiceError, SessionOwnership,
 };
 use warp_agent_core::settings::AppSettings;
@@ -362,9 +362,12 @@ async fn a_durable_run_is_persisted_before_ack_and_idempotency_dedupes_active_an
         )["idempotency_key"],
         "client-key-1"
     );
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["idempotency"]["client-key-1"],
-        submitted.id.as_str()
+    assert!(
+        !paths.runtime_state_file.exists()
+            || read_json(&paths.runtime_state_file)
+                .get("idempotency")
+                .is_none(),
+        "runtime.json never carries the derived idempotency map"
     );
 
     send(
@@ -486,9 +489,11 @@ async fn a_missing_idempotency_key_mints_distinct_runs_and_invalid_keys_are_reje
         "invalid submissions create no run journal files"
     );
     assert!(
-        read_json(&paths.runtime_state_file)["idempotency"]
-            .as_object()
-            .is_some_and(|mapping| mapping.is_empty())
+        !paths.runtime_state_file.exists()
+            || read_json(&paths.runtime_state_file)
+                .get("idempotency")
+                .is_none(),
+        "invalid submissions persist no idempotency map"
     );
 
     let first = service
@@ -594,10 +599,6 @@ async fn a_run_is_persisted_before_prompt_send_and_failed_persistence_blocks_the
     assert_eq!(initial["sent"], false);
     assert_eq!(initial["accepted"], false);
     assert_eq!(initial["workspace"], directory.to_string_lossy().as_ref());
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["run"],
-        submitted.id.as_str()
-    );
     wait_prompt_calls(&records, 1).await;
     wait_sent_file(&paths, submitted.id.as_str()).await;
     let after_send = read_json(&run_file);
@@ -654,11 +655,18 @@ async fn a_run_is_persisted_before_prompt_send_and_failed_persistence_blocks_the
     service
         .register_instance(Box::new(fake))
         .expect("fake registers");
+    service
+        .refresh_sessions(&workspace, Some(&directory))
+        .await
+        .expect("session indexed");
+    let runtime_before =
+        std::fs::read(&paths.runtime_state_file).expect("runtime state after refresh");
     faults.fail_next_runtime_state_write();
     let error = service
-        .submit_prompt(RunPromptRequest::new(
+        .submit_prompt(RunPromptRequest::follow_up(
             workspace,
             Some(directory),
+            SessionId::new("s-state-fail"),
             prompt("state write fails"),
         ))
         .await
@@ -667,11 +675,11 @@ async fn a_run_is_persisted_before_prompt_send_and_failed_persistence_blocks_the
     assert!(records.prompt_calls().is_empty());
     assert!(
         service.list_runs().await.expect("runs").is_empty(),
-        "no run is acknowledged when the runtime index cannot be persisted"
+        "no run is acknowledged when the ownership/runtime-state batch cannot be persisted"
     );
     assert!(
-        !paths.runtime_state_file.exists(),
-        "the failed submit does not leave a runtime index"
+        std::fs::read(&paths.runtime_state_file).expect("runtime state bytes") == runtime_before,
+        "the failed submit leaves runtime.json unchanged"
     );
     assert!(
         std::fs::read_dir(&paths.runs_dir)
@@ -911,10 +919,6 @@ async fn cancel_intent_is_persisted_before_interrupt_and_survives_restart() {
         true,
         "cancel intent is durable before settlement/interrupt"
     );
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["cancel_requested"],
-        true
-    );
     send(
         &sender,
         HarnessEvent::SessionStatus {
@@ -1066,7 +1070,16 @@ async fn fresh_runtime_restores_runs_sessions_ownership_defaults_workspaces_and_
     assert_eq!(terminal.model.as_deref(), Some("provider/model"));
     assert_eq!(terminal.variant.as_deref(), Some("high"));
     assert_eq!(terminal.agent.as_deref(), Some("agent-x"));
-    assert_eq!(terminal.prompt, rich_prompt);
+    assert_eq!(terminal.prompt.choice, rich_prompt.choice);
+    assert!(terminal.prompt.text.is_empty());
+    assert!(terminal.prompt.attachments.is_empty());
+    assert!(
+        terminal
+            .prompt
+            .command
+            .as_ref()
+            .is_some_and(|command| command.name == "review" && command.text.is_empty())
+    );
     assert_eq!(terminal.new_session, new_session);
 
     let workspaces = service.workspaces().await.expect("workspaces");
@@ -1079,23 +1092,39 @@ async fn fresh_runtime_restores_runs_sessions_ownership_defaults_workspaces_and_
         directory.to_string_lossy().as_ref()
     );
     assert_eq!(runtime_doc["sessions"].as_array().map(Vec::len), Some(2));
-    assert_eq!(runtime_doc["runs"][0]["run"], submitted.id.as_str());
-    assert_eq!(
-        runtime_doc["idempotency"]["restore-key"],
-        submitted.id.as_str()
+    assert!(
+        runtime_doc.get("runs").is_none(),
+        "runtime.json no longer writes the derived run index: {runtime_doc}"
+    );
+    assert!(
+        runtime_doc.get("idempotency").is_none(),
+        "runtime.json no longer writes the derived idempotency map: {runtime_doc}"
     );
     let run_file = paths
         .runs_dir
         .join(format!("{}.json", submitted.id.as_str()));
     let durable = read_json(&run_file);
     assert_eq!(durable["schema_version"], 1);
-    assert_eq!(durable["prompt"]["attachments"][0]["filename"], "note.txt");
+    assert_eq!(durable["prompt_stripped"], true);
+    assert_eq!(durable["prompt"]["text"], "");
+    assert!(
+        durable["prompt"]["attachments"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
     assert_eq!(durable["prompt"]["command"]["name"], "review");
+    assert_eq!(durable["prompt"]["command"]["text"], "");
     assert_eq!(durable["prompt_fingerprint"], submitted.prompt_fingerprint);
     assert_eq!(durable["new_session"]["title"], "Durable title");
     assert_eq!(durable["session_ownership"], "runtime");
     assert_eq!(durable["accepted"], true);
     assert_eq!(durable["sent"], true);
+    assert!(
+        !std::fs::read_to_string(&run_file)
+            .expect("run bytes")
+            .contains('\n'),
+        "run records are compact single-line JSON"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1310,7 +1339,7 @@ async fn corrupt_and_unsupported_documents_are_left_untouched_and_reported() {
 }
 
 #[tokio::test]
-async fn unsupported_runtime_versions_and_a_missing_run_file_are_reported_not_imported() {
+async fn unsupported_runtime_versions_are_reported_and_a_removed_run_file_is_simply_gone() {
     for (tag, document, kind) in [
         (
             "unversioned",
@@ -1382,11 +1411,11 @@ async fn unsupported_runtime_versions_and_a_missing_run_file_are_reported_not_im
     let fresh = RuntimeService::with_paths(registry, paths);
     let diagnostics = fresh.diagnostics().await.expect("diagnostics");
     assert!(
-        diagnostics.iter().any(|diagnostic| {
-            diagnostic.kind == RuntimeDiagnosticKind::MissingRun
-                && diagnostic.message.contains(submitted.id.as_str())
+        diagnostics.iter().all(|diagnostic| {
+            diagnostic.kind != RuntimeDiagnosticKind::MissingRun
+                || !diagnostic.message.contains(submitted.id.as_str())
         }),
-        "{diagnostics:?}"
+        "a removed run file is no longer an index inconsistency: {diagnostics:?}"
     );
     assert!(fresh.list_runs().await.expect("runs").is_empty());
 }
@@ -1606,13 +1635,17 @@ async fn corrupt_and_noncurrent_runtime_state_is_never_replaced_by_normal_change
             "{tag}: refusing the session write records a diagnostic"
         );
         let error = service
-            .submit_prompt(RunPromptRequest::new(
-                workspace,
-                Some(directory),
-                prompt("attempted run"),
-            ))
+            .create_session_with_ownership(
+                &workspace,
+                Some(&directory),
+                NewSession {
+                    title: Some("attempted state change".into()),
+                    ..NewSession::default()
+                },
+                SessionOwnership::Runtime,
+            )
             .await
-            .expect_err("a run change must refuse the non-current runtime document");
+            .expect_err("a runtime-state change must refuse the non-current runtime document");
         assert!(
             matches!(error, ServiceError::Unavailable(_)),
             "{tag}: {error:?}"
@@ -1620,20 +1653,16 @@ async fn corrupt_and_noncurrent_runtime_state_is_never_replaced_by_normal_change
         assert_eq!(
             std::fs::read_to_string(&paths.runtime_state_file).expect("runtime bytes"),
             original,
-            "{tag}: a run change must not replace a non-current runtime document"
+            "{tag}: a state change must not replace a non-current runtime document"
         );
         assert!(
             records.prompt_calls().is_empty(),
-            "{tag}: a refused run is not sent"
-        );
-        assert!(
-            service.list_runs().await.expect("runs").is_empty(),
-            "{tag}: a refused run is not imported into memory"
+            "{tag}: a refused state change sends no prompt"
         );
         let after_run = service.diagnostics().await.expect("diagnostics").len();
         assert!(
             after_run > after_session,
-            "{tag}: refusing the run write records a diagnostic"
+            "{tag}: refusing the state write records a diagnostic"
         );
         let run_files: Vec<PathBuf> = std::fs::read_dir(&paths.runs_dir)
             .ok()
@@ -1644,9 +1673,270 @@ async fn corrupt_and_noncurrent_runtime_state_is_never_replaced_by_normal_change
             .collect();
         assert!(
             run_files.is_empty(),
-            "{tag}: a refused run leaves no run file; found {run_files:?}"
+            "{tag}: a refused state change leaves no run file; found {run_files:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn startup_retention_prunes_expired_terminal_runs_and_their_idempotency() {
+    let root = scratch("retention-recovery");
+    let paths = RuntimePaths::under(&root);
+    let directory = root.join("project");
+    std::fs::create_dir_all(&directory).expect("project dir");
+    let (registry, workspace, _) = registry_with(false);
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-retain", &directory));
+    let sender = fake.event_sender();
+    let records = FakeRecords::new(&fake);
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    service
+        .register_instance(Box::new(fake))
+        .expect("fake registers");
+    service
+        .refresh_sessions(&workspace, Some(&directory))
+        .await
+        .expect("session indexed");
+    let submitted = service
+        .submit_prompt(
+            RunPromptRequest::follow_up(
+                workspace,
+                Some(directory),
+                SessionId::new("s-retain"),
+                prompt("retention candidate"),
+            )
+            .with_idempotency_key("retain-key"),
+        )
+        .await
+        .expect("run accepted");
+    wait_prompt_calls(&records, 1).await;
+    wait_sent_file(&paths, submitted.id.as_str()).await;
+    send(
+        &sender,
+        HarnessEvent::SessionStatus {
+            session: SessionId::new("s-retain"),
+            state: SessionState::Busy,
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::MessageSnapshot {
+            message: message("msg-retain", "s-retain", MessageRole::Assistant),
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::PartSnapshot {
+            part: text_part("part-retain", "s-retain", "msg-retain", "retained answer"),
+        },
+    );
+    send(
+        &sender,
+        HarnessEvent::SessionStatus {
+            session: SessionId::new("s-retain"),
+            state: SessionState::Idle,
+        },
+    );
+    let terminal = tokio::time::timeout(Duration::from_secs(5), service.wait_run(&submitted.id))
+        .await
+        .expect("run completes")
+        .expect("terminal run");
+    assert_eq!(terminal.state, RunState::Completed);
+    service.shutdown().await.expect("shutdown");
+
+    let run_file = paths
+        .runs_dir
+        .join(format!("{}.json", submitted.id.as_str()));
+    let mut doc = read_json(&run_file);
+    doc["created_ms"] = json!(1);
+    doc["updated_ms"] = json!(1);
+    std::fs::write(&run_file, serde_json::to_string(&doc).expect("run json"))
+        .expect("expired run written");
+
+    let (registry, _, _) = registry_with(false);
+    let fresh = RuntimeService::with_paths(registry, paths.clone());
+    assert_eq!(
+        fresh
+            .get_run(&submitted.id)
+            .await
+            .expect("loaded before recovery")
+            .state,
+        RunState::Completed
+    );
+    assert_eq!(
+        fresh
+            .find_run_by_idempotency("retain-key")
+            .await
+            .expect("lookup")
+            .expect("mapping")
+            .id,
+        submitted.id
+    );
+
+    fresh.recover().await.expect("recover");
+    assert_eq!(
+        fresh
+            .get_run(&submitted.id)
+            .await
+            .expect("a live session protects its run records")
+            .state,
+        RunState::Completed
+    );
+    assert!(
+        run_file.exists(),
+        "an old run whose session still exists is never pruned (pinned sessions included)"
+    );
+    assert_eq!(
+        fresh
+            .find_run_by_idempotency("retain-key")
+            .await
+            .expect("lookup")
+            .expect("mapping")
+            .id,
+        submitted.id
+    );
+    fresh.shutdown().await.expect("shutdown");
+
+    // With the session deleted from the runtime index, the old terminal run
+    // is orphaned and retention may remove it.
+    let mut runtime_doc = read_json(&paths.runtime_state_file);
+    runtime_doc["sessions"] = json!([]);
+    std::fs::write(
+        &paths.runtime_state_file,
+        serde_json::to_string_pretty(&runtime_doc).expect("runtime json"),
+    )
+    .expect("runtime sessions removed");
+    let (registry, _, _) = registry_with(false);
+    let fresh = RuntimeService::with_paths(registry, paths.clone());
+    fresh.recover().await.expect("recover");
+    assert!(
+        fresh.get_run(&submitted.id).await.is_err(),
+        "the expired orphaned terminal run is pruned"
+    );
+    assert!(!run_file.exists(), "the pruned run file is removed");
+    assert!(
+        fresh
+            .find_run_by_idempotency("retain-key")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "the pruned run's idempotency mapping is gone"
+    );
+}
+
+#[tokio::test]
+async fn recovery_compacts_legacy_consumed_run_files_and_cleans_runtime_json() {
+    let root = scratch("legacy-compaction");
+    let paths = RuntimePaths::under(&root);
+    let directory = root.join("workspace");
+    std::fs::create_dir_all(&directory).expect("workspace dir");
+    std::fs::create_dir_all(&paths.runs_dir).expect("runs dir");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let run_id = "run-legacy-compact";
+
+    let runtime = json!({
+        "schema_version": 1,
+        "workspaces": [],
+        "sessions": [],
+        "runs": [{"run": run_id, "owner": "runtime", "harness": WORKSPACE, "state": "completed"}],
+        "idempotency": {"legacy-key": run_id},
+        "children": [],
+        "future_state": {"kept": true}
+    });
+    std::fs::write(
+        &paths.runtime_state_file,
+        serde_json::to_string_pretty(&runtime).expect("runtime json"),
+    )
+    .expect("legacy runtime written");
+    let run = json!({
+        "schema_version": 1,
+        "run": run_id,
+        "owner": "runtime",
+        "harness": WORKSPACE,
+        "workspace": directory.to_string_lossy(),
+        "state": "completed",
+        "accepted": true,
+        "sent": true,
+        "idempotency_key": "file-key",
+        "created_ms": now,
+        "updated_ms": now,
+        "prompt": {
+            "text": "legacy prompt body",
+            "choice": {"model": "provider/model", "agent": null, "variant": null},
+            "background": false,
+            "attachments": [{"filename": "a.txt", "mime": "text/plain", "bytes": [1, 2, 3]}],
+            "command": null
+        }
+    });
+    let run_file = paths.runs_dir.join(format!("{run_id}.json"));
+    std::fs::write(
+        &run_file,
+        serde_json::to_string_pretty(&run).expect("run json"),
+    )
+    .expect("legacy run written");
+
+    let (registry, _, _) = registry_with(false);
+    let service = RuntimeService::with_paths(registry, paths.clone());
+    assert_eq!(
+        service
+            .find_run_by_idempotency("file-key")
+            .await
+            .expect("lookup")
+            .map(|record| record.id),
+        Some(RunId::new(run_id)),
+        "the run file's idempotency key is the source of truth"
+    );
+    assert!(
+        service
+            .find_run_by_idempotency("legacy-key")
+            .await
+            .expect("lookup")
+            .is_none(),
+        "the legacy runtime.json idempotency map is ignored"
+    );
+
+    service.recover().await.expect("recover");
+    let runtime_doc = read_json(&paths.runtime_state_file);
+    assert!(
+        runtime_doc.get("runs").is_none(),
+        "recovery removes the legacy run index: {runtime_doc}"
+    );
+    assert!(
+        runtime_doc.get("idempotency").is_none(),
+        "recovery removes the legacy idempotency map: {runtime_doc}"
+    );
+    assert_eq!(
+        runtime_doc["future_state"]["kept"], true,
+        "unknown runtime keys still survive the cleanup"
+    );
+    let compact = std::fs::read_to_string(&run_file).expect("run bytes");
+    assert!(
+        !compact.contains('\n'),
+        "the consumed run file is rewritten as compact single-line JSON"
+    );
+    let run_doc = read_json(&run_file);
+    assert_eq!(run_doc["prompt_stripped"], true);
+    assert_eq!(run_doc["prompt"]["text"], "");
+    assert!(
+        run_doc["prompt"]["attachments"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(
+        run_doc["prompt_fingerprint"]
+            .as_str()
+            .is_some_and(|fingerprint| !fingerprint.is_empty())
+    );
+    let restored = service
+        .get_run(&RunId::new(run_id))
+        .await
+        .expect("run still loads");
+    assert_eq!(restored.state, RunState::Completed);
+    assert!(restored.prompt.text.is_empty());
 }
 
 async fn orphan_duplicate_case(tag: &str, active: bool, new_session: bool) {
@@ -1733,9 +2023,6 @@ async fn orphan_duplicate_case(tag: &str, active: bool, new_session: bool) {
             .expect("run completes")
             .expect("terminal run")
     };
-    let run_file = paths
-        .runs_dir
-        .join(format!("{}.json", submitted.id.as_str()));
     std::fs::remove_file(&paths.runtime_state_file).expect("runtime state removed");
     drop(service);
 
@@ -1759,11 +2046,8 @@ async fn orphan_duplicate_case(tag: &str, active: bool, new_session: bool) {
             .await
             .expect("diagnostics")
             .iter()
-            .any(|diagnostic| {
-                diagnostic.kind == RuntimeDiagnosticKind::Inconsistent
-                    && diagnostic.path == run_file
-            }),
-        "{tag}: the imported orphan run is named in diagnostics"
+            .all(|diagnostic| diagnostic.kind != RuntimeDiagnosticKind::MissingRun),
+        "{tag}: run files are the source of truth, not orphan index entries"
     );
     let duplicate = fresh
         .submit_prompt(request)
@@ -2051,7 +2335,7 @@ async fn cancel_second_write_failure_rolls_back_both_files_and_retry_latches() {
         .join(format!("{}.json", submitted.id.as_str()));
     let run_before = read_json(&run_file);
     let runtime_before = read_json(&paths.runtime_state_file);
-    faults.fail_next_runtime_state_write_for(&submitted.id);
+    faults.fail_next_run_write_for(&submitted.id, Some(RunState::Running));
     let error = service
         .cancel_run(&submitted.id)
         .await
@@ -2060,12 +2344,12 @@ async fn cancel_second_write_failure_rolls_back_both_files_and_retry_latches() {
     assert_eq!(
         read_json(&run_file),
         run_before,
-        "the run file is rolled back when the runtime index write fails"
+        "the run file is unchanged when the cancel write fails"
     );
     assert_eq!(
         read_json(&paths.runtime_state_file),
         runtime_before,
-        "the runtime index is unchanged when the cancel latch cannot persist"
+        "runtime.json is untouched when the cancel latch cannot persist"
     );
     assert!(
         !service
@@ -2084,10 +2368,6 @@ async fn cancel_second_write_failure_rolls_back_both_files_and_retry_latches() {
         .expect("retry latches the cancel");
     assert!(!latched.state.is_terminal());
     assert_eq!(read_json(&run_file)["cancel_requested"], true);
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["cancel_requested"],
-        true
-    );
     send(
         &sender,
         HarnessEvent::SessionStatus {
@@ -2193,9 +2473,9 @@ async fn targeted_terminal_run_write_fault_is_not_consumed_by_progress_and_rolls
         "a failed terminal write leaves memory nonterminal"
     );
     assert_eq!(read_json(&run_file)["state"], "running");
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["state"],
-        "running"
+    assert!(
+        read_json(&paths.runtime_state_file).get("runs").is_none(),
+        "runtime.json no longer indexes run state"
     );
     assert!(
         !drain_events(&events).iter().any(|event| matches!(
@@ -2219,10 +2499,6 @@ async fn targeted_terminal_run_write_fault_is_not_consumed_by_progress_and_rolls
         .expect("terminal run");
     assert_eq!(terminal.state, RunState::Completed);
     assert_eq!(read_json(&run_file)["state"], "completed");
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["state"],
-        "completed"
-    );
     service.shutdown().await.expect("shutdown");
 }
 
@@ -2310,10 +2586,6 @@ async fn terminal_second_write_failure_rolls_back_the_run_file_and_event() {
         .expect("terminal run");
     assert_eq!(terminal.state, RunState::Completed);
     assert_eq!(read_json(&run_file)["state"], "completed");
-    assert_eq!(
-        read_json(&paths.runtime_state_file)["runs"][0]["state"],
-        "completed"
-    );
     service.shutdown().await.expect("shutdown");
 }
 
@@ -2526,7 +2798,7 @@ async fn failed_harness_event_write_rolls_back_session_and_ask_state_and_publish
     let run_before = read_json(&run_file);
 
     let baseline = service.diagnostics().await.expect("diagnostics").len();
-    faults.fail_next_runtime_state_write_for(&submitted.id);
+    faults.fail_next_run_write_for(&submitted.id, Some(RunState::Waiting));
     send(&sender, permission_ask("s-event-rb", "ask-rollback"));
     wait_diagnostics_above(&service, baseline).await;
     assert!(

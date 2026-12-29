@@ -1,7 +1,7 @@
 //! Global per-user locations: the app's own data lives under `~/.warp/agent`
-//! — settings.json, ui.json, the model cache, the General workspace and the
-//! door endpoint — and the rolling logs go to the suite's shared
-//! `~/.warp/logs`.
+//! — settings.json, ui.json, prompt_history.jsonl, the model cache, the General
+//! workspace and the door endpoint — and the rolling logs go to the suite's
+//! shared `~/.warp/logs`.
 
 use std::path::PathBuf;
 use warpui_kit_platform::paths;
@@ -22,6 +22,11 @@ impl AppPaths {
     }
     pub fn ui_state_file() -> PathBuf {
         Self::config_dir().join("ui.json")
+    }
+    /// Append-only JSONL log of composer prompts sent from the GUI, one JSON
+    /// string per line, kept out of `ui.json` so a send never rewrites it.
+    pub fn prompt_history_file() -> PathBuf {
+        Self::config_dir().join("prompt_history.jsonl")
     }
     pub fn models_cache_file() -> PathBuf {
         Self::config_dir().join("cache").join("models.json")
@@ -57,6 +62,10 @@ mod tests {
         assert_eq!(AppPaths::config_dir(), paths::suite_root().join("agent"));
         assert_eq!(AppPaths::logs_dir(), paths::suite_root().join("logs"));
         assert!(AppPaths::settings_file().ends_with("settings.json"));
+        assert_eq!(
+            AppPaths::prompt_history_file(),
+            AppPaths::config_dir().join("prompt_history.jsonl")
+        );
         assert!(AppPaths::general_workspace_path().ends_with("general"));
         assert_eq!(
             AppPaths::models_cache_file(),

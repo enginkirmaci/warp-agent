@@ -77,11 +77,14 @@ The runtime is the single writer of `settings.json`, `cache/models.json`,
 `runtime.json`, `runs/<run-id>.json` and the door endpoint under
 `~/.warp/agent`; it also owns the General workspace directory. The GUI writes
 only `ui.json` (window/layout/presentation, pins, drafts and workspace
-presentation) and reads runtime state through the door. Versioned JSON stays at
-the current schema: unsupported, older, newer or non-object files are logged and
-left untouched, never imported, and private runtime/auth files are written
-atomically with private permissions; logs never contain tokens, prompts or
-transcripts.
+presentation) and its append-only prompt-history log
+`prompt_history.jsonl`, and reads runtime state through the door. `runs/` is
+the single source of truth for durable runs: `runtime.json` carries no derived
+run index or idempotency map (those are rebuilt from the run files on load), and
+terminal runs are pruned by age/count. Versioned JSON stays at the current
+schema: unsupported, older, newer or non-object files are logged and left
+untouched, never imported, and private runtime/auth files are written atomically
+with private permissions; logs never contain tokens, prompts or transcripts.
 
 On launch the GUI resolves `warp-agent-cli` through the shared
 `warpui-kit-platform::agent` helper from the directory of the verified,

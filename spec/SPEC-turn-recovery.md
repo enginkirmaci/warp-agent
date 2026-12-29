@@ -51,14 +51,22 @@ durable mechanism and the safety limits.
   mapping before acknowledging. Re-submitting the same key returns the same
   run and state and never starts a second turn. A missing key lets the runtime
   mint a new run.
-- Each durable run record is versioned JSON under
+- Each durable run record is versioned compact JSON under
   `~/.warp/agent/runs/<run-id>.json`, written atomically with private
   permissions. It records at least: run id, runtime ownership, workspace,
-  harness/model/variant, session id, prompt fingerprint and prompt needed for
-  recovery, idempotency key, created/updated times, state, recovery attempt
-  count, last observed progress marker, result and error. The workspace/
-  session/run index lives in the versioned `runtime.json` described in
-  [`SPEC-runtime-core.md`](SPEC-runtime-core.md). Prompts, results and errors
+  harness/model/variant, session id, prompt fingerprint, idempotency key,
+  created/updated times, state, recovery attempt count, last observed progress
+  marker, result and error, plus the prompt body while recovery may still need
+  it. An accepted active run keeps its prompt text (and a slash command's
+  text) for transcript observation but drops its attachment bytes; a terminal
+  run drops the whole prompt body, and the stored fingerprint records the
+  submit-time identity. The run files are the single source of truth: the
+  workspace/session index and ownership live in `runtime.json`
+  ([`SPEC-runtime-core.md`](SPEC-runtime-core.md)) and the idempotency map is
+  rebuilt from the run files' keys on load, never stored in `runtime.json`.
+  Terminal run records are retained for 30 days or past 500 records only when
+  their session is no longer present in the runtime session index; a live or
+  pinned session's run records are never pruned. Prompts, results and errors
   are private data and never appear in logs.
 - The durable states are `queued`, `running`, `waiting`, `completed`, `failed`,
   `cancelled` and `interrupted`. Recovery never invents an `ok` answer for a
@@ -143,9 +151,23 @@ durable mechanism and the safety limits.
    an adapter whose terminal notification travels over a lossy stream is
    reconciled from the adapter's live probe. A completed transcript settles
    the run with its real assistant text even when the stream's `Idle` event was
-   lost. A recovered active turn that produces no harness activity for the
-   configured stall window is interrupted and settled `interrupted` explicitly
-   rather than left `running` forever. After a cancel's interrupt is issued,
+   lost. The stall window (default 180 s) is driven by real activity and fresh
+   probe-observed transcript progress (`probe_active_turn_with_progress`), not
+   a cached Busy flag alone, and pauses on human-facing asks. A turn that shows
+   none of these for the window is interrupted and settled `interrupted`
+   explicitly rather than left `running` forever. When that interrupt fails, a
+   bounded verification window retries abort and checks probe evidence (a turn
+   already stopped settles without an unconfirmed warning; a probe-observed ask
+   keeps the run); if still unconfirmed the run still settles bounded with the
+   abort failure and a turn-may-still-be-running note. That unconfirmed path
+   (and a failed cancel interrupt) quarantines the session against follow-up
+   prompts with `SessionBusy` until an SSE `Idle` or fresh probe stop evidence
+   proves the server turn ended; accepted aborts never quarantine. `MissingSession`
+   requires two consecutive probes. Interrupt HTTP runs outside `journal_gate`,
+   timed-out interrupt/release closures cannot execute after lock release once
+   invalidated, cancel intents coalesce `Busy`/`Retry` interrupts, and a cancel's
+   bounded wait is measured from cancel start with `IdleWithPrompt` not counting
+   as sole stop proof. After a cancel's interrupt is issued,
    the runtime settles the run `cancelled` within the configured bounded wait
    even if the terminal event never arrives, preserving any interrupt error.
    An interrupt the adapter accepted settles at a short confirmation grace
@@ -168,7 +190,14 @@ assistant error is a safe continuation point (`IdleWithPrompt` -> one
 continuation prompt). Adopted or ambiguous/orphaned turns stay conservative. A second
 optional capability, `probe_active_turn`, lets the runtime reconcile an
 already-owned active run: opencode v1 answers from bounded transcript
-requests so a lost `Idle` event cannot leave the turn running forever. Where
+requests so a lost `Idle` event cannot leave the turn running forever. Its
+optional `probe_active_turn_with_progress` extension also returns a transcript
+progress token (text/tool/part/message-completion changes) from the same HTTP
+read; `cursor` remains the last transcript message id. Its live probe and
+observation pulls reconcile `/question` and (when the server exposes it)
+`/permission` as authoritative on success and emit typed ask/resolution events
+so lost SSE ask events cannot leave a run `Waiting` without a visible card or
+keep a ghost ask forever. Where
 an adapter cannot provide sufficient evidence, recovery falls back to the
 conservative `interrupted` outcome above rather than guessing. Observation
 stays behind the same `Harness` interface and error vocabulary, with no
@@ -181,7 +210,7 @@ queued behind it).
 ### External harness sessions
 
 - Sessions created through `harness create` are recorded as external and their
-  prompts are client-owned. The runtime may keep their metadata/status in
+  prompts are client-owned. The runtime keeps their metadata/status in
   `runtime.json` so a reconnecting client can query them, but recovery:
   - never sends a prompt or continuation to them,
   - never auto-answers their questions or bypasses their owner's workflow

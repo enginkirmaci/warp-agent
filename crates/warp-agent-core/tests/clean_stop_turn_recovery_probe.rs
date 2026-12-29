@@ -213,10 +213,8 @@ async fn clean_stop_preserves_active_turn_and_restart_recovery_reattaches_withou
     assert_eq!(durable_before["session"], "s-run");
     let durable_index = read_json(&paths.runtime_state_file);
     assert!(
-        durable_index["runs"].as_array().is_some_and(|runs| runs
-            .iter()
-            .any(|run| run["run"] == submitted.id.as_str() && run["state"] == "running")),
-        "runtime.json indexes the active run as running: {durable_index}"
+        durable_index.get("runs").is_none(),
+        "runtime.json no longer writes a derived run index: {durable_index}"
     );
     assert!(
         durable_index["sessions"]
@@ -536,12 +534,8 @@ async fn indeterminate_recovery_clears_the_running_session_row_and_allows_a_foll
         "runtime.json reflects running=false after interrupted recovery: {durable_after_recovery}"
     );
     assert!(
-        durable_after_recovery["runs"]
-            .as_array()
-            .is_some_and(|runs| runs
-                .iter()
-                .any(|run| run["run"] == submitted.id.as_str() && run["state"] == "interrupted")),
-        "runtime.json indexes the run as interrupted"
+        durable_after_recovery.get("runs").is_none(),
+        "runtime.json no longer writes a derived run index"
     );
     assert_eq!(
         read_json(&run_file(&paths, &submitted.id))["state"],

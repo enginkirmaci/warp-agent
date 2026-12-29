@@ -88,6 +88,7 @@ pub struct FakeHarness {
     create_error: Option<HarnessError>,
     send_error: Option<HarnessError>,
     interrupt_error: Option<HarnessError>,
+    interrupt_failures: Arc<Mutex<VecDeque<HarnessError>>>,
     interrupt_gate: Option<FakeInterruptGate>,
     delete_error: Option<HarnessError>,
     permission_reply_error: Option<HarnessError>,
@@ -98,6 +99,8 @@ pub struct FakeHarness {
     send_gate: Option<FakeSendGate>,
     turn_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
     probe_observations: Arc<Mutex<VecDeque<Result<TurnObservation, HarnessError>>>>,
+    probe_fallback: Arc<Mutex<Option<Result<TurnObservation, HarnessError>>>>,
+    probe_progress: Arc<Mutex<VecDeque<Option<String>>>>,
     managed_child: Option<HarnessReattach>,
     reattach_health: Option<bool>,
     call_threads: Option<FakeCallThreadLog>,
@@ -205,6 +208,17 @@ impl FakeHarness {
     /// Make `interrupt` return this error after recording the call.
     pub fn failing_interrupt(mut self, error: HarnessError) -> Self {
         self.interrupt_error = Some(error);
+        self
+    }
+
+    /// Fail the next `count` `interrupt` calls with `error`, then succeed.
+    pub fn failing_next_interrupts(self, count: usize, error: HarnessError) -> Self {
+        {
+            let mut queue = self.interrupt_failures.lock().expect("interrupt failures");
+            for _ in 0..count {
+                queue.push_back(error.clone());
+            }
+        }
         self
     }
 
@@ -331,6 +345,24 @@ impl FakeHarness {
             .lock()
             .expect("probe observations")
             .push_back(Err(error));
+        self
+    }
+
+    /// Result returned once the scripted `probe_observations` queue is empty
+    /// (or immediately when it is empty); `None` keeps the default `Unsupported`.
+    pub fn with_probe_fallback_observation(self, observation: TurnObservation) -> Self {
+        *self.probe_fallback.lock().expect("probe fallback") = Some(Ok(observation));
+        self
+    }
+
+    /// Script the fresh transcript progress token paired with each live probe.
+    pub fn with_probe_progress(self, progress: impl IntoIterator<Item = Option<String>>) -> Self {
+        {
+            let mut queue = self.probe_progress.lock().expect("probe progress");
+            for token in progress {
+                queue.push_back(token);
+            }
+        }
         self
     }
 
@@ -540,7 +572,31 @@ macro_rules! impl_fake_harness {
                     .lock()
                     .expect("probe observations")
                     .pop_front();
-                next.unwrap_or_else(|| Err(HarnessError::Unsupported("probe_active_turn")))
+                next.unwrap_or_else(|| {
+                    self.probe_fallback
+                        .lock()
+                        .expect("probe fallback")
+                        .clone()
+                        .unwrap_or_else(|| Err(HarnessError::Unsupported("probe_active_turn")))
+                })
+            }
+
+            fn probe_active_turn_with_progress(
+                &mut self,
+                session: &SessionId,
+                request: &TurnObservationRequest,
+            ) -> Result<ActiveTurnProbe, HarnessError> {
+                let observation = self.probe_active_turn(session, request)?;
+                let progress = self
+                    .probe_progress
+                    .lock()
+                    .expect("probe progress")
+                    .pop_front()
+                    .flatten();
+                Ok(ActiveTurnProbe {
+                    observation,
+                    progress,
+                })
             }
 
             fn managed_child(&self) -> Option<HarnessReattach> {
@@ -635,6 +691,14 @@ macro_rules! impl_fake_harness {
                 if let Some(gate) = &self.interrupt_gate {
                     let _ = gate.entered.send_blocking(());
                     let _ = gate.release.recv_blocking();
+                }
+                let transient = self
+                    .interrupt_failures
+                    .lock()
+                    .expect("interrupt failures")
+                    .pop_front();
+                if let Some(error) = transient {
+                    return Err(error);
                 }
                 if let Some(error) = &self.interrupt_error {
                     return Err(error.clone());

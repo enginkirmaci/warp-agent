@@ -716,12 +716,11 @@ impl Store {
     }
 
     pub(super) fn record_prompt(&mut self, text: &str) {
-        if text.trim().is_empty() {
-            return;
-        }
-        push_prompt(&mut self.prompt_history, text, PROMPT_HISTORY_CAP);
-        self.ui.prompt_history = self.prompt_history.clone();
-        self.ui.save();
+        crate::prompt_history::record(
+            &crate::paths::AppPaths::prompt_history_file(),
+            &mut self.prompt_history,
+            text,
+        );
     }
 
     pub fn prompt_history_count(&self) -> usize {
@@ -988,35 +987,6 @@ fn next_model(models: &[String], current: Option<&str>, step: i32) -> Option<Str
     } else {
         models[next as usize - 1].clone()
     })
-}
-
-/// The most prompts the composer's ↑ history keeps, in memory and in
-/// `ui.json`: the cap is one number so a long-lived file and a live send can
-/// never disagree.
-pub const PROMPT_HISTORY_CAP: usize = 100;
-
-/// Appends one prompt to an oldest-first ↑ history: an exact repeat moves to
-/// the end instead of appearing twice, and exceeding `cap` drops the oldest
-/// entries. The newest prompt is always the last element, which is what
-/// `peek_prompt_history(0)` and the composer's Up/Down cycle read.
-pub fn push_prompt(history: &mut Vec<String>, text: &str, cap: usize) {
-    history.retain(|prompt| prompt != text);
-    history.push(text.to_string());
-    if history.len() > cap {
-        let excess = history.len() - cap;
-        history.drain(..excess);
-    }
-}
-
-/// The seed for a new store's in-memory history from `ui.json`: a hand-edited
-/// or older file may be longer than the cap, so only the newest `cap` entries
-/// survive. The tail is what the composer cycles first, so the truncation
-/// drops the oldest prompts.
-pub fn seed_prompt_history(mut persisted: Vec<String>, cap: usize) -> Vec<String> {
-    if persisted.len() > cap {
-        persisted.drain(..persisted.len() - cap);
-    }
-    persisted
 }
 
 /// The seed model for a new chat: the last model used, then the settings

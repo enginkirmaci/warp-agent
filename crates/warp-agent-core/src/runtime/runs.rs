@@ -84,8 +84,10 @@ pub enum RunOwnership {
     Client,
 }
 
-/// One runtime-owned prompt run. The stored prompt is private runtime data;
-/// a door projection should expose only the identifiers, state and result.
+/// One runtime-owned prompt run. The stored prompt is private runtime data
+/// (trimmed as recovery stops needing it: accepted active runs keep text but
+/// drop attachments, terminal runs drop the body); a door projection should
+/// expose only the identifiers, state and result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunRecord {
     pub id: RunId,

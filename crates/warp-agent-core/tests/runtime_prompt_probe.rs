@@ -1912,11 +1912,19 @@ async fn delayed_busy_cancel_keeps_observing_until_idle() {
         )
     })
     .await;
-    wait_until(|| records.interrupts().len() >= 2).await;
+    // One cancel intent runs at most one interrupt worker: a repeated cancel or
+    // a late Busy/Retry frame while that worker is still observing must not
+    // spawn parallel interrupt workers racing the first one's settle loop.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        records.interrupts().len(),
+        interrupt_count,
+        "a late busy while the first cancel worker is pending does not duplicate interrupts"
+    );
     let after_busy = service.get_run(&submitted.id).await.expect("run");
     assert!(
         !after_busy.state.is_terminal(),
-        "a late busy re-triggers the interrupt without settling early: {:?}",
+        "the run keeps observing after the coalesced busy interrupt without settling early: {:?}",
         after_busy
     );
     sender
@@ -1964,7 +1972,7 @@ async fn delayed_busy_cancel_keeps_observing_until_idle() {
             .ownership,
         SessionOwnership::Runtime
     );
-    assert!(records.interrupts().len() >= 2);
+    assert_eq!(records.interrupts().len(), interrupt_count);
     service.shutdown().await.expect("service shuts down");
 }
 

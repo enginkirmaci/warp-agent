@@ -101,9 +101,10 @@ door.
 | --- | --- | --- |
 | `~/.warp/agent/settings.json` | runtime host (single writer; GUI edits go through the door) | the versioned settings, including auto-allow and harness choices |
 | `~/.warp/agent/ui.json` | GUI | window, layout/workspace presentation, pins and drafts |
+| `~/.warp/agent/prompt_history.jsonl` | GUI | append-only composer ↑ prompt history (one JSON string per line, bounded) |
 | `~/.warp/agent/cache/models.json` | runtime host | the versioned model catalog cache |
-| `~/.warp/agent/runtime.json` | runtime host | versioned workspace/session/run index and ownership |
-| `~/.warp/agent/runs/<run-id>.json` | runtime host | one durable runtime-owned run record per run |
+| `~/.warp/agent/runtime.json` | runtime host | versioned workspace/session index, ownership and managed children |
+| `~/.warp/agent/runs/<run-id>.json` | runtime host | durable run record and the source of truth for runs/idempotency (compact JSON; only orphaned terminal runs are pruned after 30 days or 500 records; a live/pinned session's runs are never pruned) |
 | `~/.warp/agent/ipc.port`, `ipc.token` | runtime host | the loopback protocol-4 door endpoint |
 | `~/.warp/agent/instance.lock` | runtime host | the single-host OS lock (pid/version diagnostic) |
 | `~/.warp/agent/start.lock` | CLI `start` | transient start-flight lock (one CLI starter spawns the host) |
@@ -115,8 +116,17 @@ JSON at the current schema. An unversioned, older-schema, newer-schema or non-ob
 unsupported: the reader logs it, reads defaults and leaves the file untouched;
 there is no migration from an older layout and no old-schema importer. The
 runtime owns and writes `settings.json`, `cache/models.json`, `runtime.json`,
-`runs/` and the endpoint; the GUI writes only `ui.json` and reads runtime state
-through the door.
+`runs/` and the endpoint; the GUI writes only `ui.json` and
+`prompt_history.jsonl` and reads runtime state through the door. `runtime.json`
+no longer stores the derived run index or idempotency map: they are rebuilt from
+the run files on load, and legacy keys are dropped on the next host start or
+state write. Accepted active runs keep their prompt text for transcript
+observation but drop attachments; terminal runs drop the prompt body entirely
+and orphaned terminal runs are pruned after 30 days or 500 records (a run whose
+session still exists in `runtime.json`, including every pinned session, is never
+pruned). Prompt history lives in its own
+append-only line-oriented log (not a versioned document), bounded to 100
+entries, 8 KiB per entry and 128 KiB total.
 
 The warp-agent door is a token-authenticated NDJSON server on `127.0.0.1`,
 owned by the CLI host, at protocol 4. Warp Station and warp-flow are clients;

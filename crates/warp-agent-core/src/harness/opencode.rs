@@ -7,7 +7,8 @@
 //! and forwards this adapter's typed stream; the store reads only that, never
 //! the transport module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +38,21 @@ const PROBE_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// adapter mutex before the runtime's timeout orphans it, so Stop/Steer cannot
 /// end up queued behind a leaked 60 s REST call.
 const ABORT_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Deadline for short control operations that run under `lock_harness`
+/// (session create/rename/delete, permission/question replies, agent catalog
+/// checks, default question pulls). A wedged opencode server must not hold the
+/// adapter mutex for the REST client's default 60 s.
+const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Deadline for lock-held transcript/session reads. Read-only callers that do
+/// not hold the adapter lock can still use the 60 s `ApiClient` defaults.
+const READ_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bound for the off-lock spawned context compaction call. Compaction runs a
+/// model summary on the server, so it gets longer than a control POST, but it
+/// must not run unbounded (nor hold the adapter lock while waiting).
+const COMPACT_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The draft placeholder the app gives a new tile before the server names it.
 /// opencode only auto-titles a session created without an explicit `title`, so
@@ -100,6 +116,49 @@ fn terminal_assistant_proof(
         return None;
     }
     Some((text, Some(last.message.id.clone())))
+}
+
+/// Opaque token of the stored transcript's content shape. It advances when
+/// text/reasoning grows, a tool changes state or output, a part is added, or a
+/// message completes, so the live watchdog can tell a quiet-but-working server
+/// apart from one repeating the exact same stored state. File URLs (which may be
+/// multi-megabyte base64 payloads) are represented by their filename only.
+fn transcript_progress_token(history: &[HistoryMessage]) -> Option<String> {
+    if history.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    history.len().hash(&mut hasher);
+    for entry in history {
+        let message = &entry.message;
+        message.id.hash(&mut hasher);
+        message.role.as_wire().hash(&mut hasher);
+        message.completed_ms.hash(&mut hasher);
+        message.error.hash(&mut hasher);
+        entry.parts.len().hash(&mut hasher);
+        for part in &entry.parts {
+            part.id.hash(&mut hasher);
+            part.payload.as_wire().hash(&mut hasher);
+            match &part.payload {
+                PartPayload::Text(text) | PartPayload::Reasoning(text) => text.hash(&mut hasher),
+                PartPayload::Tool(tool) => {
+                    tool.name.hash(&mut hasher);
+                    tool.state.status().as_wire().hash(&mut hasher);
+                    match &tool.state {
+                        ToolState::Completed { output } => output.hash(&mut hasher),
+                        ToolState::Failed { message } => message.hash(&mut hasher),
+                        ToolState::Pending | ToolState::Running => {}
+                    }
+                    if let Some(input) = &tool.input {
+                        input.to_string().hash(&mut hasher);
+                    }
+                }
+                PartPayload::File(file) => file.filename.hash(&mut hasher),
+                PartPayload::StepStart | PartPayload::StepFinish => {}
+            }
+        }
+    }
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 /// How often the exit watcher checks the owned child handle / verified
@@ -183,11 +242,67 @@ pub(crate) fn launch_spec() -> LaunchSpec {
     }
 }
 
+/// Server log lines carrying a warning/error severity are promoted to our WARN
+/// log so a silent 60 s+ gap in an INFO log still shows provider overloads or
+/// retries. Ordinary stdout stays at debug level so it cannot spam the log.
+fn is_child_warning_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("\"level\":\"error\"")
+        || lower.contains("\"level\":\"warn\"")
+        || lower.contains("\"level\":50")
+        || lower.contains("\"level\":40")
+        || lower.starts_with("error ")
+        || lower.starts_with("error:")
+        || lower.starts_with("warn ")
+        || lower.starts_with("warn:")
+        || lower.contains(" error ")
+        || lower.contains(" warn ")
+}
+
 /// True when a send failed in the connect phase (nothing reached the server).
 fn is_connect_blip(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
         .any(|error| error.is_connect())
+}
+
+/// True when an HTTP request timed out client-side. A timed-out `/message` or
+/// `/command` POST only means the client stopped waiting; the server turn may
+/// still be running and settles via SSE or the live probe/watchdog.
+fn is_timeout_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|error| error.is_timeout())
+}
+
+/// Emit `HarnessEvent::Error` for a failed message/command POST only when the
+/// session's send epoch still matches and the failure is not an HTTP timeout.
+fn emit_send_error_if_current(
+    tx: &Sender<HarnessEvent>,
+    send_epochs: &Mutex<HashMap<SessionId, u64>>,
+    session: &SessionId,
+    epoch: u64,
+    err: &anyhow::Error,
+) {
+    let current = send_epochs
+        .lock()
+        .expect("send epochs")
+        .get(session)
+        .copied();
+    if current != Some(epoch) {
+        return;
+    }
+    if is_timeout_error(err) {
+        tracing::warn!(
+            "prompt POST for session {session} timed out waiting on HTTP; server turn may still be running: {err:#}"
+        );
+        return;
+    }
+    let _ = tx.try_send(HarnessEvent::Error {
+        session: Some(session.clone()),
+        message: format!("{err:#}"),
+        retryable: false,
+    });
 }
 
 fn launch_args(port: u16) -> Vec<String> {
@@ -237,6 +352,10 @@ pub struct OpenCodeV1Harness {
     /// POST that fails after the abort drops its error instead of failing the
     /// next (steered) turn in the same session.
     send_epochs: Arc<Mutex<HashMap<SessionId, u64>>>,
+    /// False once a `GET /permission` pull answers 404 (older opencode v1 build
+    /// without the route): subsequent permission reads use local SSE-tracked
+    /// state without repeating a known-unsupported HTTP call.
+    permissions_pull_supported: Arc<AtomicBool>,
 }
 
 impl OpenCodeV1Harness {
@@ -267,6 +386,7 @@ impl OpenCodeV1Harness {
             last_model: Arc::new(Mutex::new(HashMap::new())),
             session_status: Arc::new(Mutex::new(HashMap::new())),
             send_epochs: Arc::new(Mutex::new(HashMap::new())),
+            permissions_pull_supported: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -343,8 +463,13 @@ impl OpenCodeV1Harness {
                     let health = Arc::clone(&health);
                     let stream_down = Arc::clone(&stream_down);
                     let session_status = Arc::clone(&session_status);
+                    let stream_state = Arc::clone(&stream_state);
                     let exited = Arc::clone(&exited);
                     move || {
+                        // a fresh stream cannot replay deltas for parts folded
+                        // before the drop: drop pre-attach text so post-reconnect
+                        // deltas never splice onto an older buffer
+                        stream_state.lock().expect("v1 stream state").clear();
                         let mut guard = health.lock().expect("health");
                         if exited.load(Ordering::SeqCst) {
                             return;
@@ -506,7 +631,7 @@ impl OpenCodeV1Harness {
     /// true only when the server answered, so callers can distinguish "no
     /// asks" from "the pull failed and only local SSE state is known".
     fn fetch_forms(&mut self, session: &SessionId) -> (Vec<FormRequest>, bool) {
-        self.fetch_forms_within(session, Duration::from_secs(60))
+        self.fetch_forms_within(session, CONTROL_HTTP_TIMEOUT)
     }
 
     fn fetch_forms_within(
@@ -514,32 +639,116 @@ impl OpenCodeV1Harness {
         session: &SessionId,
         timeout: Duration,
     ) -> (Vec<FormRequest>, bool) {
-        // the server is authoritative for pending asks: the tracked set can
-        // miss one that arrived while the event stream was down
         let Some(client) = self.client.clone() else {
             return (self.pending.forms_for(session), false);
         };
         match self.block_on(client.get_questions_within(timeout)) {
             Ok(requests) => {
-                let forms: Vec<FormRequest> = super::bridge::form_requests(requests);
-                for form in &forms {
-                    self.pending.observe(&HarnessEvent::QuestionAsked {
-                        request: form.clone(),
-                    });
-                }
-                let mut forms: Vec<FormRequest> = forms
+                // On a successful server answer the pull is authoritative for
+                // this session: newly discovered asks are announced to the
+                // runtime's `state.asks`, omitted tracked asks are resolved so
+                // dropped SSE resolution frames cannot leave stale cards.
+                let mut forms: Vec<FormRequest> = super::bridge::form_requests(requests)
                     .into_iter()
-                    .filter(|form| &form.session == session)
+                    .filter(|form| form.session == *session)
                     .collect();
-                // keep any locally tracked ask the pull did not name
-                for tracked in self.pending.forms_for(session) {
-                    if !forms.iter().any(|form| form.id == tracked.id) {
-                        forms.push(tracked);
+                forms.sort_by(|left, right| left.id.cmp(&right.id));
+                let previously_tracked = self.pending.forms_for(session);
+                let previous_ids: HashSet<&str> = previously_tracked
+                    .iter()
+                    .map(|form| form.id.as_str())
+                    .collect();
+                for form in &forms {
+                    let event = HarnessEvent::QuestionAsked {
+                        request: form.clone(),
+                    };
+                    self.pending.observe(&event);
+                    if !previous_ids.contains(form.id.as_str()) {
+                        let _ = self.tx.try_send(event);
+                    }
+                }
+                let pulled_ids: HashSet<&str> = forms.iter().map(|form| form.id.as_str()).collect();
+                for tracked in &previously_tracked {
+                    if !pulled_ids.contains(tracked.id.as_str()) {
+                        let event = HarnessEvent::QuestionResolved {
+                            session: Some(session.clone()),
+                            request: tracked.id.clone(),
+                            summary: None,
+                        };
+                        self.pending.observe(&event);
+                        let _ = self.tx.try_send(event);
                     }
                 }
                 (forms, true)
             }
+            // Pull failed/timed out: fall back to locally tracked SSE state and
+            // report `false` so callers keep ask_state_known conservative.
             Err(_) => (self.pending.forms_for(session), false),
+        }
+    }
+
+    /// Pull pending permissions for `session` from `GET /permission`, keeping
+    /// local `pending` and runtime `state.asks` reconciled. Falls back to the
+    /// cached `pending` set on transport/5xx error, and latches off the pull
+    /// on 404 (server build without the route). Never wipes on error.
+    fn fetch_permissions_within(
+        &mut self,
+        session: &SessionId,
+        timeout: Duration,
+    ) -> Vec<PermissionRequest> {
+        if !self.permissions_pull_supported.load(Ordering::Relaxed) {
+            return self.pending.permissions_for(session);
+        }
+        let Some(client) = self.client.clone() else {
+            return self.pending.permissions_for(session);
+        };
+        match self.block_on(client.get_permissions_within(timeout)) {
+            Ok(values) => {
+                let mut pulled: Vec<PermissionRequest> = values
+                    .iter()
+                    .filter_map(permission_request_from_json)
+                    .filter(|request| &request.session == session)
+                    .collect();
+                pulled.sort_by(|left, right| left.id.cmp(&right.id));
+                let previously = self.pending.permissions_for(session);
+                let previous_ids: HashSet<&str> = previously
+                    .iter()
+                    .map(|request| request.id.as_str())
+                    .collect();
+                for request in &pulled {
+                    let event = HarnessEvent::PermissionAsked {
+                        request: request.clone(),
+                    };
+                    self.pending.observe(&event);
+                    if !previous_ids.contains(request.id.as_str()) {
+                        let _ = self.tx.try_send(event);
+                    }
+                }
+                let pulled_ids: HashSet<&str> =
+                    pulled.iter().map(|request| request.id.as_str()).collect();
+                for stale in &previously {
+                    if !pulled_ids.contains(stale.id.as_str()) {
+                        let event = HarnessEvent::PermissionReplied {
+                            session: Some(session.clone()),
+                            request: stale.id.clone(),
+                            decision: PermissionDecision::Once,
+                        };
+                        self.pending.observe(&event);
+                        let _ = self.tx.try_send(event);
+                    }
+                }
+                pulled
+            }
+            Err(err) => {
+                if format!("{err:#}").starts_with("404") {
+                    self.permissions_pull_supported
+                        .store(false, Ordering::Relaxed);
+                    tracing::debug!(
+                        "opencode v1 GET /permission is unsupported (404); using locally tracked permissions"
+                    );
+                }
+                self.pending.permissions_for(session)
+            }
         }
     }
 
@@ -641,6 +850,8 @@ impl Harness for OpenCodeV1Harness {
                 |line| {
                     if looks_like_login(&line) {
                         tracing::info!("opencode: {line}");
+                    } else if is_child_warning_line(&line) {
+                        tracing::warn!("opencode: {line}");
                     } else {
                         tracing::debug!("opencode: {line}");
                     }
@@ -738,7 +949,7 @@ impl Harness for OpenCodeV1Harness {
 
     fn agents(&mut self) -> Result<Vec<Agent>, HarnessError> {
         let client = self.client()?;
-        let agents = self.block_on(client.get_agents())?;
+        let agents = self.block_on(client.get_agents_within(CONTROL_HTTP_TIMEOUT))?;
         Ok(agents
             .into_iter()
             .map(|agent| Agent {
@@ -759,7 +970,7 @@ impl Harness for OpenCodeV1Harness {
 
     fn sessions(&mut self) -> Result<Vec<SessionSummary>, HarnessError> {
         let client = self.client()?;
-        let sessions = self.block_on(client.list_sessions())?;
+        let sessions = self.block_on(client.list_sessions_within(READ_HTTP_TIMEOUT))?;
         Ok(sessions
             .into_iter()
             .map(|info| self.session_summary(info))
@@ -775,7 +986,8 @@ impl Harness for OpenCodeV1Harness {
 
     fn transcript(&mut self, session: &SessionId) -> Result<Vec<HistoryMessage>, HarnessError> {
         let client = self.client()?;
-        let messages = self.block_on(client.get_messages(session.as_str()))?;
+        let messages =
+            self.block_on(client.get_messages_within(session.as_str(), READ_HTTP_TIMEOUT))?;
         Ok(history_from_stored(session, messages))
     }
 
@@ -795,12 +1007,12 @@ impl Harness for OpenCodeV1Harness {
             }
             Err(error) => return Err(error),
         }
-        // Ensure the transcript is read on this attach before deciding. v1
-        // exposes permissions only through its live event stream and has no
-        // pull that proves permission-absence after a restart, so an empty
-        // permission list is not sufficient to classify idle/never-accepted.
+        // Ensure the transcript is read on this attach before deciding. Even
+        // with a bounded /permission pull, older servers (404) and non-adopted
+        // conservative classification must not treat permission absence as
+        // proof an idle turn never accepted work.
         let history = self.probe_history(session, remaining_until(deadline))?;
-        let permissions = self.permissions(session)?;
+        let permissions = self.fetch_permissions_within(session, remaining_until(deadline));
         let (questions, questions_known) =
             self.fetch_forms_within(session, remaining_until(deadline));
         let status = self
@@ -868,45 +1080,65 @@ impl Harness for OpenCodeV1Harness {
         session: &SessionId,
         request: &TurnObservationRequest,
     ) -> Result<TurnObservation, HarnessError> {
+        self.probe_active_turn_with_progress(session, request)
+            .map(|probe| probe.observation)
+    }
+
+    fn probe_active_turn_with_progress(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<ActiveTurnProbe, HarnessError> {
         let deadline = Instant::now() + PROBE_HTTP_TIMEOUT;
         match self.probe_session(session, remaining_until(deadline)) {
             Ok(()) => {}
             Err(HarnessError::Unavailable(message)) if message.contains("not found") => {
-                return Ok(TurnObservation::MissingSession);
+                return Ok(ActiveTurnProbe {
+                    observation: TurnObservation::MissingSession,
+                    progress: None,
+                });
             }
             Err(error) => return Err(error),
         }
         let history = self.probe_history(session, remaining_until(deadline))?;
-        let permissions = self.permissions(session)?;
+        let permissions = self.fetch_permissions_within(session, remaining_until(deadline));
         let (questions, _questions_known) =
             self.fetch_forms_within(session, remaining_until(deadline));
+        let progress = transcript_progress_token(&history);
         let cursor = history.last().map(|message| message.message.id.clone());
-        if !permissions.is_empty() || !questions.is_empty() {
-            return Ok(TurnObservation::Waiting {
+        let observation = if !permissions.is_empty() || !questions.is_empty() {
+            TurnObservation::Waiting {
                 permissions,
                 questions,
                 cursor,
-            });
-        }
-        if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
-            return Ok(TurnObservation::Completed { result, cursor });
-        }
-        let status = self
-            .session_status
-            .lock()
-            .expect("v1 session status")
-            .get(session)
-            .copied();
-        if status.is_some_and(|state| matches!(state, SessionState::Busy | SessionState::Retry)) {
-            return Ok(TurnObservation::Active { cursor });
-        }
-        if status == Some(SessionState::Idle)
-            && super::observation::matching_prompt_index(&history, request).is_some()
-        {
-            return Ok(TurnObservation::IdleWithPrompt { cursor });
-        }
-        Ok(TurnObservation::Indeterminate {
-            reason: "turn activity is unknown and no terminal assistant message is recorded".into(),
+            }
+        } else if let Some((result, cursor)) = terminal_assistant_proof(&history, request) {
+            TurnObservation::Completed { result, cursor }
+        } else {
+            let status = self
+                .session_status
+                .lock()
+                .expect("v1 session status")
+                .get(session)
+                .copied();
+            if status.is_some_and(|state| matches!(state, SessionState::Busy | SessionState::Retry))
+            {
+                TurnObservation::Active { cursor }
+            } else if status == Some(SessionState::Idle)
+                && super::observation::matching_prompt_index(&history, request).is_some()
+            {
+                TurnObservation::IdleWithPrompt { cursor }
+            } else {
+                TurnObservation::Indeterminate {
+                    reason:
+                        "turn activity is unknown and no terminal assistant message is recorded"
+                            .into(),
+                }
+            }
+        };
+        Ok(ActiveTurnProbe {
+            observation,
+            progress,
         })
     }
 
@@ -941,7 +1173,7 @@ impl Harness for OpenCodeV1Harness {
         }
         let title = create_title(spec.title.as_deref());
         let client = self.client()?;
-        let info = self.block_on(client.create_session(title))?;
+        let info = self.block_on(client.create_session_within(title, CONTROL_HTTP_TIMEOUT))?;
         Ok(self.session_summary(info))
     }
 
@@ -957,33 +1189,23 @@ impl Harness for OpenCodeV1Harness {
 
     fn rename_session(&mut self, session: &SessionId, title: &str) -> Result<(), HarnessError> {
         let client = self.client()?;
-        self.block_on(client.rename_session(session.as_str(), title))
+        self.block_on(client.rename_session_within(session.as_str(), title, CONTROL_HTTP_TIMEOUT))
             .map(|_| ())
     }
 
     fn delete_session(&mut self, session: &SessionId) -> Result<(), HarnessError> {
         let client = self.client()?;
-        self.block_on(client.delete_session(session.as_str()))
+        self.block_on(client.delete_session_within(session.as_str(), CONTROL_HTTP_TIMEOUT))
     }
 
     fn send_prompt(&mut self, session: &SessionId, prompt: Prompt) -> Result<(), HarnessError> {
         let Prompt {
             text,
-            mut choice,
+            choice,
             background,
             attachments,
             command,
         } = prompt;
-        // a draft may carry the dsh "standard" preset; v1's catalog has
-        // build/explore/general, so an unknown name must not ride the POST
-        if let Some(agent) = choice.agent.clone()
-            && !self
-                .agents()
-                .map(|agents| agents.iter().any(|known| known.name == agent))
-                .unwrap_or(false)
-        {
-            choice.agent = None;
-        }
         if background {
             return Err(HarnessError::Unsupported("background_prompt"));
         }
@@ -998,6 +1220,12 @@ impl Harness for OpenCodeV1Harness {
         let error_session = session.clone();
         let tx = self.tx.clone();
         let send_epochs = Arc::clone(&self.send_epochs);
+        // The previous turn's cached Idle must not let a probe report
+        // IdleWithPrompt before this new turn's first SSE Busy arrives.
+        self.session_status
+            .lock()
+            .expect("v1 session status")
+            .remove(session);
         let epoch = {
             let mut epochs = send_epochs.lock().expect("send epochs");
             let slot = epochs.entry(session.clone()).or_insert(0);
@@ -1011,6 +1239,30 @@ impl Harness for OpenCodeV1Harness {
         // v1's message POST resolves only when the turn ends: send it on the
         // runtime so an approval or an interrupt can still reach this instance
         self.runtime.spawn(async move {
+            // Agent validation happens OFF the adapter lock. A draft may carry
+            // the dsh "standard" preset; v1's catalog has build/explore/general,
+            // so an unknown name is dropped — but only when the catalog pull
+            // actually answered. On fetch error/timeout keep the caller's agent.
+            let mut choice = choice;
+            if let Some(agent) = choice.agent.clone() {
+                match tokio::time::timeout(CONTROL_HTTP_TIMEOUT, client.get_agents()).await {
+                    Ok(Ok(agents)) => {
+                        if !agents.iter().any(|known| known.name == agent) {
+                            choice.agent = None;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            "agent catalog fetch failed for session {session_id}; keeping requested agent {agent}: {err:#}"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "agent catalog fetch timed out for session {session_id}; keeping requested agent {agent}"
+                        );
+                    }
+                }
+            }
             // the app's quiet connect-blip retry: a failure in the connect
             // phase never reached the server, so a re-POST cannot double-send
             let mut blips = 0u32;
@@ -1056,21 +1308,7 @@ impl Harness for OpenCodeV1Harness {
                 }
             };
             if let Err(err) = result {
-                // An interrupt bumps the epoch: the aborted POST's own failure
-                // belongs to the turn that was stopped, not to the next
-                // (steered) turn in this session.
-                let current = send_epochs
-                    .lock()
-                    .expect("send epochs")
-                    .get(&error_session)
-                    .copied();
-                if current == Some(epoch) {
-                    let _ = tx.try_send(HarnessEvent::Error {
-                        session: Some(error_session),
-                        message: format!("{err:#}"),
-                        retryable: false,
-                    });
-                }
+                emit_send_error_if_current(&tx, &send_epochs, &error_session, epoch, &err);
             }
         });
         Ok(())
@@ -1078,22 +1316,23 @@ impl Harness for OpenCodeV1Harness {
 
     fn interrupt(&mut self, session: &SessionId) -> Result<(), HarnessError> {
         let client = self.client()?;
+        // Bump the epoch and drop cached status on EVERY attempt: even a failed
+        // or timed-out abort must supersede the old turn's late POST error and
+        // must not leave a stale cached Idle trusted by probes.
+        {
+            let mut epochs = self.send_epochs.lock().expect("send epochs");
+            let slot = epochs.entry(session.clone()).or_insert(0);
+            *slot = slot.wrapping_add(1);
+        }
+        self.session_status
+            .lock()
+            .expect("v1 session status")
+            .remove(session);
         let result = self.block_on(client.abort_within(session.as_str(), ABORT_HTTP_TIMEOUT));
         if result.is_ok() {
-            // The accepted abort ends this session's current turn: its old
-            // send POST is no longer allowed to surface an error into the
-            // next turn, its pending asks are dead, and its cached live status
-            // must not keep probes reporting Active until the 20 s cancel
-            // bound.
-            let mut epoch = self.send_epochs.lock().expect("send epochs");
-            if let Some(slot) = epoch.get_mut(session) {
-                *slot = slot.wrapping_add(1);
-            }
+            // Only an accepted abort proves the old turn's pending asks are
+            // dead on the server; authoritative pulls reconcile `pending` too.
             self.pending.clear_session(session);
-            self.session_status
-                .lock()
-                .expect("v1 session status")
-                .remove(session);
         }
         result
     }
@@ -1116,7 +1355,42 @@ impl Harness for OpenCodeV1Harness {
             })
             .ok_or_else(|| HarnessError::Unavailable("pick a model before compacting".into()))?;
         let client = self.client()?;
-        self.block_on(client.compact_session(session.as_str(), &model))
+        // Compact is a long model summary: run it OFF the adapter lock and
+        // report completion via CommandOutput, guarded by the session's current
+        // send epoch so a superseded compact never lands on a newer turn.
+        let epoch = self
+            .send_epochs
+            .lock()
+            .expect("send epochs")
+            .get(session)
+            .copied()
+            .unwrap_or(0);
+        let send_epochs = Arc::clone(&self.send_epochs);
+        let tx = self.tx.clone();
+        let output_session = session.clone();
+        let session_id = session.as_str().to_string();
+        self.runtime.spawn(async move {
+            let result = client
+                .compact_session_within(&session_id, &model, COMPACT_HTTP_TIMEOUT)
+                .await;
+            let current = send_epochs
+                .lock()
+                .expect("send epochs")
+                .get(&output_session)
+                .copied()
+                .unwrap_or(0);
+            if current != epoch {
+                return;
+            }
+            let result = result
+                .map(|_| "Context compacted".to_string())
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.try_send(HarnessEvent::CommandOutput {
+                session: output_session,
+                result,
+            });
+        });
+        Ok(())
     }
 
     fn run_command(
@@ -1128,6 +1402,15 @@ impl Harness for OpenCodeV1Harness {
         let session_id = session.as_str().to_string();
         let error_session = session.clone();
         let tx = self.tx.clone();
+        let send_epochs = Arc::clone(&self.send_epochs);
+        // Start a fresh send epoch so any older POST's late failure is
+        // superseded, and only report this command's failure while it matches.
+        let epoch = {
+            let mut epochs = send_epochs.lock().expect("send epochs");
+            let slot = epochs.entry(session.clone()).or_insert(0);
+            *slot = slot.wrapping_add(1);
+            *slot
+        };
         self.runtime.spawn(async move {
             if let Err(err) = client
                 .send_command(
@@ -1141,11 +1424,7 @@ impl Harness for OpenCodeV1Harness {
                 )
                 .await
             {
-                let _ = tx.try_send(HarnessEvent::Error {
-                    session: Some(error_session),
-                    message: format!("{err:#}"),
-                    retryable: false,
-                });
+                emit_send_error_if_current(&tx, &send_epochs, &error_session, epoch, &err);
             }
         });
         Ok(())
@@ -1171,7 +1450,12 @@ impl Harness for OpenCodeV1Harness {
             PermissionDecision::Reject => "reject",
         };
         let client = self.client()?;
-        self.block_on(client.respond_permission(session.as_str(), request, response))?;
+        self.block_on(client.respond_permission_within(
+            session.as_str(),
+            request,
+            response,
+            CONTROL_HTTP_TIMEOUT,
+        ))?;
         self.pending.remove_permission(request);
         Ok(())
     }
@@ -1193,9 +1477,13 @@ impl Harness for OpenCodeV1Harness {
         let answers = form_answers(&pending, answer);
         let client = self.client()?;
         if answers.iter().all(Vec::is_empty) {
-            self.block_on(client.reject_question(&pending.id))?;
+            self.block_on(client.reject_question_within(&pending.id, CONTROL_HTTP_TIMEOUT))?;
         } else {
-            self.block_on(client.reply_question(&pending.id, &answers))?;
+            self.block_on(client.reply_question_within(
+                &pending.id,
+                &answers,
+                CONTROL_HTTP_TIMEOUT,
+            ))?;
         }
         self.pending.remove_form(form);
         Ok(())
@@ -1203,7 +1491,8 @@ impl Harness for OpenCodeV1Harness {
 
     fn diff(&mut self, session: &SessionId) -> Result<Vec<FileDiff>, HarnessError> {
         let client = self.client()?;
-        let messages = self.block_on(client.get_messages(session.as_str()))?;
+        let messages =
+            self.block_on(client.get_messages_within(session.as_str(), READ_HTTP_TIMEOUT))?;
         Ok(filediffs(messages))
     }
 
@@ -1322,6 +1611,15 @@ pub struct V1StreamState {
     parts: HashMap<String, V1StreamPart>,
 }
 
+impl V1StreamState {
+    /// Forget all folded part text on SSE attach/reconnect so deltas from a new
+    /// stream never splice onto pre-drop text. Fresh `message.part.updated`
+    /// snapshots rebuild the map.
+    pub fn clear(&mut self) {
+        self.parts.clear();
+    }
+}
+
 struct V1StreamPart {
     session: SessionId,
     message_id: String,
@@ -1341,6 +1639,26 @@ pub fn translate_stream_event(event: &Value, state: &mut V1StreamState) -> Optio
             translate_event(event)
         }
         "message.part.delta" => grow_stream_part(properties, state),
+        "message.part.removed" => {
+            if let Some(part_id) = properties
+                .get("partID")
+                .and_then(Value::as_str)
+                .or_else(|| properties.pointer("/part/id").and_then(Value::as_str))
+            {
+                state.parts.remove(part_id);
+            }
+            translate_event(event)
+        }
+        "session.deleted" => {
+            if let Some(id) = properties
+                .pointer("/info/id")
+                .and_then(Value::as_str)
+                .or_else(|| properties.get("sessionID").and_then(Value::as_str))
+            {
+                state.parts.retain(|_, part| part.session.as_str() != id);
+            }
+            translate_event(event)
+        }
         _ => translate_event(event),
     }
 }
@@ -1716,43 +2034,43 @@ fn part_event(properties: &Value) -> Option<HarnessEvent> {
     })
 }
 
-fn permission_event(properties: &Value) -> Option<HarnessEvent> {
-    let id = properties.get("id").and_then(Value::as_str)?.to_string();
-    let session = read_session(properties)?;
-    let action = properties
+fn permission_request_from_json(value: &Value) -> Option<PermissionRequest> {
+    let id = value.get("id").and_then(Value::as_str)?.to_string();
+    let session = read_session(value)?;
+    let action = value
         .get("action")
         .and_then(Value::as_str)
-        .or_else(|| properties.get("permission").and_then(Value::as_str))
+        .or_else(|| value.get("permission").and_then(Value::as_str))
         .unwrap_or("permission")
         .to_string();
-    let resources = read_strings(
-        properties
-            .get("resources")
-            .or_else(|| properties.get("patterns")),
-    );
-    let message = properties
+    let resources = read_strings(value.get("resources").or_else(|| value.get("patterns")));
+    let message = value
         .pointer("/metadata/command")
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| {
-            properties
+            value
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         });
-    let diff = properties
+    let diff = value
         .pointer("/metadata/diff")
         .and_then(Value::as_str)
         .map(str::to_string);
+    Some(PermissionRequest {
+        id,
+        session,
+        action,
+        resources,
+        message,
+        diff,
+    })
+}
+
+fn permission_event(properties: &Value) -> Option<HarnessEvent> {
     Some(HarnessEvent::PermissionAsked {
-        request: PermissionRequest {
-            id,
-            session,
-            action,
-            resources,
-            message,
-            diff,
-        },
+        request: permission_request_from_json(properties)?,
     })
 }
 
@@ -1885,14 +2203,15 @@ fn read_strings(value: Option<&Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DRAFT_TITLE, LadderStep, OpenCodeV1Harness, V1StreamState, translate_event,
+        DRAFT_TITLE, LadderStep, OpenCodeV1Harness, V1StreamState, emit_send_error_if_current,
+        is_child_warning_line, is_timeout_error, transcript_progress_token, translate_event,
         translate_stream_event,
     };
     use crate::harness::{
         Harness, HarnessConfig, HarnessError, HarnessEvent, HarnessReattach, HealthState,
-        ManagedChildIdentity, MessageRole, NewSession, PartPayload, PermissionDecision,
-        PermissionRequest, SessionId, SessionState, TaskStatus, Todo, ToolState, TurnObservation,
-        TurnObservationRequest,
+        HistoryMessage, HistoryPart, ManagedChildIdentity, MessageRole, MessageSnapshot,
+        NewSession, PartPayload, PermissionDecision, PermissionRequest, SessionId, SessionState,
+        TaskStatus, Todo, ToolSnapshot, ToolState, TurnObservation, TurnObservationRequest,
     };
     use crate::oc::{
         ApiClient, RECONNECT_INITIAL, RECONNECT_MAX, RECONNECT_MAX_ATTEMPTS, RECONNECT_RESET_AFTER,
@@ -2331,11 +2650,29 @@ mod tests {
         body: Value,
     }
 
+    struct FakeV1State {
+        sessions: Vec<Value>,
+        next_created: usize,
+        messages: Value,
+        questions: Value,
+        permissions: Value,
+        permissions_status: &'static str,
+        agents: Value,
+        agents_status: &'static str,
+        abort_status: &'static str,
+        command_status: &'static str,
+        command_delay: Duration,
+        summarize_delay: Duration,
+        summarize_status: &'static str,
+        message_status: &'static str,
+    }
+
     struct FakeV1Http {
         url: String,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
         requests: Arc<std::sync::Mutex<Vec<FakeV1Request>>>,
+        state: Arc<std::sync::Mutex<FakeV1State>>,
     }
 
     impl FakeV1Http {
@@ -2370,15 +2707,28 @@ mod tests {
             let thread_stop = Arc::clone(&stop);
             let requests = Arc::new(std::sync::Mutex::new(Vec::<FakeV1Request>::new()));
             let thread_requests = Arc::clone(&requests);
-            let thread_messages = messages.clone();
-            let thread_questions = questions.clone();
-            let thread = std::thread::spawn(move || {
-                let mut sessions = vec![json!({
+            let state = Arc::new(std::sync::Mutex::new(FakeV1State {
+                sessions: vec![json!({
                     "id": "s1",
                     "title": "Chat",
                     "time": { "created": 1, "updated": 2 }
-                })];
-                let mut next_created = 0usize;
+                })],
+                next_created: 0,
+                messages,
+                questions,
+                permissions: json!([]),
+                permissions_status: "200 OK",
+                agents: json!([]),
+                agents_status: "200 OK",
+                abort_status: "200 OK",
+                command_status: "200 OK",
+                command_delay: Duration::ZERO,
+                summarize_delay: Duration::ZERO,
+                summarize_status: "200 OK",
+                message_status: "200 OK",
+            }));
+            let thread_state = Arc::clone(&state);
+            let thread = std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
@@ -2455,46 +2805,92 @@ mod tests {
                                     path: path.clone(),
                                     body: body.clone(),
                                 });
-                            let (status, response_body) = if path.starts_with("/global/health") {
-                                ("200 OK", "{}".to_string())
-                            } else if method == "POST" && path == "/session" {
-                                next_created += 1;
-                                let id = format!("s_new_{next_created}");
-                                let title = body
-                                    .get("title")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| {
-                                        format!("New session - fake {next_created}")
+                            let (status, response_body, delay) = {
+                                let mut st = thread_state.lock().expect("fake v1 state");
+                                if path.starts_with("/global/health") {
+                                    ("200 OK", "{}".to_string(), Duration::ZERO)
+                                } else if method == "GET" && path == "/agent" {
+                                    (st.agents_status, st.agents.to_string(), Duration::ZERO)
+                                } else if method == "GET" && path.starts_with("/question") {
+                                    ("200 OK", st.questions.to_string(), Duration::ZERO)
+                                } else if method == "GET" && path == "/permission" {
+                                    (
+                                        st.permissions_status,
+                                        st.permissions.to_string(),
+                                        Duration::ZERO,
+                                    )
+                                } else if method == "POST" && path == "/session" {
+                                    st.next_created += 1;
+                                    let id = format!("s_new_{}", st.next_created);
+                                    let title = body
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| {
+                                            format!("New session - fake {}", st.next_created)
+                                        });
+                                    let session = json!({
+                                        "id": id,
+                                        "title": title,
+                                        "time": { "created": 10, "updated": 20 }
                                     });
-                                let session = json!({
-                                    "id": id,
-                                    "title": title,
-                                    "time": { "created": 10, "updated": 20 }
-                                });
-                                sessions.push(session.clone());
-                                ("200 OK", session.to_string())
-                            } else if method == "PATCH" && path.starts_with("/session/") {
-                                let id = path.trim_start_matches("/session/");
-                                let title = body.get("title").and_then(Value::as_str).unwrap_or("");
-                                match sessions.iter_mut().find(|session| {
-                                    session.get("id").and_then(Value::as_str) == Some(id)
-                                }) {
-                                    Some(session) => {
-                                        session["title"] = json!(title);
-                                        ("200 OK", session.to_string())
+                                    st.sessions.push(session.clone());
+                                    ("200 OK", session.to_string(), Duration::ZERO)
+                                } else if method == "PATCH" && path.starts_with("/session/") {
+                                    let id = path.trim_start_matches("/session/");
+                                    let title =
+                                        body.get("title").and_then(Value::as_str).unwrap_or("");
+                                    match st.sessions.iter_mut().find(|session| {
+                                        session.get("id").and_then(Value::as_str) == Some(id)
+                                    }) {
+                                        Some(session) => {
+                                            session["title"] = json!(title);
+                                            ("200 OK", session.to_string(), Duration::ZERO)
+                                        }
+                                        None => ("404 Not Found", "{}".to_string(), Duration::ZERO),
                                     }
-                                    None => ("404 Not Found", "{}".to_string()),
+                                } else if method == "POST"
+                                    && path.starts_with("/session/")
+                                    && path.ends_with("/abort")
+                                {
+                                    (st.abort_status, "{}".to_string(), Duration::ZERO)
+                                } else if method == "POST"
+                                    && path.starts_with("/session/")
+                                    && path.ends_with("/summarize")
+                                {
+                                    (st.summarize_status, "{}".to_string(), st.summarize_delay)
+                                } else if method == "POST"
+                                    && path.starts_with("/session/")
+                                    && path.ends_with("/command")
+                                {
+                                    (st.command_status, "{}".to_string(), st.command_delay)
+                                } else if method == "POST"
+                                    && path.starts_with("/session/")
+                                    && path.ends_with("/message")
+                                {
+                                    (st.message_status, "{}".to_string(), Duration::ZERO)
+                                } else if method == "POST"
+                                    && path.starts_with("/session/")
+                                    && path.contains("/permissions/")
+                                {
+                                    ("200 OK", "{}".to_string(), Duration::ZERO)
+                                } else if method == "DELETE" && path.starts_with("/session/") {
+                                    ("200 OK", "{}".to_string(), Duration::ZERO)
+                                } else if path.starts_with("/session/s1/message") {
+                                    ("200 OK", st.messages.to_string(), Duration::ZERO)
+                                } else if path.starts_with("/session") {
+                                    (
+                                        "200 OK",
+                                        Value::Array(st.sessions.clone()).to_string(),
+                                        Duration::ZERO,
+                                    )
+                                } else {
+                                    ("404 Not Found", "{}".to_string(), Duration::ZERO)
                                 }
-                            } else if path.starts_with("/session/s1/message") {
-                                ("200 OK", thread_messages.to_string())
-                            } else if path.starts_with("/session") {
-                                ("200 OK", Value::Array(sessions.clone()).to_string())
-                            } else if path.starts_with("/question") {
-                                ("200 OK", thread_questions.to_string())
-                            } else {
-                                ("404 Not Found", "{}".to_string())
                             };
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
                             let response = format!(
                                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
                                 response_body.len()
@@ -2514,11 +2910,16 @@ mod tests {
                 stop,
                 thread: Some(thread),
                 requests,
+                state,
             }
         }
 
         fn requests(&self) -> Vec<FakeV1Request> {
             self.requests.lock().expect("fake requests").clone()
+        }
+
+        fn update(&self, f: impl FnOnce(&mut FakeV1State)) {
+            f(&mut self.state.lock().expect("fake v1 state"));
         }
     }
 
@@ -2698,6 +3099,10 @@ mod tests {
             "v1 cannot prove permission absence after attach, so idle is not IdleWithPrompt: {idle:?}"
         );
 
+        // Permission pulls are authoritative for this session on 200 OK: put
+        // the pending permission on the fake server too (and locally to model
+        // SSE having already delivered it).
+        server.update(|st| st.permissions = json!([permission_json("p1", "s1")]));
         harness.pending.observe(&HarnessEvent::PermissionAsked {
             request: PermissionRequest {
                 id: "p1".into(),
@@ -2758,6 +3163,257 @@ mod tests {
                 }]
             }
         ])
+    }
+
+    fn in_progress_history(text: &str, tool_state: Option<ToolState>) -> Vec<HistoryMessage> {
+        let session = SessionId::new("s1");
+        let mut parts = vec![HistoryPart {
+            id: "part-text".into(),
+            payload: PartPayload::Text(text.into()),
+        }];
+        if let Some(state) = tool_state {
+            parts.push(HistoryPart {
+                id: "part-tool".into(),
+                payload: PartPayload::Tool(ToolSnapshot {
+                    name: "bash".into(),
+                    state,
+                    input: None,
+                    title: None,
+                    metadata: None,
+                }),
+            });
+        }
+        vec![HistoryMessage {
+            message: MessageSnapshot {
+                id: "a1".into(),
+                session,
+                role: MessageRole::Assistant,
+                created_ms: 2,
+                completed_ms: None,
+                provider: None,
+                model: None,
+                error: None,
+                tokens: None,
+                cost_micros: None,
+            },
+            parts,
+        }]
+    }
+
+    #[tokio::test]
+    async fn probe_pulled_questions_sync_runtime_asks_and_pause_stall_until_server_clears() {
+        use crate::harness::{HarnessId, HarnessRegistry, Prompt};
+        use crate::runtime::{
+            RunPromptRequest, RunState, RuntimePaths, RuntimeService, RuntimeServiceConfig,
+        };
+
+        let questions = json!([{
+            "id": "q-pull",
+            "sessionID": "s1",
+            "questions": [{
+                "question": "Proceed?",
+                "header": "Confirm",
+                "options": []
+            }]
+        }]);
+        // Server starts with NO question on /question; q-pull arrives while the
+        // event stream never delivers a `question.asked` frame.
+        let messages = json!([
+            {
+                "info": { "id": "u1", "sessionID": "s1", "role": "user", "time": { "created": 1 } },
+                "parts": [{ "id": "p1", "sessionID": "s1", "messageID": "u1", "type": "text", "text": "original prompt" }]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, json!([]));
+        let root = std::env::temp_dir().join(format!(
+            "warp-agent-v1-pull-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig {
+            directory: Some(workspace.clone()),
+            ..HarnessConfig::new("opencode")
+        });
+        harness.client = Some(ApiClient::new(&server.url));
+        harness.set_health(crate::harness::HarnessHealth::ready());
+
+        let service = RuntimeService::with_config(
+            HarnessRegistry::builtin(),
+            RuntimeServiceConfig {
+                paths: RuntimePaths::under(root.clone()),
+                probe_interval: Duration::from_millis(25),
+                run_stall_timeout: Duration::from_millis(600),
+                cancel_settle_timeout: Duration::from_millis(200),
+                ..RuntimeServiceConfig::default()
+            },
+        );
+        service
+            .register_instance(Box::new(harness))
+            .expect("pre-wired v1 adapter registers");
+        let harness_id = HarnessId::new("opencode");
+        service
+            .start_harness(&harness_id, Some(&workspace))
+            .await
+            .expect("instance starts against injected client");
+        service
+            .refresh_sessions(&harness_id, Some(&workspace))
+            .await
+            .expect("sessions refresh");
+
+        let prompt = Prompt {
+            text: "original prompt".into(),
+            ..Prompt::default()
+        };
+        let run = service
+            .submit_prompt(RunPromptRequest::follow_up(
+                harness_id.clone(),
+                Some(workspace.clone()),
+                SessionId::new("s1"),
+                prompt,
+            ))
+            .await
+            .expect("prompt submitted");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if service.get_run(&run.id).await.expect("run").sent {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prompt reached adapter");
+
+        // Missed SSE question.asked: server starts asking q-pull now.
+        server.update(|st| st.questions = questions);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let asks = service.pending_asks().await.expect("asks");
+                let record = service.get_run(&run.id).await.expect("run");
+                if asks.iter().any(|ask| ask.id == "q-pull") && record.state == RunState::Waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("probe pull surfaces question into runtime asks and Waiting state");
+
+        // Hold the question longer than the 600 ms stall window: run must not be
+        // interrupted and no /abort may be sent while a real ask is pending.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let waiting = service.get_run(&run.id).await.expect("run");
+        assert_eq!(
+            waiting.state,
+            RunState::Waiting,
+            "pull-confirmed human ask keeps run Waiting past stall window: {waiting:?}"
+        );
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|req| req.method == "POST" && req.path.ends_with("/abort")),
+            "no abort issued against a question-blocked session"
+        );
+
+        // Missed SSE question.replied: server resolves it; pull must withdraw the
+        // runtime ask and release Waiting without a restart.
+        server.update(|st| st.questions = json!([]));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let asks = service.pending_asks().await.expect("asks");
+                let record = service.get_run(&run.id).await.expect("run");
+                if !asks.iter().any(|ask| ask.id == "q-pull") && record.state != RunState::Waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("server-cleared question is withdrawn from runtime asks");
+
+        service.shutdown().await.expect("service shuts down");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_error_and_warning_lines_are_promoted_from_debug_logs() {
+        assert!(is_child_warning_line(
+            r#"{"level":"error","time":1,"message":"provider overloaded"}"#
+        ));
+        assert!(is_child_warning_line("WARN provider retry in 2000ms"));
+        assert!(is_child_warning_line("2026-12-29 ERROR upstream timeout"));
+        assert!(!is_child_warning_line("INFO listening on 127.0.0.1:4096"));
+        assert!(!is_child_warning_line("error-count: 0 healthy"));
+    }
+
+    #[test]
+    fn transcript_progress_token_tracks_fresh_transcript_progress() {
+        assert_eq!(transcript_progress_token(&[]), None);
+
+        let baseline = in_progress_history("thinking", None);
+        let same = baseline.clone();
+        assert_eq!(
+            transcript_progress_token(&baseline),
+            transcript_progress_token(&same),
+            "an unchanged transcript poll must produce the same token"
+        );
+
+        let grown = in_progress_history("thinking longer", None);
+        assert_ne!(
+            transcript_progress_token(&baseline),
+            transcript_progress_token(&grown),
+            "growing text inside the same message is fresh progress"
+        );
+
+        let pending_tool = in_progress_history("run", Some(ToolState::Pending));
+        let running_tool = in_progress_history("run", Some(ToolState::Running));
+        let finished_tool = in_progress_history(
+            "run",
+            Some(ToolState::Completed {
+                output: "ok".into(),
+            }),
+        );
+        let tokens = [
+            transcript_progress_token(&pending_tool),
+            transcript_progress_token(&running_tool),
+            transcript_progress_token(&finished_tool),
+        ];
+        assert!(tokens.iter().all(Option::is_some));
+        assert_ne!(tokens[0], tokens[1], "pending to running is progress");
+        assert_ne!(tokens[1], tokens[2], "running to completed is progress");
+        assert_ne!(tokens[0], tokens[2]);
+    }
+
+    #[test]
+    fn live_probe_reports_transcript_progress_alongside_observation() {
+        let server = FakeV1Http::start_with(completed_transcript(), json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+
+        let probe = harness
+            .probe_active_turn_with_progress(&s1, &request)
+            .expect("live probe with progress");
+        assert!(matches!(
+            probe.observation,
+            TurnObservation::Completed { .. }
+        ));
+        assert_eq!(
+            probe.observation,
+            harness.probe_active_turn(&s1, &request).unwrap()
+        );
+        assert!(
+            probe.progress.is_some(),
+            "a non-empty stored transcript yields a progress token"
+        );
     }
 
     #[test]
@@ -3155,5 +3811,667 @@ mod tests {
             Some(attachment.identity)
         );
         harness.stop().expect("adopted v1 stops");
+    }
+
+    fn test_permission(id: &str, session: &SessionId) -> PermissionRequest {
+        PermissionRequest {
+            id: id.into(),
+            session: session.clone(),
+            action: "bash".into(),
+            resources: vec!["ls".into()],
+            message: None,
+            diff: None,
+        }
+    }
+
+    fn permission_json(id: &str, session: &str) -> Value {
+        json!({
+            "id": id,
+            "sessionID": session,
+            "permission": "bash",
+            "patterns": ["ls"],
+        })
+    }
+
+    fn part_delta(part_id: &str, delta: &str) -> Value {
+        json!({
+            "type": "message.part.delta",
+            "properties": {
+                "sessionID": "ses_1",
+                "messageID": "msg_1",
+                "partID": part_id,
+                "field": "text",
+                "delta": delta,
+            },
+        })
+    }
+
+    fn part_updated(part_id: &str, text: &str) -> Value {
+        json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": "ses_1",
+                "part": {
+                    "id": part_id,
+                    "sessionID": "ses_1",
+                    "messageID": "msg_1",
+                    "type": "text",
+                    "text": text,
+                },
+            },
+        })
+    }
+
+    fn collect_events_for(
+        events: &async_channel::Receiver<HarnessEvent>,
+        window: Duration,
+    ) -> Vec<HarnessEvent> {
+        let deadline = std::time::Instant::now() + window;
+        let mut out = Vec::new();
+        while std::time::Instant::now() < deadline {
+            while let Ok(event) = events.try_recv() {
+                out.push(event);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        while let Ok(event) = events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    #[test]
+    fn v1_compact_is_non_blocking_and_emits_command_output() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.summarize_delay = Duration::from_millis(400));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let events = harness.events();
+
+        let started = std::time::Instant::now();
+        harness
+            .compact(&s1, Some("prov/model"))
+            .expect("compact accepted");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "compact must not block the adapter lock on summarize: {:?}",
+            started.elapsed()
+        );
+
+        let collected = collect_events_for(&events, Duration::from_millis(1500));
+        assert!(
+            collected.iter().any(|event| matches!(
+                event,
+                HarnessEvent::CommandOutput { session, result }
+                    if session == &s1 && result.is_ok()
+            )),
+            "compact emits a successful CommandOutput: {collected:?}"
+        );
+        for event in collected {
+            if let HarnessEvent::CommandOutput { session, result } = event {
+                assert_eq!(session, s1);
+                assert!(result.is_ok(), "compact succeeded: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn v1_compact_drops_stale_result_after_epoch_bump() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.summarize_delay = Duration::from_millis(200));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let events = harness.events();
+
+        harness
+            .compact(&s1, Some("prov/model"))
+            .expect("compact accepted");
+        {
+            let mut epochs = harness.send_epochs.lock().expect("send epochs");
+            *epochs.entry(s1.clone()).or_insert(0) += 1;
+        }
+        let collected = collect_events_for(&events, Duration::from_millis(600));
+        for event in collected {
+            assert!(
+                !matches!(event, HarnessEvent::CommandOutput { .. }),
+                "a stale compact result must not land after a newer turn started: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_send_prompt_keeps_agent_when_catalog_fetch_fails() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.agents_status = "500 Internal Server Error");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Idle);
+
+        harness
+            .send_prompt(
+                &s1,
+                crate::harness::Prompt {
+                    text: "hello".into(),
+                    choice: crate::harness::ModelChoice {
+                        agent: Some("explore".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("send accepted");
+        assert!(
+            !harness
+                .session_status
+                .lock()
+                .expect("v1 session status")
+                .contains_key(&s1),
+            "send_prompt must drop the previous turn's cached Idle status"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(request) = server
+                .requests()
+                .into_iter()
+                .find(|r| r.method == "POST" && r.path == "/session/s1/message")
+            {
+                assert_eq!(request.body.get("agent"), Some(&json!("explore")));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "message POST arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn v1_send_prompt_drops_agent_absent_from_known_catalog() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.agents = json!([{ "name": "build", "mode": "primary" }]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+
+        harness
+            .send_prompt(
+                &s1,
+                crate::harness::Prompt {
+                    text: "hello".into(),
+                    choice: crate::harness::ModelChoice {
+                        agent: Some("standard".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("send accepted");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(request) = server
+                .requests()
+                .into_iter()
+                .find(|r| r.method == "POST" && r.path == "/session/s1/message")
+            {
+                assert_eq!(request.body.get("agent"), None);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "message POST arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn v1_interrupt_bumps_epoch_and_clears_status_even_when_abort_fails() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.abort_status = "500 Internal Server Error");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness
+            .send_epochs
+            .lock()
+            .expect("send epochs")
+            .insert(s1.clone(), 7);
+        harness
+            .session_status
+            .lock()
+            .expect("v1 session status")
+            .insert(s1.clone(), SessionState::Busy);
+
+        assert!(
+            harness.interrupt(&s1).is_err(),
+            "failed abort surfaces error"
+        );
+        assert_eq!(
+            harness
+                .send_epochs
+                .lock()
+                .expect("send epochs")
+                .get(&s1)
+                .copied(),
+            Some(8),
+            "even a failed abort supersedes the old turn's send POST epoch"
+        );
+        assert!(
+            !harness
+                .session_status
+                .lock()
+                .expect("v1 session status")
+                .contains_key(&s1),
+            "a failed abort must not leave a stale cached Idle/Busy status trusted"
+        );
+    }
+
+    #[test]
+    fn v1_run_command_suppresses_error_when_epoch_superseded() {
+        let server = FakeV1Http::start();
+        server.update(|st| {
+            st.command_status = "500 Internal Server Error";
+            st.command_delay = Duration::from_millis(200);
+        });
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let events = harness.events();
+
+        harness
+            .run_command(
+                &s1,
+                crate::harness::CommandRun {
+                    name: "review".into(),
+                    text: String::new(),
+                },
+            )
+            .expect("command accepted");
+        {
+            let mut epochs = harness.send_epochs.lock().expect("send epochs");
+            *epochs.entry(s1.clone()).or_insert(0) += 1;
+        }
+        let collected = collect_events_for(&events, Duration::from_millis(600));
+        for event in collected {
+            assert!(
+                !matches!(event, HarnessEvent::Error { .. }),
+                "superseded command error must not land on the new turn: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_run_command_emits_error_for_current_epoch() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.command_status = "500 Internal Server Error");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let events = harness.events();
+
+        harness
+            .run_command(
+                &s1,
+                crate::harness::CommandRun {
+                    name: "review".into(),
+                    text: String::new(),
+                },
+            )
+            .expect("command accepted");
+        let collected = collect_events_for(&events, Duration::from_millis(1000));
+        assert!(
+            collected.iter().any(|event| matches!(
+                event,
+                HarnessEvent::Error { session, .. } if session.as_ref() == Some(&s1)
+            )),
+            "current-epoch command failure emits HarnessEvent::Error: {collected:?}"
+        );
+    }
+
+    #[test]
+    fn v1_question_pull_is_authoritative_and_emits_resolution() {
+        let server = FakeV1Http::start_with(json!([]), json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness.pending.observe(&HarnessEvent::QuestionAsked {
+            request: crate::harness::FormRequest {
+                id: "q1".into(),
+                session: s1.clone(),
+                title: "Proceed?".into(),
+                fields: Vec::new(),
+            },
+        });
+        let events = harness.events();
+
+        let forms = harness.forms(&s1).expect("forms pull");
+        assert!(
+            forms.is_empty(),
+            "server's empty question list is authoritative"
+        );
+        assert!(harness.pending.form("q1").is_none(), "local cache removed");
+        let mut saw_resolved = false;
+        while let Ok(event) = events.try_recv() {
+            if let HarnessEvent::QuestionResolved {
+                session, request, ..
+            } = event
+            {
+                assert_eq!(session.as_ref(), Some(&s1));
+                assert_eq!(request, "q1");
+                saw_resolved = true;
+            }
+        }
+        assert!(saw_resolved, "QuestionResolved emitted to runtime");
+    }
+
+    #[test]
+    fn v1_question_pull_emits_question_asked_for_discovered_form() {
+        let questions = json!([{
+            "id": "q_srv",
+            "sessionID": "s1",
+            "questions": [{ "question": "Continue?", "header": "Confirm", "options": [] }]
+        }]);
+        let server = FakeV1Http::start_with(json!([]), questions);
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let events = harness.events();
+
+        let forms = harness.forms(&s1).expect("forms pull");
+        assert_eq!(forms.len(), 1);
+        assert_eq!(forms[0].id, "q_srv");
+        let mut saw_asked = false;
+        while let Ok(event) = events.try_recv() {
+            if let HarnessEvent::QuestionAsked { request } = event {
+                assert_eq!(request.id, "q_srv");
+                saw_asked = true;
+            }
+        }
+        assert!(saw_asked, "QuestionAsked emitted to runtime");
+    }
+
+    #[test]
+    fn v1_permission_pull_discovers_and_reconciles_permissions_via_probe() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.permissions = json!([permission_json("perm_srv", "s1")]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        let events = harness.events();
+
+        let probe = harness
+            .probe_active_turn(&s1, &request)
+            .expect("probe finds server permission");
+        assert!(
+            matches!(probe, TurnObservation::Waiting { ref permissions, .. } if permissions.len() == 1 && permissions[0].id == "perm_srv"),
+            "probe must discover a permission missing from local pending: {probe:?}"
+        );
+        let mut saw_asked = false;
+        while let Ok(event) = events.try_recv() {
+            if let HarnessEvent::PermissionAsked { request } = event {
+                if request.id == "perm_srv" {
+                    saw_asked = true;
+                }
+            }
+        }
+        assert!(saw_asked, "PermissionAsked emitted to runtime");
+
+        // the server now reports no pending permissions: pull removes the stale
+        // local card and tells the runtime via PermissionReplied
+        server.update(|st| st.permissions = json!([]));
+        let _ = harness
+            .probe_active_turn(&s1, &request)
+            .expect("second probe reconciles");
+        assert!(
+            harness
+                .permissions(&s1)
+                .expect("cached permissions")
+                .is_empty(),
+            "permission omitted by server pull is dropped from local pending"
+        );
+        let mut saw_replied = false;
+        while let Ok(event) = events.try_recv() {
+            if let HarnessEvent::PermissionReplied {
+                session, request, ..
+            } = event
+            {
+                if request == "perm_srv" {
+                    assert_eq!(session.as_ref(), Some(&s1));
+                    saw_replied = true;
+                }
+            }
+        }
+        assert!(saw_replied, "PermissionReplied emitted to runtime");
+    }
+
+    #[test]
+    fn v1_permission_pull_404_falls_back_to_cache_and_latches_off() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.permissions_status = "404 Not Found");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness.pending.observe(&HarnessEvent::PermissionAsked {
+            request: test_permission("p_cached", &s1),
+        });
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+
+        for round in 0..2 {
+            let observation = harness
+                .probe_active_turn(&s1, &request)
+                .expect("probe with cache fallback");
+            assert!(
+                matches!(observation, TurnObservation::Waiting { ref permissions, .. } if permissions.len() == 1 && permissions[0].id == "p_cached"),
+                "404 pull falls back to cached pending permissions: {observation:?}"
+            );
+            let permission_gets = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.method == "GET" && r.path == "/permission")
+                .count();
+            assert_eq!(
+                permission_gets, 1,
+                "after a 404 the adapter must not re-pull /permission (round {round})"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_part_removed_and_session_deleted_forget_stream_parts() {
+        let mut state = V1StreamState::default();
+        translate_stream_event(&part_updated("prt_1", "hel"), &mut state).unwrap();
+        assert!(translate_stream_event(&part_delta("prt_1", "lo"), &mut state).is_some());
+
+        let removed = translate_stream_event(
+            &json!({
+                "type": "message.part.removed",
+                "properties": { "sessionID": "ses_1", "partID": "prt_1" }
+            }),
+            &mut state,
+        );
+        assert!(matches!(removed, Some(HarnessEvent::PartRemoved { .. })));
+        assert!(
+            translate_stream_event(&part_delta("prt_1", "more"), &mut state).is_none(),
+            "a delta for a removed part must not resurrect stale text"
+        );
+
+        translate_stream_event(&part_updated("prt_2", "a"), &mut state).unwrap();
+        translate_stream_event(&part_updated("prt_3", "b"), &mut state).unwrap();
+        let mut other = part_updated("prt_4", "c");
+        other["properties"]["part"]["sessionID"] = json!("ses_2");
+        translate_stream_event(&other, &mut state).unwrap();
+
+        let deleted = translate_stream_event(
+            &json!({
+                "type": "session.deleted",
+                "properties": { "sessionID": "ses_1", "info": { "id": "ses_1" } }
+            }),
+            &mut state,
+        );
+        assert!(matches!(deleted, Some(HarnessEvent::SessionDeleted { .. })));
+        assert!(translate_stream_event(&part_delta("prt_2", "x"), &mut state).is_none());
+        assert!(translate_stream_event(&part_delta("prt_3", "x"), &mut state).is_none());
+        assert!(
+            translate_stream_event(&part_delta("prt_4", "x"), &mut state).is_some(),
+            "another session's parts survive a session.deleted"
+        );
+    }
+
+    #[test]
+    fn v1_stream_state_clear_drops_pre_reconnect_parts() {
+        let mut state = V1StreamState::default();
+        translate_stream_event(&part_updated("prt_old", "hello"), &mut state).unwrap();
+        assert!(translate_stream_event(&part_delta("prt_old", " world"), &mut state).is_some());
+
+        state.clear();
+        assert!(
+            translate_stream_event(&part_delta("prt_old", "!"), &mut state).is_none(),
+            "after reconnect reset, a stray delta cannot splice onto pre-drop text"
+        );
+        translate_stream_event(&part_updated("prt_old", "fresh"), &mut state).unwrap();
+        let grown = translate_stream_event(&part_delta("prt_old", "!"), &mut state);
+        assert!(matches!(
+            grown,
+            Some(HarnessEvent::PartSnapshot { part }) if part.payload == PartPayload::Text("fresh!".into())
+        ));
+    }
+
+    #[test]
+    fn v1_send_error_reporting_skips_timeouts_and_superseded_epochs() {
+        use std::io::Read as _;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let timeout_err = runtime
+            .block_on(async {
+                ApiClient::new(&url)
+                    .get_messages_within("s1", Duration::from_millis(60))
+                    .await
+            })
+            .expect_err("slow server times out");
+        assert!(is_timeout_error(&timeout_err), "timeout detected in chain");
+        let status_err = anyhow::anyhow!("500 Internal Server Error");
+        assert!(!is_timeout_error(&status_err));
+
+        let s1 = SessionId::new("s1");
+        let (tx, rx) = async_channel::unbounded();
+        let mut map = std::collections::HashMap::new();
+        map.insert(s1.clone(), 3);
+        let epochs = std::sync::Mutex::new(map);
+
+        emit_send_error_if_current(&tx, &epochs, &s1, 3, &timeout_err);
+        assert!(
+            rx.try_recv().is_err(),
+            "HTTP timeout must not emit a terminal session Error event"
+        );
+
+        emit_send_error_if_current(&tx, &epochs, &s1, 2, &status_err);
+        assert!(rx.try_recv().is_err(), "stale epoch error is dropped");
+
+        emit_send_error_if_current(&tx, &epochs, &s1, 3, &status_err);
+        assert!(
+            matches!(rx.try_recv(), Ok(HarnessEvent::Error { session, .. }) if session.as_ref() == Some(&s1)),
+            "non-timeout failure on current epoch emits Error"
+        );
+    }
+
+    #[test]
+    fn v1_permission_pull_non_404_error_keeps_cache_and_retries_next_time() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.permissions_status = "500 Internal Server Error");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness.pending.observe(&HarnessEvent::PermissionAsked {
+            request: test_permission("p_cached", &s1),
+        });
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+
+        for round in [1, 2] {
+            let observation = harness
+                .probe_active_turn(&s1, &request)
+                .expect("probe falls back on 500");
+            assert!(
+                matches!(observation, TurnObservation::Waiting { .. }),
+                "500 pull error must not wipe cached pending asks"
+            );
+            let permission_gets = server
+                .requests()
+                .into_iter()
+                .filter(|r| r.method == "GET" && r.path == "/permission")
+                .count();
+            assert_eq!(
+                permission_gets, round,
+                "non-404 errors keep permission pull enabled for retry"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_observe_turn_uses_permission_pull_and_drops_missing_omitted() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.permissions = json!([permission_json("perm_obs", "s1")]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+
+        let observation = harness
+            .observe_turn(&s1, &request)
+            .expect("observe finds server permission");
+        assert!(matches!(
+            observation,
+            TurnObservation::Waiting { ref permissions, .. } if permissions.len() == 1 && permissions[0].id == "perm_obs"
+        ));
+
+        // A session-scoped filter: another session's permission must not leak in.
+        server.update(|st| st.permissions = json!([permission_json("perm_other", "s2")]));
+        let observation = harness
+            .observe_turn(&s1, &request)
+            .expect("observe reconciles omitted permission");
+        assert!(
+            !matches!(observation, TurnObservation::Waiting { ref permissions, .. } if !permissions.is_empty()),
+            "other-session or omitted permissions are not reported for s1: {observation:?}"
+        );
+    }
+
+    #[test]
+    fn v1_compact_failure_emits_failed_command_output_and_validates_input() {
+        let server = FakeV1Http::start();
+        server.update(|st| st.summarize_status = "500 Internal Server Error");
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+
+        // Invalid input (no model) fails synchronously before spawning.
+        assert!(harness.compact(&s1, None).is_err());
+
+        harness
+            .compact(&s1, Some("prov/model"))
+            .expect("compact accepted");
+        let events = harness.events();
+        let collected = collect_events_for(&events, Duration::from_millis(800));
+        assert!(
+            collected.iter().any(|event| matches!(
+                event,
+                HarnessEvent::CommandOutput { session, result }
+                    if session == &s1 && result.is_err()
+            )),
+            "compact failure emits CommandOutput with Err: {collected:?}"
+        );
     }
 }

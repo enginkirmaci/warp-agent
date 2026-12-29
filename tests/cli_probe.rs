@@ -1431,9 +1431,18 @@ fn write_read_fixture(env: &CliEnv) -> ReadFixture {
     let result_old = "FINAL_RESULT_OLD".to_string();
     let prompt_secret = "SECRET_PROMPT_TEXT".to_string();
 
-    // Runtime index: two workspaces, runtime/external/unmanaged sessions and
-    // three durable runs. The run files carry prompt text/results; door read
-    // summaries expose neither prompts nor results.
+    // Runtime index: two workspaces and runtime/external/unmanaged sessions.
+    // The three durable runs live only as run files now (the runtime ignores
+    // legacy `runs`/`idempotency` keys left by older builds). The run files
+    // carry prompt text/results; door read summaries expose neither prompts
+    // nor results.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0);
+    let created_new = now_ms - 10_000;
+    let created_mid = now_ms - 20_000;
+    let created_old = now_ms - 30_000;
     let runtime = json!({
         "schema_version": 1,
         "workspaces": [
@@ -1454,20 +1463,6 @@ fn write_read_fixture(env: &CliEnv) -> ReadFixture {
              "title": "Unmanaged chat", "running": false, "ownership": "unmanaged",
              "created_ms": 40, "updated_ms": 400}
         ],
-        "runs": [
-            {"run": "run-new", "owner": "runtime", "harness": enabled,
-             "workspace": workspace_a, "session": "chat-runtime", "state": "completed",
-             "background": false, "cancel_requested": false,
-             "created_ms": 300, "updated_ms": 310},
-            {"run": "run-mid", "owner": "runtime", "harness": enabled,
-             "workspace": workspace_b, "session": "chat-second", "state": "failed",
-             "background": false, "cancel_requested": false,
-             "created_ms": 200, "updated_ms": 250},
-            {"run": "run-old", "owner": "runtime", "harness": enabled,
-             "workspace": workspace_a, "session": "chat-runtime", "state": "completed",
-             "background": false, "cancel_requested": false,
-             "created_ms": 100, "updated_ms": 150}
-        ]
     });
     fs::write(
         agent.join("runtime.json"),
@@ -1517,8 +1512,8 @@ fn write_read_fixture(env: &CliEnv) -> ReadFixture {
         &workspace_a,
         "chat-runtime",
         "completed",
-        300,
-        310,
+        created_new,
+        created_new + 10,
         Some(&result_new),
         None,
         &format!("{prompt_secret}_NEW"),
@@ -1528,8 +1523,8 @@ fn write_read_fixture(env: &CliEnv) -> ReadFixture {
         &workspace_b,
         "chat-second",
         "failed",
-        200,
-        250,
+        created_mid,
+        created_mid + 10,
         None,
         Some("NETWORK_DOWN"),
         &format!("{prompt_secret}_MID"),
@@ -1539,8 +1534,8 @@ fn write_read_fixture(env: &CliEnv) -> ReadFixture {
         &workspace_a,
         "chat-runtime",
         "completed",
-        100,
-        150,
+        created_old,
+        created_old + 10,
         Some(&result_old),
         None,
         &format!("{prompt_secret}_OLD"),

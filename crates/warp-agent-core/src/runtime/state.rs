@@ -1,9 +1,19 @@
-//! Durable runtime state: the versioned `runtime.json` workspace/session/run
-//! index and one versioned `runs/<run-id>.json` per run, with idempotency and
-//! the T09 recovery fields T10/T11 build on. `children` is an additive,
+//! Durable runtime state: the versioned `runtime.json` workspace/session index
+//! and one versioned `runs/<run-id>.json` per run, with the T09 recovery
+//! fields T10/T11 build on. `runs/` is the single source of truth for runs:
+//! the run index and the idempotency map are derived from the run files on
+//! load and are never written into `runtime.json`. `children` is an additive,
 //! serde-default field on the current schema-1 runtime document: verified
 //! managed-child identity/endpoint/auth for active runtime instances, kept in
 //! the same private-atomic 0600 file (Debug redacts the launch credential).
+//!
+//! Run records are compact JSON. An accepted or terminal run no longer needs
+//! its prompt body for recovery, so the stored prompt is reduced to its
+//! non-secret routing metadata (choice/background) and `prompt_stripped` is
+//! set; attachments travel as base64 strings. Terminal runs are pruned after
+//! [`RUN_RETENTION_DAYS`] or past [`RUN_RETENTION_MAX_TERMINAL`] by the host,
+//! but only when their session is no longer in the runtime session index: a
+//! live (and therefore any pinned) session keeps its run records indefinitely.
 //!
 //! Loading is read-only: unsupported, corrupt, newer or missing referenced
 //! documents are never rewritten, moved or imported; each problem becomes a
@@ -14,9 +24,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::persistence::{DocumentError, read_versioned_json, write_current_versioned_json};
+use super::persistence::{
+    DocumentError, read_versioned_json, write_current_versioned_json_with_options,
+};
 use super::runs::{RunId, RunOwnership, RunRecord, RunState};
 use super::sessions::{SessionOwnership, SessionRecord};
 use super::settings::RuntimePaths;
@@ -26,6 +38,13 @@ use crate::harness::{
 };
 
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+/// How long a terminal run record stays on disk after its last update.
+pub const RUN_RETENTION_DAYS: i64 = 30;
+
+/// How many terminal run records the runs directory keeps regardless of age
+/// (the newest by `updated_ms` win). Active/nonterminal runs are never pruned.
+pub const RUN_RETENTION_MAX_TERMINAL: usize = 500;
 
 /// A normalized workspace folder the runtime uses for a session or run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,11 +352,106 @@ impl DurableChoice {
     }
 }
 
+/// Base64 (standard alphabet, padded) for attachment bytes. A JSON array of
+/// numbers (`[137, 80, ...]`) triples the stored size; a base64 string only
+/// grows it by a third. Hand-rolled so the core adds no dependency.
+pub(super) fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(first >> 2) as usize] as char);
+        out.push(TABLE[(((first & 0x03) << 4) | (second >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((second & 0x0f) << 2) | (third >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(third & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(super) fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    fn value(byte: u8) -> Result<u8, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            other => Err(format!("invalid base64 byte {other}")),
+        }
+    }
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 length is not a multiple of four".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let chunks = bytes.len() / 4;
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let three = value(chunk[0])?;
+        let four = value(chunk[1])?;
+        let pad_c = chunk[2] == b'=';
+        let pad_d = chunk[3] == b'=';
+        if pad_c && !pad_d {
+            return Err("base64 padding has the wrong shape".into());
+        }
+        if (pad_c || pad_d) && index + 1 != chunks {
+            return Err("base64 padding only belongs on the last chunk".into());
+        }
+        let c = if pad_c { 0 } else { value(chunk[2])? };
+        let d = if pad_d { 0 } else { value(chunk[3])? };
+        out.push((three << 2) | (four >> 4));
+        if !pad_c {
+            out.push((four << 4) | (c >> 2));
+        }
+        if !pad_d {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn serialize_bytes_base64<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(&base64_encode(bytes))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DurableBytes {
+    Encoded(String),
+    Legacy(Vec<u8>),
+}
+
+fn deserialize_bytes_base64<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match DurableBytes::deserialize(deserializer)? {
+        DurableBytes::Encoded(text) => base64_decode(&text).map_err(serde::de::Error::custom),
+        DurableBytes::Legacy(bytes) => Ok(bytes),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 struct DurableAttachment {
     filename: String,
     mime: String,
+    #[serde(
+        serialize_with = "serialize_bytes_base64",
+        deserialize_with = "deserialize_bytes_base64"
+    )]
     bytes: Vec<u8>,
 }
 
@@ -402,6 +516,37 @@ impl DurablePrompt {
     }
 }
 
+/// Trim the prompt body as recovery stops needing it. An accepted, still-active
+/// turn never resends its attachments, so those bytes go; the text (and a
+/// slash command's text) stays because adapter observation matches it in the
+/// recorded transcript. A terminal run is never recovered or re-sent, so its
+/// text, attachments and command text are all cleared. The routing metadata
+/// (choice, background, command name) always stays. Returns true when anything
+/// changed.
+pub(super) fn strip_consumed_prompt(record: &mut RunRecord) -> bool {
+    if !record.accepted && !record.state.is_terminal() {
+        return false;
+    }
+    let mut changed = false;
+    if !record.prompt.attachments.is_empty() {
+        record.prompt.attachments.clear();
+        changed = true;
+    }
+    if record.state.is_terminal() {
+        if !record.prompt.text.is_empty() {
+            record.prompt.text.clear();
+            changed = true;
+        }
+        if let Some(command) = &mut record.prompt.command
+            && !command.text.is_empty()
+        {
+            command.text.clear();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Stable fingerprint of the complete prompt (text, choice, attachments,
 /// command, background) used to match a recovery observation to the prompt.
 /// FNV-1a is dependency-free and stable across processes and restarts.
@@ -448,60 +593,6 @@ impl DurableNewSession {
             parent: self.parent,
             directory: self.directory,
             choice: self.choice.into_choice(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct RunIndexEntry {
-    pub(super) run: RunId,
-    pub(super) owner: RunOwnership,
-    pub(super) harness: HarnessId,
-    #[serde(default)]
-    pub(super) workspace: Option<PathBuf>,
-    #[serde(default)]
-    pub(super) session: Option<SessionId>,
-    pub(super) state: RunState,
-    #[serde(default)]
-    pub(super) background: bool,
-    #[serde(default)]
-    pub(super) cancel_requested: bool,
-    #[serde(default)]
-    pub(super) created_ms: i64,
-    #[serde(default)]
-    pub(super) updated_ms: i64,
-}
-
-impl Default for RunIndexEntry {
-    fn default() -> Self {
-        Self {
-            run: RunId::new(""),
-            owner: RunOwnership::Runtime,
-            harness: HarnessId::new(""),
-            workspace: None,
-            session: None,
-            state: RunState::Queued,
-            background: false,
-            cancel_requested: false,
-            created_ms: 0,
-            updated_ms: 0,
-        }
-    }
-}
-
-impl RunIndexEntry {
-    pub(super) fn from_record(record: &RunRecord) -> Self {
-        Self {
-            run: record.id.clone(),
-            owner: record.owner,
-            harness: record.harness.clone(),
-            workspace: record.directory.clone(),
-            session: record.session.clone(),
-            state: record.state,
-            background: record.background,
-            cancel_requested: record.cancel_requested,
-            created_ms: record.created_ms,
-            updated_ms: record.updated_ms,
         }
     }
 }
@@ -601,6 +692,10 @@ struct DurableRunFile {
     session_ownership: Option<SessionOwnership>,
     #[serde(default)]
     prompt_fingerprint: String,
+    /// True when the stored prompt body was cleared (accepted or terminal
+    /// run); the fixed fingerprint at submit time is then trusted as-is.
+    #[serde(default)]
+    prompt_stripped: bool,
     #[serde(default)]
     new_session: DurableNewSession,
     #[serde(default)]
@@ -642,6 +737,7 @@ impl Default for DurableRunFile {
             session: None,
             session_ownership: None,
             prompt_fingerprint: String::new(),
+            prompt_stripped: false,
             prompt: DurablePrompt::default(),
             new_session: DurableNewSession::default(),
             idempotency_key: None,
@@ -663,6 +759,23 @@ impl Default for DurableRunFile {
 
 impl DurableRunFile {
     fn from_record(record: &RunRecord) -> Self {
+        // Terminal records lose the whole body; accepted active records lose
+        // only their attachments (the text still identifies the turn in the
+        // transcript). If the fingerprint no longer matches the prompt in
+        // memory, the body was trimmed and the stored fingerprint is trusted.
+        let mut prompt = DurablePrompt::from_prompt(&record.prompt);
+        if record.accepted || record.state.is_terminal() {
+            prompt.attachments.clear();
+        }
+        if record.state.is_terminal() {
+            prompt.text.clear();
+            if let Some(command) = &mut prompt.command {
+                command.text.clear();
+            }
+        }
+        let fingerprint_matches = record.prompt_fingerprint.is_empty()
+            || prompt_fingerprint(&record.prompt) == record.prompt_fingerprint;
+        let stripped = record.accepted || record.state.is_terminal() || !fingerprint_matches;
         Self {
             run: record.id.clone(),
             owner: record.owner,
@@ -674,7 +787,8 @@ impl DurableRunFile {
             session: record.session.clone(),
             session_ownership: record.session_ownership,
             prompt_fingerprint: record.prompt_fingerprint.clone(),
-            prompt: DurablePrompt::from_prompt(&record.prompt),
+            prompt_stripped: stripped,
+            prompt,
             new_session: DurableNewSession::from_new_session(&record.new_session),
             idempotency_key: record.idempotency_key.clone(),
             created_ms: record.created_ms,
@@ -697,10 +811,14 @@ impl DurableRunFile {
             return Err("run record is missing its run id or harness".into());
         }
         let prompt = self.prompt.into_prompt();
-        let computed = prompt_fingerprint(&prompt);
         let prompt_fingerprint = if self.prompt_fingerprint.is_empty() {
-            computed
+            prompt_fingerprint(&prompt)
+        } else if self.prompt_stripped {
+            // The body was cleared after acceptance/settlement; the
+            // fingerprint recorded at submit time is the stable identity.
+            self.prompt_fingerprint
         } else {
+            let computed = prompt_fingerprint(&prompt);
             if self.prompt_fingerprint != computed {
                 return Err("prompt fingerprint does not match the stored prompt".into());
             }
@@ -745,8 +863,6 @@ impl DurableRunFile {
 pub(super) struct RuntimeStateFile {
     pub workspaces: Vec<WorkspaceRecord>,
     pub sessions: Vec<DurableSessionRecord>,
-    pub runs: Vec<RunIndexEntry>,
-    pub idempotency: BTreeMap<String, RunId>,
     /// Verified managed-child identities/endpoints/auth for active runtime
     /// instances. Private data; the same atomic 0600 runtime.json protects it.
     pub children: Vec<ManagedChildRecord>,
@@ -760,8 +876,6 @@ pub(super) struct RuntimeStateFile {
 struct RawRuntimeStateFile {
     workspaces: Vec<WorkspaceRecord>,
     sessions: Vec<DurableSessionRecord>,
-    runs: Vec<RunIndexEntry>,
-    idempotency: BTreeMap<String, RunId>,
     children: Option<serde_json::Value>,
 }
 
@@ -770,6 +884,9 @@ pub(super) struct LoadedJournal {
     pub state: RuntimeStateFile,
     pub sessions: Vec<SessionRecord>,
     pub runs: BTreeMap<RunId, RunRecord>,
+    /// Derived from the run files' idempotency keys; never read from
+    /// `runtime.json` anymore.
+    pub idempotency: BTreeMap<String, RunId>,
     pub diagnostics: Vec<RuntimeDiagnostic>,
 }
 
@@ -825,8 +942,9 @@ pub(super) fn merge_workspace(
 }
 
 /// Load runtime state and all valid run files without modifying or moving any
-/// document. A missing runtime.json or run file referenced only by a directory
-/// scan is normal; a missing run file named by the runtime index is reported.
+/// document. A missing runtime.json or runs directory is normal; run files are
+/// the source of truth, and the derived idempotency map is rebuilt from their
+/// stored keys (a mapping conflict is diagnosed).
 pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
     let mut state = RuntimeStateFile::default();
     let mut diagnostics = Vec::new();
@@ -836,8 +954,6 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
             state = RuntimeStateFile {
                 workspaces: raw.workspaces,
                 sessions: raw.sessions,
-                runs: raw.runs,
-                idempotency: raw.idempotency,
                 children: Vec::new(),
             };
             match raw.children {
@@ -913,32 +1029,6 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
             kind: RuntimeDiagnosticKind::Io,
             message: format!("runs directory could not be read ({error})"),
         }),
-    }
-
-    for entry in &state.runs {
-        if !runs.contains_key(&entry.run) {
-            diagnostics.push(RuntimeDiagnostic {
-                path: paths.runs_dir.join(format!("{}.json", entry.run.as_str())),
-                kind: RuntimeDiagnosticKind::MissingRun,
-                message: format!(
-                    "runtime index references run {} but its run file is missing; not imported",
-                    entry.run
-                ),
-            });
-        }
-    }
-    let indexed_runs: BTreeSet<&RunId> = state.runs.iter().map(|entry| &entry.run).collect();
-    for run in runs.values() {
-        if !indexed_runs.contains(&run.id) {
-            diagnostics.push(RuntimeDiagnostic {
-                path: run_file_path(paths, &run.id),
-                kind: RuntimeDiagnosticKind::Inconsistent,
-                message: format!(
-                    "run {} is not listed in the runtime index; imported as an orphan run and its idempotency key is rebuilt",
-                    run.id
-                ),
-            });
-        }
     }
 
     let mut sessions: BTreeMap<(HarnessId, SessionId), SessionRecord> = BTreeMap::new();
@@ -1019,22 +1109,7 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
         }
     }
 
-    let valid_runs: BTreeSet<RunId> = runs.keys().cloned().collect();
     let mut candidates: BTreeMap<String, BTreeSet<RunId>> = BTreeMap::new();
-    for (key, run) in &state.idempotency {
-        if valid_runs.contains(run) {
-            candidates
-                .entry(key.clone())
-                .or_default()
-                .insert(run.clone());
-        } else {
-            diagnostics.push(RuntimeDiagnostic {
-                path: paths.runtime_state_file.clone(),
-                kind: RuntimeDiagnosticKind::Inconsistent,
-                message: format!("idempotency key maps to missing run {run}; mapping ignored"),
-            });
-        }
-    }
     for run in runs.values() {
         if let Some(key) = &run.idempotency_key {
             match validate_idempotency_key(key) {
@@ -1075,7 +1150,7 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
                     .collect::<Vec<_>>()
                     .join(", ");
                 diagnostics.push(RuntimeDiagnostic {
-                    path: paths.runtime_state_file.clone(),
+                    path: paths.runs_dir.clone(),
                     kind: RuntimeDiagnosticKind::Inconsistent,
                     message: format!(
                         "idempotency key {key} has conflicting run mappings ({listing}); deterministic winner is {winner}"
@@ -1089,17 +1164,64 @@ pub(super) fn load_journal(paths: &RuntimePaths) -> LoadedJournal {
     }
 
     state.workspaces = workspaces.into_values().collect();
-    state.idempotency = idempotency;
     LoadedJournal {
         state,
         sessions,
         runs,
+        idempotency,
         diagnostics,
     }
 }
 
-fn run_file_path(paths: &RuntimePaths, run: &RunId) -> PathBuf {
+pub(super) fn run_file_path(paths: &RuntimePaths, run: &RunId) -> PathBuf {
     paths.runs_dir.join(format!("{}.json", run.as_str()))
+}
+
+/// Terminal runs that retention removes: orphaned runs (their session is no
+/// longer in the live session index, or they never had one) older than
+/// [`RUN_RETENTION_DAYS`] since their last update, then the oldest remaining
+/// orphaned terminal runs past [`RUN_RETENTION_MAX_TERMINAL`]. Nonterminal runs
+/// and runs whose session still exists are never selected; a record with no
+/// timestamp is only ever in the count pass.
+pub(super) fn runs_to_prune(
+    runs: &BTreeMap<RunId, RunRecord>,
+    live_sessions: &BTreeSet<(HarnessId, SessionId)>,
+    now_ms: i64,
+) -> Vec<RunId> {
+    let age_ms = RUN_RETENTION_DAYS.saturating_mul(24 * 60 * 60 * 1000);
+    let mut expired = Vec::new();
+    let mut remaining: Vec<&RunRecord> = Vec::new();
+    for record in runs.values() {
+        if !record.state.is_terminal() {
+            continue;
+        }
+        if record.session.as_ref().is_some_and(|session| {
+            live_sessions.contains(&(record.harness.clone(), session.clone()))
+        }) {
+            continue;
+        }
+        let updated = if record.updated_ms > 0 {
+            record.updated_ms
+        } else {
+            record.created_ms
+        };
+        if updated > 0 && now_ms.saturating_sub(updated) > age_ms {
+            expired.push(record.id.clone());
+        } else {
+            remaining.push(record);
+        }
+    }
+    if remaining.len() > RUN_RETENTION_MAX_TERMINAL {
+        remaining.sort_by(|left, right| {
+            let left_at = left.updated_ms.max(left.created_ms);
+            let right_at = right.updated_ms.max(right.created_ms);
+            right_at.cmp(&left_at).then_with(|| right.id.cmp(&left.id))
+        });
+        for record in &remaining[RUN_RETENTION_MAX_TERMINAL..] {
+            expired.push(record.id.clone());
+        }
+    }
+    expired
 }
 
 pub(super) fn save_run_file(paths: &RuntimePaths, record: &RunRecord) -> Result<(), String> {
@@ -1143,7 +1265,7 @@ pub(super) fn save_run_file(paths: &RuntimePaths, record: &RunRecord) -> Result<
     let file = DurableRunFile::from_record(record);
     let value = serde_json::to_value(&file)
         .map_err(|error| format!("run record could not be serialized: {error}"))?;
-    write_current_versioned_json(&path, value, true, "run record")
+    write_current_versioned_json_with_options(&path, value, true, &[], true, "run record")
 }
 
 pub(super) fn save_runtime_state(
@@ -1181,7 +1303,17 @@ pub(super) fn save_runtime_state(
     }
     let value = serde_json::to_value(state)
         .map_err(|error| format!("runtime state could not be serialized: {error}"))?;
-    write_current_versioned_json(path, value, true, "runtime state")
+    // `runs` and `idempotency` were derived indexes from older builds; drop
+    // them from the existing document so they disappear on the first save
+    // while genuine unknown keys still survive.
+    write_current_versioned_json_with_options(
+        path,
+        value,
+        true,
+        &["runs", "idempotency"],
+        false,
+        "runtime state",
+    )
 }
 
 #[cfg(test)]
@@ -1217,6 +1349,163 @@ mod tests {
             bytes: Arc::new(vec![1]),
         });
         assert_ne!(prompt_fingerprint(&base), prompt_fingerprint(&attachment));
+    }
+
+    #[test]
+    fn base64_round_trips_and_keeps_padding() {
+        for bytes in [&b""[..], &b"f"[..], &b"fo"[..], &b"foo"[..], &b"foobar"[..]] {
+            let encoded = base64_encode(bytes);
+            assert_eq!(base64_decode(&encoded).expect("decode"), bytes);
+        }
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert!(base64_decode("Zg=").is_err());
+        assert!(base64_decode("!!!!").is_err());
+    }
+
+    #[test]
+    fn consumed_prompts_lose_their_body_but_keep_routing() {
+        let prompt = Prompt {
+            text: "a long prompt".into(),
+            choice: ModelChoice {
+                model: Some("provider/model".into()),
+                agent: None,
+                variant: Some("high".into()),
+            },
+            background: true,
+            attachments: vec![Attachment {
+                filename: "a.png".into(),
+                mime: "image/png".into(),
+                bytes: Arc::new(vec![1, 2, 3]),
+            }],
+            command: Some(CommandRun {
+                name: "review".into(),
+                text: "/review all".into(),
+            }),
+        };
+        let mut record = RunRecord {
+            id: RunId::new("run_test"),
+            state: RunState::Running,
+            owner: RunOwnership::Runtime,
+            harness: HarnessId::new("h"),
+            model: None,
+            variant: None,
+            agent: None,
+            directory: None,
+            session: None,
+            session_ownership: None,
+            new_session: NewSession::default(),
+            prompt: prompt.clone(),
+            prompt_fingerprint: prompt_fingerprint(&prompt),
+            idempotency_key: None,
+            recovery_attempts: 0,
+            last_progress: None,
+            accepted: false,
+            sent: false,
+            session_created_by_run: false,
+            background: true,
+            cancel_requested: false,
+            result: None,
+            error: None,
+            created_ms: 1,
+            updated_ms: 1,
+        };
+        assert!(
+            !strip_consumed_prompt(&mut record),
+            "unaccepted run keeps its prompt"
+        );
+        record.accepted = true;
+        assert!(strip_consumed_prompt(&mut record));
+        assert_eq!(
+            record.prompt.text, "a long prompt",
+            "an accepted active turn keeps its text for transcript observation"
+        );
+        assert!(record.prompt.attachments.is_empty());
+        assert_eq!(record.prompt.choice, prompt.choice);
+        assert!(record.prompt.background);
+        assert_eq!(
+            record.prompt.command.as_ref().map(|c| c.name.as_str()),
+            Some("review")
+        );
+        assert!(
+            record
+                .prompt
+                .command
+                .as_ref()
+                .is_some_and(|c| c.text == "/review all")
+        );
+        assert!(
+            !strip_consumed_prompt(&mut record),
+            "second pass is a no-op"
+        );
+        record.state = RunState::Completed;
+        assert!(strip_consumed_prompt(&mut record));
+        assert!(record.prompt.text.is_empty());
+        assert!(
+            record
+                .prompt
+                .command
+                .as_ref()
+                .is_some_and(|c| c.text.is_empty())
+        );
+    }
+
+    #[test]
+    fn retention_prunes_only_old_or_overflowing_terminal_runs() {
+        fn record(id: &str, state: RunState, updated_ms: i64) -> RunRecord {
+            RunRecord {
+                id: RunId::new(id),
+                state,
+                owner: RunOwnership::Runtime,
+                harness: HarnessId::new("h"),
+                model: None,
+                variant: None,
+                agent: None,
+                directory: None,
+                session: None,
+                session_ownership: None,
+                new_session: NewSession::default(),
+                prompt: Prompt::default(),
+                prompt_fingerprint: String::new(),
+                idempotency_key: None,
+                recovery_attempts: 0,
+                last_progress: None,
+                accepted: false,
+                sent: false,
+                session_created_by_run: false,
+                background: false,
+                cancel_requested: false,
+                result: None,
+                error: None,
+                created_ms: updated_ms,
+                updated_ms,
+            }
+        }
+        let now = 10_000_000_000i64;
+        let day = 24 * 60 * 60 * 1000i64;
+        let mut runs = BTreeMap::new();
+        runs.insert(
+            RunId::new("old"),
+            record("old", RunState::Completed, now - 31 * day),
+        );
+        runs.insert(
+            RunId::new("fresh"),
+            record("fresh", RunState::Completed, now - day),
+        );
+        runs.insert(
+            RunId::new("active"),
+            record("active", RunState::Running, now - 100 * day),
+        );
+        let mut live_record = record("live", RunState::Completed, now - 100 * day);
+        live_record.session = Some(SessionId::new("live"));
+        runs.insert(RunId::new("live"), live_record);
+        let live_sessions: BTreeSet<(HarnessId, SessionId)> =
+            [((HarnessId::new("h"), SessionId::new("live")))]
+                .into_iter()
+                .collect();
+        let pruned = runs_to_prune(&runs, &live_sessions, now);
+        assert_eq!(pruned, vec![RunId::new("old")]);
     }
 
     #[test]

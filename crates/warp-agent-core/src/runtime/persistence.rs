@@ -208,16 +208,25 @@ fn current_document(path: &Path, label: &str) -> Result<Option<Value>, String> {
     Ok(Some(value))
 }
 
-/// Strict writer for journal documents: an existing corrupt, unsupported,
-/// unversioned or newer file is refused and left byte-identical. Only absent
-/// or current-schema documents may be written.
-pub(super) fn write_current_versioned_json(
+/// Strict writer with the two knobs the run journal needs: `compact` writes
+/// one line instead of the large pretty document, and `drop_existing_keys`
+/// removes retired derived keys from the on-disk document before unknown-key
+/// preservation merges it back, so legacy fields disappear on the first save
+/// while an older build's genuine unknown keys still survive.
+pub(super) fn write_current_versioned_json_with_options(
     path: &Path,
     mut value: Value,
     preserve_unknown: bool,
+    drop_existing_keys: &[&str],
+    compact: bool,
     label: &str,
 ) -> Result<(), String> {
-    let existing = current_document(path, label)?;
+    let mut existing = current_document(path, label)?;
+    if let Some(current) = existing.as_mut().and_then(Value::as_object_mut) {
+        for key in drop_existing_keys {
+            current.remove(*key);
+        }
+    }
     if preserve_unknown && let Some(current) = existing.as_ref().and_then(Value::as_object) {
         merge_unknown(current, &mut value);
     }
@@ -225,8 +234,13 @@ pub(super) fn write_current_versioned_json(
         .as_object_mut()
         .ok_or_else(|| format!("{label} did not serialize as an object"))?;
     object.insert(VERSION_KEY.to_string(), Value::from(CURRENT_VERSION));
-    let text = serde_json::to_string_pretty(&value)
-        .map_err(|error| format!("{label} could not be serialized: {error}"))?;
+    let text = if compact {
+        serde_json::to_string(&value)
+            .map_err(|error| format!("{label} could not be serialized: {error}"))?
+    } else {
+        serde_json::to_string_pretty(&value)
+            .map_err(|error| format!("{label} could not be serialized: {error}"))?
+    };
     write_private_atomically(path, &text).map_err(|error| format!("{label} {error}"))
 }
 

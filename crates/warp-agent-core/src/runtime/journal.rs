@@ -2,7 +2,7 @@
 //!
 //! Every durable runtime transition is prepared as a staged state change and
 //! handed to this actor as one batch. The actor writes the batch's run files
-//! first and the runtime index last, in a single ordered queue, and restores
+//! first and the workspace/session document last, in a single ordered queue, and restores
 //! any files already replaced when a later write in the batch fails. Async
 //! callers await completion before applying state/fan-out, so the service
 //! never holds its state mutex across blocking file I/O and no event, wakeup

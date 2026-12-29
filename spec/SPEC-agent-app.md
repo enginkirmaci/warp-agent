@@ -54,9 +54,10 @@ rode the agent net thread.
    second process exits, preserving folder forwarding. If the old GUI detaches
    during the forwarding race, the second process retries normal attachment
    instead of forwarding over its own attachment.
-4. The GUI owns only presentation state (`ui.json`): window geometry,
-   layout/tiles/open-chat ordering, drafts, sidebar widths/visibility, prompt
-   history, favorites/pins and other pure UI state. Runtime-owned state
+4. The GUI owns only presentation state (`ui.json` plus its append-only
+   `prompt_history.jsonl`): window geometry, layout/tiles/open-chat ordering,
+   drafts, sidebar widths/visibility, favorites/pins and other pure UI state.
+   Runtime-owned state
    (settings, workspaces/sessions existence, model cache, runs, asks) comes from
    the CLI. `ui.json`'s current schema stays; workspace/session entries in it are
    presentation intentions reconciled against the runtime snapshot, not the

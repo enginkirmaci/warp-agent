@@ -27,11 +27,30 @@ attaches to the headless host, `src/client.rs` is the protocol-4 adapter,
 
 The runtime is the single writer of `~/.warp/agent/settings.json`,
 `cache/models.json`, `runtime.json`, `runs/` and the door endpoint; the GUI
-writes only `ui.json` under `~/.warp/agent`. `~/.warp/logs` is the suite's
-shared log directory and the General workspace lives at
-`~/.warp/agent/general`. Current-schema versioned documents are the only
-supported format: an unversioned, older-schema, non-object or newer document is
-left untouched, read as defaults and named as unsupported, with no importer.
+writes only `ui.json` and `prompt_history.jsonl` under `~/.warp/agent`.
+`~/.warp/logs` is the suite's shared log directory and the General workspace
+lives at `~/.warp/agent/general`. Current-schema versioned documents are the
+only supported format: an unversioned, older-schema, non-object or newer
+document is left untouched, read as defaults and named as unsupported, with no
+importer. `runs/<run-id>.json` is the single durable source for runs: the run
+index and idempotency map are derived from the run files on load and never
+written to `runtime.json` (legacy `runs`/`idempotency` keys there are ignored
+and dropped on host start or the next state save). Run files are compact JSON with base64
+attachments; an accepted active run drops attachments but keeps the prompt
+text for transcript observation, a terminal run drops the prompt body
+(`prompt_stripped` trusts the submit-time fingerprint), and terminal runs are
+pruned after 30 days or 500 records on host start. `ui.json` carries no prompt
+history: the composer's ↑ history is the append-only, bounded
+`prompt_history.jsonl` (100 entries, 8192 chars each, 131072 total); legacy
+`prompt_history` and `deleted_sessions` keys are removed on load; drafts for
+sessions no longer referenced by any workspace and `harness_by_session` rows
+for unreferenced sessions are pruned. **Pinned sessions are exempt from every
+pruning rule**: `pins` keys are part of the load-time reference set (never
+dropped by draft/harness pruning), and run-record retention only ever selects
+orphaned terminal runs whose session is no longer in the runtime session index,
+so a live/pinned session's runs stay indefinitely. The session index itself has
+no retention rule; only an explicit delete removes a session (and clears its
+pin).
 
 ## Startup order
 
@@ -149,17 +168,32 @@ cancelled. Verified surviving managed children are adopted before the exact-shap
 reaper runs. Auto-allow follows current settings headlessly; questions are never
 auto-answered; exactly-once tool side effects are not promised. Flow's harness
 sessions and workflow gates are external to all of this. An active or reattached
-turn on an adapter with a live probe is reconciled from transcript evidence; no
-harness activity for the stall window settles it explicitly `interrupted`, and a
-cancelled run settles within the bounded wait after its interrupt even when its
-`Idle` event never arrives; an interrupt the adapter accepted settles at a
-short confirmation grace (2 s). A freshly spawned child's stale busy status is
-not an active turn; a fresh opencode v1 child with a recorded prompt and no
-unfinished tool or assistant error continues once (questions pull answered)
-instead of being interrupted. A session `running` row is cleared when its last referenced run
-settles, and a stale row referenced only by terminal or settling runs is healed
-at recovery and GUI attach; rows the harness reports busy without a run are
-left alone.
+turn on an adapter with a live probe is reconciled from transcript evidence; the
+stall window (default 180 s) counts SSE activity and fresh probe-observed
+transcript progress (never a cached Busy status alone) and pauses on human
+asks. `MissingSession` settles only after two consecutive probes. Silence past
+the window is interrupted before settling explicitly `interrupted`; a failed
+abort is retried and probe-verified within a bounded window (10 s max, capped by
+`cancel_settle_timeout`) and, if still unconfirmed, settles `interrupted` with
+an explicit turn-may-still-be-running reason. Runs settled without confirmed
+stop evidence quarantine their session (in memory) against `SessionBusy`
+follow-ups until SSE `Idle` or probe stop evidence releases it; accepted aborts
+never quarantine, and quarantined rows are skipped by running-row healing.
+Interrupts never hold `journal_gate` across HTTP, timed-out interrupt/release
+blocking closures check a validity flag after acquiring the adapter lock and
+never fire late `/abort` calls, `Busy`/`Retry` events do not spawn parallel
+cancel workers once `interrupt_issued` is set, and `IdleWithPrompt` alone does
+not confirm a turn stopped for cancel. Live probes keep running while `Waiting`
+(so server-side ask pulls still clear asks whose SSE resolution was lost) while
+the stall check stays paused. A cancelled run settles within the bounded wait
+from cancel start even when its `Idle` event never arrives; an interrupt the
+adapter accepted settles at a short confirmation grace (2 s). A freshly spawned
+child's stale busy status is not an active turn; a fresh opencode v1 child with a
+recorded prompt and no unfinished tool or assistant error continues once
+(questions pull answered) instead of being interrupted. A session `running` row
+is cleared when its last referenced run settles (excluding `settling` runs), and
+a stale row referenced only by terminal or settling runs is healed at recovery
+and GUI attach; rows the harness reports busy without a run are left alone.
 
 ## The Flow surface
 
@@ -181,6 +215,24 @@ into the typed `HarnessEvent`. The host owns every managed child and its
 reaper; the GUI never spawns or reaps a harness child, and no store code parses
 a harness format.
 
+- opencode v1 lock-held REST calls use bounded `*_within` deadlines (control
+  10 s, reads 15 s), never the 60 s default or 600 s `compact` timeout. `compact`
+  runs off-lock on the adapter runtime and reports through `CommandOutput`
+  (epoch-guarded). `send_prompt` validates `choice.agent` inside its spawned
+  task and keeps the requested agent if the catalog pull fails or times out.
+- opencode v1 `/question` and `GET /permission` pulls are authoritative on `Ok`
+  for that session: they reconcile `pending` and emit the typed `tx` ask/resolution
+  events so a missed SSE ask or reply self-heals without duplicating cards. A
+  `GET /permission` 404 latches pull off for that adapter instance and falls
+  back to cache; other pull errors never wipe `pending`. Permission error/warn
+  child lines are logged at WARN.
+- opencode v1 `/event` has a 15 s header timeout and a 90 s byte-read idle timeout
+  (server heartbeats keep quiet streams alive). `V1StreamState` clears on every
+  attach so post-reconnect deltas never splice onto pre-drop text, and part/session
+  removal prunes it. Turn POST (`/message`, `/command`) client timeouts log WARN
+  and leave settlement to probes/SSE instead of failing a possibly-running turn;
+  `interrupt` bumps `send_epochs` on every attempt and `run_command` guards
+  errors by epoch.
 - dsh's launch token is exchanged at `/connect` for a `dsh-auth-*` cookie that
   dies with its WebSocket, so every reconnect re-exchanges it.
 - dsh's title projection has two shapes (`session/list` flattens the title, a

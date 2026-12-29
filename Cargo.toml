@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent"
-version = "0.1.170"
+version = "0.1.171"
 edition = "2024"
 description = "WarpAgent — a tile-grid chat client for opencode serve, rebuilt on GPUI"
 license = "GPL-3.0"

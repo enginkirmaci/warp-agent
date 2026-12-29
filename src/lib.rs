@@ -15,6 +15,7 @@ use warp_agent_core::dsh;
 pub use warp_agent_core::{harness, oc};
 use warp_agent_core::{logging, paths};
 pub mod notices;
+mod prompt_history;
 mod services;
 mod settings;
 pub mod shortcuts;

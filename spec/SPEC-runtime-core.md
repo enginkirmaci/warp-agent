@@ -130,11 +130,18 @@ The runtime service is the only owner of:
    current schema. The model cache remains regenerable, versioned and
    current-schema-only.
 7. **Durable runtime state** — a versioned `~/.warp/agent/runtime.json` for
-   workspaces and the session index/ownership, with atomic replacement and
-   owner-only permissions. Run records (owned by turn-recovery) live under
-   `~/.warp/agent/runs/`. Unsupported/corrupt files are logged, left untouched
-   and not imported; the runtime starts without their data and `doctor`
-   reports the condition.
+   workspaces, the session index/ownership and managed-child records, with
+   atomic replacement and owner-only permissions. Run records (owned by
+   turn-recovery) live under `~/.warp/agent/runs/` and are the single source
+   of truth for runs and their idempotency keys: the derived run index and
+   idempotency map are rebuilt from those files on load and are not written to
+   `runtime.json`. Run files are compact JSON, drop attachment bytes once a
+   turn is accepted and the whole prompt body once it is terminal, and terminal
+   records are pruned after 30 days or 500 records on host start, but only
+   when their session is no longer in the runtime session index: a live (and
+   therefore every pinned) session keeps its run records indefinitely. Unsupported/
+   corrupt files are logged, left untouched and not imported; the runtime
+   starts without their data and `doctor` reports the condition.
 8. **Runtime lifecycle primitives** — single-instance admission, readiness,
    graceful shutdown of children and event consumers, and runtime status
    snapshots. The door server and CLI policy are specified separately.

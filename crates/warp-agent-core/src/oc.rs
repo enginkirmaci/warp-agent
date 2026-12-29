@@ -2051,6 +2051,15 @@ pub struct ApiClient {
     pub base_url: String,
 }
 
+/// Header deadline for the `/event` SSE attach itself: `.send()` resolves once
+/// response headers arrive, so a hung pre-attach server cannot pin the pump.
+const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Byte-level idle timeout on an attached `/event` stream. opencode emits
+/// periodic `server.heartbeat` frames, so 90 s of complete silence means a
+/// half-open connection that must drop back into the pump's reconnect ladder.
+const SSE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
 impl ApiClient {
     pub fn new(base_url: &str) -> Self {
         let stream_http = reqwest::Client::builder()
@@ -2085,6 +2094,15 @@ impl ApiClient {
     /// title: the draft placeholder is left out so opencode can auto-title the
     /// chat after its first prompt.
     pub async fn create_session(&self, title: Option<&str>) -> Result<SessionInfo> {
+        self.create_session_within(title, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn create_session_within(
+        &self,
+        title: Option<&str>,
+        timeout: Duration,
+    ) -> Result<SessionInfo> {
         let mut body = json!({});
         if let Some(title) = title {
             body["title"] = json!(title);
@@ -2093,6 +2111,7 @@ impl ApiClient {
             .rest
             .post(format!("{}/session", self.base_url))
             .json(&body)
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2169,10 +2188,21 @@ impl ApiClient {
     }
 
     pub async fn rename_session(&self, session_id: &str, title: &str) -> Result<SessionInfo> {
+        self.rename_session_within(session_id, title, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn rename_session_within(
+        &self,
+        session_id: &str,
+        title: &str,
+        timeout: Duration,
+    ) -> Result<SessionInfo> {
         let resp = self
             .rest
             .patch(format!("{}/session/{}", self.base_url, session_id))
             .json(&json!({ "title": title }))
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2180,9 +2210,15 @@ impl ApiClient {
     }
 
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+        self.delete_session_within(session_id, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn delete_session_within(&self, session_id: &str, timeout: Duration) -> Result<()> {
         let resp = self
             .rest
             .delete(format!("{}/session/{}", self.base_url, session_id))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())
@@ -2309,6 +2345,16 @@ impl ApiClient {
     /// server replaces older history with its summary. The route needs an
     /// explicit provider/model, unlike the plain message route's object shape.
     pub async fn compact_session(&self, session_id: &str, model: &str) -> Result<()> {
+        self.compact_session_within(session_id, model, Duration::from_secs(600))
+            .await
+    }
+
+    pub async fn compact_session_within(
+        &self,
+        session_id: &str,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         let (provider_id, model_id) = match model.split_once('/') {
             Some((provider, model)) => (provider, model),
             None => (model, ""),
@@ -2324,7 +2370,7 @@ impl ApiClient {
                 "modelID": model_id,
                 "auto": false,
             }))
-            .timeout(Duration::from_secs(600))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())
@@ -2336,6 +2382,17 @@ impl ApiClient {
         permission_id: &str,
         response: &str,
     ) -> Result<()> {
+        self.respond_permission_within(session_id, permission_id, response, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn respond_permission_within(
+        &self,
+        session_id: &str,
+        permission_id: &str,
+        response: &str,
+        timeout: Duration,
+    ) -> Result<()> {
         let resp = self
             .rest
             .post(format!(
@@ -2343,9 +2400,24 @@ impl ApiClient {
                 self.base_url, session_id, permission_id
             ))
             .json(&json!({ "response": response }))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())
+    }
+
+    /// Server's pending permission asks (`GET /permission`). Non-2xx statuses
+    /// (such as a 404 on older opencode builds) return `Err` so callers can
+    /// fall back to their locally tracked asks instead of wiping them.
+    pub async fn get_permissions_within(&self, timeout: Duration) -> Result<Vec<Value>> {
+        let resp = self
+            .rest
+            .get(format!("{}/permission", self.base_url))
+            .timeout(timeout)
+            .send()
+            .await?;
+        let value: Value = error_for_status(resp).await?.json().await?;
+        Ok(value.as_array().cloned().unwrap_or_default())
     }
 
     /// The server's pending question asks. The adapter's tracked set can miss
@@ -2373,29 +2445,51 @@ impl ApiClient {
     }
 
     pub async fn reply_question(&self, request_id: &str, answers: &[Vec<String>]) -> Result<()> {
+        self.reply_question_within(request_id, answers, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn reply_question_within(
+        &self,
+        request_id: &str,
+        answers: &[Vec<String>],
+        timeout: Duration,
+    ) -> Result<()> {
         let resp = self
             .rest
             .post(format!("{}/question/{}/reply", self.base_url, request_id))
             .json(&json!({ "answers": answers }))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())
     }
 
     pub async fn reject_question(&self, request_id: &str) -> Result<()> {
+        self.reject_question_within(request_id, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn reject_question_within(&self, request_id: &str, timeout: Duration) -> Result<()> {
         let resp = self
             .rest
             .post(format!("{}/question/{}/reject", self.base_url, request_id))
             .json(&json!({}))
+            .timeout(timeout)
             .send()
             .await?;
         error_for_status(resp).await.map(|_| ())
     }
 
     pub async fn get_agents(&self) -> Result<Vec<AgentInfo>> {
+        self.get_agents_within(Duration::from_secs(60)).await
+    }
+
+    pub async fn get_agents_within(&self, timeout: Duration) -> Result<Vec<AgentInfo>> {
         let resp = self
             .rest
             .get(format!("{}/agent", self.base_url))
+            .timeout(timeout)
             .send()
             .await?;
         let value: Value = error_for_status(resp).await?.json().await?;
@@ -2584,12 +2678,41 @@ impl ApiClient {
         on_attached: impl Fn(),
         stop: async_channel::Receiver<()>,
     ) -> Result<()> {
+        self.stream_events_with_idle(
+            SSE_READ_IDLE_TIMEOUT,
+            SSE_HEADER_TIMEOUT,
+            on_event,
+            on_attached,
+            stop,
+        )
+        .await
+    }
+
+    pub(crate) async fn stream_events_with_idle(
+        &self,
+        idle_timeout: Duration,
+        header_timeout: Duration,
+        on_event: impl Fn(Value),
+        on_attached: impl Fn(),
+        stop: async_channel::Receiver<()>,
+    ) -> Result<()> {
         use futures_util::StreamExt as _;
-        let resp = self
+        let send = self
             .stream_http
             .get(format!("{}/event", self.base_url))
-            .send()
-            .await?;
+            .send();
+        let resp = tokio::select! {
+            _ = stop.recv() => return Ok(()),
+            result = tokio::time::timeout(header_timeout, send) => match result {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => {
+                    return Err(anyhow!(
+                        "opencode event stream headers timed out after {header_timeout:?}"
+                    ));
+                }
+            },
+        };
         let resp = error_for_status(resp).await?;
         on_attached();
         let mut stream = resp.bytes_stream();
@@ -2597,11 +2720,16 @@ impl ApiClient {
         loop {
             tokio::select! {
                 _ = stop.recv() => return Ok(()),
-                chunk = stream.next() => {
+                chunk = tokio::time::timeout(idle_timeout, stream.next()) => {
                     match chunk {
-                        Some(Ok(bytes)) => buffer.extend_from_slice(&bytes),
-                        Some(Err(err)) => return Err(err.into()),
-                        None => return Ok(()),
+                        Ok(Some(Ok(bytes))) => buffer.extend_from_slice(&bytes),
+                        Ok(Some(Err(err))) => return Err(err.into()),
+                        Ok(None) => return Ok(()),
+                        Err(_) => {
+                            return Err(anyhow!(
+                                "opencode event stream idle for {idle_timeout:?}"
+                            ));
+                        }
                     }
                 }
             }
@@ -4292,6 +4420,254 @@ mod tests {
         windows_process::reap_orphans_for_tests(&[], &[reaped_pid]);
         wait_windows_identity_gone(&reaped_identity);
         reaped_guard.disarm();
+    }
+
+    struct SilentTcpServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SilentTcpServer {
+        /// Accepts connections and (optionally) writes `first_frame`, then holds
+        /// every socket open without sending another byte.
+        fn start(first_frame: Option<&'static str>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let url = format!("http://{}", listener.local_addr().expect("addr"));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = Arc::clone(&stop);
+            let thread = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut open = Vec::new();
+                while !thread_stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 2048];
+                            let _ = stream.read(&mut buf);
+                            if let Some(frame) = first_frame {
+                                let _ = stream.write_all(frame.as_bytes());
+                                let _ = stream.flush();
+                            }
+                            open.push(stream);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                drop(open);
+            });
+            Self {
+                url,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for SilentTcpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    #[test]
+    fn api_client_within_helpers_enforce_short_deadlines() {
+        let server = SilentTcpServer::start(None);
+        let client = ApiClient::new(&server.url);
+        let timeout = Duration::from_millis(50);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                assert!(client.create_session_within(None, timeout).await.is_err());
+                assert!(
+                    client
+                        .rename_session_within("s1", "t", timeout)
+                        .await
+                        .is_err()
+                );
+                assert!(client.delete_session_within("s1", timeout).await.is_err());
+                assert!(
+                    client
+                        .respond_permission_within("s1", "p1", "once", timeout)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    client
+                        .reply_question_within("q1", &[vec!["yes".into()]], timeout)
+                        .await
+                        .is_err()
+                );
+                assert!(client.reject_question_within("q1", timeout).await.is_err());
+                assert!(client.get_agents_within(timeout).await.is_err());
+                assert!(client.get_permissions_within(timeout).await.is_err());
+                assert!(
+                    client
+                        .compact_session_within("s1", "prov/model", timeout)
+                        .await
+                        .is_err()
+                );
+                assert!(client.list_sessions_within(timeout).await.is_err());
+                assert!(client.get_messages_within("s1", timeout).await.is_err());
+            })
+            .await
+            .expect("every _within helper must honor its short deadline, not the 60s default");
+        });
+    }
+
+    #[test]
+    fn get_permissions_within_errors_on_404_and_parses_array_on_200() {
+        let client = ApiClient::new(&health_server(
+            "404 Not Found",
+            "Content-Type: application/json\r\n",
+            "{}",
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let err = client
+                .get_permissions_within(Duration::from_secs(2))
+                .await
+                .expect_err("404 is an Err so callers keep their cache");
+            assert!(
+                format!("{err:#}").starts_with("404"),
+                "unexpected error: {err:#}"
+            );
+
+            let ok_client = ApiClient::new(&health_server(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                r#"[{"id":"p1","sessionID":"s1","permission":"bash"}]"#,
+            ));
+            let values = ok_client
+                .get_permissions_within(Duration::from_secs(2))
+                .await
+                .expect("200 permission array");
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0].get("id").and_then(Value::as_str), Some("p1"));
+        });
+    }
+
+    #[test]
+    fn sse_stream_idle_timeout_fails_silent_stream_after_attach() {
+        let server = SilentTcpServer::start(Some(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\ndata: {\"type\":\"server.connected\"}\n\n",
+        ));
+        let client = ApiClient::new(&server.url);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let attached = Arc::new(AtomicBool::new(false));
+            let attached_flag = Arc::clone(&attached);
+            let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let sink = Arc::clone(&events);
+            let (_stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.stream_events_with_idle(
+                    Duration::from_millis(80),
+                    Duration::from_secs(2),
+                    move |value| sink.lock().expect("events").push(value),
+                    move || attached_flag.store(true, Ordering::SeqCst),
+                    stop_rx,
+                ),
+            )
+            .await
+            .expect("idle stream must return before outer deadline");
+            let err = result.expect_err("silent stream after attach must error on idle");
+            assert!(
+                format!("{err:#}").contains("idle"),
+                "unexpected error: {err:#}"
+            );
+            assert!(started.elapsed() < Duration::from_millis(800));
+            assert!(attached.load(Ordering::SeqCst), "on_attached fired first");
+            assert_eq!(
+                events.lock().expect("events").len(),
+                1,
+                "first frame delivered"
+            );
+        });
+    }
+
+    #[test]
+    fn sse_stream_header_timeout_bounds_hung_pre_attach_server() {
+        let server = SilentTcpServer::start(None);
+        let client = ApiClient::new(&server.url);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let attached = Arc::new(AtomicBool::new(false));
+            let attached_flag = Arc::clone(&attached);
+            let (_stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.stream_events_with_idle(
+                    Duration::from_secs(5),
+                    Duration::from_millis(80),
+                    |_| {},
+                    move || attached_flag.store(true, Ordering::SeqCst),
+                    stop_rx,
+                ),
+            )
+            .await
+            .expect("header timeout must return before outer deadline");
+            assert!(result.is_err(), "hung headers must return an error");
+            assert!(started.elapsed() < Duration::from_millis(800));
+            assert!(!attached.load(Ordering::SeqCst), "never attached");
+        });
+    }
+
+    #[test]
+    fn sse_stream_stop_cancels_promptly_while_idle() {
+        let server = SilentTcpServer::start(Some(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\n\r\ndata: {\"type\":\"server.connected\"}\n\n",
+        ));
+        let client = ApiClient::new(&server.url);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (stop_tx, stop_rx) = async_channel::bounded::<()>(1);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let _ = stop_tx.try_send(());
+            });
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                client.stream_events_with_idle(
+                    Duration::from_secs(5),
+                    Duration::from_secs(5),
+                    |_| {},
+                    || {},
+                    stop_rx,
+                ),
+            )
+            .await
+            .expect("stop must interrupt idle wait promptly");
+            assert!(result.is_ok(), "stop is a clean stream end: {result:?}");
+            assert!(started.elapsed() < Duration::from_millis(800));
+        });
     }
 }
 

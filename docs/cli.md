@@ -229,7 +229,7 @@ non-empty `hint`. Warnings do not change the exit status; any `fail` exits 1.
 | --- | --- |
 | `settings` | `settings.json` parse, current schema and value validation |
 | `runtime_state` | `runtime.json` parse/schema through the read-only loader |
-| `run_files` | `runs/*.json` parse/schema and referenced-run integrity |
+| `run_files` | `runs/*.json` parse/schema and payload integrity; run files are the source of truth for runs and idempotency |
 | `permissions` | 0600 privacy of `ipc.token`, `runtime.json` and run files |
 | `endpoint` | endpoint files and whether a live owner speaks protocol 4 (old v3 fails; stale files warn) |
 | `harness_executables` | every enabled harness has an existing executable path |

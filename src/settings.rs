@@ -1,7 +1,10 @@
 //! ui.json (client-side chat state): pins, favorites, workspaces, drafts and
 //! window layout. It is a versioned snake_case document at the current schema;
 //! an unversioned or older-schema file is unsupported, left untouched and read
-//! as defaults.
+//! as defaults. The composer's ↑ prompt history lives beside it in
+//! `prompt_history.jsonl` (see [`crate::prompt_history`]); legacy `ui.json`
+//! keys `prompt_history` and `deleted_sessions` are migrated/removed once on
+//! load of a current-schema document.
 //!
 //! `AppSettings` and the model cache are core-owned (`warp-agent-core`); they
 //! are re-exported here so the app's existing `crate::settings::…` paths keep
@@ -16,7 +19,9 @@ use crate::harness::HarnessId;
 use crate::paths::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::Path;
 use warpui_kit_platform::config::{Error, KeyMap, Store};
+use warpui_kit_platform::io::write_atomically;
 
 /// Whether the document's schema predates this build or is not a versioned
 /// object, so the live store cannot read it.
@@ -90,17 +95,16 @@ pub struct UiState {
     pub mcp_disabled_workspaces: Vec<String>,
     /// Session id → harness wire id. A chat keeps the backend it was created
     /// with across restarts, so reopening routes to the right server.
+    ///
+    /// This map used to accumulate every session id the profile ever saw, so
+    /// [`UiState::load`] prunes it to sessions still referenced by
+    /// `workspaces` (sessions, open sessions, active session), pins,
+    /// `composer_by_session` or `drafts`; live snapshot pruning continues to
+    /// drop rows the runtime reports gone.
     pub harness_by_session: KeyMap<HarnessId>,
     /// Session id → the composer's chosen model, variant and agent. Restored
     /// when a bound chat's tile is reopened after a relaunch or reattach.
     pub composer_by_session: KeyMap<SessionComposerChoice>,
-    /// The composer's ↑ prompt history, oldest first — the newest prompt is the
-    /// last element, which is what the composer's recall reads. One global
-    /// list for every chat and workspace. Written on every send (not at quit,
-    /// so a crash keeps the last prompt), capped at the newest 100 entries and
-    /// truncated on load, so a hand-edited file cannot outgrow the memory copy.
-    #[serde(default)]
-    pub prompt_history: Vec<String>,
     /// Durable run ids whose terminal outcome was already applied to this
     /// profile: a live terminal run-state observed while attached, or a
     /// recovered-result note consumed after attach/relaunch. Oldest first,
@@ -112,12 +116,52 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// Session ids a workspace currently lists, plus every pinned session:
+    /// pins are an explicit "keep this" choice and are never subject to the
+    /// pruning rules applied to stale presentation rows.
+    fn referenced_sessions(&self) -> std::collections::BTreeSet<String> {
+        let mut referenced: std::collections::BTreeSet<String> =
+            self.pins.keys().cloned().collect();
+        for workspace in &self.workspaces {
+            referenced.extend(workspace.sessions.iter().cloned());
+            referenced.extend(workspace.open_sessions.iter().cloned());
+            if let Some(active) = &workspace.active_session {
+                referenced.insert(active.clone());
+            }
+        }
+        referenced
+    }
+
+    /// Drops drafts whose session is no longer referenced by any workspace
+    /// (deleted chats). `persist_drafts` already applies this rule on save;
+    /// doing it on load also removes stale rows written by older builds.
+    fn prune_stale_drafts(&mut self) {
+        let referenced = self.referenced_sessions();
+        self.drafts
+            .retain(|session, _| referenced.contains(session));
+    }
+
+    /// Prunes `harness_by_session` to session ids something still references:
+    /// a workspace's sessions, open sessions or active session, a composer
+    /// choice, or a draft. Live snapshot reconciliation keeps pruning rows the
+    /// runtime reports gone; this bounds the rest at load.
+    fn prune_harness_by_session(&mut self) {
+        let mut referenced = self.referenced_sessions();
+        referenced.extend(self.composer_by_session.keys().cloned());
+        referenced.extend(self.drafts.keys().cloned());
+        self.harness_by_session
+            .retain(|session, _| referenced.contains(session));
+    }
+
     pub fn load() -> Self {
         let path = AppPaths::ui_state_file();
         let store = Store::<UiState>::new(path.clone()).preserving_unknown();
         match store.load() {
             Ok(mut ui) => {
                 ui.handled_runs = bounded_handled_runs(std::mem::take(&mut ui.handled_runs));
+                ui.prune_stale_drafts();
+                ui.prune_harness_by_session();
+                migrate_legacy_prompt_history(&path);
                 ui
             }
             Err(err @ Error::Newer { .. }) => {
@@ -173,6 +217,54 @@ impl UiState {
     }
 }
 
+/// Migrates a current-schema `ui.json`'s legacy `prompt_history` into the
+/// JSONL log (only when that log is absent or has no entries) and removes the
+/// legacy/dead top-level keys `prompt_history` and `deleted_sessions`
+/// atomically, keeping every other key (unknown ones included). Called only
+/// after the kit store parsed the file as the current schema; an unsupported,
+/// newer or corrupt document is never touched.
+fn migrate_legacy_prompt_history(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut document) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(object) = document.as_object_mut() else {
+        return;
+    };
+    if let Some(legacy) = object
+        .get("prompt_history")
+        .and_then(|value| value.as_array())
+    {
+        let entries: Vec<String> = legacy
+            .iter()
+            .filter_map(|entry| entry.as_str().map(str::to_string))
+            .collect();
+        // Seed before removing the key: a crash between the two writes leaves
+        // the log populated, so the next load skips seeding and only removes.
+        crate::prompt_history::seed_from_legacy(&AppPaths::prompt_history_file(), entries);
+    }
+    let removed_history = object.remove("prompt_history").is_some();
+    let removed_deleted = object.remove("deleted_sessions").is_some();
+    if !removed_history && !removed_deleted {
+        return;
+    }
+    match serde_json::to_string_pretty(&document) {
+        Ok(text) => {
+            if let Err(err) = write_atomically(path, &text) {
+                tracing::warn!(
+                    "could not remove legacy keys from {}: {err:#}",
+                    path.display()
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!("could not rewrite {}: {err}", path.display());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct WorkspaceState {
@@ -224,7 +316,9 @@ mod tests {
     }
 
     /// A pre-versioning, older-schema or non-object ui file is unsupported, so
-    /// load reads defaults and leaves it untouched.
+    /// load reads defaults and leaves it untouched; newer or wrongly-typed
+    /// documents are left untouched too, legacy keys included. None of them
+    /// seeds the prompt-history log.
     #[test]
     fn an_unsupported_ui_file_is_ignored_and_left_untouched() {
         let _lock = lock_home();
@@ -234,6 +328,9 @@ mod tests {
         for document in [
             r#"{"Pins":{"ses_old":true},"Workspaces":[]}"#,
             r#"{"schema_version":0,"pins":{"ses_old":true}}"#,
+            r#"{"prompt_history":["unversioned"],"deleted_sessions":["s"],"pins":{}}"#,
+            r#"{"schema_version":2,"prompt_history":["newer"],"deleted_sessions":["s"]}"#,
+            r#"{"schema_version":0,"prompt_history":["older"],"deleted_sessions":["s"]}"#,
             r#"[]"#,
         ] {
             std::fs::write(&path, document).unwrap();
@@ -248,7 +345,196 @@ mod tests {
                 !path.with_extension("json.bad").exists(),
                 "an unsupported file is not moved aside"
             );
+            assert!(
+                !AppPaths::prompt_history_file().exists(),
+                "an untouched document never seeds the prompt-history log"
+            );
         }
+    }
+
+    /// A current-schema corrupt document is moved aside to `ui.json.bad` so a
+    /// later default save cannot overwrite the only surviving copy, and it
+    /// never seeds the prompt-history log.
+    #[test]
+    fn a_corrupt_ui_file_is_moved_aside_and_does_not_seed_history() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+        for document in [
+            r#"{"schema_version":1,"pins":{"ses_old":true"#,
+            r#"{"schema_version":1,"pins":"not-a-map","prompt_history":["bad"]}"#,
+        ] {
+            let bad = path.with_extension("json.bad");
+            let _ = fs::remove_file(&bad);
+            std::fs::write(&path, document).unwrap();
+
+            let ui = UiState::load();
+            assert!(ui.pins.is_empty());
+            assert!(!path.exists(), "the corrupt document is moved aside");
+            assert_eq!(
+                std::fs::read_to_string(&bad).unwrap(),
+                document,
+                "the moved copy stays byte-identical"
+            );
+            assert!(
+                !AppPaths::prompt_history_file().exists(),
+                "a corrupt document never seeds the prompt-history log"
+            );
+        }
+    }
+
+    /// A current-schema `ui.json` migrates its legacy `prompt_history` into
+    /// the JSONL log, removes `prompt_history` and `deleted_sessions`
+    /// atomically, prunes `harness_by_session` to referenced sessions, keeps
+    /// unknown keys, and its next `save()` never writes the legacy keys back.
+    #[test]
+    fn current_ui_state_migrates_history_removes_legacy_keys_and_prunes_harness_map() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        let history = AppPaths::prompt_history_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+        let oversize = "x".repeat(crate::prompt_history::PROMPT_HISTORY_ENTRY_MAX_CHARS + 1);
+        let document = serde_json::json!({
+            "schema_version": 1,
+            "pins": {"ses_PIN": true, "s_pinned": true},
+            "favorites": {"/mnt/Repo": true},
+            "workspaces": [{
+                "path": "/mnt/Repo",
+                "sessions": ["s_session"],
+                "open_sessions": ["s_open", "s_draft"],
+                "active_session": "s_active",
+                "collapsed": false
+            }],
+            "composer_by_session": {"s_composer": {"model": "m"}},
+            "drafts": {
+                "s_draft": "draft text",
+                "s_pinned": "pinned draft text",
+                "s_stale_draft": "stale"
+            },
+            "harness_by_session": {
+                "s_session": "dsh",
+                "s_open": "opencode",
+                "s_active": "dsh",
+                "s_composer": "opencode-v2",
+                "s_draft": "dsh",
+                "s_pinned": "opencode",
+                "s_stale": "opencode"
+            },
+            "deleted_sessions": ["ses_gone"],
+            "future_key": {"nested": true},
+            "prompt_history": ["one", "two", "one", oversize, "three"]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+
+        let ui = UiState::load();
+        assert_eq!(
+            ui.harness_by_session
+                .iter()
+                .map(|(session, _)| session.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "s_active",
+                "s_composer",
+                "s_draft",
+                "s_open",
+                "s_pinned",
+                "s_session"
+            ],
+            "unreferenced harness_by_session rows are pruned on load"
+        );
+        assert!(
+            !serde_json::to_string(&ui)
+                .unwrap()
+                .contains("prompt_history"),
+            "UiState no longer carries a prompt_history field"
+        );
+        assert_eq!(
+            ui.drafts.get("s_draft").map(String::as_str),
+            Some("draft text"),
+            "a referenced draft survives"
+        );
+        assert!(
+            !ui.drafts.contains_key("s_stale_draft"),
+            "a draft for a deleted session is dropped on load"
+        );
+        assert_eq!(
+            ui.drafts.get("s_pinned").map(String::as_str),
+            Some("pinned draft text"),
+            "a pinned session's draft survives even without a workspace row"
+        );
+
+        let log: Vec<String> = std::fs::read_to_string(&history)
+            .expect("read migrated log")
+            .lines()
+            .map(|line| serde_json::from_str::<String>(line).expect("json string line"))
+            .collect();
+        assert_eq!(log, vec!["two", "one", "three"]);
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(persisted.get("prompt_history").is_none());
+        assert!(persisted.get("deleted_sessions").is_none());
+        assert_eq!(persisted["pins"]["ses_PIN"], true);
+        assert_eq!(persisted["favorites"]["/mnt/Repo"], true);
+        assert_eq!(
+            persisted["future_key"],
+            serde_json::json!({"nested": true}),
+            "unknown keys survive the legacy-key cleanup"
+        );
+
+        // The kit store's unknown-key preservation must not write the legacy
+        // keys back after the cleanup removed them from the file.
+        ui.save();
+        let after_save: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after_save.get("prompt_history").is_none());
+        assert!(after_save.get("deleted_sessions").is_none());
+        assert_eq!(
+            after_save["future_key"],
+            serde_json::json!({"nested": true}),
+            "unknown keys still ride through saves"
+        );
+        assert_eq!(after_save["pins"]["ses_PIN"], true);
+        assert_eq!(after_save["favorites"]["/mnt/Repo"], true);
+        let log_after_save: Vec<String> = std::fs::read_to_string(&history)
+            .expect("read log")
+            .lines()
+            .map(|line| serde_json::from_str::<String>(line).expect("json string line"))
+            .collect();
+        assert_eq!(log_after_save, log, "saving ui.json never touches the log");
+    }
+
+    /// A non-empty prompt-history log is the source of truth, so loading a
+    /// current-schema `ui.json` that still carries legacy entries only removes
+    /// the legacy keys and leaves the log alone.
+    #[test]
+    fn a_current_log_is_not_reseeded_from_legacy_history() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        let history = AppPaths::prompt_history_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+        std::fs::write(&history, "\"existing entry\"\n").unwrap();
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"prompt_history":["legacy entry"],"deleted_sessions":["s"],"pins":{"ses_OLD":true}}"#,
+        )
+        .unwrap();
+
+        let ui = UiState::load();
+        assert_eq!(ui.pins.get("ses_OLD"), Some(&true));
+        assert_eq!(
+            std::fs::read_to_string(&history).unwrap(),
+            "\"existing entry\"\n",
+            "a non-empty log is not overwritten by legacy entries"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(persisted.get("prompt_history").is_none());
+        assert!(persisted.get("deleted_sessions").is_none());
+        assert_eq!(persisted["pins"]["ses_OLD"], true);
     }
 
     #[test]

@@ -31,7 +31,8 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// placeholders are filled one-pass by [`build_prompt`], and the no-tools
 /// suffix is appended after filling.
 ///
-/// The rules are adapted from `@y1x1n/dsh-prompt-optimizer` (MIT): the
+/// The rules are adapted from `@y1x1n/dsh-prompt-optimizer` (MIT,
+/// <https://github.com/Y1X1n/dsh-prompt-optimizer>): the
 /// five-dimension diagnosis, the structured rewrite and intent+polish
 /// strategies, the fidelity discipline and the input/output examples. Its
 /// analysis panel and streaming markers are not part of this single-answer

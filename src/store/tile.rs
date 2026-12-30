@@ -507,11 +507,21 @@ impl ChatTile {
     }
 
     fn update_context_limit(&mut self, store: &Store) {
+        let limits = store.context_limit_by_model.clone();
+        self.apply_context_limit(&limits);
+    }
+
+    /// Re-derives the context window from the model catalogue's limits for the
+    /// chat's last used model. Called when the catalogue lands after the
+    /// transcript (a restored chat), so the header readout never stays stuck
+    /// on the limit-less `N tok` form.
+    pub(super) fn apply_context_limit(&mut self, limits: &HashMap<String, i64>) {
         self.context_limit = self
             .last_used_model
             .as_ref()
-            .and_then(|key| lookup_context_limit(&store.context_limit_by_model, key))
+            .and_then(|key| lookup_context_limit(limits, key))
             .unwrap_or(0);
+        self.update_context_text();
     }
 
     fn meta_for(&self, message_id: Option<&String>) -> String {
@@ -1215,6 +1225,35 @@ mod tool_part_tests {
             tile.tasks_progress(),
             "2/4",
             "the header counts the completed and the cancelled task as done"
+        );
+    }
+}
+
+#[cfg(test)]
+mod context_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_model_catalog_unlocks_the_context_percentage() {
+        let mut tile = ChatTile::new("t1".to_string(), None, None, None);
+        tile.last_used_model = Some("anthropic/claude-late".to_string());
+        tile.tokens_by_message.insert("m1".into(), 100_000);
+        tile.token_order.push("m1".into());
+
+        let mut empty_limits = HashMap::new();
+        tile.apply_context_limit(&empty_limits);
+        assert_eq!(tile.context_text.as_deref(), Some("100.0k tok"));
+
+        empty_limits.insert("anthropic/claude-late".to_string(), 200_000);
+        tile.apply_context_limit(&empty_limits);
+        assert_eq!(tile.context_limit, 200_000);
+        assert!((tile.context_frac - 0.5).abs() < 0.001);
+        assert!(
+            tile.context_text
+                .as_deref()
+                .is_some_and(|text| text.starts_with("50%")),
+            "the readout carries the percentage once the limit is known: {:?}",
+            tile.context_text
         );
     }
 }

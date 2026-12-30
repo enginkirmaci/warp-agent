@@ -403,6 +403,10 @@ pub struct Store {
 
     pub open_tiles: Vec<ChatTile>,
     pub focused_tile: Option<String>, // tile key
+    /// Monotonic counter claimed whenever a tile or window popover opens:
+    /// tiles compare it against the epoch they last saw so one popover opening
+    /// closes every other tile's picker/flyout.
+    pub overlay_epoch: u64,
 
     pub is_server_running: bool,
     pub auto_allow: bool,
@@ -909,6 +913,7 @@ impl Store {
             running_agents: Vec::new(),
             open_tiles: Vec::new(),
             focused_tile: None,
+            overlay_epoch: 0,
             is_server_running: false,
             auto_allow,
             is_settings_open: false,
@@ -1762,6 +1767,12 @@ impl Store {
 
     pub fn tile_by_key(&self, key: &str) -> Option<&ChatTile> {
         self.open_tiles.iter().find(|t| t.key == key)
+    }
+
+    /// Claims a new popover-opening epoch so sibling tiles' overlays close.
+    pub fn claim_overlay_epoch(&mut self) -> u64 {
+        self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
+        self.overlay_epoch
     }
 
     pub fn tile_by_key_mut(&mut self, key: &str) -> Option<&mut ChatTile> {

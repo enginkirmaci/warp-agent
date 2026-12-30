@@ -91,18 +91,19 @@ const FLYOUT_AGENT_CAP: usize = 12;
 pub enum TileDensity {
     #[default]
     Full,
-    /// Under 560: the context readout drops its percentage and keeps the
-    /// numbers; the message meta line drops the token flow and keeps the time.
+    /// Under 560: the context readout keeps its percentage and the used
+    /// tokens but drops the window limit; the message meta line drops the
+    /// token flow and keeps the time; the harness pill keeps only its spark.
     Compact,
-    /// Under 440: the variant pill gives up its word and keeps the gauge, the
-    /// harness pill keeps only the spark, and the composer's toggles stop
-    /// naming themselves.
+    /// Under 440: the agent pill keeps only its glyph, the composer's toggles
+    /// stop naming themselves, and the harness is a glyph alone. The model
+    /// and the effort are what a reply is made of, so they keep their words.
     Tight,
     /// Under 350: the head's state word gives way to its glyph alone, the
-    /// composer's pill row drops the variant (a gauge with no word is a
-    /// mystery at this width), and an offer stops offering *Always* — Allow
-    /// and Deny are the two answers a person owes it, and the third is the
-    /// one a narrow card cannot pay for.
+    /// model pill gives way to its glyph alone (the effort still names its
+    /// tier), and an offer stops offering *Always* — Allow and Deny are the
+    /// two answers a person owes it, and the third is the one a narrow card
+    /// cannot pay for.
     Narrow,
 }
 
@@ -152,6 +153,42 @@ impl TileDensity {
     /// first, and the two that shape the answer never do.
     pub fn harness_word(self) -> bool {
         matches!(self, TileDensity::Full)
+    }
+
+    /// Whether a composer pill prints its dropdown chevron. Below `Compact`
+    /// the row is a budget of controls, not badges: the chevron is the first
+    /// thing a model/agent/variant chip gives up so its word (or the Send
+    /// button beside it) stays whole.
+    pub fn pill_chevron(self) -> bool {
+        matches!(self, TileDensity::Full | TileDensity::Compact)
+    }
+
+    /// Whether the effort pill keeps its gauge glyph. The word is what says
+    /// `high`; the gauge is decoration that loses to it below `Compact`.
+    pub fn variant_gauge(self) -> bool {
+        matches!(self, TileDensity::Full | TileDensity::Compact)
+    }
+
+    /// Whether **the model** pill names itself.
+    ///
+    /// The model and the effort shape every reply, so both keep their words
+    /// from `Tight` up — a multi-tile grid is what draws `Tight` panes, and a
+    /// model that vanished behind an icon there left a person unable to tell
+    /// which model any tile was set to. Only `Narrow` keeps a glyph alone,
+    /// and its accessible name and tooltip still say the model.
+    pub fn model_word(self) -> bool {
+        !matches!(self, TileDensity::Narrow)
+    }
+
+    /// The model pill's floor while it carries a word. A `Narrow` pane has no
+    /// word to protect; `Tight` is the running multi-tile row where the word
+    /// must yield to the effort and the Stop/Send pair.
+    pub fn model_floor(self) -> f32 {
+        if matches!(self, TileDensity::Tight) {
+            36.
+        } else {
+            56.
+        }
     }
 
     /// Whether the **agent** pill names itself.
@@ -273,10 +310,10 @@ use crate::ui::markdown::{HostMenu, render_markdown};
 use crate::ui::tooltip::tip;
 use gpui::prelude::*;
 use gpui::{
-    AccessibleAction, Animation, AnimationExt as _, App, Bounds, Context, Entity, FocusHandle,
-    Focusable, FollowMode, ImageFormat, ListAlignment, ListOffset, ListState, MouseButton, Pixels,
-    Render, Role, ScrollHandle, SharedString, Toggled, Window, actions, canvas, div, img, list, px,
-    relative,
+    AccessibleAction, Anchor, Animation, AnimationExt as _, App, Bounds, Context, Entity,
+    FocusHandle, Focusable, FollowMode, ImageFormat, ListAlignment, ListOffset, ListState,
+    MouseButton, Pixels, Render, Role, ScrollHandle, SharedString, Toggled, Window, actions,
+    anchored, canvas, deferred, div, img, list, px, relative,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::input::{
@@ -551,9 +588,11 @@ pub struct TileView {
     /// per PickerKind) so a dropdown opens against its own pill instead of
     /// the tile's corner
     pill_bounds: [std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>; 3],
-    /// where the open variant/agent dropdown sits in the tile: its left edge
-    /// and the distance from the tile's bottom to its bottom edge
-    picker_placement: Option<(Pixels, Pixels)>,
+    /// Window-space bounds of the pill that owns the open picker: the card
+    /// anchors to this pill in a window-level layer, not to the tile corner.
+    picker_trigger: Option<Bounds<Pixels>>,
+    /// The `Store::overlay_epoch` this view last synced with.
+    seen_overlay_epoch: u64,
     composer: Entity<TextareaState>,
     /// The placeholder the composer currently shows, mirrored for probes and
     /// re-synced in render when the sole-harness rule changes it.
@@ -580,6 +619,10 @@ pub struct TileView {
     /// (see SuggestMenu below)
     suggest: Entity<SuggestMenu>,
     flyout_open: bool,
+    /// Last frame's `flyout_open`: when the card transitions closed -> open,
+    /// its scroll position resets to the top instead of reusing the previous
+    /// session's offset.
+    flyout_was_open: bool,
     /// Whether the queue strip shows every queued message. Collapsed it is one
     /// line that says how many wait; the strip sits between the transcript and
     /// the composer, so a long queue open by default spends the one part of the
@@ -1040,6 +1083,27 @@ impl TileView {
         self.flyout_open = open;
     }
 
+    #[doc(hidden)]
+    pub fn pill_center_for_probe(&self, which: &str) -> Option<gpui::Point<Pixels>> {
+        let ix = match which {
+            "model" => PickerKind::Model as usize,
+            "variant" => PickerKind::Variant as usize,
+            "agent" => PickerKind::Agent as usize,
+            _ => return None,
+        };
+        self.pill_bounds[ix].get().map(|bounds| bounds.center())
+    }
+
+    #[doc(hidden)]
+    pub fn picker_is_open_for_probe(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn flyout_is_open_for_probe(&self) -> bool {
+        self.flyout_open
+    }
+
     /// Opens a transcript fold by its key (`<item>:details`, `<item>:diff`,
     /// an item id for a reasoning fold), for the folds' alignment probe.
     #[doc(hidden)]
@@ -1256,11 +1320,64 @@ fn wheel_step(event: &gpui::ScrollEvent) -> i32 {
     }
 }
 
+/// What the header's context readout prints at a density.
+///
+/// The percentage is the one number a person scans for — how full the window
+/// is — so the ladder keeps it longest: `Full` prints percentage, used and
+/// limit; `Compact` drops the limit; `Tight` and `Narrow` keep the bare
+/// percentage. A chat whose model has no known limit has no percentage to
+/// print, so its `N tok` form stays (shortened below `Compact`).
+fn context_readout_text(ctx: &str, density: TileDensity) -> String {
+    let Some((percent, detail)) = ctx.split_once(" · ") else {
+        return match density {
+            TileDensity::Full | TileDensity::Compact => ctx.to_string(),
+            TileDensity::Tight | TileDensity::Narrow => ctx.trim_end_matches(" tok").to_string(),
+        };
+    };
+    let used = detail
+        .split_once(" / ")
+        .map_or(detail, |(used, _limit)| used);
+    match density {
+        TileDensity::Full => ctx.to_string(),
+        TileDensity::Compact => format!("{percent} · {used}"),
+        TileDensity::Tight | TileDensity::Narrow => percent.to_string(),
+    }
+}
+
+/// Mounts a composer popover in a window-sized deferred layer.
+///
+/// The tile clips its own children (`overflow_hidden`), so a dropdown drawn
+/// inside it lost its top above the tile's edge in short grid tiles. A deferred
+/// child paints after the whole tree with no ancestor clip mask; placing the
+/// wrapper back at the window origin makes its full-window click-outside
+/// catcher cover the whole window rather than one tile.
+fn popup_window_host(
+    origin: (f32, f32, f32, f32),
+    viewport: gpui::Size<Pixels>,
+    child: gpui::AnyElement,
+) -> gpui::AnyElement {
+    let (x, y, _, _) = origin;
+    deferred(
+        div()
+            .absolute()
+            .left(px(-x))
+            .top(px(-y))
+            .w(viewport.width)
+            .h(viewport.height)
+            .child(child),
+    )
+    .into_any_element()
+}
+
 /// Miniature context-usage gauge: a ring of dots whose arc fills clockwise
-/// from 12 o'clock in proportion to the context window consumed. Green below
-/// 60%, amber below 85%, salmon at the danger line. Absolutely-positioned dot
-/// divs, not canvas — the canvas variant painted with its bounds shifted by
+/// from 12 o'clock in proportion to the context window consumed. Neutral
+/// below 60%, amber below 85%, salmon at the danger line. Absolutely-positioned
+/// dot divs, not canvas — the canvas variant painted with its bounds shifted by
 /// half the container, floating the ring high beside the header text.
+///
+/// The dots are spaced to read as dots rather than one blurred ring: 14 dots
+/// of 2 px on a 7 px radius leave a visible gap between neighbours, so the
+/// filled arc and the empty track stay distinguishable at 16 px.
 fn context_ring(frac: f32) -> gpui::AnyElement {
     let frac = frac.clamp(0., 1.);
     let filled_color = if frac >= 0.85 {
@@ -1271,10 +1388,10 @@ fn context_ring(frac: f32) -> gpui::AnyElement {
         theme::text_dim()
     };
     let track_color = theme::line_strong();
-    let dot = 2.6_f32;
+    let dot = 2.0_f32;
     let ring_size = 16.0_f32;
     let radius = (ring_size - dot) / 2.;
-    let segments = 28;
+    let segments = 14;
     let mut ring = div().relative().flex_shrink_0().size(px(ring_size));
     for i in 0..segments {
         let phase = i as f32 / segments as f32;
@@ -1631,7 +1748,8 @@ impl TileView {
             menu: None,
             origin: std::rc::Rc::new(std::cell::Cell::new((0., 0., 0., 0.))),
             pill_bounds: std::array::from_fn(|_| std::rc::Rc::new(std::cell::Cell::new(None))),
-            picker_placement: None,
+            picker_trigger: None,
+            seen_overlay_epoch: 0,
             composer,
             composer_placeholder: placeholder,
             composer_field,
@@ -1642,6 +1760,7 @@ impl TileView {
             last_composer_text: String::new(),
             suggest,
             flyout_open: false,
+            flyout_was_open: false,
             queue_open: false,
             flyout_scroll: ScrollHandle::default(),
             density: TileDensity::default(),
@@ -1655,28 +1774,46 @@ impl TileView {
         }
     }
 
-    /// The pill's and the tile's window bounds: what a dropdown needs to
-    /// open against its own pill. Both come from the last painted frame.
-    fn picker_bounds(&self, kind: PickerKind) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
-        let trigger = self.pill_bounds[kind as usize].get()?;
-        let (x, y, w, h) = self.origin.get();
-        if w <= 0. || h <= 0. {
-            return None;
-        }
-        Some((
-            trigger,
-            Bounds {
-                origin: gpui::point(px(x), px(y)),
-                size: gpui::size(px(w), px(h)),
-            },
-        ))
+    /// The pill's own window bounds: the trigger a composer dropdown opens
+    /// against, from the last painted frame.
+    fn picker_trigger_bounds(&self, kind: PickerKind) -> Option<Bounds<Pixels>> {
+        self.pill_bounds[kind as usize].get()
     }
 
-    /// Where a dropdown opens for `kind`: left-aligned with its pill, just
-    /// above it, kept inside the tile.
-    fn picker_anchor(&self, kind: PickerKind) -> Option<(Pixels, Pixels)> {
-        self.picker_bounds(kind)
-            .map(|(trigger, host)| warpui_kit_picker::composer_placement(trigger, host))
+    /// The anchor pair the shared model picker takes: its trigger and a
+    /// window-sized host. `composer_placement` anchors the card above
+    /// `trigger.top` inside `host`; when a top-row tile is too short for the
+    /// card above the pill, a synthetic trigger top past the pill's bottom
+    /// makes the picker open downward instead of above the window edge.
+    fn model_picker_anchor(
+        &self,
+        kind: PickerKind,
+        window: &Window,
+    ) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        const MODEL_CARD_HEIGHT: f32 = 292.;
+        const GAP: f32 = 8.;
+        const EDGE: f32 = 8.;
+        let trigger = self.picker_trigger_bounds(kind)?;
+        let viewport = window.viewport_size();
+        let host = Bounds {
+            origin: gpui::point(px(0.), px(0.)),
+            size: viewport,
+        };
+        let above = (trigger.top() - px(EDGE)).as_f32();
+        let below = (viewport.height - trigger.bottom() - px(EDGE)).as_f32();
+        let anchor = if above < MODEL_CARD_HEIGHT && below > above {
+            // composer_placement returns `host.bottom - trigger.top + GAP`;
+            // moving the trigger top this far past the pill's bottom leaves
+            // the card GAP under the pill and grows downward from there.
+            let synthetic_top = trigger.bottom() + px(MODEL_CARD_HEIGHT + 2. * GAP);
+            Bounds {
+                origin: gpui::point(trigger.origin.x, synthetic_top),
+                size: trigger.size,
+            }
+        } else {
+            trigger
+        };
+        Some((anchor, host))
     }
 
     /// Window click position → tile-local menu anchor, kept inside the tile.
@@ -3801,6 +3938,7 @@ struct TileSnap {
     density: TileDensity,
     /// The same measure on the tile's height.
     room: TileRoom,
+    overlay_epoch: u64,
     allow_on: bool,
     /// MCP toggle: any servers configured for the tile's workspace, and
     /// whether the toggle currently keeps them enabled
@@ -3915,13 +4053,7 @@ impl TileView {
         // the context readout: the ring and its numbers, pinned as the tile's
         // rightmost fact — independent of the running state and of whether
         // the tasks/agents toggle is present
-        let readout_text = if snap.density == TileDensity::Full {
-            snap.ctx.as_str()
-        } else {
-            snap.ctx
-                .split_once(" · ")
-                .map_or(snap.ctx.as_str(), |(_, numbers)| numbers)
-        };
+        let readout_text = context_readout_text(&snap.ctx, snap.density);
         let readout = div()
             .flex()
             .flex_shrink_1()
@@ -3955,13 +4087,16 @@ impl TileView {
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::raised()))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.flyout_open {
+                                this.claim_overlay(cx);
+                            }
                             this.flyout_open = !this.flyout_open;
                             cx.notify();
                         })),
                     "Tasks & agents",
                 )
                 .child(crate::ui::icon(
-                    "icons/icon-expand.svg",
+                    "icons/icon-task.svg",
                     px(fonts.icon_small),
                     theme::text_dim(),
                 )),
@@ -4953,120 +5088,145 @@ impl TileView {
                 })
                 .when(!snap.density.agent_word(), |d| {
                     d.child(crate::ui::icon(
-                        "icons/icon-kebab.svg",
+                        "icons/icon-agent.svg",
                         px(fonts.icon_tiny),
                         theme::text_muted(),
                     ))
                 })
-                .child(crate::ui::icon(
-                    "icons/icon-chevron-down.svg",
-                    px(fonts.icon_tiny),
-                    theme::text_muted(),
-                )),
+                .when(
+                    snap.density.pill_chevron() || snap.density.agent_word(),
+                    |d| {
+                        d.child(crate::ui::icon(
+                            "icons/icon-chevron-down.svg",
+                            px(fonts.icon_tiny),
+                            theme::text_muted(),
+                        ))
+                    },
+                ),
             );
         }
-        pills = pills
-            .child(
-                tip(
-                    div()
-                        .id("pill-model")
-                        .debug_selector(|| "pill-model".into())
-                        // **The one pill that gives way.** The model's label is
-                        // the longest thing on the row and it is a family name
-                        // a person reads once; the effort beside it is the fact
-                        // that changes per reply. So the model shrinks (down to
-                        // its own floor) and the effort never does — measured:
-                        // three unshrinkable pills ask for 405 px of a 302 px
-                        // row, and the two that must survive are here and in the
-                        // variant.
-                        .flex_shrink_1()
-                        // The floor is what keeps a bare glyph readable, and a
-                        // row of 301 px cannot pay it: the label is already a
-                        // glyph by now (`harness_word`), so it has nothing to
-                        // protect.
-                        .when(snap.density.harness_word(), |d| d.min_w(px(56.)))
-                        .role(Role::ComboBox)
-                        .aria_label("Model")
-                        .aria_value(SharedString::from(
-                            if snap.selected_model_short.is_empty() {
-                                crate::store::DEFAULT_MODEL_ENTRY
-                            } else {
-                                snap.selected_model_short.as_str()
-                            },
-                        ))
-                        .aria_expanded(matches!(self.picker, Some(PickerKind::Model)))
-                        .flex()
-                        .items_center()
-                        // A glyph needs neither the word's gap nor a pill's
-                        // padding: at this width the model is an icon, and 24
-                        // px of air around an icon is the width the effort
-                        // loses.
-                        .when(snap.density.harness_word(), |d| d.gap_1().px_1p5())
-                        .when(!snap.density.harness_word(), |d| d.px_1())
-                        .h(px(PILL_HEIGHT))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(theme::text())
-                        .hover(|s| s.bg(theme::raised()).text_color(accent_text)),
-                    "Model",
-                )
-                .on_prepaint(move |bounds, _, _| model_bounds.set(Some(bounds)))
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)))
-                .on_a11y_action(
-                    AccessibleAction::Click,
-                    TileView::a11y_activator(cx, TileView::toggle_model_picker),
-                )
-                // A wheel over the model pill steps one catalog entry in the
-                // wheel's direction, through the picker's own list and order.
-                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                    let step = wheel_step(event);
-                    if step == 0 {
-                        return;
-                    }
-                    let key = this.key.clone();
-                    this.store
-                        .update(cx, |s, cx| s.step_tile_model(&key, step, cx));
-                }))
-                // A row of 161 px cannot name three pills — measured, they ask
-                // for 271. So this width names **one**: the effort, the fact
-                // that changes per reply. The harness, the agent and the model
-                // keep their glyphs and their accessible names, and the effort
-                // is what the row spends its words on.
-                .when(snap.density.harness_word(), |d| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "pill-model-word".into())
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(fonts.font_meta))
-                            .child(SharedString::from(
-                                if snap.selected_model_short.is_empty() {
-                                    crate::store::DEFAULT_MODEL_ENTRY.to_string()
-                                } else {
-                                    snap.selected_model_short.clone()
-                                },
-                            )),
-                    )
-                })
-                .when(!snap.density.harness_word(), |d| {
-                    d.child(crate::ui::icon(
-                        "icons/icon-bulb.svg",
-                        px(fonts.icon_tiny),
-                        theme::text_muted(),
+        pills = pills.child(
+            tip(
+                div()
+                    .id("pill-model")
+                    .debug_selector(|| "pill-model".into())
+                    // **The one pill that gives way.** The model's label is
+                    // the longest thing on the row and it is a family name
+                    // a person reads once; the effort beside it is the fact
+                    // that changes per reply. So the model shrinks (down to
+                    // its own floor) and the effort never does — measured:
+                    // three unshrinkable pills ask for 405 px of a 302 px
+                    // row, and the two that must survive are here and in the
+                    // variant.
+                    .flex_shrink_1()
+                    // The floor is what keeps a bare glyph readable, and a
+                    // row of 301 px cannot pay it: the label is already a
+                    // glyph by now (`model_word`), so it has nothing to
+                    // protect.
+                    .when(snap.density.model_word(), |d| {
+                        d.min_w(px(snap.density.model_floor()))
+                    })
+                    .role(Role::ComboBox)
+                    .aria_label("Model")
+                    .aria_value(SharedString::from(
+                        if snap.selected_model_short.is_empty() {
+                            crate::store::DEFAULT_MODEL_ENTRY
+                        } else {
+                            snap.selected_model_short.as_str()
+                        },
                     ))
-                })
-                // One glyph is enough for a pill this small: the chevron said
-                // "there is a list" where the icon already does, and it was the
-                // last 10 px the effort needed.
-                .when(snap.density.harness_word(), |d| {
+                    .aria_expanded(matches!(self.picker, Some(PickerKind::Model)))
+                    .flex()
+                    .items_center()
+                    // A glyph needs neither the word's gap nor a pill's
+                    // padding: at this width the model is an icon, and 24
+                    // px of air around an icon is the width the effort
+                    // loses.
+                    .when(
+                        snap.density.model_word() && snap.density.pill_chevron(),
+                        |d| d.gap_1().px_1p5(),
+                    )
+                    .when(
+                        snap.density.model_word() && !snap.density.pill_chevron(),
+                        |d| d.gap_1().px_1(),
+                    )
+                    .when(!snap.density.model_word(), |d| d.px_1())
+                    .h(px(PILL_HEIGHT))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_color(theme::text())
+                    .hover(|s| s.bg(theme::raised()).text_color(accent_text)),
+                "Model",
+            )
+            .on_prepaint(move |bounds, _, _| model_bounds.set(Some(bounds)))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)))
+            .on_a11y_action(
+                AccessibleAction::Click,
+                TileView::a11y_activator(cx, TileView::toggle_model_picker),
+            )
+            // A wheel over the model pill steps one catalog entry in the
+            // wheel's direction, through the picker's own list and order.
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                let step = wheel_step(event);
+                if step == 0 {
+                    return;
+                }
+                let key = this.key.clone();
+                this.store
+                    .update(cx, |s, cx| s.step_tile_model(&key, step, cx));
+            }))
+            // The model keeps its name above `Narrow`: the pill is the
+            // one that shrinks to make room, so its word truncates before
+            // the effort's. Only a `Narrow` pane draws its glyph alone.
+            .when(snap.density.model_word(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "pill-model-word".into())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(fonts.font_meta))
+                        .child(SharedString::from(
+                            if snap.selected_model_short.is_empty() {
+                                crate::store::DEFAULT_MODEL_ENTRY.to_string()
+                            } else {
+                                snap.selected_model_short.clone()
+                            },
+                        )),
+                )
+            })
+            .when(!snap.density.model_word(), |d| {
+                d.child(crate::ui::icon(
+                    "icons/icon-bulb.svg",
+                    px(fonts.icon_tiny),
+                    theme::text_muted(),
+                ))
+            })
+            // The chevron is the first thing a narrow pill gives up: at
+            // `Tight` the word (or the Send button beside it) needs the
+            // 14 px more than the dropdown hint does.
+            .when(
+                snap.density.model_word() && snap.density.pill_chevron(),
+                |d| {
                     d.child(crate::ui::icon(
                         "icons/icon-chevron-down.svg",
                         px(fonts.icon_tiny),
                         theme::text_muted(),
                     ))
-                }),
-            )
-            .child(
+                },
+            ),
+        );
+        // A model with no effort tiers has nothing to pick: drawing a dimmed
+        // `(default)` pill that ignores every click spent the row's room on a
+        // dead control. The pill exists only when there is a list behind it.
+        if snap.has_variants {
+            // The sentinel is the server's own default; the parentheses read
+            // as punctuation noise in a 70 px pill, so the pill says `default`.
+            let variant_label = if snap.selected_variant == crate::store::DEFAULT_VARIANT_ENTRY {
+                "default".to_string()
+            } else {
+                snap.selected_variant.clone()
+            };
+            pills = pills.child(
                 tip(
                     div()
                         .id("pill-variant")
@@ -5074,20 +5234,18 @@ impl TileView {
                         .flex_shrink_0()
                         .role(Role::ComboBox)
                         .aria_label("Response variant")
-                        .aria_value(SharedString::from(snap.selected_variant.clone()))
+                        .aria_value(SharedString::from(variant_label.clone()))
                         .aria_expanded(matches!(self.picker, Some(PickerKind::Variant)))
                         .flex()
                         .items_center()
                         .gap_1()
                         .h(px(PILL_HEIGHT))
-                        .px_1p5()
+                        .when(snap.density.pill_chevron(), |d| d.px_1p5())
+                        .when(!snap.density.pill_chevron(), |d| d.px_1())
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(snap.has_variants, |d| {
-                            d.text_color(theme::text())
-                                .hover(|s| s.bg(theme::raised()).text_color(accent_text))
-                        })
-                        .when(!snap.has_variants, |d| d.opacity(0.4)),
+                        .text_color(theme::text())
+                        .hover(|s| s.bg(theme::raised()).text_color(accent_text)),
                     "Response variant",
                 )
                 .on_prepaint(move |bounds, _, _| variant_bounds.set(Some(bounds)))
@@ -5111,25 +5269,32 @@ impl TileView {
                     this.store
                         .update(cx, |s, cx| s.step_tile_variant(&key, step, cx));
                 }))
-                .child(crate::ui::icon(
-                    "icons/icon-gauge.svg",
-                    px(fonts.icon_small),
-                    theme::text_muted(),
-                ))
+                .when(snap.density.variant_gauge(), |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-gauge.svg",
+                        px(fonts.icon_small),
+                        theme::text_muted(),
+                    ))
+                })
                 // The effort is what a reply is made of, so it keeps its name
                 // at every width — the pane narrows the harness instead.
                 .child(
                     div()
                         .debug_selector(|| "pill-variant-word".into())
+                        .min_w_0()
                         .text_size(px(fonts.font_meta))
-                        .child(SharedString::from(snap.selected_variant.clone())),
+                        .truncate()
+                        .child(SharedString::from(variant_label)),
                 )
-                .child(crate::ui::icon(
-                    "icons/icon-chevron-down.svg",
-                    px(fonts.icon_tiny),
-                    theme::text_muted(),
-                )),
+                .when(snap.density.pill_chevron(), |d| {
+                    d.child(crate::ui::icon(
+                        "icons/icon-chevron-down.svg",
+                        px(fonts.icon_tiny),
+                        theme::text_muted(),
+                    ))
+                }),
             );
+        }
 
         pills.into_any_element()
     }
@@ -5185,9 +5350,12 @@ impl TileView {
         self.picker = if matches!(self.picker, Some(PickerKind::Agent)) {
             None
         } else {
+            self.claim_overlay(cx);
             Some(PickerKind::Agent)
         };
-        self.picker_placement = self.picker.and_then(|kind| self.picker_anchor(kind));
+        self.picker_trigger = self
+            .picker
+            .and_then(|kind| self.picker_trigger_bounds(kind));
         cx.notify();
     }
 
@@ -5197,9 +5365,12 @@ impl TileView {
                 picker.update(cx, |p, cx| p.set_open(false, window, cx));
             }
             self.picker = None;
+            self.picker_trigger = None;
         } else {
+            self.claim_overlay(cx);
             self.picker = Some(PickerKind::Model);
-            let bounds = self.picker_bounds(PickerKind::Model);
+            self.picker_trigger = self.picker_trigger_bounds(PickerKind::Model);
+            let bounds = self.model_picker_anchor(PickerKind::Model, window);
             let picker = self.ensure_model_picker(window, cx);
             picker.update(cx, |p, cx| {
                 if let Some((trigger, host)) = bounds {
@@ -5227,11 +5398,48 @@ impl TileView {
             self.picker = if matches!(self.picker, Some(PickerKind::Variant)) {
                 None
             } else {
+                self.claim_overlay(cx);
                 Some(PickerKind::Variant)
             };
-            self.picker_placement = self.picker.and_then(|kind| self.picker_anchor(kind));
+            self.picker_trigger = self
+                .picker
+                .and_then(|kind| self.picker_trigger_bounds(kind));
             cx.notify();
         }
+    }
+
+    /// Closes the tile's transient overlays (the `Tasks & agents` flyout, the
+    /// image menu and the composer pickers). Returns whether any closed; the
+    /// window's Escape path calls this for every mounted tile.
+    /// Marks this tile as the one owning the open popover and bumps the
+    /// store's epoch so sibling tiles close theirs on their next render.
+    fn claim_overlay(&mut self, cx: &mut Context<Self>) {
+        let epoch = self
+            .store
+            .update(cx, |store, _| store.claim_overlay_epoch());
+        self.seen_overlay_epoch = epoch;
+    }
+
+    pub fn dismiss_overlays(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut closed = false;
+        if self.flyout_open {
+            self.flyout_open = false;
+            closed = true;
+        }
+
+        if self.picker.is_some() || self.picker_trigger.is_some() {
+            self.picker = None;
+            self.picker_trigger = None;
+            closed = true;
+        }
+        if self.menu.is_some() {
+            self.menu = None;
+            closed = true;
+        }
+        if closed {
+            cx.notify();
+        }
+        closed
     }
 
     /// Stop while a turn runs, beside Send: text sent then lands in the queue.
@@ -5471,21 +5679,36 @@ impl TileView {
     }
 
     /// The tasks/agents flyout, anchored under the header toggle.
-    fn render_flyout(&self, snap: &TileSnap) -> gpui::AnyElement {
+    ///
+    /// The card hangs inside the tile's own box (below the head), and a
+    /// click-outside catcher between the transcript/composer and the card
+    /// dismisses it on the next press; clicking the header toggle itself still
+    /// toggles it closed. The card's inner column uses `w_full`, never a fixed
+    /// 300 px inside a padded 300 px card that clipped its right edge.
+    fn render_flyout(
+        &self,
+        snap: &TileSnap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let accent = snap.accent;
-        let mut flyout = div();
+        let accent_text = snap.accent_text;
+        let mut flyout: gpui::AnyElement = div().into_any_element();
         if self.flyout_open && snap.has_tasks_or_agents {
-            let mut content = div().flex().flex_col().gap_2().w(px(300.));
+            let mut content = div().flex().flex_col().gap_2().w_full();
             if snap.has_tasks {
                 content = content
                     .child(
                         div()
                             .flex()
-                            .justify_between()
                             .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(fonts.font_brand))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
@@ -5493,6 +5716,8 @@ impl TileView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(fonts.font_meta))
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(snap.tasks_progress.clone())),
@@ -5557,13 +5782,27 @@ impl TileView {
                                 ),
                             };
                             list = list.child(
-                                div().flex().items_start().gap_2().py_1().child(icon).child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(fonts.font_body))
-                                        .text_color(text)
-                                        .child(SharedString::from(task.content.clone())),
-                                ),
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .py_1()
+                                    .child(
+                                        div()
+                                            .h(px(fonts.font_body))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .child(icon),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(fonts.font_body))
+                                            .text_color(text)
+                                            .child(SharedString::from(task.content.clone())),
+                                    ),
                             );
                         }
                         list
@@ -5577,10 +5816,13 @@ impl TileView {
                     .child(
                         div()
                             .flex()
-                            .justify_between()
                             .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_size(px(fonts.font_brand))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
@@ -5588,6 +5830,8 @@ impl TileView {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(fonts.font_meta))
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(snap.agents_summary.clone())),
@@ -5597,7 +5841,6 @@ impl TileView {
                         let mut list = div().flex().flex_col();
                         let shown = snap.tile_agents.len().min(FLYOUT_AGENT_CAP);
                         for agent in snap.tile_agents.iter().take(shown) {
-                            let store_handle = self.store.clone();
                             let sid_open = agent.session_id.clone();
                             let sid_stop = agent.session_id.clone();
                             let is_subagent = agent.is_subagent;
@@ -5609,6 +5852,7 @@ impl TileView {
                                         "open-agent".into(),
                                         TileView::hash(&sid_open),
                                     ))
+                                    .debug_selector(|| "flyout-agent-row".into())
                                     .role(Role::Button)
                                     .aria_label(SharedString::from(format!(
                                         "Open agent {}, {}, under {}",
@@ -5624,40 +5868,44 @@ impl TileView {
                                     .items_center()
                                     .gap_2()
                                     .py_1()
+                                    .min_w_0()
                                     // the row is indented by its depth: a whole
                                     // step per level so a two-level run reads as
-                                    // a tree rather than one flat list
-                                    .pl(px(fonts.font_meta * 0.9 * agent.depth as f32))
+                                    // a tree rather than one flat list (capped so
+                                    // a deep tree never pushes actions past the edge)
+                                    .pl(px((fonts.font_meta * 0.9 * agent.depth as f32).min(48.)))
                                     .rounded_md()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::HOVER))
-                                    .on_click({
-                                        let store = store_handle.clone();
-                                        move |_, _, cx| {
-                                            store.update(cx, |s, cx| {
-                                                if is_subagent {
-                                                    s.open_subagent_session(&sid_open, cx);
-                                                } else {
-                                                    s.open_running(&sid_open, cx);
-                                                }
-                                            });
-                                        }
-                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        // the row opened the chat the flyout belongs to:
+                                        // leaving the flyout up would cover its transcript
+                                        this.flyout_open = false;
+                                        let store = this.store.clone();
+                                        store.update(cx, |s, cx| {
+                                            if is_subagent {
+                                                s.open_subagent_session(&sid_open, cx);
+                                            } else {
+                                                s.open_running(&sid_open, cx);
+                                            }
+                                        });
+                                        cx.notify();
+                                    }))
                                     .child(
                                         div()
                                             .id(gpui::ElementId::NamedInteger(
                                                 "agent-status".into(),
                                                 TileView::hash(agent.title.as_str()),
                                             ))
-                                            // the animated dot names the state
-                                            // it stands for when it blinks
                                             .role(Role::Status)
                                             .aria_label(SharedString::from(format!(
                                                 "{} is {}",
                                                 agent.title,
                                                 agent.status_word()
                                             )))
-                                            .size(px(5.))
+                                            .size(px(6.))
+                                            .flex_shrink_0()
                                             .rounded_full()
                                             .bg(if agent.is_running {
                                                 accent
@@ -5686,26 +5934,30 @@ impl TileView {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_1()
+                                            .min_w_0()
                                             .flex_col()
                                             .child(
                                                 div()
-                                                    .max_w(px(220.))
+                                                    .min_w_0()
                                                     .text_size(px(fonts.font_body))
                                                     .text_color(theme::text())
                                                     .truncate()
                                                     .child(SharedString::from(agent.title.clone())),
                                             )
                                             // the design's motion rule: the word
-                                            // carries the state, the spinner only
+                                            // carries the state, the dot only
                                             // sits beside it, and reduced motion
                                             // keeps the same word
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(fonts.font_meta))
                                                     .text_color(if agent.needs_attention {
                                                         theme::WARN
                                                     } else if agent.is_running {
-                                                        accent
+                                                        accent_text
                                                     } else {
                                                         theme::text_muted()
                                                     })
@@ -5714,6 +5966,8 @@ impl TileView {
                                             .when(snap.multiple_workspaces, |d| {
                                                 d.child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_size(px(fonts.font_meta))
                                                         .text_color(theme::text_muted())
                                                         .child(SharedString::from(
@@ -5722,7 +5976,6 @@ impl TileView {
                                                 )
                                             }),
                                     )
-                                    .child(div().flex_1())
                                     .child(crate::ui::icon(
                                         "icons/icon-chevron-right.svg",
                                         px(fonts.icon_tiny),
@@ -5740,12 +5993,13 @@ impl TileView {
                                                     "Stop agent {}",
                                                     agent.title
                                                 )))
+                                                .flex_shrink_0()
                                                 .cursor_pointer()
                                                 .p_1()
                                                 .rounded_sm()
                                                 .hover(|s| s.bg(theme::HOVER))
                                                 .on_click({
-                                                    let store = store_handle.clone();
+                                                    let store = self.store.clone();
                                                     move |_, _, cx| {
                                                         cx.stop_propagation(); // the row under this button must not open
                                                         store.update(cx, |s, cx| {
@@ -5765,6 +6019,7 @@ impl TileView {
                         if snap.tile_agents.len() > shown {
                             list = list.child(
                                 div()
+                                    .pt_1()
                                     .text_size(px(fonts.font_meta))
                                     .text_color(theme::text_muted())
                                     .child(SharedString::from(format!(
@@ -5782,18 +6037,47 @@ impl TileView {
             // 300 × 460: a flyout wider than its tile was clipped at the seam,
             // and one taller than its tile drew its last rows past the edge.
             // A definite band (top to bottom) is what lets the card inside cap
-            // itself with a percentage at all.
-            flyout = div()
+            // itself with a percentage at all. A catcher below the head and
+            // under the card dismisses the flyout on a press elsewhere in the
+            // tile without swallowing presses inside the card.
+            // The card hangs under the head inside the tile's own box and
+            // stops above its composer. Mounted in a window-level deferred
+            // host so neither the tile's overflow_hidden nor a short grid
+            // row clips it, and its click-outside catcher spans the window
+            // (clicking another tile or the running panel dismisses it).
+            let (x, y, w, h) = self.origin.get();
+            let card_w = (w - 16.).clamp(180., 320.);
+            let head_top_win = y + shell::scaled(snap.room.head_height()) + 4.;
+            // Cap to the tile's own height, not the transcript band alone:
+            // stopping above the composer left a 450 px tile with ~180 px of
+            // flyout, cutting the Agents section off entirely in fan-outs
+            // that most need to read it. Pressing anywhere closes it.
+            let card_max_h = (y + h - head_top_win - 16.).max(64.);
+            let card_left = (x + w - card_w - 8.).max(x + 4.);
+            let catcher = div()
+                .id("flyout-catcher")
+                .debug_selector(|| "flyout-catcher".into())
                 .absolute()
-                .top(px(shell::scaled(TILE_HEAD_HEIGHT)))
+                .top(px(head_top_win))
                 .left(px(0.))
                 .right(px(0.))
                 .bottom(px(0.))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.flyout_open = false;
+                        cx.notify();
+                    }),
+                );
+            let card_layer = div()
+                .absolute()
+                .top(px(head_top_win))
+                .left(px(card_left))
+                .w(px(card_w))
                 .flex()
                 .flex_col()
-                .items_end()
-                .px_2()
-                .pb_2()
                 .child(
                     div()
                         .debug_selector(|| "tile-flyout".into())
@@ -5804,11 +6088,16 @@ impl TileView {
                         .p_3()
                         .shadow_lg()
                         .id("flyout-body")
-                        .w(px(300.))
-                        .max_w(relative(1.))
-                        .max_h(relative(1.))
+                        .occlude()
+                        .w_full()
+                        .max_h(px(card_max_h))
                         .overflow_y_scroll()
                         .track_scroll(&flyout_scroll)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            // presses inside the card are its own; they must
+                            // not bubble to the tile root or close the card
+                            cx.stop_propagation();
+                        })
                         // the flyout hangs over the transcript: its own wheel
                         // must not also move the list under it
                         .on_scroll(move |event, window, cx| {
@@ -5821,8 +6110,20 @@ impl TileView {
                         })
                         .child(content),
                 );
+            let viewport = window.viewport_size();
+            let hosted = deferred(
+                div()
+                    .absolute()
+                    .left(px(-x))
+                    .top(px(-y))
+                    .w(viewport.width)
+                    .h(viewport.height)
+                    .child(catcher)
+                    .child(card_layer),
+            );
+            flyout = hosted.into_any_element();
         }
-        flyout.into_any_element()
+        flyout
     }
 
     /// Create (once) the filtered model dropdown for the composer pill. It
@@ -5886,9 +6187,12 @@ impl TileView {
         picker
     }
 
-    /// Model/variant/agent dropdown, anchored above the composer's right side.
+    /// Model/variant/agent dropdown, anchored to the composer's own pill.
     /// Model is the filtered picker entity (filter typing repaints only it);
-    /// variant and agent stay flat server lists.
+    /// variant and agent stay flat server lists. Every card mounts in a
+    /// window-level deferred layer so the tile's `overflow_hidden` neither
+    /// clips the card above a short tile nor shrinks its click-outside catcher
+    /// to one tile.
     fn render_picker(
         &mut self,
         snap: &TileSnap,
@@ -5896,11 +6200,14 @@ impl TileView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let fonts = snap.fonts;
+        let origin = self.origin.get();
+        let viewport = window.viewport_size();
         let mut picker_el: gpui::AnyElement = div().into_any_element();
-        if let Some(kind) = &self.picker {
+        if let Some(kind) = self.picker {
             match kind {
                 PickerKind::Model => {
-                    picker_el = self.ensure_model_picker(window, cx).into_any_element();
+                    let picker = self.ensure_model_picker(window, cx);
+                    picker_el = popup_window_host(origin, viewport, picker.into_any_element());
                 }
                 PickerKind::Variant | PickerKind::Agent => {
                     let entries: Vec<String> = match kind {
@@ -5917,6 +6224,17 @@ impl TileView {
                         }
                         PickerKind::Model => unreachable!(),
                     };
+                    let selected_now = match kind {
+                        PickerKind::Variant => snap.selected_variant.clone(),
+                        PickerKind::Agent => {
+                            if snap.selected_agent.is_empty() {
+                                crate::store::DEFAULT_AGENT_ENTRY.to_string()
+                            } else {
+                                snap.selected_agent.clone()
+                            }
+                        }
+                        PickerKind::Model => unreachable!(),
+                    };
                     let kind_tag = match kind {
                         PickerKind::Model => 0u64,
                         PickerKind::Variant => 1,
@@ -5926,32 +6244,49 @@ impl TileView {
                         .id("picker-list")
                         .flex()
                         .flex_col()
-                        .min_w(px(220.))
-                        .max_h(px(320.))
+                        .w(px(240.))
+                        .max_h(px(260.))
                         .overflow_y_scroll();
                     for entry in &entries {
                         let value = entry.clone();
                         let is_sentinel = value.starts_with('(');
+                        let is_selected = *entry == selected_now;
                         let key = format!("pk{kind_tag}{value}");
+                        let row_selector = format!(
+                            "pkopt{kind_tag}-{}",
+                            entry.replace(['/', ' ', '(', ')'], "-")
+                        );
                         menu = menu.child(
                             div()
                                 .id(gpui::ElementId::NamedInteger(
                                     "pkrow".into(),
                                     TileView::hash(&key),
                                 ))
+                                .debug_selector(move || row_selector.clone())
                                 .role(Role::ListBoxOption)
                                 .aria_label(SharedString::from(value.clone()))
+                                .aria_selected(is_selected)
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
                                 .text_size(px(fonts.font_body))
-                                .text_color(theme::text())
+                                .text_color(if is_selected {
+                                    theme::accent_ink()
+                                } else {
+                                    theme::text()
+                                })
+                                .when(is_selected, |d| d.bg(theme::HOVER))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme::HOVER))
                                 .on_click({
                                     let value = value.clone();
                                     cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
                                         let kind = this.picker.take();
+                                        this.picker_trigger = None;
                                         let key = this.key.clone();
                                         let store = this.store.clone();
                                         let value = value.clone();
@@ -5991,11 +6326,54 @@ impl TileView {
                                         cx.notify();
                                     })
                                 })
-                                .child(SharedString::from(value)),
+                                .child(
+                                    div()
+                                        .size(px(fonts.icon_small))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(is_selected, |marker| {
+                                            marker.child(crate::ui::icon(
+                                                "icons/icon-check.svg",
+                                                px(fonts.icon_small),
+                                                theme::accent_ink(),
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(SharedString::from(value)),
+                                ),
                         );
                     }
-                    picker_el = div()
+                    let menu_card = popover_card()
+                        .debug_selector(|| "tile-picker-card".into())
+                        .child(menu);
+                    let card = match self.picker_trigger {
+                        // Above the pill, left-aligned with it; `anchored`
+                        // flips below when the window top has no room and
+                        // snaps to the window's edges.
+                        Some(trigger) => anchored()
+                            .anchor(Anchor::BottomLeft)
+                            .attach(trigger, Anchor::TopLeft)
+                            .offset(gpui::point(px(0.), px(-8.)))
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu_card)
+                            .into_any_element(),
+                        None => div()
+                            .absolute()
+                            .bottom_10()
+                            .right_8()
+                            .child(menu_card)
+                            .into_any_element(),
+                    };
+                    let catcher = div()
                         .id("picker-catcher")
+                        .debug_selector(|| "picker-catcher".into())
                         .absolute()
                         .inset_0()
                         // hitbox hover is geometric in gpui: without occlusion the
@@ -6005,21 +6383,19 @@ impl TileView {
                         // stay above the catcher and keep working
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.picker = None;
-                            this.picker_placement = None;
+                            this.picker_trigger = None;
                             cx.notify();
                         }))
-                        .child({
-                            // the card sits against its own pill (see
-                            // picker_anchor); the corner is the fallback
-                            // until the pill has reported its bounds
-                            let card = div().absolute();
-                            let card = match self.picker_placement {
-                                Some((left, bottom)) => card.left(left).bottom(bottom),
-                                None => card.bottom_10().right_8(),
-                            };
-                            card.child(popover_card().child(menu))
-                        })
-                        .into_any_element();
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                this.picker = None;
+                                this.picker_trigger = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(card);
+                    picker_el = popup_window_host(origin, viewport, catcher.into_any_element());
                 }
             }
         }
@@ -6768,6 +7144,7 @@ impl Render for TileView {
                 last_activity_ms: tile.last_activity_ms(),
                 density: self.density,
                 room: self.room,
+                overlay_epoch: store.overlay_epoch,
                 allow_on: store.auto_allow,
                 spring: store.todos_spring.as_deref() == Some(self.key.as_str()),
                 has_mcp,
@@ -6813,9 +7190,20 @@ impl Render for TileView {
             });
         }
 
+        // Another tile or the running panel opened its popover: only one
+        // transient overlay belongs on screen at a time.
+        if self.seen_overlay_epoch != snap.overlay_epoch {
+            self.seen_overlay_epoch = snap.overlay_epoch;
+            self.picker = None;
+            self.picker_trigger = None;
+            self.flyout_open = false;
+            self.menu = None;
+        }
+
         // a live todo batch springs the flyout open
         if snap.spring {
             if !self.last_spring_seen {
+                self.claim_overlay(cx);
                 self.flyout_open = true;
                 self.last_spring_seen = true;
             }
@@ -6951,7 +7339,11 @@ impl Render for TileView {
 
         let header = self.render_header(&snap, cx);
         let queue_el = self.render_queue_strip(&snap, cx);
-        let flyout = self.render_flyout(&snap);
+        if self.flyout_open && !self.flyout_was_open {
+            self.flyout_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.flyout_was_open = self.flyout_open;
+        let flyout = self.render_flyout(&snap, window, cx);
         let picker_el = self.render_picker(&snap, window, cx);
         let menu_el = self.render_menu(&snap, cx);
         let composer_frame = self.render_composer_frame(&snap, window, cx);
@@ -7063,6 +7455,25 @@ impl Render for TileView {
                         store.update(cx, |s, cx| s.focus_tile(&key, cx));
                     }
                 })
+                // A flyout or image menu left open when the person clicks into
+                // another tile or the sidebar would hang over the transcript
+                // they moved on to. Outside the tile, close both here; inside
+                // the tile the flyout's own catcher and the menu's own handle
+                // the rest.
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    let mut closed = false;
+                    if this.flyout_open {
+                        this.flyout_open = false;
+                        closed = true;
+                    }
+                    if this.menu.is_some() {
+                        this.menu = None;
+                        closed = true;
+                    }
+                    if closed {
+                        cx.notify();
+                    }
+                }))
                 // paint-phase capture of the tile's window bounds, so right-click
                 // positions can be turned into tile-local context-menu anchors
                 // (same paint-listener pattern as the sidebar splitter)
@@ -8077,5 +8488,27 @@ mod transcript_row_tests {
         assert_eq!(row_splice(&[], &old), Some((0..0, 1)));
         assert_eq!(row_splice(&[], &[]), None);
         assert_eq!(row_splice(&old, &old), None);
+    }
+}
+
+#[cfg(test)]
+mod context_readout_tests {
+    use super::{TileDensity, context_readout_text};
+
+    #[test]
+    fn the_percentage_survives_every_width_ladder_step() {
+        let full = "42% · 84.0k / 200k";
+        assert_eq!(context_readout_text(full, TileDensity::Full), full);
+        assert_eq!(
+            context_readout_text(full, TileDensity::Compact),
+            "42% · 84.0k"
+        );
+        assert_eq!(context_readout_text(full, TileDensity::Tight), "42%");
+        assert_eq!(context_readout_text(full, TileDensity::Narrow), "42%");
+
+        let unknown = "169.5k tok";
+        assert_eq!(context_readout_text(unknown, TileDensity::Full), unknown);
+        assert_eq!(context_readout_text(unknown, TileDensity::Compact), unknown);
+        assert_eq!(context_readout_text(unknown, TileDensity::Tight), "169.5k");
     }
 }

@@ -1292,14 +1292,27 @@ impl Render for WarpWindow {
                     cx.stop_propagation();
                     return;
                 }
-                // Escape dismisses the running panel before anything under it
-                // answers; nothing else in the window listens for the key on
-                // the root, so the press is ours to take.
-                if key == "escape" && this.running_open {
-                    this.running_open = false;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
+                // Escape dismisses the open overlay before anything under it
+                // answers: first the title bar's running panel, then each
+                // tile's own popovers (flyout, composer pickers, image menu).
+                if key == "escape" {
+                    if this.running_open {
+                        this.running_open = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let views: Vec<_> = this.tile_views.values().cloned().collect();
+                    let mut closed = false;
+                    for view in views {
+                        if view.update(cx, |tile, cx| tile.dismiss_overlays(cx)) {
+                            closed = true;
+                        }
+                    }
+                    if closed {
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
                 // Copy for the read-only text: the transcript's markdown
                 // surfaces and the guard's `TextView` take no focus, so their
@@ -1440,7 +1453,7 @@ impl Render for WarpWindow {
             .child(content);
 
         // the running panel hangs under the title bar's chip, above the panes
-        if let Some(panel) = self.render_running_panel(cx) {
+        if let Some(panel) = self.render_running_panel(window, cx) {
             root = root.child(panel);
         }
 
@@ -2050,8 +2063,12 @@ impl WarpWindow {
 
     /// The running panel, hanging under the title bar's activity chip: every
     /// live chat, in the order it started, with its workspace. Closed by a
-    /// press outside, Escape, or the last chat settling.
-    fn render_running_panel(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// press outside, Escape, a row press, or the last chat settling.
+    fn render_running_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         if !self.running_open {
             return None;
         }
@@ -2066,13 +2083,17 @@ impl WarpWindow {
         // the header counts chats, not runs: a chat and its whole tree are one
         // thing to a person watching the title bar
         let count = self.store.read(cx).running_chats();
+        let width = 380_f32.min((window.viewport_size().width.as_f32() - 24.).max(160.));
+        // The header stays put while the rows scroll: a scroller wrapping the
+        // whole card used to carry the title and count off the top of a long
+        // fan-out.
         let mut panel = div()
             .id("running-panel")
             .debug_selector(|| "running-panel".into())
             .absolute()
             .top(px(shell::scaled(shell::TITLE_BAR_HEIGHT)))
             .right(px(12.))
-            .w(px(380.))
+            .w(px(width))
             .occlude()
             .rounded_lg()
             .border_1()
@@ -2084,13 +2105,15 @@ impl WarpWindow {
             .flex_col()
             .gap_1()
             .max_h(px(320.))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(px(fonts.font_body))
@@ -2111,15 +2134,23 @@ impl WarpWindow {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(fonts.font_meta))
                     .text_color(theme::text_muted())
                     .child("In the order they started."),
             );
+        let mut list = div()
+            .id("running-panel-rows")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_h_0()
+            .overflow_y_scroll();
         for (ix, row) in rows.into_iter().enumerate() {
             let key = row.key.clone();
             let open_id = format!("running-open-{key}");
             let store = self.store.clone();
-            panel = panel.child(
+            list = list.child(
                 div()
                     .id(("running-row", ix))
                     .debug_selector(move || format!("running-row-{key}"))
@@ -2129,24 +2160,28 @@ impl WarpWindow {
                     .flex()
                     .items_start()
                     .gap_2()
+                    .min_w_0()
                     // the row is a control-ish fill; 6 is the ladder's radius
                     .rounded(px(6.))
                     .px_1()
                     .py_1()
                     // runs hang under their chat by one step per level, so the
                     // panel and the flyout read the same tree
-                    .pl(px(4. + fonts.font_meta * 0.9 * row.depth as f32))
+                    .pl(px((4. + fonts.font_meta * 0.9 * row.depth as f32).min(52.)))
                     .hover(|s| s.bg(theme::HOVER))
-                    .on_click({
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let session = row
                             .key
                             .split_once(':')
                             .map(|(_, id)| id.to_string())
                             .unwrap_or_default();
-                        move |_, _, cx| {
-                            store.update(cx, |store, cx| store.open_subagent_session(&session, cx));
-                        }
-                    })
+                        // Opening the chat from the panel is the end of the
+                        // panel's job: keeping it up covered the chat it just
+                        // took you to.
+                        this.running_open = false;
+                        store.update(cx, |store, cx| store.open_subagent_session(&session, cx));
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             // the animated element carries its own name, so a
@@ -2158,6 +2193,8 @@ impl WarpWindow {
                                 "{} is {}",
                                 row.title, row.status
                             )))
+                            .size(px(fonts.icon_tiny))
+                            .flex_shrink_0()
                             .child(warpui_kit_core::motion::spinner(
                                 SharedString::from(format!("running-row-spin-{open_id}")),
                                 "icons/icon-spinner.svg",
@@ -2177,6 +2214,7 @@ impl WarpWindow {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .min_w_0()
@@ -2191,6 +2229,7 @@ impl WarpWindow {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_size(px(fonts.font_meta))
                                             .text_color(if row.needs_attention {
                                                 theme::WARN
@@ -2214,6 +2253,7 @@ impl WarpWindow {
                     ),
             );
         }
+        panel = panel.child(list);
         Some(panel.into_any_element())
     }
 
@@ -2275,13 +2315,13 @@ impl WarpWindow {
                 .sidebar_filter_leaf
                 .clone()
                 .expect("the filter leaf was just created");
+            // The wrapper is the slot's probe and press-stopping handle; the
+            // inner `Input` inside `leaf` owns the `SearchInput` role and its
+            // accessible name. Putting the role here too gave a screen reader
+            // two stacked SearchInput controls for one text field.
             div()
                 .id("sidebar-filter")
                 .debug_selector(|| "sidebar-filter".into())
-                .role(Role::SearchInput)
-                .aria_label(SIDEBAR_FILTER_PLACEHOLDER)
-                .aria_placeholder(SIDEBAR_FILTER_PLACEHOLDER)
-                .aria_value(self.sidebar_filter.clone())
                 .occlude()
                 .flex_shrink_1()
                 .w(px(TITLEBAR_FIELD_WIDTH))
@@ -2401,6 +2441,14 @@ impl WarpWindow {
                                 .hover(|s| s.bg(theme::raised()))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.running_open {
+                                        this.store.update(cx, |s, _| s.claim_overlay_epoch());
+                                        for view in this.tile_views.values() {
+                                            view.update(cx, |tile, cx| {
+                                                tile.dismiss_overlays(cx);
+                                            });
+                                        }
+                                    }
                                     this.running_open = !this.running_open;
                                     cx.notify();
                                 }))

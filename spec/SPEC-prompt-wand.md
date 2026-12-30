@@ -150,7 +150,8 @@ apps.
   text is never rescanned. `{effort}` is always `off`. `{context}` carries the
   chat's recent user/assistant turns, capped at 8 turns / 1600 characters /
   600 per turn with an 800-character user floor, or the empty-context marker.
-- The built-in default is adapted from `@y1x1n/dsh-prompt-optimizer` (MIT):
+- The built-in default is adapted from `@y1x1n/dsh-prompt-optimizer`
+  ([GitHub](https://github.com/Y1X1n/dsh-prompt-optimizer), MIT):
   - diagnose the draft internally against five dimensions (goal clarity,
     context completeness, constraints and boundaries, structure and wording,
     output specification), without printing the diagnosis;

@@ -1676,9 +1676,15 @@ impl Store {
             // transcript) already exists: the picker must pick up the real
             // variant list then, not keep the placeholder it was created with.
             let variants_by_model = self.variants_by_model.clone();
+            let context_limits = self.context_limit_by_model.clone();
             let prefer_highest = self.settings.default_variant_highest;
             for tile in &mut self.open_tiles {
                 tile.apply_variant_list(&variants_by_model, prefer_highest);
+                // The header's context readout reads the catalogue's limit; a
+                // restored chat's transcript often lands before this catalogue,
+                // so the limit (and the percentage it unlocks) must be re-read
+                // here or it stays on `N tok` for the chat's whole life.
+                tile.apply_context_limit(&context_limits);
             }
         }
         if !initial {

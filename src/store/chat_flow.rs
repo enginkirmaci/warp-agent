@@ -873,8 +873,6 @@ impl Store {
         self.repaint(cx);
     }
 
-    /// Shift+Tab in the composer: next entry in the agent list, wrapping;
-    /// the "(default build)" sentinel participates in the cycle like any other entry.
     /// Step one variant up or down the tile's list, wrapping.
     ///
     /// `step` is the wheel's direction: a tick forward takes the next tier, a
@@ -924,25 +922,45 @@ impl Store {
         self.repaint(cx);
     }
 
-    pub fn cycle_agent(&mut self, tile_key: &str) {
+    /// Step one agent up or down the tile's agent list, wrapping. It reads the
+    /// same ordered list the Agent picker renders, so a wheel over the agent
+    /// pill and a click in its menu land on the same entries.
+    pub fn step_tile_agent(&mut self, tile_key: &str, step: i32, cx: &mut Context<Self>) {
         if !self.has_agents() {
             return;
         }
         let current = self
             .tile_by_key(tile_key)
-            .and_then(|t| t.selected_agent.clone());
-        let index = current
-            .as_ref()
-            .and_then(|name| self.agents.iter().position(|a| a == name))
-            .map(|i| i as isize)
-            .unwrap_or(-1);
-        let next = self.agents[((index + 1) as usize) % self.agents.len()].clone();
+            .and_then(|t| t.selected_agent.clone())
+            .unwrap_or_else(|| DEFAULT_AGENT_ENTRY.to_string());
+        let Some(next) = next_agent(&self.agents, Some(&current), step) else {
+            return;
+        };
+        if current == next {
+            return;
+        }
         self.cancel_prompt_optimize_for(tile_key);
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             tile.selected_agent = Some(next);
         }
         self.persist_composer_for(Some(tile_key));
+        self.repaint(cx);
     }
+}
+
+/// The agent a wheel step lands on in the picker's own list (the server
+/// default sentinel is its first entry). No selection reads as the default
+/// entry's slot; a stale name the list no longer carries reads the same.
+fn next_agent(agents: &[String], current: Option<&str>, step: i32) -> Option<String> {
+    if agents.len() < 2 || step == 0 {
+        return None;
+    }
+    let len = agents.len() as i32;
+    let index = current
+        .and_then(|name| agents.iter().position(|a| a == name))
+        .map(|i| i as i32)
+        .unwrap_or(0);
+    Some(agents[(((index + step) % len + len) % len) as usize].clone())
 }
 
 /// The tier a wheel step lands on: one tier from `current`, wrapping, or
@@ -1183,5 +1201,29 @@ mod model_step_tests {
         );
         // An empty catalog leaves the server default alone.
         assert_eq!(next_model(&[], Some("p1/a"), 1), None);
+    }
+
+    #[test]
+    fn an_agent_wheel_step_walks_the_pickers_list_both_ways() {
+        let agents: Vec<String> = ["(default build)", "build", "plan", "general"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            super::next_agent(&agents, Some("(default build)"), 1).as_deref(),
+            Some("build")
+        );
+        assert_eq!(
+            super::next_agent(&agents, Some("(default build)"), -1).as_deref(),
+            Some("general"),
+            "wheel back from the default wraps to the last agent"
+        );
+        assert_eq!(
+            super::next_agent(&agents, Some("general"), 1).as_deref(),
+            Some("(default build)"),
+            "the wheel wraps forward through the default too"
+        );
+        assert_eq!(super::next_agent(&agents, Some("build"), 0), None);
+        assert_eq!(super::next_agent(&agents[..1], None, 1), None);
     }
 }

@@ -533,6 +533,15 @@ impl Store {
             .map(|tile| self.tile_agent_rows(tile.session_id.as_deref()))
             .collect();
         for (tile, rows) in self.open_tiles.iter_mut().zip(rows) {
+            let has_new_agent = rows.iter().any(|row| {
+                !tile
+                    .tile_agents
+                    .iter()
+                    .any(|old| old.session_id == row.session_id)
+            });
+            if has_new_agent {
+                tile.flyout_spring = tile.flyout_spring.wrapping_add(1);
+            }
             tile.tile_agents = rows;
         }
     }

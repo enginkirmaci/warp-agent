@@ -123,6 +123,11 @@ pub struct ChatTile {
     pub attachments: Vec<AttachmentItem>,
     pub variants: Vec<String>,
     pub tasks: Vec<TaskItem>,
+    /// Monotonic counter bumped when a new task batch or a newly arrived
+    /// subagent asks the tile's flyout to open itself once. The view remembers
+    /// the last value it saw, so closing the flyout is never undone by a
+    /// routine refresh of the same rows.
+    pub flyout_spring: u64,
     pub queue_rows: Vec<usize>, // QueueEntry keys pinned above the composer
     pub is_focused: bool,
     /// A door-run's chat that must not surface: the tile stays out of every
@@ -231,6 +236,7 @@ impl ChatTile {
             attachments: Vec::new(),
             variants,
             tasks: Vec::new(),
+            flyout_spring: 0,
             queue_rows: Vec::new(),
             is_focused: false,
             background: false,
@@ -903,6 +909,8 @@ impl ChatTile {
     }
 
     pub fn on_todos_updated(&mut self, data: &serde_json::Value) -> bool {
+        let had_tasks = !self.tasks.is_empty();
+        let known: Vec<String> = self.tasks.iter().map(|t| t.content.clone()).collect();
         self.tasks.clear();
         let Some(todos) = data.get("todos").and_then(serde_json::Value::as_array) else {
             return false;
@@ -923,6 +931,13 @@ impl ChatTile {
                 content: content.into(),
                 status,
             });
+        }
+        // Only a newly arrived list (or a list carrying new items) springs the
+        // flyout; a status-only tick must not reopen a flyout the user closed.
+        if !self.tasks.is_empty()
+            && (!had_tasks || self.tasks.iter().any(|t| !known.contains(&t.content)))
+        {
+            self.flyout_spring = self.flyout_spring.wrapping_add(1);
         }
         !self.tasks.is_empty()
     }
@@ -1226,6 +1241,35 @@ mod tool_part_tests {
             "2/4",
             "the header counts the completed and the cancelled task as done"
         );
+    }
+
+    #[test]
+    fn a_fresh_todo_batch_springs_once_per_arrival() {
+        let mut tile = ChatTile::new("tile".into(), None, None, None);
+        tile.on_todos_updated(&json!({
+            "todos": [
+                { "content": "write the test", "status": "in_progress" },
+                { "content": "land the change", "status": "pending" },
+            ]
+        }));
+        assert_eq!(
+            tile.flyout_spring, 1,
+            "the first live batch bumps the spring"
+        );
+        // A status-only update of the same list leaves the spring untouched.
+        tile.on_todos_updated(&json!({
+            "todos": [
+                { "content": "write the test", "status": "completed" },
+                { "content": "land the change", "status": "in_progress" },
+            ]
+        }));
+        assert_eq!(tile.flyout_spring, 1, "status-only ticks do not re-spring");
+        // An empty batch followed by a fresh list springs again.
+        tile.on_todos_updated(&json!({ "todos": [] }));
+        tile.on_todos_updated(&json!({
+            "todos": [{ "content": "write the test", "status": "pending" }]
+        }));
+        assert_eq!(tile.flyout_spring, 2, "a fresh batch springs again");
     }
 }
 

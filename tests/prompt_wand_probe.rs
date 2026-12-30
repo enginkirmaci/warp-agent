@@ -497,7 +497,7 @@ fn the_optimizer_harness_and_model_choices_survive_a_reopen(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn the_wand_sits_inside_the_composer_well_at_the_fields_right_edge(cx: &mut TestAppContext) {
+fn the_wand_floats_over_the_composer_textbox_top_right(cx: &mut TestAppContext) {
     init_theme(cx);
     let (_probe, store) = setup_probe(cx, "prompt-wand-placement");
     store.update(cx, |store, cx| {
@@ -516,13 +516,19 @@ fn the_wand_sits_inside_the_composer_well_at_the_fields_right_edge(cx: &mut Test
     draw(cx);
     let wand = bounds_of(cx, "prompt-wand").expect("the wand renders");
     let field = bounds_of(cx, "composer-field").expect("the composer field renders");
+    let well = bounds_of(cx, "composer-well").expect("the composer well renders");
     assert!(
-        wand.left() >= field.right(),
-        "the wand sits to the right of the text field"
+        wand.left() >= well.left()
+            && wand.right() <= well.right()
+            && wand.top() >= well.top()
+            && wand.bottom() <= well.bottom(),
+        "the wand floats inside the composer well rather than its own section"
     );
     assert!(
-        wand.center().y >= field.top() && wand.center().y <= field.bottom(),
-        "the wand is vertically centred in the field"
+        wand.bottom() > field.top()
+            && wand.top() < field.bottom()
+            && well.right() - wand.right() <= gpui::px(12.),
+        "the wand overlaps the textbox's vertical band at its top-right ({wand:?} vs field {field:?})"
     );
     let _ = window;
 }

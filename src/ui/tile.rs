@@ -71,6 +71,10 @@ const DOTS_LAG: f32 = 0.125;
 /// How many run rows the `Tasks & agents` flyout draws before it says how many
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
+/// The docked `Finished` drawer lists only its newest few rows so a long
+/// history never crowds the active list; its header keeps the full count.
+const FLYOUT_FINISHED_TASK_CAP: usize = 3;
+const FLYOUT_FINISHED_AGENT_CAP: usize = 2;
 
 /// How much of a pane's chrome fits **its width**. The window sets it: panes
 /// are cached views, and a paint-time measure could not re-render them.
@@ -331,7 +335,7 @@ use warpui_kit_markdown::LiveEditorState;
 
 // composer-only key overrides, bound in the "Input" context after
 // gpui_kit::init so the later binding wins over the editor's own up/down
-actions!(warp_agent, [ComposerUp, ComposerDown, ComposerCycleAgent]);
+actions!(warp_agent, [ComposerUp, ComposerDown, ComposerFocusPrev]);
 
 // composer-suggestion keys, bound over a "Composer > Input" context (the
 // composer frame sets "Composer"): they win the same-depth tie as later
@@ -619,6 +623,9 @@ pub struct TileView {
     /// (see SuggestMenu below)
     suggest: Entity<SuggestMenu>,
     flyout_open: bool,
+    /// Whether the docked `Finished` drawer lists its rows or sits collapsed
+    /// to its header. Toggled only by a click on the drawer itself.
+    finished_open: bool,
     /// Last frame's `flyout_open`: when the card transitions closed -> open,
     /// its scroll position resets to the top instead of reusing the previous
     /// session's offset.
@@ -639,7 +646,7 @@ pub struct TileView {
     /// as an inset ring rather than a border, because a border on a flush
     /// tile moves its neighbour by a pixel.
     hovered: bool,
-    last_spring_seen: bool,
+    last_spring_seq: u64,
     /// item id whose copy button is flashing its "copied" state right now
     copied_flash: Option<String>,
     /// message text as pointer-stable SharedStrings by item id — the kit's
@@ -1369,6 +1376,34 @@ fn popup_window_host(
     .into_any_element()
 }
 
+/// A flyout section header in the family's type scale (`font_brand` semibold
+/// label on the left, `font_meta` muted summary on the right).
+fn section_header(title: &str, summary: String, brand_px: f32, meta_px: f32) -> gpui::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .min_w_0()
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(brand_px))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text())
+                .child(SharedString::from(title.to_string())),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(meta_px))
+                .text_color(theme::text_muted())
+                .child(SharedString::from(summary)),
+        )
+        .into_any_element()
+}
+
 /// Miniature context-usage gauge: a ring of dots whose arc fills clockwise
 /// from 12 o'clock in proportion to the context window consumed. Neutral
 /// below 60%, amber below 85%, salmon at the danger line. Absolutely-positioned
@@ -1568,6 +1603,11 @@ impl TileView {
             .tile_by_key(&key)
             .map(|t| t.input.clone())
             .unwrap_or_default();
+        let initial_flyout_spring = store
+            .read(cx)
+            .tile_by_key(&key)
+            .map(|t| t.flyout_spring)
+            .unwrap_or(0);
         let initial_text = initial.clone();
         let (harness_label, harness_name_hidden) = {
             let store = store.read(cx);
@@ -1760,13 +1800,14 @@ impl TileView {
             last_composer_text: String::new(),
             suggest,
             flyout_open: false,
+            finished_open: true,
             flyout_was_open: false,
             queue_open: false,
             flyout_scroll: ScrollHandle::default(),
             density: TileDensity::default(),
             room: TileRoom::default(),
             hovered: false,
-            last_spring_seen: false,
+            last_spring_seq: initial_flyout_spring,
             copied_flash: None,
             md_cache: HashMap::new(),
             md_editors: HashMap::new(),
@@ -3923,11 +3964,7 @@ struct TileSnap {
     harness_name_hidden: bool,
     harness_locked: bool,
     has_tasks_or_agents: bool,
-    has_tasks: bool,
-    tasks_progress: String,
     tasks: Vec<crate::store::TaskItem>,
-    has_tile_agents: bool,
-    agents_summary: String,
     tile_agents: Vec<crate::store::RunningAgentItem>,
     multiple_workspaces: bool,
     /// What this chat waits on, if a person has to answer it, and how many
@@ -3953,7 +3990,7 @@ struct TileSnap {
     worktree_creating: bool,
     /// The checkout's folder is gone: the composer offers a restore.
     worktree_missing: bool,
-    spring: bool,
+    spring_seq: u64,
 }
 
 impl TileView {
@@ -5059,6 +5096,18 @@ impl TileView {
                         .hover(|s| s.bg(theme::raised()).text_color(accent_text)),
                     "Agent",
                 )
+                // Like the model and effort pills beside it, a wheel over the
+                // agent pill steps through the picker's own list in the
+                // wheel's direction without opening the menu.
+                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+                    let step = wheel_step(event);
+                    if step == 0 {
+                        return;
+                    }
+                    let key = this.key.clone();
+                    this.store
+                        .update(cx, |s, cx| s.step_tile_agent(&key, step, cx));
+                }))
                 .on_prepaint(move |bounds, _, _| agent_bounds.set(Some(bounds)))
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_agent_picker(window, cx)))
                 .on_a11y_action(
@@ -5473,8 +5522,8 @@ impl TileView {
             .update(cx, |s, cx| s.undo_prompt_optimize(&key, cx));
     }
 
-    /// The wand inside the composer well: optimize the draft, or cancel the
-    /// in-flight optimization. It never sends the prompt.
+    /// The wand floating on the composer well: optimize the draft, or cancel
+    /// the in-flight optimization. It never sends the prompt.
     fn render_prompt_wand(&self, snap: &TileSnap, cx: &mut Context<Self>) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let busy = snap.prompt_optimizing;
@@ -5678,13 +5727,13 @@ impl TileView {
         .into_any_element()
     }
 
-    /// The tasks/agents flyout, anchored under the header toggle.
+    /// The tasks/agents panel, anchored under the header toggle (Concept 1).
     ///
-    /// The card hangs inside the tile's own box (below the head), and a
-    /// click-outside catcher between the transcript/composer and the card
-    /// dismisses it on the next press; clicking the header toggle itself still
-    /// toggles it closed. The card's inner column uses `w_full`, never a fixed
-    /// 300 px inside a padded 300 px card that clipped its right edge.
+    /// Open tasks and live agents share one `Active` list in a scrollable
+    /// upper region; finished tasks and `Done` agents sit apart in a docked,
+    /// non-scrolling `Finished` drawer at the card's foot on a recessed `well`
+    /// band. The card has no click-outside catcher: it stays open until the
+    /// header toggle, Escape, or choosing an agent row closes it.
     fn render_flyout(
         &self,
         snap: &TileSnap,
@@ -5692,412 +5741,138 @@ impl TileView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let fonts = snap.fonts;
-        let accent = snap.accent;
-        let accent_text = snap.accent_text;
         let mut flyout: gpui::AnyElement = div().into_any_element();
         if self.flyout_open && snap.has_tasks_or_agents {
-            let mut content = div().flex().flex_col().gap_2().w_full();
-            if snap.has_tasks {
-                content = content
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(fonts.font_brand))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child("Progress"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(fonts.font_meta))
-                                    .text_color(theme::text_muted())
-                                    .child(SharedString::from(snap.tasks_progress.clone())),
-                            ),
-                    )
-                    .child({
-                        let mut list = div().flex().flex_col();
-                        for (task_ix, task) in snap.tasks.iter().enumerate() {
-                            // all-gray rows; status reads from brightness:
-                            // active row brightest, finished dimmest
-                            // The status is typed, so every word the harnesses
-                            // can send has an arm here: a new one is a compile
-                            // error, not a row silently drawn as "pending".
-                            let (icon, text) = match task.status {
-                                TaskStatus::Completed => (
-                                    crate::ui::icon(
-                                        "icons/icon-circle-check.svg",
-                                        px(fonts.icon_small),
-                                        theme::SUCCESS_BRIGHT,
-                                    )
-                                    .into_any_element(),
-                                    theme::text_dim(),
-                                ),
-                                TaskStatus::InProgress => (
-                                    tip(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "task-status-{task_ix}"
-                                            )))
-                                            .role(Role::Status)
-                                            .aria_label("Running task")
-                                            .flex()
-                                            .items_center()
-                                            .child(motion::spinner(
-                                                "task-spinner",
-                                                "icons/icon-spinner.svg",
-                                                px(fonts.icon_small),
-                                                theme::BEHIND,
-                                            )),
-                                        "Running task",
-                                    )
-                                    .into_any_element(),
-                                    theme::text(),
-                                ),
-                                TaskStatus::Cancelled => (
-                                    crate::ui::icon(
-                                        "icons/icon-dash.svg",
-                                        px(fonts.icon_small),
-                                        theme::text_muted(),
-                                    )
-                                    .into_any_element(),
-                                    theme::text_muted(),
-                                ),
-                                TaskStatus::Pending => (
-                                    crate::ui::icon(
-                                        "icons/icon-clock.svg",
-                                        px(fonts.icon_small),
-                                        theme::text_muted(),
-                                    )
-                                    .into_any_element(),
-                                    theme::text_dim(),
-                                ),
-                            };
-                            list = list.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap_2()
-                                    .py_1()
-                                    .child(
-                                        div()
-                                            .h(px(fonts.font_body))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .child(icon),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(px(fonts.font_body))
-                                            .text_color(text)
-                                            .child(SharedString::from(task.content.clone())),
-                                    ),
-                            );
-                        }
-                        list
-                    });
-            }
-            if snap.has_tasks && snap.has_tile_agents {
-                content = content.child(div().h(px(1.)).bg(theme::hairline()));
-            }
-            if snap.has_tile_agents {
-                content = content
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(fonts.font_brand))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child("Agents"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(fonts.font_meta))
-                                    .text_color(theme::text_muted())
-                                    .child(SharedString::from(snap.agents_summary.clone())),
-                            ),
-                    )
-                    .child({
-                        let mut list = div().flex().flex_col();
-                        let shown = snap.tile_agents.len().min(FLYOUT_AGENT_CAP);
-                        for agent in snap.tile_agents.iter().take(shown) {
-                            let sid_open = agent.session_id.clone();
-                            let sid_stop = agent.session_id.clone();
-                            let is_subagent = agent.is_subagent;
-                            list = list.child(
-                                div()
-                                    // the whole row opens the agent's chat; the stop
-                                    // button below keeps itself click-exclusive
-                                    .id(gpui::ElementId::NamedInteger(
-                                        "open-agent".into(),
-                                        TileView::hash(&sid_open),
-                                    ))
-                                    .debug_selector(|| "flyout-agent-row".into())
-                                    .role(Role::Button)
-                                    .aria_label(SharedString::from(format!(
-                                        "Open agent {}, {}, under {}",
-                                        agent.title,
-                                        agent.status_word(),
-                                        if agent.parent_title.is_empty() {
-                                            "this chat"
-                                        } else {
-                                            agent.parent_title.as_str()
-                                        },
-                                    )))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .py_1()
-                                    .min_w_0()
-                                    // the row is indented by its depth: a whole
-                                    // step per level so a two-level run reads as
-                                    // a tree rather than one flat list (capped so
-                                    // a deep tree never pushes actions past the edge)
-                                    .pl(px((fonts.font_meta * 0.9 * agent.depth as f32).min(48.)))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::HOVER))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        // the row opened the chat the flyout belongs to:
-                                        // leaving the flyout up would cover its transcript
-                                        this.flyout_open = false;
-                                        let store = this.store.clone();
-                                        store.update(cx, |s, cx| {
-                                            if is_subagent {
-                                                s.open_subagent_session(&sid_open, cx);
-                                            } else {
-                                                s.open_running(&sid_open, cx);
-                                            }
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .id(gpui::ElementId::NamedInteger(
-                                                "agent-status".into(),
-                                                TileView::hash(agent.title.as_str()),
-                                            ))
-                                            .role(Role::Status)
-                                            .aria_label(SharedString::from(format!(
-                                                "{} is {}",
-                                                agent.title,
-                                                agent.status_word()
-                                            )))
-                                            .size(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(if agent.is_running {
-                                                accent
-                                            } else {
-                                                theme::text_muted()
-                                            }),
-                                    )
-                                    .when(agent.is_subagent, |d| {
-                                        d.child(crate::ui::icon(
-                                            "icons/icon-play.svg",
-                                            px(fonts.icon_nano),
-                                            if agent.is_running {
-                                                accent
-                                            } else {
-                                                theme::text_muted()
-                                            },
-                                        ))
-                                    })
-                                    .when(agent.needs_attention, |d| {
-                                        d.child(crate::ui::icon(
-                                            "icons/icon-warn.svg",
-                                            px(fonts.icon_medium),
-                                            theme::WARN,
-                                        ))
-                                    })
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_size(px(fonts.font_body))
-                                                    .text_color(theme::text())
-                                                    .truncate()
-                                                    .child(SharedString::from(agent.title.clone())),
-                                            )
-                                            // the design's motion rule: the word
-                                            // carries the state, the dot only
-                                            // sits beside it, and reduced motion
-                                            // keeps the same word
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(fonts.font_meta))
-                                                    .text_color(if agent.needs_attention {
-                                                        theme::WARN
-                                                    } else if agent.is_running {
-                                                        accent_text
-                                                    } else {
-                                                        theme::text_muted()
-                                                    })
-                                                    .child(SharedString::from(agent.status_word())),
-                                            )
-                                            .when(snap.multiple_workspaces, |d| {
-                                                d.child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(px(fonts.font_meta))
-                                                        .text_color(theme::text_muted())
-                                                        .child(SharedString::from(
-                                                            agent.workspace.clone(),
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                    .child(crate::ui::icon(
-                                        "icons/icon-chevron-right.svg",
-                                        px(fonts.icon_tiny),
-                                        theme::text_muted(),
-                                    ))
-                                    .when(agent.is_running, |d| {
-                                        d.child(
-                                            div()
-                                                .id(gpui::ElementId::NamedInteger(
-                                                    "stop-agent".into(),
-                                                    TileView::hash(&sid_stop),
-                                                ))
-                                                .role(Role::Button)
-                                                .aria_label(SharedString::from(format!(
-                                                    "Stop agent {}",
-                                                    agent.title
-                                                )))
-                                                .flex_shrink_0()
-                                                .cursor_pointer()
-                                                .p_1()
-                                                .rounded_sm()
-                                                .hover(|s| s.bg(theme::HOVER))
-                                                .on_click({
-                                                    let store = self.store.clone();
-                                                    move |_, _, cx| {
-                                                        cx.stop_propagation(); // the row under this button must not open
-                                                        store.update(cx, |s, cx| {
-                                                            s.stop_running(&sid_stop, cx)
-                                                        });
-                                                    }
-                                                })
-                                                .child(crate::ui::icon(
-                                                    "icons/icon-stop.svg",
-                                                    px(fonts.icon_small),
-                                                    theme::text_muted(),
-                                                )),
-                                        )
-                                    }),
-                            );
-                        }
-                        if snap.tile_agents.len() > shown {
-                            list = list.child(
-                                div()
-                                    .pt_1()
-                                    .text_size(px(fonts.font_meta))
-                                    .text_color(theme::text_muted())
-                                    .child(SharedString::from(format!(
-                                        "+{} more",
-                                        snap.tile_agents.len() - shown
-                                    ))),
-                            );
-                        }
-                        list
-                    });
-            }
-            let flyout_scroll = self.flyout_scroll.clone();
-            // The card hangs under the head inside the tile's own box. Its
-            // width and height are the room the tile has left, not a fixed
-            // 300 × 460: a flyout wider than its tile was clipped at the seam,
-            // and one taller than its tile drew its last rows past the edge.
-            // A definite band (top to bottom) is what lets the card inside cap
-            // itself with a percentage at all. A catcher below the head and
-            // under the card dismisses the flyout on a press elsewhere in the
-            // tile without swallowing presses inside the card.
-            // The card hangs under the head inside the tile's own box and
-            // stops above its composer. Mounted in a window-level deferred
-            // host so neither the tile's overflow_hidden nor a short grid
-            // row clips it, and its click-outside catcher spans the window
-            // (clicking another tile or the running panel dismisses it).
+            // Finished = Completed or Cancelled; everything else is still open.
+            let open_tasks: Vec<usize> = snap
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| !matches!(t.status, TaskStatus::Completed | TaskStatus::Cancelled))
+                .map(|(ix, _)| ix)
+                .collect();
+            let finished_tasks: Vec<usize> = snap
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| matches!(t.status, TaskStatus::Completed | TaskStatus::Cancelled))
+                .map(|(ix, _)| ix)
+                .collect();
+            // An agent still asking the person for an answer belongs in Active
+            // even on the rare frame its turn dot is not spinning yet.
+            let active_agents: Vec<&crate::store::RunningAgentItem> = snap
+                .tile_agents
+                .iter()
+                .filter(|a| a.is_running || a.needs_attention)
+                .collect();
+            let finished_agents: Vec<&crate::store::RunningAgentItem> = snap
+                .tile_agents
+                .iter()
+                .filter(|a| !a.is_running && !a.needs_attention)
+                .collect();
+
+            let has_active = !open_tasks.is_empty() || !active_agents.is_empty();
+            let has_finished = !finished_tasks.is_empty() || !finished_agents.is_empty();
+
             let (x, y, w, h) = self.origin.get();
             let card_w = (w - 16.).clamp(180., 320.);
             let head_top_win = y + shell::scaled(snap.room.head_height()) + 4.;
-            // Cap to the tile's own height, not the transcript band alone:
-            // stopping above the composer left a 450 px tile with ~180 px of
-            // flyout, cutting the Agents section off entirely in fan-outs
-            // that most need to read it. Pressing anywhere closes it.
             let card_max_h = (y + h - head_top_win - 16.).max(64.);
             let card_left = (x + w - card_w - 8.).max(x + 4.);
-            let catcher = div()
-                .id("flyout-catcher")
-                .debug_selector(|| "flyout-catcher".into())
-                .absolute()
-                .top(px(head_top_win))
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
+
+            // Outer card: popup surface, 1px line_strong edge, 8px radius, and
+            // a hard overflow clip so the docked band's corners round with it.
+            let mut card = div()
+                .debug_selector(|| "tile-flyout".into())
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme::line_strong())
+                .bg(theme::popup())
+                .shadow_lg()
+                .id("flyout-body")
                 .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.flyout_open = false;
-                        cx.notify();
-                    }),
-                );
-            let card_layer = div()
-                .absolute()
-                .top(px(head_top_win))
-                .left(px(card_left))
-                .w(px(card_w))
+                .w_full()
+                .max_h(px(card_max_h))
                 .flex()
                 .flex_col()
-                .child(
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    // presses inside the card are its own; they must
+                    // not bubble to the tile root or close the card
+                    cx.stop_propagation();
+                });
+
+            if has_active {
+                let task_word = if open_tasks.len() == 1 {
+                    "task"
+                } else {
+                    "tasks"
+                };
+                let agent_word = if active_agents.len() == 1 {
+                    "agent"
+                } else {
+                    "agents"
+                };
+                let active_summary = match (open_tasks.is_empty(), active_agents.is_empty()) {
+                    (false, false) => format!(
+                        "{} {} · {} running {}",
+                        open_tasks.len(),
+                        task_word,
+                        active_agents.len(),
+                        agent_word
+                    ),
+                    (false, true) => format!("{} {}", open_tasks.len(), task_word),
+                    (true, _) => format!("{} running {}", active_agents.len(), agent_word),
+                };
+                let mut active_rows = div().flex().flex_col();
+                for &ix in &open_tasks {
+                    active_rows =
+                        active_rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix]));
+                }
+                if !active_agents.is_empty() {
+                    let mut agent_list = div().flex().flex_col();
+                    let shown = active_agents.len().min(FLYOUT_AGENT_CAP);
+                    for agent in active_agents.iter().take(shown) {
+                        agent_list = agent_list.child(self.flyout_agent_row(snap, agent, cx));
+                    }
+                    if active_agents.len() > shown {
+                        agent_list = agent_list.child(
+                            div()
+                                .pt_1()
+                                .text_size(px(fonts.font_meta))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(format!(
+                                    "+{} more",
+                                    active_agents.len() - shown
+                                ))),
+                        );
+                    }
+                    // Live agents nest one tree step inside the unified Active
+                    // list, matching the concept's task -> agent grouping.
+                    active_rows = active_rows.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .pl(px((fonts.font_meta * 0.9).round()))
+                            .child(agent_list),
+                    );
+                }
+                let flyout_scroll = self.flyout_scroll.clone();
+                card = card.child(
                     div()
-                        .debug_selector(|| "tile-flyout".into())
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(theme::line_strong())
-                        .bg(theme::popup())
-                        .p_3()
-                        .shadow_lg()
-                        .id("flyout-body")
-                        .occlude()
+                        .id("flyout-active-scroll")
+                        .debug_selector(|| "flyout-active-section".into())
+                        .px_3()
+                        .pt_3()
+                        .pb(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
                         .w_full()
-                        .max_h(px(card_max_h))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&flyout_scroll)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            // presses inside the card are its own; they must
-                            // not bubble to the tile root or close the card
-                            cx.stop_propagation();
-                        })
                         // the flyout hangs over the transcript: its own wheel
                         // must not also move the list under it
                         .on_scroll(move |event, window, cx| {
@@ -6108,8 +5883,126 @@ impl TileView {
                                 cx,
                             )
                         })
-                        .child(content),
+                        .child(section_header(
+                            "Active",
+                            active_summary,
+                            fonts.font_brand,
+                            fonts.font_meta,
+                        ))
+                        .child(active_rows),
                 );
+            }
+
+            if has_finished {
+                let done_total = finished_tasks.len() + finished_agents.len();
+                let is_open = self.finished_open;
+                let chevron = if is_open {
+                    "icons/icon-chevron-down.svg"
+                } else {
+                    "icons/icon-chevron-right.svg"
+                };
+                let mut drawer = div()
+                    .debug_selector(|| "flyout-finished-band".into())
+                    .w_full()
+                    .bg(theme::well())
+                    .px_3()
+                    .pt(px(10.))
+                    .pb_3()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2();
+                if has_active {
+                    drawer = drawer.border_t_1().border_color(theme::line_strong());
+                }
+
+                let header = div()
+                    .id("flyout-finished-toggle")
+                    .debug_selector(|| "flyout-finished-toggle".into())
+                    .role(Role::Button)
+                    .aria_label("Finished tasks and agents")
+                    .aria_expanded(is_open)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(fonts.font_brand))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("Finished"),
+                            )
+                            .child(crate::ui::icon(
+                                chevron,
+                                px(fonts.icon_tiny),
+                                theme::text_muted(),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_meta))
+                            .text_color(theme::text_muted())
+                            .child(SharedString::from(format!("{} done", done_total))),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_finished_drawer(window, cx);
+                    }))
+                    .on_a11y_action(
+                        AccessibleAction::Click,
+                        TileView::a11y_activator(cx, TileView::toggle_finished_drawer),
+                    );
+                drawer = drawer.child(header);
+
+                if is_open {
+                    let mut rows = div().flex().flex_col();
+                    for &ix in finished_tasks.iter().take(FLYOUT_FINISHED_TASK_CAP) {
+                        rows = rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix]));
+                    }
+                    for agent in finished_agents.iter().take(FLYOUT_FINISHED_AGENT_CAP) {
+                        rows = rows.child(self.flyout_agent_row(snap, agent, cx));
+                    }
+                    drawer = drawer.child(rows);
+
+                    if !finished_agents.is_empty() {
+                        let count = finished_agents.len();
+                        let word = if count == 1 { "agent" } else { "agents" };
+                        drawer = drawer.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(2.))
+                                .text_size(px(fonts.font_meta))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(format!("{} finished {}", count, word)))
+                                .child(crate::ui::icon(
+                                    "icons/icon-chevron-right.svg",
+                                    px(fonts.icon_tiny),
+                                    theme::text_muted(),
+                                )),
+                        );
+                    }
+                }
+                card = card.child(drawer);
+            }
+
+            let card_layer = div()
+                .absolute()
+                .top(px(head_top_win))
+                .left(px(card_left))
+                .w(px(card_w))
+                .flex()
+                .flex_col()
+                .child(card);
             let viewport = window.viewport_size();
             let hosted = deferred(
                 div()
@@ -6118,12 +6011,267 @@ impl TileView {
                     .top(px(-y))
                     .w(viewport.width)
                     .h(viewport.height)
-                    .child(catcher)
                     .child(card_layer),
             );
             flyout = hosted.into_any_element();
         }
         flyout
+    }
+
+    fn toggle_finished_drawer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.finished_open = !self.finished_open;
+        cx.notify();
+    }
+
+    /// One task row in the family's `TaskStatus` grammar: active text is
+    /// brightest, finished icon green (`SUCCESS_BRIGHT`) and text `text_dim`,
+    /// spinner `BEHIND` for a live task.
+    fn flyout_task_row(
+        &self,
+        snap: &TileSnap,
+        task_ix: usize,
+        task: &crate::store::TaskItem,
+    ) -> gpui::AnyElement {
+        let fonts = snap.fonts;
+        let (icon, text) = match task.status {
+            TaskStatus::Completed => (
+                crate::ui::icon(
+                    "icons/icon-circle-check.svg",
+                    px(fonts.icon_small),
+                    theme::SUCCESS_BRIGHT,
+                )
+                .into_any_element(),
+                theme::text_dim(),
+            ),
+            TaskStatus::InProgress => (
+                tip(
+                    div()
+                        .id(SharedString::from(format!("task-status-{task_ix}")))
+                        .role(Role::Status)
+                        .aria_label("Running task")
+                        .flex()
+                        .items_center()
+                        .child(motion::spinner(
+                            "task-spinner",
+                            "icons/icon-spinner.svg",
+                            px(fonts.icon_small),
+                            theme::BEHIND,
+                        )),
+                    "Running task",
+                )
+                .into_any_element(),
+                theme::text(),
+            ),
+            TaskStatus::Cancelled => (
+                crate::ui::icon(
+                    "icons/icon-dash.svg",
+                    px(fonts.icon_small),
+                    theme::text_muted(),
+                )
+                .into_any_element(),
+                theme::text_muted(),
+            ),
+            TaskStatus::Pending => (
+                crate::ui::icon(
+                    "icons/icon-clock.svg",
+                    px(fonts.icon_small),
+                    theme::text_muted(),
+                )
+                .into_any_element(),
+                theme::text_dim(),
+            ),
+        };
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .py_1()
+            .child(
+                div()
+                    .h(px(fonts.font_body))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(fonts.font_body))
+                    .text_color(text)
+                    .child(SharedString::from(task.content.clone())),
+            )
+            .into_any_element()
+    }
+
+    /// One agent row: opens the agent's chat, keeps the family's 6 px dot,
+    /// `status_word()` line, chevron and live-only stop button.
+    fn flyout_agent_row(
+        &self,
+        snap: &TileSnap,
+        agent: &crate::store::RunningAgentItem,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let fonts = snap.fonts;
+        let accent = snap.accent;
+        let accent_text = snap.accent_text;
+        let sid_open = agent.session_id.clone();
+        let sid_stop = agent.session_id.clone();
+        let is_subagent = agent.is_subagent;
+        div()
+            .id(gpui::ElementId::NamedInteger(
+                "open-agent".into(),
+                TileView::hash(&sid_open),
+            ))
+            .debug_selector(|| "flyout-agent-row".into())
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "Open agent {}, {}, under {}",
+                agent.title,
+                agent.status_word(),
+                if agent.parent_title.is_empty() {
+                    "this chat"
+                } else {
+                    agent.parent_title.as_str()
+                },
+            )))
+            .flex()
+            .items_center()
+            .gap_2()
+            .py_1()
+            .min_w_0()
+            .pl(px((fonts.font_meta * 0.9 * agent.depth as f32).min(48.)))
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::HOVER))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                // the row opened the chat the flyout belongs to:
+                // leaving the flyout up would cover its transcript
+                this.flyout_open = false;
+                let store = this.store.clone();
+                store.update(cx, |s, cx| {
+                    if is_subagent {
+                        s.open_subagent_session(&sid_open, cx);
+                    } else {
+                        s.open_running(&sid_open, cx);
+                    }
+                });
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id(gpui::ElementId::NamedInteger(
+                        "agent-status".into(),
+                        TileView::hash(agent.title.as_str()),
+                    ))
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(format!(
+                        "{} is {}",
+                        agent.title,
+                        agent.status_word()
+                    )))
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(if agent.is_running {
+                        accent
+                    } else {
+                        theme::text_muted()
+                    }),
+            )
+            .when(agent.is_subagent, |d| {
+                d.child(crate::ui::icon(
+                    "icons/icon-play.svg",
+                    px(fonts.icon_nano),
+                    if agent.is_running {
+                        accent
+                    } else {
+                        theme::text_muted()
+                    },
+                ))
+            })
+            .when(agent.needs_attention, |d| {
+                d.child(crate::ui::icon(
+                    "icons/icon-warn.svg",
+                    px(fonts.icon_medium),
+                    theme::WARN,
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(fonts.font_body))
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(SharedString::from(agent.title.clone())),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(fonts.font_meta))
+                            .text_color(if agent.needs_attention {
+                                theme::WARN
+                            } else if agent.is_running {
+                                accent_text
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(SharedString::from(agent.status_word())),
+                    )
+                    .when(snap.multiple_workspaces, |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(fonts.font_meta))
+                                .text_color(theme::text_muted())
+                                .child(SharedString::from(agent.workspace.clone())),
+                        )
+                    }),
+            )
+            .child(crate::ui::icon(
+                "icons/icon-chevron-right.svg",
+                px(fonts.icon_tiny),
+                theme::text_muted(),
+            ))
+            .when(agent.is_running, |d| {
+                d.child(
+                    div()
+                        .id(gpui::ElementId::NamedInteger(
+                            "stop-agent".into(),
+                            TileView::hash(&sid_stop),
+                        ))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!("Stop agent {}", agent.title)))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .p_1()
+                        .rounded_sm()
+                        .hover(|s| s.bg(theme::HOVER))
+                        .on_click({
+                            let store = self.store.clone();
+                            move |_, _, cx| {
+                                cx.stop_propagation(); // the row under this button must not open
+                                store.update(cx, |s, cx| s.stop_running(&sid_stop, cx));
+                            }
+                        })
+                        .child(crate::ui::icon(
+                            "icons/icon-stop.svg",
+                            px(fonts.icon_small),
+                            theme::text_muted(),
+                        )),
+                )
+            })
+            .into_any_element()
     }
 
     /// Create (once) the filtered model dropdown for the composer pill. It
@@ -6748,6 +6896,8 @@ impl TileView {
                 div()
                     // The family's field radius and the accent ink while it
                     // holds focus; its height is the room's, 42 at full.
+                    .relative()
+                    .debug_selector(|| "composer-well".into())
                     .min_h(px(shell::scaled(room.2)))
                     .rounded(px(6.))
                     .border_1()
@@ -6779,9 +6929,10 @@ impl TileView {
                             window.focus(&handle, cx);
                         }
                     })
-                    // the leaf view owns the kit element: keystrokes re-render
+                    // The leaf view owns the kit element: keystrokes re-render
                     // it alone, never this tile (see ComposerField). The wand
-                    // sits inside the same well, at the field's right edge.
+                    // floats over the well's top-right corner instead of
+                    // claiming a column beside the text.
                     .child(
                         div()
                             .flex_1()
@@ -6789,9 +6940,21 @@ impl TileView {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(div().flex_1().min_h_0().child(self.composer_field.clone()))
-                            .when_some(prompt_action, |row, action| row.child(action)),
-                    ),
+                            .when(prompt_action.is_some(), |row| row.pr_8())
+                            .child(div().flex_1().min_h_0().child(self.composer_field.clone())),
+                    )
+                    .when_some(prompt_action, |well, action| {
+                        well.child(
+                            div()
+                                .debug_selector(|| "prompt-wand-float".into())
+                                .absolute()
+                                .top(px(4.))
+                                .right(px(4.))
+                                .rounded(px(6.))
+                                .bg(theme::well())
+                                .child(action),
+                        )
+                    }),
             )
             .child(bottom_row)
             .child(slash_el)
@@ -6830,9 +6993,8 @@ impl TileView {
         }
     }
 
-    fn action_cycle_agent(&mut self, cx: &mut Context<Self>) {
-        let key = self.key.clone();
-        self.store.update(cx, |s, _| s.cycle_agent(&key));
+    fn action_focus_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
     }
 
     fn action_slash_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7133,11 +7295,7 @@ impl Render for TileView {
                 harness_name_hidden: store.harness_label_redundant(&tile.harness),
                 harness_locked: tile.session_id.is_some(),
                 has_tasks_or_agents: tile.has_tasks_or_agents(),
-                has_tasks: tile.has_tasks(),
-                tasks_progress: tile.tasks_progress(),
                 tasks: tile.tasks.clone(),
-                has_tile_agents: tile.has_tile_agents(),
-                agents_summary: tile.tile_agents_summary(),
                 tile_agents: tile.tile_agents.clone(),
                 multiple_workspaces: store.multiple_workspaces(),
                 waiting: waiting_word(tile.items.iter().map(Arc::as_ref)),
@@ -7146,7 +7304,7 @@ impl Render for TileView {
                 room: self.room,
                 overlay_epoch: store.overlay_epoch,
                 allow_on: store.auto_allow,
-                spring: store.todos_spring.as_deref() == Some(self.key.as_str()),
+                spring_seq: tile.flyout_spring,
                 has_mcp,
                 mcp_on,
                 worktree_visible: worktree.visible,
@@ -7196,19 +7354,14 @@ impl Render for TileView {
             self.seen_overlay_epoch = snap.overlay_epoch;
             self.picker = None;
             self.picker_trigger = None;
-            self.flyout_open = false;
             self.menu = None;
         }
 
-        // a live todo batch springs the flyout open
-        if snap.spring {
-            if !self.last_spring_seen {
-                self.claim_overlay(cx);
-                self.flyout_open = true;
-                self.last_spring_seen = true;
-            }
-        } else {
-            self.last_spring_seen = false;
+        // A newly arrived task list or subagent springs the flyout open once;
+        // once open it stays open until the user closes it themselves.
+        if self.last_spring_seq != snap.spring_seq {
+            self.last_spring_seq = snap.spring_seq;
+            self.flyout_open = true;
         }
 
         // the transcript's rows: matched against the last render's, so a
@@ -7430,8 +7583,8 @@ impl Render for TileView {
                 .on_action(cx.listener(|this, _: &ComposerDown, window, cx| {
                     this.action_composer_down(window, cx)
                 }))
-                .on_action(cx.listener(|this, _: &ComposerCycleAgent, _window, cx| {
-                    this.action_cycle_agent(cx)
+                .on_action(cx.listener(|this, _: &ComposerFocusPrev, window, cx| {
+                    this.action_focus_prev(window, cx)
                 }))
                 // slash-menu keys (bound over "Composer > Input", see main.rs): while
                 // the menu is open they own up/down/enter/escape; closed they fall
@@ -7455,17 +7608,10 @@ impl Render for TileView {
                         store.update(cx, |s, cx| s.focus_tile(&key, cx));
                     }
                 })
-                // A flyout or image menu left open when the person clicks into
-                // another tile or the sidebar would hang over the transcript
-                // they moved on to. Outside the tile, close both here; inside
-                // the tile the flyout's own catcher and the menu's own handle
-                // the rest.
+                // The flyout stays open until explicitly closed; only the
+                // transient image menu closes on a press outside the tile.
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     let mut closed = false;
-                    if this.flyout_open {
-                        this.flyout_open = false;
-                        closed = true;
-                    }
                     if this.menu.is_some() {
                         this.menu = None;
                         closed = true;

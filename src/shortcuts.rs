@@ -62,7 +62,7 @@ pub fn groups() -> Vec<Group> {
                 "↑ / ↓",
                 "Move the caret; at the first or last line, step prompt history",
             ),
-            row("Shift Tab", "Cycle the tile's agent"),
+            row("Shift Tab", "Move focus backward in tab order"),
         ],
     );
     let command_menu = Group::new(

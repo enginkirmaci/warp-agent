@@ -259,8 +259,8 @@ fn a_variant_picker_dismisses_on_escape_and_clicks_elsewhere_and_marks_selection
 }
 
 #[gpui_kit::gpui::test]
-fn the_flyout_dismisses_on_escape_inside_outside_and_row_press(cx: &mut TestAppContext) {
-    let home = HomeGuard::new("flyout-dismiss");
+fn the_flyout_stays_open_until_an_explicit_close(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("flyout-persistent");
     let (scenario, cx) = mount(cx, &home, 4, 1280., 800.);
     let key = scenario.keys[0].clone();
     let view = tile_view(&scenario, cx, &key);
@@ -273,27 +273,48 @@ fn the_flyout_dismisses_on_escape_inside_outside_and_row_press(cx: &mut TestAppC
     assert!(bounds(cx, "tile-flyout").is_some());
 
     // Click inside the same tile but outside the card (on its transcript):
-    // the flyout's own catcher closes it.
+    // the persistent flyout stays open and the click reaches the tile below.
     let (x, y, _, _) = tile_box(&scenario, cx, &key);
     click_outside_popup(cx, point(px(x + 16.), px(y + 110.)));
     assert!(
-        !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe())
-            && bounds(cx, "tile-flyout").is_none(),
-        "a press on the tile outside the flyout closes the flyout",
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe())
+            && bounds(cx, "tile-flyout").is_some()
+            && bounds(cx, "flyout-catcher").is_none(),
+        "a press on the tile outside the flyout leaves it open and unobstructed",
     );
 
-    // Reopen and click into another tile: a click outside the tile closes it.
-    view.update(cx, |tile, cx| {
-        tile.set_flyout_open_for_probe(true);
-        cx.notify();
-    });
-    draw(cx);
-    assert!(bounds(cx, "tile-flyout").is_some());
+    // Click into another tile: a click outside the tile leaves it open too.
     let (x2, y2, _, _) = tile_box(&scenario, cx, &scenario.keys[1]);
     click_outside_popup(cx, point(px(x2 + 24.), px(y2 + 20.)));
     assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "clicking into another tile leaves the flyout open",
+    );
+
+    // Opening a model picker bumps the overlay epoch: the flyout stays open
+    // while the transient picker opens beside it.
+    let m_pill = view
+        .read_with(cx, |tile, _| tile.pill_center_for_probe("model"))
+        .expect("model pill");
+    cx.simulate_click(m_pill, gpui::Modifiers::default());
+    draw(cx);
+    assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "opening a composer picker does not close the flyout",
+    );
+
+    // Close the model picker by pressing its pill again so its own click
+    // catcher is gone before we press the flyout toggle.
+    cx.simulate_click(m_pill, gpui::Modifiers::default());
+    draw(cx);
+
+    // The header toggle closes it explicitly.
+    let toggle = bounds(cx, "tile-flyout-toggle").expect("toggle drawn");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert!(
         !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
-        "clicking into another tile closes the flyout",
+        "the Tasks & agents toggle closes an open flyout",
     );
 
     // Escape closes it from the keyboard.
@@ -309,6 +330,40 @@ fn the_flyout_dismisses_on_escape_inside_outside_and_row_press(cx: &mut TestAppC
         "Escape closes the flyout",
     );
 
+    // Concept 1's docked Finished drawer collapses and reopens on its own
+    // toggle without closing the flyout or moving the Active list.
+    scenario.store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.tasks.push(warp_agent::store::TaskItem {
+                content: "Finished task for the drawer".into(),
+                status: TaskStatus::Completed,
+            });
+        }
+        store.repaint(cx);
+    });
+    view.update(cx, |tile, cx| {
+        tile.set_flyout_open_for_probe(true);
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        bounds(cx, "flyout-finished-band").is_some(),
+        "the docked Finished band renders when finished work exists"
+    );
+    let finished_toggle = bounds(cx, "flyout-finished-toggle").expect("Finished toggle draws");
+    let active_before = bounds(cx, "flyout-active-section").expect("Active section draws");
+    cx.simulate_click(finished_toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    let active_collapsed = bounds(cx, "flyout-active-section").expect("Active section still draws");
+    assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "toggling the Finished drawer never closes the persistent flyout"
+    );
+    assert!(
+        active_collapsed.size.height >= active_before.size.height,
+        "the docked Finished drawer is not inside the Active scroll region"
+    );
+
     // Pressing an agent row opens that chat and takes the flyout down.
     view.update(cx, |tile, cx| {
         tile.set_flyout_open_for_probe(true);
@@ -321,6 +376,84 @@ fn the_flyout_dismisses_on_escape_inside_outside_and_row_press(cx: &mut TestAppC
     assert!(
         !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
         "pressing an agent row closes the flyout",
+    );
+}
+
+#[gpui_kit::gpui::test]
+fn new_tasks_and_subagents_spring_the_flyout_once_without_fighting_a_manual_close(
+    cx: &mut TestAppContext,
+) {
+    let home = HomeGuard::new("flyout-auto-open");
+    let (scenario, cx) = mount(cx, &home, 4, 1280., 800.);
+    let key = scenario.keys[1].clone();
+    let view = tile_view(&scenario, cx, &key);
+    assert!(
+        !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "an empty chat starts with its flyout closed"
+    );
+
+    // A live task list arrives: the flyout opens itself.
+    scenario.store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.on_todos_updated(&json!({
+                "todos": [
+                    {"content": "write the probe", "status": "in_progress"},
+                    {"content": "ship it", "status": "pending"}
+                ]
+            }));
+            store.repaint(cx);
+        }
+    });
+    draw(cx);
+    assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "a newly arrived task list auto-opens the flyout"
+    );
+
+    // The user closes it; a status-only update to the same tasks must not
+    // reopen it against their wishes.
+    let toggle = bounds(cx, "tile-flyout-toggle").expect("toggle drawn");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    scenario.store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.on_todos_updated(&json!({
+                "todos": [
+                    {"content": "write the probe", "status": "completed"},
+                    {"content": "ship it", "status": "in_progress"}
+                ]
+            }));
+            store.repaint(cx);
+        }
+    });
+    draw(cx);
+    assert!(
+        !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "status-only updates respect the user's manual close"
+    );
+
+    // A brand-new subagent arriving springs it open again.
+    scenario.store.update(cx, |store, cx| {
+        store.seed_probe_run("probe-chat-1", "probe-chat-1-child-new", "Review");
+        store.repaint(cx);
+    });
+    draw(cx);
+    assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "a newly arrived subagent auto-opens the flyout"
+    );
+
+    // Closing it again and refreshing the same subagent set leaves it closed.
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    scenario.store.update(cx, |store, cx| {
+        store.seed_probe_run("probe-chat-1", "probe-chat-1-child-new", "Review");
+        store.repaint(cx);
+    });
+    draw(cx);
+    assert!(
+        !view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "refreshing the same agent rows does not undo a manual close"
     );
 }
 

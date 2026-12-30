@@ -593,8 +593,6 @@ pub struct Store {
     /// Every linked-worktree folder: its own row is hidden, and it never
     /// offers a worktree of its own.
     worktree_folders: HashSet<String>,
-    /// tile whose flyout should spring open after a live todo batch
-    pub todos_spring: Option<String>,
     /// when the last coalesced stream repaint ran; None = never
     stream_repaint_last: Option<Instant>,
     /// a deferred stream repaint is already scheduled
@@ -1009,7 +1007,6 @@ impl Store {
             branch_by_folder: HashMap::new(),
             worktrees_by_parent: HashMap::new(),
             worktree_folders: HashSet::new(),
-            todos_spring: None,
             stream_repaint_last: None,
             stream_repaint_scheduled: false,
             stream_dirty: Vec::new(),

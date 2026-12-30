@@ -210,3 +210,57 @@ fn scrolled(cx: &VisualTestContext, tile: &Entity<TileView>) -> f32 {
         tile.transcript_scroll_offset_for_probe().as_f32()
     })
 }
+
+/// Shift+Tab in the composer moves focus backward in the tab order instead of
+/// cycling the tile's agent.
+#[gpui::test]
+fn shift_tab_in_composer_moves_focus_prev_without_changing_agent(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("composer-shift-tab");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        warp_agent::bind_composer_keys(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let folder = workspace.to_string_lossy().to_string();
+    let store = home.attach(cx);
+    let key = store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        store.agents = vec!["(default build)".into(), "build".into(), "plan".into()];
+        let key = store.seed_probe_tile(&folder, "probe-1", "Probe one", Vec::new(), false, cx);
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.selected_agent = Some("build".into());
+        }
+        store.focus_tile(&key, cx);
+        key
+    });
+
+    let (window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    draw(cx);
+    draw(cx);
+    let tile_view = window
+        .read_with(cx, |window, _| window.tile_view_for_probe(&key))
+        .expect("the tile renders");
+    let composer = tile_view.read_with(cx, |tile, cx| tile.composer_focus_for_probe(cx));
+    cx.update(|window, cx| window.focus(&composer, cx));
+    draw(cx);
+    assert!(is_focused(cx, &composer));
+
+    step(cx, "shift-tab");
+    assert!(
+        !is_focused(cx, &composer),
+        "Shift+Tab in the composer hands focus to the previous tab stop"
+    );
+    store.read_with(cx, |store, _| {
+        assert_eq!(
+            store
+                .tile_by_key(&key)
+                .and_then(|tile| tile.selected_agent.as_deref()),
+            Some("build"),
+            "Shift+Tab no longer cycles the agent"
+        );
+    });
+}

@@ -1,4 +1,4 @@
-//! A wheel over the composer's effort and model pills steps their selection.
+//! A wheel over the composer's effort, model and agent pills steps their selection.
 //!
 //! Scrolling forward moves to the next entry of the list, the opposite of the
 //! transcript's own scroll direction; scrolling back moves to the previous
@@ -101,6 +101,34 @@ fn mount<'a>(
     let vcx = VisualTestContext::from_window(handle.into(), cx).into_mut();
     draw(vcx);
     (home, store, vcx)
+}
+
+#[gpui_kit::gpui::test]
+fn the_agent_pill_steps_the_picker_list_with_the_wheel(cx: &mut TestAppContext) {
+    let (_home, store, cx) = mount(cx, "pill-wheel-agent");
+    store.update(cx, |store, _| {
+        store.agents = ["(default build)", "build", "plan", "general"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if let Some(tile) = store.tile_by_key_mut("chat:probe-chat") {
+            tile.selected_agent = Some("(default build)".into());
+        }
+    });
+    draw(cx);
+    let agent = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .tile_by_key("chat:probe-chat")
+                .and_then(|tile| tile.selected_agent.clone())
+        })
+    };
+    wheel(cx, "pill-agent", 1.0);
+    assert_eq!(agent(cx).as_deref(), Some("build"));
+    wheel(cx, "pill-agent", -1.0);
+    assert_eq!(agent(cx).as_deref(), Some("(default build)"));
+    wheel(cx, "pill-agent", -1.0);
+    assert_eq!(agent(cx).as_deref(), Some("general"));
 }
 
 fn selected(

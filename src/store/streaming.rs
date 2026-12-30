@@ -217,12 +217,9 @@ impl Store {
             // HarnessEvent::Todos
             "todo.updated" => {
                 if let Some(tile_key) = self.tile_from_data(data, ws_key) {
-                    let spring = self
-                        .with_tile(&tile_key, |tile, _store, _k| tile.on_todos_updated(data))
-                        .unwrap_or(false);
-                    if spring {
-                        self.todos_spring = Some(tile_key);
-                    }
+                    self.with_tile(&tile_key, |tile, _store, _k| {
+                        tile.on_todos_updated(data);
+                    });
                 }
             }
             // HarnessEvent::PartRemoved

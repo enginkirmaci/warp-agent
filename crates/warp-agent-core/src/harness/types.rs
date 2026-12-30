@@ -470,6 +470,11 @@ pub struct MessageSnapshot {
     pub completed_ms: Option<i64>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// The effort tier the backend reports for this assistant message (`high`,
+    /// `max`, …). History carries it so a chat reopened from its transcript
+    /// restores the effort it last ran on; absent when the model has no tiers
+    /// or the backend reports none.
+    pub variant: Option<String>,
     pub error: Option<String>,
     pub tokens: Option<TokenUsage>,
     /// Cost in millionths of a currency unit; `None` when unknown.

@@ -2083,7 +2083,7 @@ fn fold_assistant_message(
             },
         })
     };
-    let info = json!({
+    let mut info = json!({
         "id": id,
         "role": "assistant",
         "time": { "created": time },
@@ -2092,6 +2092,17 @@ fn fold_assistant_message(
         "tokens": tokens,
         "cost": 0,
     });
+    // dsh's message source may name the effort tier it ran on. Read it when
+    // present and never invent one: an absent tier must not become an empty
+    // `variant` the GUI would treat as a real pick.
+    if let Some(variant) = source
+        .get("variant")
+        .and_then(Value::as_str)
+        .or_else(|| source.pointer("/model/variant").and_then(Value::as_str))
+        .filter(|variant| !variant.is_empty())
+    {
+        info["variant"] = json!(variant);
+    }
     let message = upsert_message(state, &id, "assistant", time, info);
     let empty_blocks = Vec::new();
     let blocks = message_value
@@ -3729,7 +3740,10 @@ mod tests {
                             { "type": "text", "text": "ready" },
                             { "type": "tool-call", "id": "call-1", "name": "write", "arguments": "{}" },
                         ],
-                        "source": { "kind": "model", "provider": "zai", "model": "glm-5.3-flash" },
+                        "source": {
+                            "kind": "model", "provider": "zai", "model": "glm-5.3-flash",
+                            "variant": "high",
+                        },
                     },
                     "usage": { "inputTokens": 10, "outputTokens": 2, "cacheReadTokens": 5 },
                 }),
@@ -3744,6 +3758,11 @@ mod tests {
             .unwrap();
         assert_eq!(info.get("providerID"), Some(&json!("zai")));
         assert_eq!(info.get("modelID"), Some(&json!("glm-5.3-flash")));
+        assert_eq!(
+            info.get("variant"),
+            Some(&json!("high")),
+            "the effort tier rides the message info when the source names it",
+        );
         assert_eq!(info.pointer("/tokens/cache/read"), Some(&json!(5)));
         // tool-call blocks must not duplicate the event-driven tool part
         assert_eq!(assistant.part_updated.len(), 2); // reasoning + text only

@@ -1878,6 +1878,13 @@ fn message_event(properties: &Value) -> Option<HarnessEvent> {
         .get("modelID")
         .and_then(Value::as_str)
         .map(str::to_string);
+    // opencode reports the effort on the assistant message as a top-level
+    // `variant`; a snapshot that nests it under `model` is read too.
+    let variant = info
+        .get("variant")
+        .and_then(Value::as_str)
+        .or_else(|| info.pointer("/model/variant").and_then(Value::as_str))
+        .map(str::to_string);
     let error = info
         .pointer("/error/data/message")
         .and_then(Value::as_str)
@@ -1913,6 +1920,7 @@ fn message_event(properties: &Value) -> Option<HarnessEvent> {
             completed_ms,
             provider,
             model,
+            variant,
             error,
             tokens,
             cost_micros,
@@ -2280,6 +2288,7 @@ mod tests {
                     "time": { "created": 1, "completed": 9 },
                     "providerID": "openai",
                     "modelID": "gpt",
+                    "variant": "high",
                     "tokens": { "input": 3, "output": 4 },
                     "cost": 0.0005,
                 },
@@ -2290,6 +2299,7 @@ mod tests {
             message,
             HarnessEvent::MessageSnapshot { message }
                 if message.role == MessageRole::Assistant
+                    && message.variant.as_deref() == Some("high")
                     && message.completed_ms == Some(9)
                     && message.tokens.as_ref().is_some_and(|tokens| tokens.input == 3 && tokens.output == 4)
                     && message.cost_micros == Some(500)

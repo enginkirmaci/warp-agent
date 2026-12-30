@@ -2081,6 +2081,7 @@ fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> 
                     completed_ms: None,
                     provider: None,
                     model: None,
+                    variant: None,
                     error: None,
                     tokens: None,
                     cost_micros: None,
@@ -2096,6 +2097,12 @@ fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> 
                 .map(str::to_string);
             let model_id = model
                 .and_then(|model| model.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            // The v2 model reference carries the effort tier (`variant`) with
+            // the provider and id, so a reopened chat restores its own.
+            let variant = model
+                .and_then(|model| model.get("variant"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let mut reasoning = String::new();
@@ -2151,6 +2158,7 @@ fn history_message(session: &SessionId, item: &Value) -> Option<HistoryMessage> 
                     completed_ms: item.pointer("/time/completed").and_then(Value::as_i64),
                     provider,
                     model: model_id,
+                    variant,
                     error: item
                         .get("error")
                         .and_then(|error| {
@@ -2545,7 +2553,7 @@ mod tests {
                 "200 OK",
                 r#"{"data":[
                     {"id":"m1","time":{"created":10},"type":"user","text":"hello","files":[{"name":"note.txt","mime":"text/plain","source":{"type":"inline"},"data":"aGVsbG8="}]},
-                    {"id":"m2","time":{"created":11,"completed":12},"type":"assistant","model":{"id":"m1","providerID":"p1"},"content":[
+                    {"id":"m2","time":{"created":11,"completed":12},"type":"assistant","model":{"id":"m1","providerID":"p1","variant":"max"},"content":[
                         {"type":"reasoning","text":"think"},
                         {"type":"text","text":"hi"},
                         {"type":"tool","id":"t1","name":"bash","state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"ok"}],"metadata":{}}}
@@ -3202,6 +3210,11 @@ mod tests {
         assert_eq!(assistant.message.role, MessageRole::Assistant);
         assert_eq!(assistant.message.provider.as_deref(), Some("p1"));
         assert_eq!(assistant.message.model.as_deref(), Some("m1"));
+        assert_eq!(
+            assistant.message.variant.as_deref(),
+            Some("max"),
+            "the effort tier rides the message's model reference",
+        );
         assert_eq!(assistant.message.completed_ms, Some(12));
         let kinds: Vec<&str> = assistant
             .parts

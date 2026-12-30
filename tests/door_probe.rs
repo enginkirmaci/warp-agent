@@ -95,6 +95,7 @@ fn message(id: &str, session: &str, role: MessageRole) -> MessageSnapshot {
         },
         provider: Some("test".into()),
         model: Some("model".into()),
+        variant: None,
         error: None,
         tokens: None,
         cost_micros: None,

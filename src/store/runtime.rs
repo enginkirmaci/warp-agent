@@ -4113,6 +4113,15 @@ fn runtime_history_message_info(message: &Value, session_id: &str) -> Value {
     if let Some(model) = message.get("model").and_then(Value::as_str) {
         info["modelID"] = json!(model);
     }
+    // The effort tier: history carries it so a chat reopened from its own
+    // transcript restores the variant it last ran on, not the global seed.
+    if let Some(variant) = message
+        .get("variant")
+        .and_then(Value::as_str)
+        .filter(|variant| !variant.is_empty())
+    {
+        info["variant"] = json!(variant);
+    }
     if let Some(error) = message.get("error").and_then(Value::as_str) {
         info["error"] = json!({"data": {"message": error}});
     }

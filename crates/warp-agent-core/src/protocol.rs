@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 
 use crate::harness::{
     ConnectionKind, FormFieldKind, FormRequest, HarnessCapabilities, HarnessEvent, HarnessId,
-    HealthState, MessageRole, PartPayload, PermissionDecision, PermissionRequest, SessionId,
-    SessionOrigin, SessionState, ToolState,
+    HealthState, PartPayload, PermissionDecision, PermissionRequest, SessionId, SessionOrigin,
+    SessionState, ToolState,
 };
 use crate::oc::ModelInfo;
 use crate::runtime::{
@@ -418,16 +418,14 @@ pub fn harness_event_frame(harness: &HarnessId, event: &HarnessEvent) -> Value {
                 },
             }),
         ),
+        // The live frame carries the same `info` object the transcript does
+        // (provider, model, variant, tokens, cost, completion time), built by
+        // the same bridge: a live turn's context readout and effort then
+        // match what a reopened chat reads back from its history.
         HarnessEvent::MessageSnapshot { message } => (
             "message",
             Some(message.session.as_str()),
-            json!({
-                "id": message.id,
-                "role": match message.role {
-                    MessageRole::User => "user",
-                    MessageRole::Assistant => "assistant",
-                },
-            }),
+            crate::harness::bridge::message_info_json(message),
         ),
         HarnessEvent::PartSnapshot { part } => (
             "part",
@@ -886,5 +884,87 @@ mod ask_protocol_tests {
         assert_eq!(outcome["outcome"]["kind"], "question");
         assert_eq!(outcome["outcome"]["summary"], "answered");
         assert!(!outcome["auto_answered"].as_bool().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod message_frame_tests {
+    use super::*;
+    use crate::harness::{MessageRole, MessageSnapshot, SessionId, TokenUsage};
+
+    /// The live `message` frame and the `harness transcript` answer describe a
+    /// message the same way: same `info` object, one builder (`bridge`). A
+    /// live turn's provider, model, effort, tokens and cost must therefore be
+    /// readable without refetching the transcript, and a frame that only
+    /// carried `id`/`role` left the GUI's context readout and effort stale.
+    #[test]
+    fn a_live_message_frame_carries_the_full_info_object() {
+        let message = MessageSnapshot {
+            id: "msg-1".into(),
+            session: SessionId::new("s-1"),
+            role: MessageRole::Assistant,
+            created_ms: 5,
+            completed_ms: Some(9),
+            provider: Some("openai".into()),
+            model: Some("gpt-5.2".into()),
+            variant: Some("high".into()),
+            error: None,
+            tokens: Some(TokenUsage {
+                input: 120,
+                output: 30,
+                reasoning: 10,
+                cache_read: 5,
+                cache_write: 0,
+            }),
+            cost_micros: Some(500),
+        };
+        let frame = harness_event_frame(
+            &HarnessId::new("opencode"),
+            &HarnessEvent::MessageSnapshot {
+                message: message.clone(),
+            },
+        );
+        assert_eq!(frame["event"], "harness-event");
+        assert_eq!(frame["type"], "message");
+        assert_eq!(frame["session"], "s-1");
+        let data = &frame["data"];
+        assert_eq!(data["id"], "msg-1");
+        assert_eq!(data["role"], "assistant");
+        assert_eq!(data["providerID"], "openai");
+        assert_eq!(data["modelID"], "gpt-5.2");
+        assert_eq!(data["variant"], "high");
+        assert_eq!(data["tokens"]["input"], 120);
+        assert_eq!(data["tokens"]["cache"]["read"], 5);
+        assert_eq!(data["time"]["created"], 5);
+        assert_eq!(data["time"]["completed"], 9);
+        assert_eq!(data["cost"], 0.0005);
+    }
+
+    /// A message with no effort tier or tokens omits those keys rather than
+    /// inventing empty values a client would read as a real pick or a zero
+    /// token count.
+    #[test]
+    fn an_absent_effort_and_tokens_are_omitted_from_the_frame() {
+        let message = MessageSnapshot {
+            id: "msg-2".into(),
+            session: SessionId::new("s-1"),
+            role: MessageRole::User,
+            created_ms: 1,
+            completed_ms: None,
+            provider: None,
+            model: None,
+            variant: None,
+            error: None,
+            tokens: None,
+            cost_micros: None,
+        };
+        let frame = harness_event_frame(
+            &HarnessId::new("opencode"),
+            &HarnessEvent::MessageSnapshot { message },
+        );
+        let data = &frame["data"];
+        assert!(data.get("variant").is_none(), "no invented effort tier");
+        assert!(data.get("tokens").is_none(), "no invented token count");
+        assert_eq!(data["role"], "user");
     }
 }

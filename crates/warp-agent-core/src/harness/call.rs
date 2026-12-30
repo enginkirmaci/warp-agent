@@ -830,6 +830,7 @@ fn history_json(history: &HistoryMessage) -> Value {
             "completed_ms": history.message.completed_ms,
             "provider": history.message.provider,
             "model": history.message.model,
+            "variant": history.message.variant,
             "error": history.message.error,
             "tokens": history.message.tokens.map(|tokens| json!({
                 "input": tokens.input,
@@ -1152,6 +1153,10 @@ mod tests {
         let transcript = dispatch(&mut harness, "transcript", &json!({"session": "s1"}), None)
             .expect("transcript");
         assert_eq!(transcript["messages"][0]["message"]["role"], "assistant");
+        assert_eq!(
+            transcript["messages"][0]["message"]["variant"], "max",
+            "the transcript carries the effort tier so a reopened chat restores it",
+        );
         assert_eq!(
             transcript["messages"][0]["parts"][0]["payload"]["kind"],
             "text"

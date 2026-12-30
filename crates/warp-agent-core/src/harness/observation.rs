@@ -211,6 +211,7 @@ mod tests {
                 completed_ms,
                 provider: None,
                 model: None,
+                variant: None,
                 error: error.map(String::from),
                 tokens: None,
                 cost_micros: None,

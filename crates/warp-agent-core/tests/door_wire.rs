@@ -84,6 +84,7 @@ fn message(id: &str, session: &str, role: MessageRole) -> MessageSnapshot {
         completed_ms: None,
         provider: None,
         model: None,
+        variant: None,
         error: None,
         tokens: None,
         cost_micros: None,

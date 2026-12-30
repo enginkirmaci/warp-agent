@@ -135,6 +135,11 @@ rode the agent net thread.
 - **Models and agent presets:** model catalogs and the selected harness's agent
   presets come from runtime requests (`models` and `harness agents`) and
   `models-loaded`/`agents-loaded` events; the runtime owns `cache/models.json`.
+  A chat's own model and effort come from its transcript's message `info`
+  (`providerID`, `modelID`, `variant`) when the per-session composer row has no
+  real pick, and from the same `info` on a live `message` frame while a turn
+  runs; a catalogue that lands after the transcript re-reads the tile's context
+  limit so the header readout names a percentage.
   Switching a harness re-reads that harness's catalog and presets and clears a
   draft's model/variant/agent when they belonged to the old harness (dsh's
   "standard" preset is not an opencode agent). The composer agent picker is fed

@@ -259,6 +259,7 @@ fn message(id: &str, session: &str, role: MessageRole) -> MessageSnapshot {
         completed_ms: Some(2),
         provider: None,
         model: None,
+        variant: None,
         error: None,
         tokens: None,
         cost_micros: None,

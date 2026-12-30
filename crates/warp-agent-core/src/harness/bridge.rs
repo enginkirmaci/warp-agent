@@ -36,6 +36,9 @@ pub fn message_info_json(message: &MessageSnapshot) -> Value {
     if let Some(model) = &message.model {
         info["modelID"] = json!(model);
     }
+    if let Some(variant) = &message.variant {
+        info["variant"] = json!(variant);
+    }
     if let Some(error) = &message.error {
         info["error"] = json!({ "data": { "message": error } });
     }

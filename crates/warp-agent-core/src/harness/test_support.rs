@@ -969,6 +969,7 @@ impl Harness for SurfaceHarness {
             completed_ms: Some(9),
             provider: Some("provider-1".into()),
             model: Some("model-1".into()),
+            variant: Some("max".into()),
             error: None,
             tokens: None,
             cost_micros: None,

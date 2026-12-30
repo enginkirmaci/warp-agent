@@ -71,10 +71,6 @@ const DOTS_LAG: f32 = 0.125;
 /// How many run rows the `Tasks & agents` flyout draws before it says how many
 /// more there are. A wide fan-out must not turn the card into a scroll wall.
 const FLYOUT_AGENT_CAP: usize = 12;
-/// The docked `Finished` drawer lists only its newest few rows so a long
-/// history never crowds the active list; its header keeps the full count.
-const FLYOUT_FINISHED_TASK_CAP: usize = 3;
-const FLYOUT_FINISHED_AGENT_CAP: usize = 2;
 
 /// How much of a pane's chrome fits **its width**. The window sets it: panes
 /// are cached views, and a paint-time measure could not re-render them.
@@ -638,6 +634,9 @@ pub struct TileView {
     /// The flyout's own offset: it hangs over the transcript, so its wheel
     /// must not also move the list under it.
     flyout_scroll: ScrollHandle,
+    /// The docked `Finished` drawer's own vertical scroll handle: its full
+    /// list of finished tasks and agents scrolls independently of Active.
+    finished_scroll: ScrollHandle,
     density: TileDensity,
     /// How much chrome fits the tile's height. The window measures the pane it
     /// gives this view (see [`TileRoom`]).
@@ -1804,6 +1803,7 @@ impl TileView {
             flyout_was_open: false,
             queue_open: false,
             flyout_scroll: ScrollHandle::default(),
+            finished_scroll: ScrollHandle::default(),
             density: TileDensity::default(),
             room: TileRoom::default(),
             hovered: false,
@@ -5827,7 +5827,7 @@ impl TileView {
                 let mut active_rows = div().flex().flex_col();
                 for &ix in &open_tasks {
                     active_rows =
-                        active_rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix]));
+                        active_rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix], cx));
                 }
                 if !active_agents.is_empty() {
                     let mut agent_list = div().flex().flex_col();
@@ -5951,7 +5951,11 @@ impl TileView {
                         div()
                             .text_size(px(fonts.font_meta))
                             .text_color(theme::text_muted())
-                            .child(SharedString::from(format!("{} done", done_total))),
+                            .child(SharedString::from(format!(
+                                "{} done · {}",
+                                done_total,
+                                if is_open { "Hide" } else { "Show" }
+                            ))),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_finished_drawer(window, cx);
@@ -5963,34 +5967,40 @@ impl TileView {
                 drawer = drawer.child(header);
 
                 if is_open {
-                    let mut rows = div().flex().flex_col();
-                    for &ix in finished_tasks.iter().take(FLYOUT_FINISHED_TASK_CAP) {
-                        rows = rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix]));
+                    // Every finished task and agent lives in one scrollable
+                    // list — never a capped preview with a dead "+N" footer.
+                    // The band stays bounded to a third of the card's height
+                    // (at least 96 px) so the Active list above keeps room.
+                    let finished_max_h = (card_max_h / 3.).max(96.).min(260.);
+                    let finished_scroll = self.finished_scroll.clone();
+                    let mut rows = div().flex().flex_col().w_full();
+                    for &ix in &finished_tasks {
+                        rows = rows.child(self.flyout_task_row(snap, ix, &snap.tasks[ix], cx));
                     }
-                    for agent in finished_agents.iter().take(FLYOUT_FINISHED_AGENT_CAP) {
+                    if !finished_tasks.is_empty() && !finished_agents.is_empty() {
+                        rows = rows.child(div().h(px(1.)).bg(theme::border_light()).my(px(2.)));
+                    }
+                    for agent in &finished_agents {
                         rows = rows.child(self.flyout_agent_row(snap, agent, cx));
                     }
-                    drawer = drawer.child(rows);
-
-                    if !finished_agents.is_empty() {
-                        let count = finished_agents.len();
-                        let word = if count == 1 { "agent" } else { "agents" };
-                        drawer = drawer.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .pt(px(2.))
-                                .text_size(px(fonts.font_meta))
-                                .text_color(theme::text_muted())
-                                .child(SharedString::from(format!("{} finished {}", count, word)))
-                                .child(crate::ui::icon(
-                                    "icons/icon-chevron-right.svg",
-                                    px(fonts.icon_tiny),
-                                    theme::text_muted(),
-                                )),
-                        );
-                    }
+                    drawer = drawer.child(
+                        div()
+                            .id("flyout-finished-scroll")
+                            .debug_selector(|| "flyout-finished-scroll".into())
+                            .w_full()
+                            .max_h(px(finished_max_h))
+                            .overflow_y_scroll()
+                            .track_scroll(&finished_scroll)
+                            .on_scroll(move |event, window, cx| {
+                                warpui_kit_core::scroll::consume_wheel(
+                                    &finished_scroll,
+                                    event,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .child(rows),
+                    );
                 }
                 card = card.child(drawer);
             }
@@ -6031,6 +6041,7 @@ impl TileView {
         snap: &TileSnap,
         task_ix: usize,
         task: &crate::store::TaskItem,
+        cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let fonts = snap.fonts;
         let (icon, text) = match task.status {
@@ -6081,11 +6092,41 @@ impl TileView {
                 theme::text_dim(),
             ),
         };
+        let fold_key = format!("flyout-task-{task_ix}");
+        let expanded = self.expanded.contains(&fold_key);
+        let mut label = div()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(fonts.font_body))
+            .text_color(text)
+            .child(SharedString::from(task.content.clone()));
+        if !expanded {
+            label = label.truncate();
+        }
         div()
+            .id(SharedString::from(format!("flyout-task-row-{task_ix}")))
+            .debug_selector(|| "flyout-task-row".into())
+            .role(Role::Button)
+            .aria_label(SharedString::from(format!(
+                "Task {} — click to {}",
+                task.content,
+                if expanded { "collapse" } else { "expand" }
+            )))
             .flex()
             .items_start()
             .gap_2()
             .py_1()
+            .min_w_0()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::HOVER))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.expanded.remove(&fold_key) {
+                    this.expanded.insert(fold_key.clone());
+                }
+                cx.notify();
+            }))
             .child(
                 div()
                     .h(px(fonts.font_body))
@@ -6094,14 +6135,7 @@ impl TileView {
                     .items_center()
                     .child(icon),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(fonts.font_body))
-                    .text_color(text)
-                    .child(SharedString::from(task.content.clone())),
-            )
+            .child(label)
             .into_any_element()
     }
 
@@ -7494,6 +7528,7 @@ impl Render for TileView {
         let queue_el = self.render_queue_strip(&snap, cx);
         if self.flyout_open && !self.flyout_was_open {
             self.flyout_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.finished_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.flyout_was_open = self.flyout_open;
         let flyout = self.render_flyout(&snap, window, cx);

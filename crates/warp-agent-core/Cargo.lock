@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.176"
+version = "0.1.177"
 dependencies = [
  "anyhow",
  "async-channel",

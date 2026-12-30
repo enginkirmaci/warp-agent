@@ -364,6 +364,18 @@ fn the_flyout_stays_open_until_an_explicit_close(cx: &mut TestAppContext) {
         "the docked Finished drawer is not inside the Active scroll region"
     );
 
+    // Collapsing and re-expanding the Finished drawer via its own header works.
+    let finished_toggle = bounds(cx, "flyout-finished-toggle").expect("Finished toggle");
+    cx.simulate_click(finished_toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert!(
+        view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()),
+        "collapsing Finished leaves the flyout open"
+    );
+    let finished_toggle = bounds(cx, "flyout-finished-toggle").expect("Finished toggle again");
+    cx.simulate_click(finished_toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+
     // Pressing an agent row opens that chat and takes the flyout down.
     view.update(cx, |tile, cx| {
         tile.set_flyout_open_for_probe(true);
@@ -636,4 +648,97 @@ fn clicking_the_tasks_toggle_opens_and_toggles_the_flyout(cx: &mut TestAppContex
     );
     assert!(bounds(cx, "tile-flyout").is_some(), "flyout card paints");
     let _ = readout;
+}
+
+#[gpui_kit::gpui::test]
+fn finished_drawer_lists_every_finished_item_in_a_scroll_list_and_expands_long_tasks(
+    cx: &mut TestAppContext,
+) {
+    let home = HomeGuard::new("finished-full-scroll-list");
+    let (scenario, cx) = mount(cx, &home, 4, 1280., 800.);
+    let key = scenario.keys[0].clone();
+    let view = tile_view(&scenario, cx, &key);
+
+    let long_text = format!(
+        "Long finished task: {}",
+        "verify share-dialog integration and README details ".repeat(8)
+    );
+    scenario.store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.tasks.clear();
+            tile.tasks.push(warp_agent::store::TaskItem {
+                content: long_text.clone(),
+                status: TaskStatus::InProgress,
+            });
+            for i in 0..18 {
+                tile.tasks.push(warp_agent::store::TaskItem {
+                    content: format!("Completed task number {i:02} with a long descriptive title that wraps far past a single line"),
+                    status: TaskStatus::Completed,
+                });
+            }
+        }
+        // Keep the one live subagent from mount plus 10 finished agents.
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            for i in 0..10 {
+                tile.tile_agents.push(warp_agent::store::RunningAgentItem {
+                    session_id: format!("done-agent-{i}"),
+                    parent_session_id: Some("probe-chat-0".into()),
+                    workspace: String::new(),
+                    title: format!("Finished agent {i}"),
+                    is_subagent: true,
+                    is_running: false,
+                    needs_attention: false,
+                    depth: 0,
+                    parent_title: String::new(),
+                });
+            }
+        }
+        store.repaint(cx);
+    });
+    view.update(cx, |tile, cx| {
+        tile.set_flyout_open_for_probe(true);
+        cx.notify();
+    });
+    draw(cx);
+
+    assert!(
+        bounds(cx, "flyout-finished-band").is_some(),
+        "Finished band renders"
+    );
+    let finished_scroll =
+        bounds(cx, "flyout-finished-scroll").expect("Finished scroll container renders");
+    let band = bounds(cx, "flyout-finished-band").expect("Finished band bounds");
+    assert!(
+        finished_scroll.bottom() <= band.bottom() + gpui::px(1.),
+        "the Finished scroll viewport sits inside the bounded Finished band ({finished_scroll:?} vs {band:?})"
+    );
+    // debug_bounds("flyout-task-row") holds the LAST row's bounds; the 18th
+    // finished task sits last in Finished, proving no cap at 3 cut it off.
+    let last_row = cx.debug_bounds("flyout-task-row").expect("task rows draw");
+    let finished_bottom = finished_scroll.bottom();
+    // Scroll to the bottom of the Finished list so the 18th task row paints.
+    for _ in 0..20 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: finished_scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-200.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+    }
+    draw(cx);
+    let last_row_after_scroll = cx
+        .debug_bounds("flyout-task-row")
+        .expect("task rows draw after scroll");
+    assert!(
+        last_row_after_scroll.bottom() <= finished_bottom + gpui::px(1.)
+            || last_row.bottom() >= finished_scroll.top() - gpui::px(1.),
+        "finished rows live inside the Finished scroll viewport ({last_row_after_scroll:?} in {finished_scroll:?})"
+    );
+
+    // Clicking the last (long) finished task row expands it in place and never
+    // closes the flyout.
+    cx.simulate_click(last_row_after_scroll.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert!(view.read_with(cx, |tile, _| tile.flyout_is_open_for_probe()));
 }

@@ -47,6 +47,9 @@ fn resolve_gui_workspace(workspace: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// `(command, skill)` slash routing resolved for one `run-prompt`.
+type SlashRouting = (Option<(String, String)>, Option<(String, String)>);
+
 impl Store {
     /// Construct the production store over an attached protocol-4 runtime.
     ///
@@ -589,12 +592,30 @@ impl Store {
                     }
                 }
             },
-            RuntimeOutcome::Interrupted { session, result } => {
-                if let Err(error) = result {
+            RuntimeOutcome::Interrupted { session, result } => match result {
+                Ok(_) => {
+                    // A raw harness interrupt is the fallback for a busy
+                    // session with no cancelable durable run. The server may
+                    // already be idle, so no `session.idle` or run terminal
+                    // frame is guaranteed to follow; clear the local running
+                    // state and turn bookkeeping ourselves.
+                    self.set_running(Some(&session), false);
+                    self.turn_start_by_session.remove(&session);
+                    self.user_stopped_by_session.remove(&session);
+                    self.quiet_stop_by_session.remove(&session);
+                    self.stopped_note_by_session.remove(&session);
+                    if let Some(tile_key) =
+                        self.tile_for_session(&session).map(|tile| tile.key.clone())
+                    {
+                        self.tile_note_remove(&tile_key, super::notes::STEP_NOTE, cx);
+                    }
+                }
+                Err(error) => {
+                    self.user_stopped_by_session.remove(&session);
+                    self.quiet_stop_by_session.remove(&session);
                     self.runtime_fail(format!("stop {session} failed: {error}"), cx);
                 }
-                let _ = cx;
-            }
+            },
             RuntimeOutcome::Transcript { session_id, result } => match result {
                 Ok(value) => {
                     let path = self
@@ -1380,6 +1401,19 @@ impl Store {
                     || self.runtime_runs.values().any(|entry| {
                         !entry.terminal && entry.session.as_deref() == Some(id.as_str())
                     });
+                // A terminal latest run means any later `running` flag is a
+                // late/stale Busy with no durable run behind it; let the
+                // authoritative `row.running` clear it even when a lost
+                // `session.idle` left `turn_start_by_session` populated.
+                let latest_run_terminal = self
+                    .runtime_session_runs
+                    .get(id)
+                    .is_some_and(|run| self.run_is_terminal(run));
+                if active_run {
+                    self.set_running(Some(id), true);
+                } else if !self.turn_start_by_session.contains_key(id) || latest_run_terminal {
+                    self.set_running(Some(id), row.running);
+                }
                 if !ids.contains(id) {
                     ids.push(id.clone());
                 }
@@ -1399,12 +1433,6 @@ impl Store {
                     is_editing: false,
                     draft_title: String::new(),
                 });
-                // Seed the running set from the authoritative list as well.
-                if active_run {
-                    self.set_running(Some(id), true);
-                } else if !self.turn_start_by_session.contains_key(id) {
-                    self.set_running(Some(id), row.running);
-                }
             }
             if let Some(ws) = self.workspace_by_path_mut(&path) {
                 if ws.state.sessions != ids || ws.chats.len() != chats.len() {
@@ -2789,6 +2817,21 @@ impl Store {
                                 let Some(name) = entry.get("name").and_then(Value::as_str) else {
                                     continue;
                                 };
+                                let skill_id = if source == "skill" {
+                                    Some(
+                                        entry
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .filter(|id| !id.trim().is_empty())
+                                            .unwrap_or(name)
+                                            .to_string(),
+                                    )
+                                } else {
+                                    None
+                                };
+                                // A command and a skill with the same display
+                                // name are kept distinct only when needed; a
+                                // command takes precedence in `/` menu lookup.
                                 merged.push(CommandInfo {
                                     name_lower: name.to_lowercase(),
                                     name: name.to_string(),
@@ -2798,6 +2841,7 @@ impl Store {
                                         .unwrap_or("")
                                         .to_string(),
                                     source: source.to_string(),
+                                    skill_id,
                                 });
                             }
                         }
@@ -3191,6 +3235,35 @@ impl Store {
         let server_compact = commands
             .iter()
             .any(|command| command.name == "compact" && command.source != "local");
+        // opencode v2 owns `POST /api/session/{id}/compact` — never `run_command` —
+        // unless the server defines its own custom `compact` command.
+        if crate::harness::attached(&harness) && slash_name == "compact" && !server_compact {
+            if let Some(tile) = self.tile_by_key_mut(tile_key) {
+                tile.input.clear();
+                tile.prompt_optimize_undo = None;
+                tile.history_index = 0;
+            }
+            self.record_prompt(text);
+            match session {
+                Some(session) => {
+                    if self.is_busy(&session) {
+                        self.tile_note(tile_key, "Wait for the current turn to finish.", true, cx);
+                    } else {
+                        self.runtime_compact_session(&session, cx);
+                    }
+                }
+                None => {
+                    self.tile_note(
+                        tile_key,
+                        "Nothing to compact yet — send a message first.",
+                        true,
+                        cx,
+                    );
+                    self.repaint(cx);
+                }
+            }
+            return true;
+        }
         // opencode's compact is app-owned; an untouched draft has nothing to
         // summarize and must not create a session just to say so.
         if crate::harness::workspace_scoped(&harness) && slash_name == "compact" && !server_compact
@@ -3228,7 +3301,15 @@ impl Store {
             );
             return true;
         }
+        // OpenCode (v1 and v2) commands and skills run through the durable,
+        // runtime-owned `run-prompt` path carrying `command` / `skill` so the
+        // run is tracked (spinner, Stop/cancel, recovery) and composer model,
+        // agent, variant, attachments, draft creation and the busy queue all
+        // behave identically to normal prompts. dsh still uses its command RPC.
         if let Some((name, args)) = parse_slash_command(text, &commands) {
+            if crate::harness::workspace_scoped(&harness) || crate::harness::attached(&harness) {
+                return false;
+            }
             self.runtime_try_command(tile_key, text, name, args, session.as_deref(), cx);
             return true;
         }
@@ -3586,6 +3667,7 @@ impl Store {
             return;
         };
         let text = tile.input.trim().to_string();
+        let tile_harness = tile.harness.clone();
         if text.is_empty() && tile.attachments.is_empty() {
             return;
         }
@@ -3624,7 +3706,15 @@ impl Store {
             self.repaint(cx);
             return;
         }
-        if self.runtime_try_slash(tile_key, &text, cx) {
+        let is_opencode = crate::harness::workspace_scoped(&tile_harness)
+            || crate::harness::attached(&tile_harness);
+        if !is_opencode && self.runtime_try_slash(tile_key, &text, cx) {
+            return;
+        }
+        if is_opencode && self.runtime_try_slash(tile_key, &text, cx) {
+            // Only app-owned `/compact` (handled inside `runtime_try_slash`)
+            // consumed the input; listed commands/skills return `false` above
+            // and continue down the ordinary `run-prompt` path below.
             return;
         }
         let attachments = self
@@ -3754,6 +3844,12 @@ impl Store {
             agent: choice.agent.clone(),
             attempts: 0,
         };
+        // Resolve a `/name args` slash entry from this tile's command/skill
+        // catalog into explicit `command` or `skill` run-prompt fields so the
+        // adapter hits the harness's own command/skill entry point rather than
+        // sending literal slash text as a chat message. Once a catalog has
+        // loaded for this workspace, command names are authoritative.
+        let (command, skill) = self.resolve_slash_for_tile(tile_key, &harness, &text);
         let key = self.next_key;
         self.next_key += 1;
         let request = RunPrompt {
@@ -3775,6 +3871,8 @@ impl Store {
                     data: Arc::clone(&attachment.data),
                 })
                 .collect(),
+            command,
+            skill,
         };
         let Some(sender) = self.client.clone() else {
             // No attached runtime to answer: roll back before creating any
@@ -3890,6 +3988,66 @@ impl Store {
         );
     }
 
+    /// Resolve a slash prompt (`/name args`) against the tile's catalog.
+    /// `SlashRouting` carries `(command, skill)` for a tracked run-prompt.
+    ///
+    /// Commands (and dsh's RPC commands) map to `command` (`(name, args)`).
+    /// On OpenCode v2 skills map to `skill` (`(skill_id, args)`); on OpenCode v1
+    /// skills also go through the harness's command map (`command` with the
+    /// skill id, since v1's `GET /command` and `POST /command` share one map).
+    /// Local pseudo-commands (`source == "local"`, e.g. `/compact`) are not
+    /// sent as harness commands. Entries without a leading `/` or unknown
+    /// names are ordinary prompts.
+    fn resolve_slash_for_tile(
+        &self,
+        tile_key: &str,
+        harness: &HarnessId,
+        text: &str,
+    ) -> SlashRouting {
+        let Some(rest) = text.strip_prefix('/') else {
+            return (None, None);
+        };
+        let slash_name = rest
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if slash_name == "compact" {
+            return (None, None);
+        }
+        let commands = self.tile_commands(tile_key);
+        // Prefer an exact command match by name, then skill by name or skill id.
+        if let Some(entry) = commands
+            .iter()
+            .find(|c| c.source != "local" && c.source != "skill" && c.name == slash_name)
+            .or_else(|| {
+                commands.iter().find(|c| {
+                    c.source != "local"
+                        && (c.name == slash_name
+                            || (c.source == "skill"
+                                && c.skill_id.as_deref() == Some(slash_name.as_str())))
+                })
+            })
+        {
+            let args = rest
+                .split_once(char::is_whitespace)
+                .map(|(_, args)| args.trim().to_string())
+                .unwrap_or_default();
+            if entry.source == "skill" {
+                let skill_id = entry.skill_id.clone().unwrap_or_else(|| entry.name.clone());
+                if crate::harness::attached(harness) {
+                    return (None, Some((skill_id, args)));
+                }
+                // On v1 `GET /command` is both the skill catalog and the
+                // command execution map, so the command name is the entry's
+                // slash `name`.
+                return (Some((entry.name.clone(), args)), None);
+            }
+            return (Some((entry.name.clone(), args)), None);
+        }
+        (None, None)
+    }
+
     pub(super) fn runtime_cancel_session(
         &mut self,
         session_id: &str,
@@ -3990,10 +4148,17 @@ impl Store {
         if let Some(sender) = self.client.clone() {
             let tx = self.runtime_tx.clone();
             let harness = self.session_harness(session_id);
-            let params = json!({
+            let mut params = json!({
                 "harness": harness.as_str(),
                 "session": session_id,
             });
+            if let Some(directory) = self
+                .runtime_session_workspace
+                .get(session_id)
+                .or_else(|| self.workspace_by_session.get(session_id))
+            {
+                params["directory"] = json!(directory);
+            }
             Self::spawn_reply(
                 cx,
                 sender,

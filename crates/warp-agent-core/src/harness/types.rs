@@ -703,11 +703,25 @@ pub struct HistoryMessage {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnObservationRequest {
     pub prompt_texts: Vec<String>,
+    /// Wall-clock millisecond timestamp when the run's prompt was submitted.
+    /// Adapters may use it only as a fallback when stored user text is
+    /// rewritten by the server (for example an expanded slash command) and
+    /// never matches `prompt_texts`, and only for user messages created at or
+    /// after this time.
+    pub since_ms: Option<i64>,
 }
 
 impl TurnObservationRequest {
     pub fn new(prompt_texts: Vec<String>) -> Self {
-        Self { prompt_texts }
+        Self {
+            prompt_texts,
+            since_ms: None,
+        }
+    }
+
+    pub fn with_since_ms(mut self, since_ms: i64) -> Self {
+        self.since_ms = Some(since_ms);
+        self
     }
 }
 
@@ -1020,6 +1034,13 @@ pub struct Prompt {
     /// one: the adapter sends it on the command route instead of a plain
     /// message.
     pub command: Option<CommandRun>,
+    /// When set, names a harness skill by its **id** (`Skill.id` in `name`,
+    /// user arguments in `text`) rather than a slash command. OpenCode v1
+    /// expands it via `/session/{id}/command` (its command map already holds
+    /// skill templates); OpenCode v2 attaches it on `/prompt` with
+    /// `skills: [{id}]` so user arguments travel as prompt text and the turn
+    /// leaves a normal user message in transcript and probes.
+    pub skill: Option<CommandRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

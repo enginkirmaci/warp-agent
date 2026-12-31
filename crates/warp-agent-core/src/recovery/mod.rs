@@ -38,6 +38,7 @@ pub fn recovery_continuation_prompt(record: &RunRecord) -> Prompt {
         background: record.prompt.background,
         attachments: Vec::new(),
         command: None,
+        skill: None,
     }
 }
 
@@ -60,7 +61,7 @@ pub fn recovery_prompt_texts(record: &RunRecord) -> Vec<String> {
 
 /// Build the adapter observation request for a recovered run.
 pub fn recovery_observation_request(record: &RunRecord) -> TurnObservationRequest {
-    TurnObservationRequest::new(recovery_prompt_texts(record))
+    TurnObservationRequest::new(recovery_prompt_texts(record)).with_since_ms(record.created_ms)
 }
 
 /// One per-run outcome of an explicit recovery pass.

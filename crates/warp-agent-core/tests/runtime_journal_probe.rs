@@ -108,6 +108,7 @@ fn prompt(text: &str) -> Prompt {
         background: false,
         attachments: Vec::new(),
         command: None,
+        skill: None,
     }
 }
 
@@ -1002,6 +1003,7 @@ async fn fresh_runtime_restores_runs_sessions_ownership_defaults_workspaces_and_
             name: "review".into(),
             text: "/review all".into(),
         }),
+        skill: None,
     };
     let new_session = NewSession {
         title: Some("Durable title".into()),

@@ -283,6 +283,11 @@ pub struct RunPrompt {
     pub background: bool,
     pub idempotency: Option<String>,
     pub attachments: Vec<RunPromptAttachment>,
+    /// Optional harness slash command (`name`, arguments `text`) sent as a
+    /// harness command instead of literal text.
+    pub command: Option<(String, String)>,
+    /// Optional harness skill id plus user argument text.
+    pub skill: Option<(String, String)>,
 }
 
 /// One composer file sent with a runtime prompt. The bytes stay behind an
@@ -342,6 +347,15 @@ impl RunPrompt {
                 })
                 .collect();
             params.insert("attachments".into(), Value::Array(attachments));
+        }
+        if let Some((name, text)) = &self.command {
+            params.insert("command".into(), json!({"name": name, "text": text}));
+        }
+        if let Some((id, text)) = &self.skill {
+            params.insert("skill".into(), json!(id));
+            if !text.is_empty() {
+                params.insert("skill_text".into(), json!(text));
+            }
         }
         Value::Object(params)
     }

@@ -210,7 +210,15 @@ pub fn parse_slash_command(text: &str, commands: &[CommandInfo]) -> Option<(Stri
         Some(pos) => (&rest[..pos], rest[pos..].trim()),
         None => (rest, ""),
     };
-    if commands.iter().any(|c| c.name == name) {
+    // Match a command by `name` first, then a skill by its `name` or its
+    // harness skill `id` (so `/my-skill` works even when its display name is
+    // "My Skill" or differs from the id).
+    if let Some(entry) = commands.iter().find(|c| c.name == name) {
+        Some((entry.name.clone(), args.to_string()))
+    } else if commands
+        .iter()
+        .any(|c| c.source == "skill" && c.skill_id.as_deref() == Some(name))
+    {
         Some((name.to_string(), args.to_string()))
     } else {
         None
@@ -1385,6 +1393,7 @@ impl Store {
                 name_lower: "compact".into(),
                 description: "Compact older conversation history".into(),
                 source: "local".into(),
+                skill_id: None,
             });
         }
     }
@@ -3201,6 +3210,7 @@ mod suggest_tests {
             name: name.into(),
             description: "".into(),
             source: "command".into(),
+            skill_id: None,
         }
     }
 

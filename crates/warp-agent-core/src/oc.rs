@@ -100,6 +100,10 @@ pub struct CommandInfo {
     pub description: String,
     /// "command" (built-in / user markdown) or "skill"
     pub source: String,
+    /// For a skill entry (`source == "skill"`), the skill **id** used to invoke
+    /// it on harnesses where `id != name` (OpenCode v2's `/api/skill`). Falls
+    /// back to `name` when the server reports no separate id.
+    pub skill_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2562,6 +2566,7 @@ impl ApiClient {
                         .and_then(Value::as_str)
                         .unwrap_or("command")
                         .into(),
+                    skill_id: None,
                 });
             }
         }

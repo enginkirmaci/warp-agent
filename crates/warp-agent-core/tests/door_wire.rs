@@ -700,6 +700,72 @@ fn run_prompt_is_immediate_durable_idempotent_and_queryable_across_reconnect() {
 }
 
 #[test]
+fn run_prompt_carries_explicit_command_and_skill_fields() {
+    let env = DoorEnv::start("run-command-skill");
+    let mut wire = env.authed();
+    let first = wire.call_ok(
+        "run-prompt",
+        json!({
+            "prompt": "/review fast",
+            "command": {"name": "review", "text": "fast"},
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+        }),
+    );
+    assert!(first["run"].is_string(), "{first}");
+    let second = wire.call_ok(
+        "run-prompt",
+        json!({
+            "skill": "sk1",
+            "skill_text": "check prod",
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+        }),
+    );
+    assert!(second["run"].is_string(), "{second}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while env.prompt_count() < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let calls = env
+        .records
+        .prompt_calls
+        .lock()
+        .expect("prompt calls")
+        .clone();
+    assert_eq!(calls.len(), 2, "both tracked runs reached the adapter");
+    assert_eq!(
+        calls[0].1.command.as_ref().map(|c| c.name.as_str()),
+        Some("review")
+    );
+    assert_eq!(
+        calls[0].1.command.as_ref().map(|c| c.text.as_str()),
+        Some("fast")
+    );
+    assert_eq!(calls[0].1.skill, None);
+    assert_eq!(
+        calls[1].1.skill.as_ref().map(|s| s.name.as_str()),
+        Some("sk1")
+    );
+    assert_eq!(
+        calls[1].1.skill.as_ref().map(|s| s.text.as_str()),
+        Some("check prod")
+    );
+
+    let both = wire.call_err(
+        "run-prompt",
+        json!({
+            "command": {"name": "review"},
+            "skill": "sk1",
+            "workspace": env.workspace,
+            "harness": WORKSPACE,
+        }),
+    );
+    assert!(both.starts_with("invalid:"), "{both}");
+}
+
+#[test]
 fn run_prompt_carries_attachments_and_rejects_malformed_files() {
     let env = DoorEnv::start("run-attachments");
     let mut wire = env.authed();

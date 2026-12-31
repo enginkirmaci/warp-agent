@@ -201,6 +201,7 @@ fn prompt(text: &str) -> Prompt {
         background: false,
         attachments: Vec::new(),
         command: None,
+        skill: None,
     }
 }
 

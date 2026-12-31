@@ -509,6 +509,7 @@ macro_rules! impl_fake_harness {
             fn commands(
                 &mut self,
                 _session: Option<&SessionId>,
+                _directory: Option<&std::path::Path>,
             ) -> Result<Vec<Command>, HarnessError> {
                 Ok(self.commands.clone())
             }
@@ -516,6 +517,7 @@ macro_rules! impl_fake_harness {
             fn skills(
                 &mut self,
                 _session: Option<&SessionId>,
+                _directory: Option<&std::path::Path>,
             ) -> Result<Vec<Skill>, HarnessError> {
                 Ok(self.skills.clone())
             }
@@ -932,7 +934,11 @@ impl Harness for SurfaceHarness {
         }])
     }
 
-    fn commands(&mut self, session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
+    fn commands(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Command>, HarnessError> {
         self.record(format!("commands:{}", session.is_some()));
         Ok(vec![Command {
             name: "plan".into(),
@@ -940,7 +946,11 @@ impl Harness for SurfaceHarness {
         }])
     }
 
-    fn skills(&mut self, session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
+    fn skills(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Skill>, HarnessError> {
         self.record(format!("skills:{}", session.is_some()));
         Ok(vec![Skill {
             id: "review".into(),

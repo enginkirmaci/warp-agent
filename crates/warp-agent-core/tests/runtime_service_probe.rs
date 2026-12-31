@@ -2178,11 +2178,19 @@ impl Harness for PrivateRuntimeHarness {
     fn agents(&mut self) -> Result<Vec<Agent>, HarnessError> {
         self.inner.agents()
     }
-    fn commands(&mut self, session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
-        self.inner.commands(session)
+    fn commands(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Command>, HarnessError> {
+        self.inner.commands(session, _directory)
     }
-    fn skills(&mut self, session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
-        self.inner.skills(session)
+    fn skills(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Skill>, HarnessError> {
+        self.inner.skills(session, _directory)
     }
     fn sessions(&mut self) -> Result<Vec<SessionSummary>, HarnessError> {
         self.inner.sessions()

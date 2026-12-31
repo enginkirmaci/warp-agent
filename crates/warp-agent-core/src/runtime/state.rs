@@ -470,6 +470,7 @@ struct DurablePrompt {
     background: bool,
     attachments: Vec<DurableAttachment>,
     command: Option<DurableCommand>,
+    skill: Option<DurableCommand>,
 }
 
 impl DurablePrompt {
@@ -491,6 +492,10 @@ impl DurablePrompt {
                 name: command.name.clone(),
                 text: command.text.clone(),
             }),
+            skill: prompt.skill.as_ref().map(|skill| DurableCommand {
+                name: skill.name.clone(),
+                text: skill.text.clone(),
+            }),
         }
     }
 
@@ -511,6 +516,10 @@ impl DurablePrompt {
             command: self.command.map(|command| CommandRun {
                 name: command.name,
                 text: command.text,
+            }),
+            skill: self.skill.map(|skill| CommandRun {
+                name: skill.name,
+                text: skill.text,
             }),
         }
     }
@@ -541,6 +550,12 @@ pub(super) fn strip_consumed_prompt(record: &mut RunRecord) -> bool {
             && !command.text.is_empty()
         {
             command.text.clear();
+            changed = true;
+        }
+        if let Some(skill) = &mut record.prompt.skill
+            && !skill.text.is_empty()
+        {
+            skill.text.clear();
             changed = true;
         }
     }
@@ -771,6 +786,9 @@ impl DurableRunFile {
             prompt.text.clear();
             if let Some(command) = &mut prompt.command {
                 command.text.clear();
+            }
+            if let Some(skill) = &mut prompt.skill {
+                skill.text.clear();
             }
         }
         let fingerprint_matches = record.prompt_fingerprint.is_empty()
@@ -1338,6 +1356,7 @@ mod tests {
             background: false,
             attachments: Vec::new(),
             command: None,
+            skill: None,
         };
         let mut changed = base.clone();
         changed.text = "hello!".into();
@@ -1383,6 +1402,7 @@ mod tests {
                 name: "review".into(),
                 text: "/review all".into(),
             }),
+            skill: None,
         };
         let mut record = RunRecord {
             id: RunId::new("run_test"),

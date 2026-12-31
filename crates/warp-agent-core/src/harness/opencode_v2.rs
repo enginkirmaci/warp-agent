@@ -38,8 +38,8 @@ pub struct OpenCodeV2Harness {
     config: HarnessConfig,
     runtime: tokio::runtime::Runtime,
     http: reqwest::Client,
-    base_url: Mutex<Option<String>>,
-    password: Mutex<Option<String>>,
+    base_url: Arc<Mutex<Option<String>>>,
+    password: Arc<Mutex<Option<String>>>,
     health: Arc<Mutex<HarnessHealth>>,
     tx: Sender<HarnessEvent>,
     rx: Receiver<HarnessEvent>,
@@ -65,8 +65,8 @@ impl OpenCodeV2Harness {
                 .timeout(INFO_TIMEOUT)
                 .build()
                 .unwrap_or_default(),
-            base_url: Mutex::new(None),
-            password: Mutex::new(None),
+            base_url: Arc::new(Mutex::new(None)),
+            password: Arc::new(Mutex::new(None)),
             health: Arc::new(Mutex::new(HarnessHealth {
                 state: HealthState::Starting,
                 detail: None,
@@ -83,6 +83,31 @@ impl OpenCodeV2Harness {
     fn mcp_location_dir(&self) -> Option<PathBuf> {
         self.mcp_location
             .clone()
+            .or_else(|| self.config.directory.clone())
+    }
+
+    /// `/api/command` and `/api/skill` are location-scoped. The shared v2
+    /// adapter's `config.directory` is `None` on app-scope instances, so
+    /// resolve the workspace from the session's own `location.directory`
+    /// first, then the explicit directory, then `config.directory`.
+    fn catalog_location(
+        &self,
+        session: Option<&SessionId>,
+        directory: Option<&std::path::Path>,
+    ) -> Option<PathBuf> {
+        if let Some(session) = session
+            && let Ok(value) = self.get(&format!("/api/session/{}", session.as_str()), false)
+            && let Some(dir) = value
+                .get("data")
+                .unwrap_or(&value)
+                .pointer("/location/directory")
+                .and_then(Value::as_str)
+                .filter(|dir| !dir.trim().is_empty())
+        {
+            return Some(PathBuf::from(dir));
+        }
+        directory
+            .map(std::path::Path::to_path_buf)
             .or_else(|| self.config.directory.clone())
     }
 
@@ -126,6 +151,15 @@ impl OpenCodeV2Harness {
         *self.health.lock().expect("v2 health") = state;
     }
 
+    fn stop_event_pump(&mut self) {
+        if let Some(stop) = self.pump_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+    }
+
     fn fail(&self, detail: impl Into<String>) -> HarnessError {
         let detail = detail.into();
         self.set_health(HarnessHealth::unavailable(detail.clone()));
@@ -136,9 +170,9 @@ impl OpenCodeV2Harness {
         if self.pump.is_some() {
             return;
         }
-        let Some((base, password)) = self.credentials() else {
+        if self.credentials().is_none() {
             return;
-        };
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         // the SSE stream is long-lived: the shared client's 10 s total
@@ -150,10 +184,12 @@ impl OpenCodeV2Harness {
         let tx = self.tx.clone();
         let session_status = Arc::clone(&self.session_status);
         let health = Arc::clone(&self.health);
+        let base_url = Arc::clone(&self.base_url);
+        let password = Arc::clone(&self.password);
         let handle = self.runtime.spawn(async move {
             event_pump(
                 http,
-                base,
+                base_url,
                 password,
                 tx,
                 thread_stop,
@@ -164,6 +200,50 @@ impl OpenCodeV2Harness {
         });
         self.pump = Some(handle);
         self.pump_stop = Some(stop);
+    }
+
+    /// Probe `/api/info` on one endpoint without the retry/rediscovery path,
+    /// so `start()` can verify cached credentials before trusting them and
+    /// confirm a rediscovered endpoint is the live service.
+    async fn probe_info(&self, base: &str, password: &str) -> Result<Value, HarnessError> {
+        let url = reqwest::Url::parse(&format!("{}/api/info", base.trim_end_matches('/')))
+            .map_err(|err| HarnessError::Failed(format!("invalid v2 URL: {err}")))?;
+        let response = self
+            .http
+            .get(url)
+            .basic_auth("opencode", Some(password.to_string()))
+            .send()
+            .await
+            .map_err(|err| HarnessError::Failed(format!("opencode v2 request failed: {err}")))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(HarnessError::Unavailable(
+                "opencode v2 rejected the registration password".into(),
+            ));
+        }
+        if !status.is_success() {
+            let detail = response.text().await.unwrap_or_default();
+            return Err(HarnessError::Failed(format!(
+                "opencode v2 {status}: {}",
+                detail.trim()
+            )));
+        }
+        if status == reqwest::StatusCode::NO_CONTENT || response.content_length() == Some(0) {
+            return Ok(json!({}));
+        }
+        response
+            .json()
+            .await
+            .map_err(|err| HarnessError::Failed(format!("opencode v2 returned bad JSON: {err}")))
+    }
+
+    fn probe_current(&self) -> Result<Value, HarnessError> {
+        let Some((base, password)) = self.credentials() else {
+            return Err(HarnessError::Unavailable(
+                "opencode v2 is not attached".into(),
+            ));
+        };
+        self.block_on(self.probe_info(&base, &password))
     }
 
     fn block_on<T>(
@@ -200,7 +280,9 @@ impl OpenCodeV2Harness {
         location_dir: Option<PathBuf>,
         body: Option<Value>,
     ) -> Result<Value, HarnessError> {
-        let mut retried = false;
+        let mut retried_auth = false;
+        let mut refreshed = false;
+        let mut rediscovered = false;
         loop {
             let Some((base, password)) = self.credentials() else {
                 return Err(HarnessError::Unavailable(
@@ -227,12 +309,22 @@ impl OpenCodeV2Harness {
                     // (or rotated its password): the registration file is the
                     // authority, and a connection failure never reaches the
                     // 401 path below, so re-read it here once
-                    if !retried
+                    if !refreshed
                         && let Ok((next_base, next_password)) = read_registration()
                         && (next_base != base || next_password != password)
                     {
                         self.set_credentials(next_base, next_password);
-                        retried = true;
+                        refreshed = true;
+                        continue;
+                    }
+                    // the service may have stopped or restarted somewhere the
+                    // registration file does not name yet; ask discovery
+                    // (which starts a stopped attached service) and retry
+                    // once against the refreshed credentials
+                    if !rediscovered && let Ok((next_base, next_password)) = self.discover_service()
+                    {
+                        self.set_credentials(next_base, next_password);
+                        rediscovered = true;
                         continue;
                     }
                     return Err(HarnessError::Failed(format!(
@@ -242,9 +334,9 @@ impl OpenCodeV2Harness {
             };
             let status = response.status();
             if status == reqwest::StatusCode::UNAUTHORIZED {
-                if !retried && let Ok((base, password)) = read_registration() {
+                if !retried_auth && let Ok((base, password)) = read_registration() {
                     self.set_credentials(base, password);
-                    retried = true;
+                    retried_auth = true;
                     continue;
                 }
                 return Err(HarnessError::Unavailable(
@@ -407,8 +499,22 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn start(&mut self) -> Result<(), HarnessError> {
-        if self.credentials().is_some() {
-            return Ok(());
+        if let Some((base, password)) = self.credentials() {
+            // An attached service may have stopped or restarted at another
+            // URL since these credentials were cached. Verify the cached
+            // endpoint without spawning anything for a healthy service, and
+            // drop the stale credentials so discovery runs again on failure.
+            let healthy = matches!(
+                self.block_on(self.probe_info(&base, &password)),
+                Ok(ref info) if info.get("version").is_some()
+            );
+            if healthy {
+                self.set_health(HarnessHealth::ready());
+                self.start_event_pump();
+                return Ok(());
+            }
+            self.stop_event_pump();
+            self.detach();
         }
         let (base_url, password) = match self.discover_service() {
             Ok(pair) => pair,
@@ -418,7 +524,18 @@ impl Harness for OpenCodeV2Harness {
             }
         };
         self.set_credentials(base_url, password);
-        match self.block_on(self.request(reqwest::Method::GET, "/api/info", false, None)) {
+        let mut probe = self.probe_current();
+        if !matches!(&probe, Ok(info) if info.get("version").is_some())
+            && let Ok((registered_base, registered_password)) = read_registration()
+            && self.credentials() != Some((registered_base.clone(), registered_password.clone()))
+        {
+            // `service status` and the registration file can briefly disagree
+            // while a restarted service rewrites its state; try the registered
+            // endpoint once before giving up.
+            self.set_credentials(registered_base, registered_password);
+            probe = self.probe_current();
+        }
+        match probe {
             Ok(info) if info.get("version").is_some() => {
                 self.set_health(HarnessHealth::ready());
                 self.start_event_pump();
@@ -436,12 +553,7 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn stop(&mut self) -> Result<(), HarnessError> {
-        if let Some(stop) = self.pump_stop.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        if let Some(pump) = self.pump.take() {
-            pump.abort();
-        }
+        self.stop_event_pump();
         self.detach();
         self.set_health(HarnessHealth::unavailable("disconnected"));
         let _ = self.tx.try_send(HarnessEvent::Disconnected {
@@ -506,8 +618,14 @@ impl Harness for OpenCodeV2Harness {
         Ok(agents)
     }
 
-    fn commands(&mut self, _session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
-        let value = self.get("/api/command", true)?;
+    fn commands(
+        &mut self,
+        session: Option<&SessionId>,
+        directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Command>, HarnessError> {
+        let location = self.catalog_location(session, directory);
+        let value =
+            self.block_on(self.request_at(reqwest::Method::GET, "/api/command", location, None))?;
         let mut commands = Vec::new();
         for item in data_array(&value) {
             let Some(name) = item.get("name").and_then(Value::as_str) else {
@@ -525,8 +643,14 @@ impl Harness for OpenCodeV2Harness {
         Ok(commands)
     }
 
-    fn skills(&mut self, _session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
-        let value = self.get("/api/skill", true)?;
+    fn skills(
+        &mut self,
+        session: Option<&SessionId>,
+        directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Skill>, HarnessError> {
+        let location = self.catalog_location(session, directory);
+        let value =
+            self.block_on(self.request_at(reqwest::Method::GET, "/api/skill", location, None))?;
         let mut skills = Vec::new();
         for item in data_array(&value) {
             let Some(id) = item
@@ -752,15 +876,58 @@ impl Harness for OpenCodeV2Harness {
             text,
             choice,
             command,
+            skill,
             attachments,
             ..
         } = prompt;
         self.apply_prompt_choice(session, &choice)?;
+        if let Some(skill_run) = skill {
+            // Skills live in v2's skill registry, not its command registry:
+            // `/command` answers 404 for them. Attach the skill on the prompt
+            // route exactly like OpenCode's own TUI does — the skill's
+            // instructions are materialized server-side and the user's
+            // argument text stays a normal user message (which transcript
+            // history and probes read back to settle the run).
+            let prompt_text = if skill_run.text.trim().is_empty() {
+                format!("@{}", skill_run.name)
+            } else {
+                skill_run.text
+            };
+            let mut body = json!({
+                "text": prompt_text,
+                "skills": [{ "id": skill_run.name }],
+            });
+            if !attachments.is_empty() {
+                body["files"] = json!(prompt_files_json(&attachments));
+            }
+            return self
+                .block_on(self.request(
+                    reqwest::Method::POST,
+                    &format!("/api/session/{}/prompt", session.as_str()),
+                    false,
+                    Some(body),
+                ))
+                .map(|_| ());
+        }
         if let Some(mut command) = command {
             if command.text.is_empty() {
                 command.text = text;
             }
-            return self.run_command(session, command);
+            let mut body = json!({
+                "name": command.name,
+                "text": command.text,
+            });
+            if !attachments.is_empty() {
+                body["files"] = json!(prompt_files_json(&attachments));
+            }
+            return self
+                .block_on(self.request(
+                    reqwest::Method::POST,
+                    &format!("/api/session/{}/command", session.as_str()),
+                    false,
+                    Some(body),
+                ))
+                .map(|_| ());
         }
         let mut body = json!({ "text": text });
         if !attachments.is_empty() {
@@ -1200,6 +1367,28 @@ fn read_registration_at(path: &PathBuf) -> Result<(String, String), HarnessError
 
 // ---- wire helpers --------------------------------------------------------
 
+/// `PromptInput.FileAttachment` on `/prompt` and `/command` carries the inline
+/// data URI plus a display name.
+fn prompt_files_json(attachments: &[crate::harness::Attachment]) -> Vec<Value> {
+    attachments
+        .iter()
+        .map(|attachment| {
+            let mime = if attachment.mime.trim().is_empty() {
+                "application/octet-stream"
+            } else {
+                attachment.mime.as_str()
+            };
+            json!({
+                "uri": format!(
+                    "data:{mime};base64,{}",
+                    crate::base64_encode(&attachment.bytes)
+                ),
+                "name": attachment.filename,
+            })
+        })
+        .collect()
+}
+
 fn data_array(value: &Value) -> impl Iterator<Item = &Value> {
     value
         .get("data")
@@ -1534,29 +1723,54 @@ struct V2StreamState {
 
 async fn event_pump(
     http: reqwest::Client,
-    mut base: String,
-    mut password: String,
+    base_url: Arc<Mutex<Option<String>>>,
+    password: Arc<Mutex<Option<String>>>,
     tx: Sender<HarnessEvent>,
     stop: Arc<AtomicBool>,
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
     health: Arc<Mutex<HarnessHealth>>,
 ) {
     let mut state = V2StreamState::default();
+    // Snapshot the registration once: only a registration that changes from
+    // here on overrides the shared credentials, so a stale file cannot undo a
+    // freshly rediscovered endpoint.
+    let mut seen_registration = read_registration().ok();
     while !stop.load(Ordering::SeqCst) {
         // the service may have been restarted on a new port or rotated its
         // password; re-read the registration for every attach attempt so the
         // pump is not pinned to a dead endpoint forever
-        if let Ok((next_base, next_password)) = read_registration() {
-            base = next_base;
-            password = next_password;
+        if let Ok(next) = read_registration() {
+            let changed = seen_registration.as_ref() != Some(&next);
+            if changed {
+                *base_url.lock().expect("v2 base") = Some(next.0.clone());
+                *password.lock().expect("v2 password") = Some(next.1.clone());
+                seen_registration = Some(next);
+            }
         }
+        let credentials = {
+            let base = base_url.lock().expect("v2 base").clone();
+            let password = password.lock().expect("v2 password").clone();
+            base.zip(password)
+        };
+        // A detach without a stop has no endpoint to stream from; wait rather
+        // than spinning until start sets new credentials or stop breaks us.
+        let Some((base, password_value)) = credentials else {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            invalidate_v2_session_status(&session_status);
+            *health.lock().expect("v2 health") =
+                HarnessHealth::unavailable("opencode v2 is not attached");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
         // A status is only evidence while the stream that observed it is
         // attached; reconnect must go through unknown until the new stream
         // re-seeds it.
         invalidate_v2_session_status(&session_status);
         let request = http
             .get(format!("{}/api/event", base.trim_end_matches('/')))
-            .basic_auth("opencode", Some(password.clone()))
+            .basic_auth("opencode", Some(password_value.clone()))
             .header("accept", "text/event-stream");
         match request.send().await {
             Ok(response) if response.status().is_success() => {
@@ -1605,9 +1819,12 @@ async fn event_pump(
                 }
             }
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                if let Ok((new_base, new_password)) = read_registration() {
-                    base = new_base;
-                    password = new_password;
+                if let Ok(next) = read_registration()
+                    && seen_registration.as_ref() != Some(&next)
+                {
+                    *base_url.lock().expect("v2 base") = Some(next.0.clone());
+                    *password.lock().expect("v2 password") = Some(next.1.clone());
+                    seen_registration = Some(next);
                 }
                 if !stop.load(Ordering::SeqCst) {
                     *health.lock().expect("v2 health") = HarnessHealth::unavailable(
@@ -2341,18 +2558,20 @@ mod tests {
         if !start_required {
             std::fs::write(&marker, b"started").expect("marker");
         }
+        let url_file = dir.join("service-url");
+        std::fs::write(&url_file, url).expect("service URL");
         let script = dir.join("fake-opencode");
         let body = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"service\" ] && [ \"$2\" = \"status\" ]; then\n\
-               if [ -f \"{}\" ]; then echo \"{}\"; else echo stopped; fi\n\
+               if [ -f \"{}\" ]; then cat \"{}\"; else echo stopped; fi\n\
              elif [ \"$1\" = \"service\" ] && [ \"$2\" = \"start\" ]; then\n\
                touch \"{}\"\n\
              else\n\
                echo stopped\n\
              fi\n",
             marker.display(),
-            url,
+            url_file.display(),
             marker.display()
         );
         std::fs::write(&script, body).expect("fake CLI");
@@ -2448,6 +2667,10 @@ mod tests {
         fn requests(&self) -> Vec<String> {
             self.requests.lock().expect("requests").clone()
         }
+
+        fn clear_requests(&self) {
+            self.requests.lock().expect("requests").clear();
+        }
     }
 
     impl Drop for FakeV2 {
@@ -2512,7 +2735,8 @@ mod tests {
             }
             json!({ "data": data }).to_string()
         };
-        let (status, body) = match (method.as_str(), path) {
+        let route_path = path.split('?').next().unwrap_or(path);
+        let (status, body) = match (method.as_str(), route_path) {
             ("GET", "/api/info") => (
                 "200 OK",
                 r#"{"version":"2.3.0","pid":1,"hostname":"127.0.0.1","urls":[]}"#,
@@ -2842,9 +3066,9 @@ mod tests {
         assert_eq!(agents[0].name, "build");
         assert_eq!(agents[0].mode, "primary");
 
-        let commands = harness.commands(None).expect("commands");
+        let commands = harness.commands(None, None).expect("commands");
         assert_eq!(commands[0].name, "review");
-        let skills = harness.skills(None).expect("skills");
+        let skills = harness.skills(None, None).expect("skills");
         assert_eq!(skills[0].id, "sk1");
 
         let sessions = harness.sessions().expect("sessions");
@@ -3273,6 +3497,112 @@ mod tests {
         assert_eq!(diffs[0].path, "src/main.rs");
         assert!(diffs[0].patch.contains("-old"));
         assert!(diffs[0].patch.contains("+new"));
+    }
+
+    #[test]
+    fn a_v2_skill_and_command_reach_their_own_harness_registries() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("v2-skill-vs-command");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        let session = SessionId::new("s1");
+
+        // Skills must never go to POST /command (which only searches v2's
+        // command registry and answers 404 for skills): the skill id rides
+        // `skills: [{id}]` on /prompt, with the user's argument text intact.
+        harness
+            .send_prompt(
+                &session,
+                Prompt {
+                    text: "/skill-one check prod".into(),
+                    skill: Some(CommandRun {
+                        name: "sk1".into(),
+                        text: "check prod".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("skill prompt accepted");
+        let requests = server.requests();
+        let skill_req = requests
+            .iter()
+            .find(|request| request.contains("POST /api/session/s1/prompt"))
+            .expect("skill hit /prompt route");
+        assert!(
+            skill_req.contains("\"skills\":[{\"id\":\"sk1\"}]"),
+            "skill attachment uses the skill id (sk1), not its display name: {skill_req}"
+        );
+        assert!(skill_req.contains("\"text\":\"check prod\""));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("POST /api/session/s1/command"))
+        );
+
+        // Commands go to /api/session/{id}/command with {name, text} and also
+        // pass the user's composer choice through apply_prompt_choice.
+        server.clear_requests();
+        harness
+            .send_prompt(
+                &session,
+                Prompt {
+                    text: "/review fast".into(),
+                    command: Some(CommandRun {
+                        name: "review".into(),
+                        text: "fast".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .expect("command prompt accepted");
+        let requests = server.requests();
+        assert!(requests.iter().any(|request| {
+            request.contains("POST /api/session/s1/command")
+                && request.contains("\"name\":\"review\"")
+                && request.contains("\"text\":\"fast\"")
+        }));
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("POST /api/session/s1/prompt"))
+        );
+    }
+
+    #[test]
+    fn a_v2_catalog_reads_the_session_or_workspace_location() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("v2-catalog-location");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        let session = SessionId::new("s1");
+
+        // s1's own location.directory is /tmp/work in FakeV2; the shared
+        // adapter's config.directory is None, so without session/directory
+        // resolution the catalog query would omit location[directory].
+        harness.commands(Some(&session), None).expect("commands");
+        harness.skills(Some(&session), None).expect("skills");
+        let requests = server.requests();
+        for route in ["/api/command?", "/api/skill?"] {
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.starts_with(&format!("GET {route}"))
+                        && request.contains("location%5Bdirectory%5D=%2Ftmp%2Fwork")),
+                "catalog {route} must be scoped to session directory /tmp/work: {requests:?}"
+            );
+        }
+
+        server.requests().clear();
+        harness
+            .commands(None, Some(std::path::Path::new("/tmp/explicit-ws")))
+            .expect("explicit dir commands");
+        assert!(server.requests().iter().any(|request| {
+            request.starts_with("GET /api/command?") && request.contains("location%5Bdirectory%5D=")
+        }));
     }
 
     #[test]
@@ -3719,6 +4049,114 @@ mod tests {
         let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
         harness.start().expect("the rotated password is re-read");
         assert_eq!(harness.health().state, HealthState::Ready);
+    }
+
+    fn wait_for_refused(addr: &str) {
+        for _ in 0..200 {
+            if TcpStream::connect(addr).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("old service endpoint never went away");
+    }
+
+    #[test]
+    fn cached_credentials_recover_after_a_restart_at_a_new_url() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("restart-recover");
+        let old = FakeV2::start("secret");
+        xdg.write_registration(&old.url, "secret");
+        let cli = fake_cli(xdg.dir(), &old.url, false);
+        let mut harness = v2_harness(&cli);
+        harness.start().expect("attaches to the old service");
+        assert_eq!(harness.health().state, HealthState::Ready);
+
+        // The old service dies and a replacement comes up on another URL. The
+        // CLI reports it stopped until started again, while the registration
+        // file already names the new service.
+        let old_addr = old.url.trim_start_matches("http://").to_string();
+        drop(old);
+        wait_for_refused(&old_addr);
+        let fresh = FakeV2::start("rotated");
+        xdg.write_registration(&fresh.url, "rotated");
+        std::fs::write(xdg.dir().join("service-url"), &fresh.url).expect("service URL");
+        std::fs::remove_file(xdg.dir().join("started")).expect("service stopped");
+
+        harness
+            .start()
+            .expect("cached start rediscovers and attaches the new service");
+        assert_eq!(harness.health().state, HealthState::Ready);
+        assert!(
+            xdg.dir().join("started").exists(),
+            "rediscovery starts the stopped attached service"
+        );
+        let agents = harness
+            .agents()
+            .expect("the rediscovered service answers catalogs");
+        assert_eq!(agents[0].name, "build");
+        assert!(
+            fresh
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("GET /api/info")),
+            "start verified the rediscovered endpoint"
+        );
+        let mut pumped = false;
+        for _ in 0..100 {
+            if fresh
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("GET /api/event"))
+            {
+                pumped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pumped, "event pump reattached to the rediscovered service");
+
+        // A healthy cached endpoint is trusted without spawning the service.
+        std::fs::remove_file(xdg.dir().join("started")).expect("marker");
+        harness
+            .start()
+            .expect("healthy cached endpoint stays attached");
+        assert_eq!(harness.health().state, HealthState::Ready);
+        assert!(
+            !xdg.dir().join("started").exists(),
+            "a healthy cached start must not spawn the service"
+        );
+    }
+
+    #[test]
+    fn request_connect_failures_rediscover_the_restarted_service() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("request-recover");
+        let old = FakeV2::start("secret");
+        xdg.write_registration(&old.url, "secret");
+        let cli = fake_cli(xdg.dir(), &old.url, false);
+        let mut harness = v2_harness(&cli);
+        harness.start().expect("attaches to the old service");
+
+        let old_addr = old.url.trim_start_matches("http://").to_string();
+        drop(old);
+        wait_for_refused(&old_addr);
+        let fresh = FakeV2::start("secret");
+        // The registration file is stale (still the dead URL); only service
+        // discovery can find the replacement endpoint.
+        std::fs::write(xdg.dir().join("service-url"), &fresh.url).expect("service URL");
+
+        let agents = harness
+            .agents()
+            .expect("a connect failure rediscovers the restarted service");
+        assert_eq!(agents[0].name, "build");
+        assert!(
+            fresh
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("GET /api/agent")),
+            "the retried request reached the rediscovered service"
+        );
     }
 
     #[test]

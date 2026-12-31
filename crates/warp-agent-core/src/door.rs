@@ -1480,9 +1480,31 @@ async fn run_prompt(shared: &DoorShared, request: &Value) -> Result<Value, Strin
         Some(Value::String(text)) => (!text.trim().is_empty()).then(|| text.to_string()),
         Some(_) => return Err(invalid("prompt must be a string")),
     };
+    // Optional composer slash routing: a command object `{name, text}` (or a
+    // command name string with optional `command_text`), or a skill id string
+    // with optional `skill_text`. Both stay additive on protocol-4.
+    let skill = match request.get("skill") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() => {
+            let text = match request.get("skill_text") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(text)) => text.clone(),
+                Some(_) => return Err(invalid("skill_text must be a string")),
+            };
+            Some(crate::harness::CommandRun {
+                name: id.trim().to_string(),
+                text,
+            })
+        }
+        Some(_) => return Err(invalid("skill must be a non-empty string")),
+    };
+    let command = call::optional_command(request).map_err(invalid)?;
+    if command.is_some() && skill.is_some() {
+        return Err(invalid("specify either command or skill, not both"));
+    }
     let prompt_text = match prompt_text {
         Some(text) => text,
-        None if !attachments.is_empty() => String::new(),
+        None if !attachments.is_empty() || command.is_some() || skill.is_some() => String::new(),
         None => return Err(invalid("prompt is required")),
     };
     let session = optional_string(request, "session")?.map(SessionId::new);
@@ -1580,7 +1602,8 @@ async fn run_prompt(shared: &DoorShared, request: &Value) -> Result<Value, Strin
         choice,
         background,
         attachments,
-        command: None,
+        command,
+        skill,
     };
     let mut submit = match session {
         Some(session) => {

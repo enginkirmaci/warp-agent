@@ -73,9 +73,9 @@ fn create_title(title: Option<&str>) -> Option<&str> {
 
 /// Strict terminal proof for opencode v1's transcript. The last message in the
 /// session must be an assistant message after the recorded prompt with real
-/// text, a completed timestamp and no tool parts. A final answer has no tool
-/// call step of its own; stopping at an intermediate step message would cut a
-/// turn short when the service died between steps.
+/// text, a completed timestamp and no unfinished tool parts. Finished tool
+/// parts on the final message belong to completed steps; stopping at a message
+/// that still runs a tool would cut the turn short.
 fn terminal_assistant_proof(
     history: &[HistoryMessage],
     request: &TurnObservationRequest,
@@ -88,11 +88,13 @@ fn terminal_assistant_proof(
     if last.message.error.is_some() {
         return None;
     }
-    if last
-        .parts
-        .iter()
-        .any(|part| matches!(part.payload, PartPayload::Tool(_)))
-    {
+    if last.parts.iter().any(|part| {
+        matches!(
+            &part.payload,
+            PartPayload::Tool(tool)
+                if matches!(tool.state, ToolState::Pending | ToolState::Running)
+        )
+    }) {
         return None;
     }
     let last_index = history.len() - 1;
@@ -957,11 +959,19 @@ impl Harness for OpenCodeV1Harness {
             .collect())
     }
 
-    fn commands(&mut self, _session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
+    fn commands(
+        &mut self,
+        _session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Command>, HarnessError> {
         self.command_catalog().map(|(commands, _)| commands)
     }
 
-    fn skills(&mut self, _session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
+    fn skills(
+        &mut self,
+        _session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Skill>, HarnessError> {
         self.command_catalog().map(|(_, skills)| skills)
     }
 
@@ -1182,7 +1192,23 @@ impl Harness for OpenCodeV1Harness {
             background,
             attachments,
             command,
+            skill,
         } = prompt;
+        // On opencode v1 skills live in the same server command map as slash
+        // commands (GET /command, source == "skill"), so a skill invocation
+        // rides the /command route by skill id.
+        let command = match (command, skill) {
+            (None, Some(skill_run)) => Some(skill_run),
+            (Some(cmd), Some(skill_run)) => Some(CommandRun {
+                name: skill_run.name,
+                text: if skill_run.text.is_empty() {
+                    cmd.text
+                } else {
+                    skill_run.text
+                },
+            }),
+            (other, None) => other,
+        };
         if background {
             return Err(HarnessError::Unsupported("background_prompt"));
         }
@@ -3707,6 +3733,155 @@ mod tests {
     }
 
     #[test]
+    fn v1_live_probe_matches_rewritten_prompt_by_submit_time_not_old_prompts() {
+        let messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 20 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "old plain prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "u2",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 100 }
+                },
+                "parts": [{
+                    "id": "p2",
+                    "sessionID": "s1",
+                    "messageID": "u2",
+                    "type": "text",
+                    "text": "Expanded command template with instructions that the client never sent verbatim"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a2",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 101, "completed": 150 }
+                },
+                "parts": [{
+                    "id": "p3",
+                    "sessionID": "s1",
+                    "messageID": "a2",
+                    "type": "text",
+                    "text": "Master için de aynısı yapıldı."
+                }]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages, json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["args-only".into()]).with_since_ms(80);
+        assert_eq!(
+            harness
+                .probe_active_turn(&s1, &request)
+                .expect("live probe with expanded command text"),
+            TurnObservation::Completed {
+                result: "Master için de aynısı yapıldı.".into(),
+                cursor: Some("a2".into()),
+            },
+            "a user message rewritten by the command template still belongs to this run when created after submission"
+        );
+
+        let too_late = TurnObservationRequest::new(vec!["args-only".into()]).with_since_ms(120);
+        assert!(
+            matches!(
+                harness
+                    .probe_active_turn(&s1, &too_late)
+                    .expect("late probe"),
+                TurnObservation::Active { .. } | TurnObservation::Indeterminate { .. }
+            ),
+            "a user message created before this run's submit time must never prove this run"
+        );
+    }
+
+    #[test]
+    fn v1_live_probe_terminal_proof_allows_finished_tools_but_not_running_ones() {
+        let mut messages = json!([
+            {
+                "info": {
+                    "id": "u1",
+                    "sessionID": "s1",
+                    "role": "user",
+                    "time": { "created": 1 }
+                },
+                "parts": [{
+                    "id": "p1",
+                    "sessionID": "s1",
+                    "messageID": "u1",
+                    "type": "text",
+                    "text": "original prompt"
+                }]
+            },
+            {
+                "info": {
+                    "id": "a1",
+                    "sessionID": "s1",
+                    "role": "assistant",
+                    "time": { "created": 2, "completed": 30 }
+                },
+                "parts": [
+                    {
+                        "id": "t1",
+                        "sessionID": "s1",
+                        "messageID": "a1",
+                        "type": "tool",
+                        "tool": "bash",
+                        "state": { "status": "completed", "input": {}, "output": "ok" }
+                    },
+                    {
+                        "id": "p2",
+                        "sessionID": "s1",
+                        "messageID": "a1",
+                        "type": "text",
+                        "text": "final answer after tools"
+                    }
+                ]
+            }
+        ]);
+        let server = FakeV1Http::start_with(messages.clone(), json!([]));
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let request = TurnObservationRequest::new(vec!["original prompt".into()]);
+        assert_eq!(
+            harness
+                .probe_active_turn(&s1, &request)
+                .expect("probe with completed tool on final message"),
+            TurnObservation::Completed {
+                result: "final answer after tools".into(),
+                cursor: Some("a1".into()),
+            }
+        );
+
+        messages[1]["parts"][0]["state"] = json!({ "status": "running", "input": {} });
+        server.update(|st| st.messages = messages);
+        assert!(
+            !matches!(
+                harness
+                    .probe_active_turn(&s1, &request)
+                    .expect("probe with running tool"),
+                TurnObservation::Completed { .. }
+            ),
+            "an unfinished tool on the final message must not prove completion"
+        );
+    }
+
+    #[test]
     fn v1_interrupt_clears_stale_status_and_pending_asks() {
         let server = FakeV1Http::start();
         let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
@@ -4035,6 +4210,40 @@ mod tests {
                 .contains_key(&s1),
             "a failed abort must not leave a stale cached Idle/Busy status trusted"
         );
+    }
+
+    #[test]
+    fn v1_skill_prompt_posts_to_command_route_with_skill_id() {
+        let server = FakeV1Http::start();
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        harness
+            .send_prompt(
+                &s1,
+                crate::harness::Prompt {
+                    text: "/deploy prod".into(),
+                    skill: Some(crate::harness::CommandRun {
+                        name: "deploy-skill".into(),
+                        text: "prod".into(),
+                    }),
+                    ..crate::harness::Prompt::default()
+                },
+            )
+            .expect("skill prompt accepted");
+        std::thread::sleep(Duration::from_millis(150));
+        let commands: Vec<_> = server
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "POST" && r.path == "/session/s1/command")
+            .collect();
+        assert_eq!(
+            commands.len(),
+            1,
+            "v1 skill goes to the command route: {commands:?}"
+        );
+        assert_eq!(commands[0].body["command"], json!("deploy-skill"));
+        assert_eq!(commands[0].body["arguments"], json!("prod"));
     }
 
     #[test]

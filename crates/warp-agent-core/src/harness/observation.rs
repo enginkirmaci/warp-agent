@@ -30,9 +30,6 @@ pub(super) fn matching_prompt_index(
         .map(|text| text.trim())
         .filter(|text| !text.is_empty())
         .collect();
-    if candidates.is_empty() {
-        return None;
-    }
     for (index, message) in history.iter().enumerate().rev() {
         if message.message.role != MessageRole::User {
             continue;
@@ -41,6 +38,20 @@ pub(super) fn matching_prompt_index(
         let text = text.trim();
         if !text.is_empty() && candidates.contains(&text) {
             return Some(index);
+        }
+    }
+    // Slash commands and template prompts are stored on the server with their
+    // expanded text, which the client never sent verbatim. Fall back to the
+    // newest user message created at or after this run's submission time so
+    // an earlier turn's user prompt can never stand in for this run.
+    if let Some(since_ms) = request.since_ms.filter(|since| *since > 0) {
+        for (index, message) in history.iter().enumerate().rev() {
+            if message.message.role != MessageRole::User {
+                continue;
+            }
+            if message.message.created_ms >= since_ms && message.message.created_ms > 0 {
+                return Some(index);
+            }
         }
     }
     None

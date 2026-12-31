@@ -98,6 +98,8 @@ fn run(
             request.token
         )),
         attachments: Vec::new(),
+        command: None,
+        skill: None,
     };
     let reply = client.run_prompt(run_request).recv_blocking();
     let value = match reply {

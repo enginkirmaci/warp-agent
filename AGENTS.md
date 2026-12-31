@@ -173,13 +173,22 @@ quiet tools and slow model turns run undisturbed. A live probe reconciles an
 active run only on positive evidence — two consecutive matching `Completed`
 transcript observations settle it with that result, two consecutive
 `MissingSession` observations settle it `interrupted`, and observed asks are
-reconciled into `state.asks`. Runs settled by an explicit cancel whose abort
-could not be confirmed (never by silence) quarantine their session in memory
-against `SessionBusy` follow-ups until SSE `Idle` or `SessionDeleted` releases
-it; accepted aborts never quarantine, and quarantined rows are skipped by
-running-row healing. Door `cancel` requests log their `connection_id` and
-`client_kind` (`attached-gui` vs `non-gui-door-client`) so external cancel
-sources are identifiable in logs.
+reconciled into `state.asks`. Terminal transcript proof matches the prompt text
+or, when the server rewrote it (an expanded slash command), the newest user
+message created at or after the run's submit time; finished tool parts on the
+final message are completed steps, only pending/running tools block proof.
+Runs settled by an explicit cancel whose abort could not be confirmed (never by
+silence) quarantine their session in memory against `SessionBusy` follow-ups
+until real stop evidence: SSE `Idle`/`SessionDeleted`, a probe-confirmed
+`Completed`/`IdleWithPrompt`, the harness instance stopping or exiting, or a
+successful direct interrupt. The quarantine is written in the same transaction
+as the failed-cancel settlement; accepted aborts never quarantine, and
+quarantined rows are skipped by running-row healing. An explicit repeated
+`cancel` retries a failed abort instead of waiting out the fallback bound.
+Direct `harness interrupt` never cold-starts a stopped instance and clears the
+session's running row/quarantine on success. Door `cancel` requests log their
+`connection_id` and `client_kind` (`attached-gui` vs `non-gui-door-client`) so
+external cancel sources are identifiable in logs.
 Interrupts never hold `journal_gate` across HTTP, timed-out interrupt/release
 blocking closures check a validity flag after acquiring the adapter lock and
 never fire late `/abort` calls, `Busy`/`Retry` events do not spawn parallel
@@ -277,6 +286,22 @@ a harness format.
   `tool-{callId}`, the durable `tool/call`'s own); its arguments may not parse
   until complete, so the row carries the name and state and the input lands
   when the prefix parses.
+- Composer slash commands and skills on OpenCode v1 and v2 go through tracked
+  `run-prompt` (optional `command` / `skill` fields on `Prompt` and `RunPrompt`),
+  never raw `harness run_command` — so the turn has a durable Run, Stop/cancel,
+  queueing, model/agent/variant and attachments. Commands send
+  `POST /session/{id}/command` on v1 and `{name, text}` to `/api/session/{id}/command`
+  on v2. v1 skills ride `/session/{id}/command` by their catalog name (v1's
+  `GET /command` merges skill templates into the command map). v2 skills must
+  never go to `/command` (v2 keeps skills in a separate registry and returns
+  404 `CommandNotFoundError`): they ride `POST /api/session/{id}/prompt` with
+  `skills: [{id}]` and the user's argument text — skill **id**, not display
+  `name` (`id != name` is common: id is the folder name, name is frontmatter).
+  App-scope v2 `commands()`/`skills()` resolve `location[directory]` from the
+  session's own `location.directory` (or the explicit directory), never the
+  server's default folder. v1 `/compact` is app-owned `compact`; v2 `/compact`
+  (without a custom server command) calls the harness `compact` endpoint
+  (`POST /api/session/{id}/compact`), not `run_command`.
 - All network/file/process work stays off the GPUI main thread: the CLI host
   runs its own tokio runtime and manages children, while the GUI's protocol-4
   client has its own OS thread. Never do file IO, HTTP or process work on the
@@ -313,6 +338,11 @@ session's agent working" for chats and runs alike.
   (`repark_pending_cards`), because dsh has no pull that could restore one.
 - Stop routes by depth: a child goes through `subagents/interruptByUser`,
   a chat through `session/cancel` (`harness/dsh.rs`'s `interrupt_call`).
+- A successful direct `harness interrupt` clears the GUI's optimistic running
+  state and turn start locally (an already-idle server emits no `session.idle`);
+  authoritative `status` with `running=false` also clears a stale busy once the
+  session's latest durable run is terminal, even if a lost `session.idle` left
+  the turn start recorded.
 
 ## The silent-agent alerts
 

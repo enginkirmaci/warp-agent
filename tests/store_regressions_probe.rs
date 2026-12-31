@@ -686,6 +686,110 @@ fn stopping_a_busy_session_whose_mapped_run_is_terminal_interrupts_the_harness(
     );
 }
 
+#[gpui::test]
+fn a_successful_harness_interrupt_clears_stuck_running_state_and_turn_timer(
+    cx: &mut TestAppContext,
+) {
+    let probe = RuntimeProbe::begin("store-stop-clears-running");
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-child", "Child chat")])
+    )]));
+    let store = probe.attach(cx);
+    store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-child", "Child chat", Vec::new(), true, cx);
+    });
+    store.update(cx, |store, cx| store.stop_running("s-child", cx));
+    probe.wait_until(cx, &store, "harness interrupt sent", |_| {
+        probe
+            .door
+            .requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "harness" && frame["method"] == "interrupt")
+    });
+    probe.wait_until(cx, &store, "busy cleared after interrupt reply", |store| {
+        !store.is_busy("s-child")
+    });
+
+    // The harness interrupt path had no run/session status Idle behind it; a
+    // stale busy frame followed by an authoritative not-running status must
+    // still be able to settle the chat (no stale turn_start pin either).
+    probe.push(cx, &store, harness_status("s-child", "busy"));
+    probe.wait_until(cx, &store, "busy again from harness frame", |store| {
+        store.is_busy("s-child")
+    });
+    probe.push(
+        cx,
+        &store,
+        status_event(vec![workspace(
+            &alpha,
+            "alpha",
+            json!([session("s-child", "Child chat")]),
+        )]),
+    );
+    probe.wait_until(cx, &store, "status settles chat after interrupt", |store| {
+        !store.is_busy("s-child")
+    });
+}
+
+#[gpui::test]
+fn status_not_running_clears_a_late_busy_when_latest_run_is_terminal(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-status-clears-late-busy");
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-child", "Child chat")])
+    )]));
+    let store = probe.attach(cx);
+    let key = store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-child", "Child chat", Vec::new(), false, cx)
+    });
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(&key).unwrap().input = "long turn".into();
+        store.send_from_tile(&key, cx);
+    });
+    probe.wait_until(cx, &store, "prompt sent", |_| {
+        probe.door.request_count("run-prompt") == 1
+    });
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state",
+            "run": "run-done",
+            "state": "completed",
+            "session": "s-child",
+            "workspace": alpha,
+            "harness": "opencode",
+            "background": false,
+            "result": "finished"
+        }),
+    );
+    probe.push(cx, &store, harness_status("s-child", "busy"));
+    probe.wait_until(cx, &store, "late busy re-marks running", |store| {
+        store.is_busy("s-child")
+    });
+
+    probe.push(
+        cx,
+        &store,
+        status_event(vec![workspace(
+            &alpha,
+            "alpha",
+            json!([session("s-child", "Child chat")]),
+        )]),
+    );
+    probe.wait_until(
+        cx,
+        &store,
+        "status with running=false clears stale busy after terminal run",
+        |store| !store.is_busy("s-child"),
+    );
+}
+
 /// B5 concurrency: if the runtime still answers `already running` when a
 /// queued prompt is drained, the message returns to the front of the queue,
 /// the optimistic bubble is retracted, the Running state stays truthful, and

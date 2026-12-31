@@ -6,7 +6,7 @@
 //! descriptor says which of them the UI should offer.
 
 use async_channel::Receiver;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::types::{
     Agent, Command, CommandRun, FileDiff, FormAnswer, FormRequest, HarnessError, HarnessEvent,
@@ -49,12 +49,21 @@ pub trait Harness: Send + Sync {
     fn agents(&mut self) -> Result<Vec<Agent>, HarnessError>;
 
     /// The slash-command list. Some harnesses scope their catalog to a
-    /// session's agent; `session` is that context when the caller has one.
-    fn commands(&mut self, session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError>;
+    /// session's agent or workspace location; `session` and `directory`
+    /// carry that context when the caller has them.
+    fn commands(
+        &mut self,
+        session: Option<&SessionId>,
+        directory: Option<&Path>,
+    ) -> Result<Vec<Command>, HarnessError>;
 
-    /// The skill list; `session` is the optional agent scope, as for
-    /// [`Harness::commands`].
-    fn skills(&mut self, session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError>;
+    /// The skill list; `session` and `directory` carry the optional agent
+    /// or workspace scope, as for [`Harness::commands`].
+    fn skills(
+        &mut self,
+        session: Option<&SessionId>,
+        directory: Option<&Path>,
+    ) -> Result<Vec<Skill>, HarnessError>;
 
     /// The session list.
     fn sessions(&mut self) -> Result<Vec<SessionSummary>, HarnessError>;

@@ -438,7 +438,11 @@ impl Harness for DshHarness {
             .collect())
     }
 
-    fn commands(&mut self, session: Option<&SessionId>) -> Result<Vec<Command>, HarnessError> {
+    fn commands(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Command>, HarnessError> {
         let handle = self.handle()?;
         let fallback = handle.any_session();
         let session = session
@@ -448,7 +452,11 @@ impl Harness for DshHarness {
         Ok(partition_commands(commands).0)
     }
 
-    fn skills(&mut self, session: Option<&SessionId>) -> Result<Vec<Skill>, HarnessError> {
+    fn skills(
+        &mut self,
+        session: Option<&SessionId>,
+        _directory: Option<&std::path::Path>,
+    ) -> Result<Vec<Skill>, HarnessError> {
         let handle = self.handle()?;
         let fallback = handle.any_session();
         let session = session

@@ -30,9 +30,11 @@ pub enum Call {
     Agents,
     Commands {
         session: Option<SessionId>,
+        directory: Option<PathBuf>,
     },
     Skills {
         session: Option<SessionId>,
+        directory: Option<PathBuf>,
     },
     Sessions,
     Session {
@@ -158,9 +160,11 @@ impl Call {
             "agents" => Self::Agents,
             "commands" => Self::Commands {
                 session: optional_session(params)?,
+                directory: directory.map(Path::to_path_buf),
             },
             "skills" => Self::Skills {
                 session: optional_session(params)?,
+                directory: directory.map(Path::to_path_buf),
             },
             "sessions" => Self::Sessions,
             "session" => Self::Session {
@@ -212,6 +216,7 @@ impl Call {
                             .unwrap_or(false),
                         attachments: attachments(params)?,
                         command,
+                        skill: None,
                     },
                 }
             }
@@ -360,14 +365,18 @@ impl Call {
                     "agents": agents.iter().map(agent_json).collect::<Vec<_>>(),
                 }))
             }
-            Self::Commands { session } => {
-                let commands = harness.commands(session.as_ref()).map_err(error_string)?;
+            Self::Commands { session, directory } => {
+                let commands = harness
+                    .commands(session.as_ref(), directory.as_deref())
+                    .map_err(error_string)?;
                 Ok(json!({
                     "commands": commands.iter().map(command_json).collect::<Vec<_>>(),
                 }))
             }
-            Self::Skills { session } => {
-                let skills = harness.skills(session.as_ref()).map_err(error_string)?;
+            Self::Skills { session, directory } => {
+                let skills = harness
+                    .skills(session.as_ref(), directory.as_deref())
+                    .map_err(error_string)?;
                 Ok(json!({
                     "skills": skills.iter().map(skill_json).collect::<Vec<_>>(),
                 }))
@@ -695,7 +704,7 @@ fn decision(params: &Value) -> Result<PermissionDecision, String> {
     }
 }
 
-fn optional_command(params: &Value) -> Result<Option<CommandRun>, String> {
+pub(crate) fn optional_command(params: &Value) -> Result<Option<CommandRun>, String> {
     let Some(command) = params.get("command") else {
         return Ok(None);
     };

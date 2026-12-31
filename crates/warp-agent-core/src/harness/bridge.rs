@@ -238,10 +238,12 @@ pub fn command_infos(commands: Vec<Command>, skills: Vec<Skill>) -> Vec<CommandI
             name: command.name,
             description: command.description,
             source: "command".into(),
+            skill_id: None,
         })
         .collect();
     infos.extend(skills.into_iter().map(|skill| CommandInfo {
         name_lower: skill.name.to_lowercase(),
+        skill_id: Some(skill.id.clone()),
         name: skill.name,
         description: skill.description,
         source: "skill".into(),

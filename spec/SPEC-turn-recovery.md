@@ -152,20 +152,29 @@ durable mechanism and the safety limits.
    reconciled from the adapter's live probe. A completed transcript confirmed
    by two consecutive matching observations settles the run with its real
    assistant text even when the stream's `Idle` event was lost. Two consecutive
-   `MissingSession` observations settle it `interrupted`. Silence alone never
-   interrupts or settles an active run: a quiet tool command or a slow model
-   turn is left running until it finishes or the caller explicitly cancels
-   (matching pre-split GUI behavior). A failed explicit-cancel interrupt
-   quarantines the session in memory against follow-up prompts (`SessionBusy`)
-   until SSE `Idle` or `SessionDeleted` releases it; accepted aborts never
-   quarantine. Interrupt HTTP runs outside `journal_gate`, timed-out
-   interrupt/release closures cannot execute after lock release once
-   invalidated, and cancel intents coalesce `Busy`/`Retry` interrupts. After a
-   cancel's interrupt is issued, the runtime settles the run `cancelled` within
-   the configured bounded wait measured from cancel start (with `IdleWithPrompt`
-   not counting as sole stop proof) even if the terminal event never arrives,
-   preserving any interrupt error. Door `cancel` logs `connection_id` and
-   `client_kind` (`attached-gui` or `non-gui-door-client`).
+   `MissingSession` observations settle it `interrupted`. Prompt matching uses
+   the recorded text or, for a server-rewritten prompt (expanded slash
+   command), the newest user message created at or after the run's submit time;
+   finished tool parts on the final message do not block proof while pending or
+   running tools do. Silence alone never interrupts or settles an active run: a
+   quiet tool command or a slow model turn is left running until it finishes or
+   the caller explicitly cancels (matching pre-split GUI behavior). A failed
+   explicit-cancel interrupt quarantines the session in memory against
+   follow-up prompts (`SessionBusy`), written atomically with the terminal
+   cancel; accepted aborts never quarantine. Real stop evidence releases the
+   quarantine: SSE `Idle`/`SessionDeleted`, a probe-confirmed
+   `Completed`/`IdleWithPrompt`, the harness instance stopping or exiting, or a
+   successful direct interrupt. An explicit repeated cancel retries a failed
+   abort. Direct `harness interrupt` never cold-starts a stopped instance and
+   clears the session running row/quarantine on success. Interrupt HTTP runs
+   outside `journal_gate`, timed-out interrupt/release closures cannot execute
+   after lock release once invalidated, and cancel intents coalesce
+   `Busy`/`Retry` interrupts. After a cancel's interrupt is issued, the runtime
+   settles the run `cancelled` within the configured bounded wait measured from
+   cancel start (with `IdleWithPrompt` not counting as sole stop proof) even if
+   the terminal event never arrives, preserving any interrupt error. Door
+   `cancel` logs `connection_id` and `client_kind` (`attached-gui` or
+   `non-gui-door-client`).
    An interrupt the adapter accepted settles at a short confirmation grace
    (2 s) even when probes still report the turn active; the full fallback
    bound applies when the interrupt itself failed. A stream disconnect is not

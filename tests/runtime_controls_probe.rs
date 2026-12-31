@@ -130,12 +130,20 @@ fn slash_commands_and_compact_route_through_the_runtime_harness_namespace(cx: &m
             &folder,
             "s-1",
             "Chat",
-            vec![ChatItem::UserMessage {
-                key: 1,
-                text: "hi".into(),
-                created_ms: 0,
-                attachments: Vec::new(),
-            }],
+            vec![
+                ChatItem::UserMessage {
+                    key: 1,
+                    text: "hi".into(),
+                    created_ms: 0,
+                    attachments: Vec::new(),
+                },
+                ChatItem::AssistantText {
+                    key: "a1".into(),
+                    text: "previous answer".into(),
+                    meta_label: String::new(),
+                    created_ms: 1,
+                },
+            ],
             false,
             cx,
         );
@@ -167,28 +175,95 @@ fn slash_commands_and_compact_route_through_the_runtime_harness_namespace(cx: &m
         "skills are asked for through the same call"
     );
 
-    // an existing chat's listed slash command runs through run_command, never
-    // as a model prompt
+    // A listed slash command runs as a tracked, runtime-owned `run-prompt`
+    // carrying explicit `command` routing (never raw `harness run_command`,
+    // which left the turn without a durable Run/Stop record).
     store.update(cx, |store, cx| {
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "/review fast".into();
         }
         store.send_from_tile(&key, cx);
     });
-    let commands = wait_requests(&probe, cx, &store, "run_command", 1);
+    let prompts = wait_command(&probe, cx, &store, "run-prompt", 1);
     assert!(
-        commands.iter().any(|frame| {
-            frame["params"]["command"] == "review"
-                && frame["params"]["text"] == "fast"
-                && frame["params"]["session"] == "s-1"
+        prompts.iter().any(|frame| {
+            frame["command"]["name"] == "review"
+                && frame["command"]["text"] == "fast"
+                && frame["session"] == "s-1"
+                && frame.get("skill").is_none()
         }),
-        "the slash command rides the harness command route: {commands:?}"
+        "the slash command rides tracked run-prompt with command routing: {prompts:?}"
     );
+    assert_eq!(
+        harness_requests(&probe.door, "run_command").len(),
+        0,
+        "no untracked harness run_command call is made"
+    );
+    // Once the first command's turn settles, a listed skill on OpenCode v1
+    // also routes by its skill name through run-prompt `command` (v1's server
+    // expands skill templates on /command).
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state", "run": "run-1", "state": "completed",
+            "owner": "runtime", "harness": "opencode", "session": "s-1",
+            "workspace": folder, "background": false,
+            "accepted": true, "sent": true
+        }),
+    );
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode",
+            "session": "s-1", "type": "session-status", "data": {"state": "idle"}
+        }),
+    );
+    probe.wait_until(
+        cx,
+        &store,
+        "the first command turn is no longer busy",
+        |store| !store.is_busy("s-1"),
+    );
+    store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.input = "/deploy prod".into();
+        }
+        store.send_from_tile(&key, cx);
+    });
+    let prompts = wait_command(&probe, cx, &store, "run-prompt", 2);
     assert!(
-        probe.door.request_count("run-prompt") == 0,
-        "a listed command never becomes a prompt"
+        prompts.iter().any(|frame| {
+            frame["command"]["name"] == "deploy" && frame["command"]["text"] == "prod"
+        }),
+        "v1 skill routes by its command name on run-prompt command: {prompts:?}"
     );
 
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state", "run": "run-2", "state": "completed",
+            "owner": "runtime", "harness": "opencode", "session": "s-1",
+            "workspace": folder, "background": false,
+            "accepted": true, "sent": true
+        }),
+    );
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode",
+            "session": "s-1", "type": "session-status", "data": {"state": "idle"}
+        }),
+    );
+    probe.wait_until(
+        cx,
+        &store,
+        "the skill turn settled before compact",
+        |store| !store.is_busy("s-1"),
+    );
     // opencode's compact is app-owned: it goes to the harness compact route
     store.update(cx, |store, cx| {
         if let Some(tile) = store.tile_by_key_mut(&key) {
@@ -205,8 +280,138 @@ fn slash_commands_and_compact_route_through_the_runtime_harness_namespace(cx: &m
     );
     assert_eq!(
         probe.door.request_count("run-prompt"),
+        2,
+        "compact never becomes a prompt (still 2 command run-prompts)"
+    );
+}
+
+#[gpui::test]
+fn opencode_v2_skill_uses_skill_id_and_tracked_run_prompt_while_compact_uses_compact_route(
+    cx: &mut TestAppContext,
+) {
+    let probe = HomeGuard::new("controls-v2-skills");
+    probe.door.set_harness_response(
+        "commands",
+        json!({"commands": [{"name": "review", "description": "Review"}]}),
+    );
+    probe.door.set_harness_response(
+        "skills",
+        // `id` differs from `name`: invoking must pass `id` (`sk-deploy`),
+        // never the display name (`deploy`), and never `/command`.
+        json!({"skills": [{"id": "sk-deploy", "name": "deploy", "description": "Deploy"}]}),
+    );
+    let folder = workspace(&probe);
+    let store = probe.attach(cx);
+    store.update(cx, |store, cx| store.add_workspace(&folder, cx));
+    let key = store.update(cx, |store, cx| {
+        let key = store.seed_probe_tile(
+            &folder,
+            "s-v2",
+            "V2 chat",
+            vec![ChatItem::UserMessage {
+                key: 1,
+                text: "hi".into(),
+                created_ms: 0,
+                attachments: Vec::new(),
+            }],
+            false,
+            cx,
+        );
+        store
+            .settings
+            .harnesses
+            .get_mut("opencode-v2")
+            .expect("opencode-v2 settings row")
+            .enabled = true;
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.harness = HarnessId::new("opencode-v2");
+            tile.selected_model = Some("model-a".into());
+            tile.items
+                .push(std::sync::Arc::new(ChatItem::AssistantText {
+                    key: "a1".into(),
+                    text: "answer".into(),
+                    meta_label: String::new(),
+                    created_ms: 1,
+                }));
+            store
+                .ui
+                .harness_by_session
+                .insert("s-v2".into(), HarnessId::new("opencode-v2"));
+        }
+        store.refresh_commands(&key, cx);
+        key
+    });
+    probe.wait_until(cx, &store, "the v2 catalog loads", |store| {
+        let commands = store.tile_commands(&key);
+        commands.iter().any(|command| command.name == "deploy")
+    });
+
+    store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.input = "/deploy prod".into();
+        }
+        store.send_from_tile(&key, cx);
+    });
+    let prompts = wait_command(&probe, cx, &store, "run-prompt", 1);
+    assert!(
+        prompts.iter().any(|frame| {
+            frame["skill"] == "sk-deploy"
+                && frame["skill_text"] == "prod"
+                && frame.get("command").is_none()
+                && frame["session"] == "s-v2"
+                && frame["harness"] == "opencode-v2"
+        }),
+        "v2 skill run-prompt carries skill id, not display name or command: {prompts:?}"
+    );
+    assert_eq!(
+        harness_requests(&probe.door, "run_command").len(),
         0,
-        "compact never becomes a prompt"
+        "a skill never goes to run_command on v2"
+    );
+
+    // `/compact` on v2 routes to the real `compact` harness method, not
+    // `run_command` (where `compact` is not a registered v2 command).
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state", "run": "run-1", "state": "completed",
+            "owner": "runtime", "harness": "opencode-v2", "session": "s-v2",
+            "workspace": folder, "background": false,
+            "accepted": true, "sent": true
+        }),
+    );
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode-v2",
+            "session": "s-v2", "type": "session-status", "data": {"state": "idle"}
+        }),
+    );
+    probe.wait_until(
+        cx,
+        &store,
+        "the v2 skill turn settled before compact",
+        |store| !store.is_busy("s-v2"),
+    );
+    store.update(cx, |store, cx| {
+        if let Some(tile) = store.tile_by_key_mut(&key) {
+            tile.input = "/compact".into();
+        }
+        store.send_from_tile(&key, cx);
+    });
+    let compacted = wait_requests(&probe, cx, &store, "compact", 1);
+    assert!(
+        compacted.iter().any(|frame| {
+            frame["params"]["session"] == "s-v2" && frame["params"]["harness"] == "opencode-v2"
+        }),
+        "v2 /compact hits harness compact: {compacted:?}"
+    );
+    assert_eq!(
+        harness_requests(&probe.door, "run_command").len(),
+        0,
+        "v2 compact never uses run_command"
     );
 }
 
@@ -395,59 +600,67 @@ fn draft_slash_commands_create_adopt_then_run_command(cx: &mut TestAppContext) {
         "a workspace harness lists its commands without creating a session"
     );
 
-    // A listed command on a draft creates and adopts a runtime-owned session,
-    // then runs through the harness command route.
+    // A listed command on a draft runs via takipli `run-prompt` with no session
+    // id yet (the runtime creates and adopts its own runtime-owned session).
     store.update(cx, |store, cx| {
         if let Some(tile) = store.tile_by_key_mut(&key) {
             tile.input = "/review fast".into();
         }
         store.send_from_tile(&key, cx);
     });
-    let created = wait_requests(&probe, cx, &store, "create", 1);
-    assert!(
-        created.iter().any(|frame| {
-            frame["params"]["harness"] == "opencode"
-                && frame["params"]["ownership"] == "runtime"
-                && frame["params"]["workspace"] == folder
-        }),
-        "the draft asks the runtime for a runtime-owned session: {created:?}"
-    );
-    let commands = wait_requests(&probe, cx, &store, "run_command", 1);
+    let commands = wait_command(&probe, cx, &store, "run-prompt", 1);
     assert!(
         commands.iter().any(|frame| {
-            frame["params"]["session"] == "s-draft"
-                && frame["params"]["command"] == "review"
-                && frame["params"]["text"] == "fast"
-                && frame["params"]["harness"] == "opencode"
-                && frame["params"]["workspace"] == folder
+            frame["command"]["name"] == "review"
+                && frame["command"]["text"] == "fast"
+                && frame["session"].is_null()
+                && frame["harness"] == "opencode"
+                && frame["workspace"] == folder
         }),
-        "the command runs on the adopted session: {commands:?}"
+        "draft command runs as a tracked run-prompt command: {commands:?}"
     );
     assert_eq!(
-        probe.door.request_count("run-prompt"),
+        harness_requests(&probe.door, "create").len(),
         0,
-        "a listed draft command is not a model prompt"
+        "GUI draft command no longer pre-creates an untracked session via harness create"
     );
-    store.read_with(cx, |store, _| {
-        let tile = store.tile_by_key(&key).expect("tile");
-        assert_eq!(tile.session_id.as_deref(), Some("s-draft"));
-        assert!(
-            !tile.items.iter().any(|item| matches!(
-                item.as_ref(),
-                ChatItem::UserMessage { text, .. } if text == "/review fast"
-            )),
-            "a command never appears as a user message"
-        );
-        let ws = store
-            .workspaces
-            .iter()
-            .find(|ws| ws.folder_path() == folder)
-            .expect("workspace");
-        assert!(
-            ws.chats.iter().any(|chat| chat.id == "s-draft"),
-            "the adopted session becomes a sidebar chat"
-        );
-    });
+    assert_eq!(
+        harness_requests(&probe.door, "run_command").len(),
+        0,
+        "draft command never uses raw harness run_command"
+    );
+
+    // Simulate the runtime naming the session for this run; it binds to the
+    // open tile so the follow-up sends on the same session.
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "run-state", "run": "run-1", "state": "completed",
+            "owner": "runtime", "harness": "opencode", "session": "s-draft",
+            "workspace": folder, "background": false,
+            "accepted": true, "sent": true
+        }),
+    );
+    probe.push(
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode",
+            "session": "s-draft", "type": "session-status", "data": {"state": "idle"}
+        }),
+    );
+    probe.wait_until(
+        cx,
+        &store,
+        "the draft command run names its session",
+        |store| {
+            store
+                .tile_by_key(&key)
+                .is_some_and(|tile| tile.session_id.as_deref() == Some("s-draft"))
+                && !store.is_busy("s-draft")
+        },
+    );
 
     // The adopted session is runtime-owned: a normal follow-up goes through
     // run-prompt on that same session.
@@ -457,7 +670,7 @@ fn draft_slash_commands_create_adopt_then_run_command(cx: &mut TestAppContext) {
         }
         store.send_from_tile(&key, cx);
     });
-    let prompts = wait_command(&probe, cx, &store, "run-prompt", 1);
+    let prompts = wait_command(&probe, cx, &store, "run-prompt", 2);
     assert!(
         prompts
             .iter()
@@ -489,10 +702,10 @@ fn draft_slash_commands_create_adopt_then_run_command(cx: &mut TestAppContext) {
     });
     assert_eq!(
         harness_requests(&probe.door, "create").len(),
-        1,
+        0,
         "an untouched opencode draft /compact creates no session"
     );
-    assert_eq!(probe.door.request_count("run-prompt"), 1);
+    assert_eq!(probe.door.request_count("run-prompt"), 2);
 }
 
 #[gpui::test]

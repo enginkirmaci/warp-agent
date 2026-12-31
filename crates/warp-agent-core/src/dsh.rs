@@ -1413,6 +1413,7 @@ pub async fn commands(handle: &DshHandle, session_id: Option<&str>) -> Result<Ve
                         .unwrap_or("")
                         .into(),
                     source: "command".into(),
+                    skill_id: None,
                 });
             }
         }
@@ -1448,6 +1449,7 @@ pub async fn commands(handle: &DshHandle, session_id: Option<&str>) -> Result<Ve
                         .unwrap_or("")
                         .into(),
                     source: "skill".into(),
+                    skill_id: None,
                 });
             }
         }

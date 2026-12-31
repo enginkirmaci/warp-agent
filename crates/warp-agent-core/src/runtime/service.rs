@@ -1003,6 +1003,26 @@ fn clear_running_sessions_for_instance(
     key: &InstanceKey,
     updates: &mut StateUpdates,
 ) {
+    // A stopped/exited instance can no longer run any turn on its server, so
+    // its in-memory unconfirmed-busy quarantine dies with it. Removing it here
+    // also lets the running-row cleanup below clear quarantined rows.
+    let quarantined: Vec<(HarnessId, SessionId)> =
+        state.unconfirmed_busy_sessions.iter().cloned().collect();
+    for (harness, session) in quarantined {
+        if harness != key.0 {
+            continue;
+        }
+        if key.1.is_some()
+            && state
+                .sessions
+                .get(&harness, &session)
+                .and_then(|record| record.directory.as_deref())
+                != key.1.as_deref()
+        {
+            continue;
+        }
+        state.unconfirmed_busy_sessions.remove(&(harness, session));
+    }
     let active_run_sessions: BTreeSet<(HarnessId, SessionId)> = state
         .runs
         .values()
@@ -1114,6 +1134,36 @@ fn clear_session_running_after_settle(
         return;
     }
     clear_session_running(state, &record.harness, session, updates);
+}
+
+/// Hold an unconfirmed-busy session until real stop evidence arrives. The
+/// in-memory quarantine also rejects follow-ups, and marking `running=true`
+/// makes the unknown server turn visible instead of silently admitting work.
+fn mark_session_quarantined(
+    state: &mut ServiceState,
+    harness: &HarnessId,
+    session: &SessionId,
+    updates: &mut StateUpdates,
+) {
+    state
+        .unconfirmed_busy_sessions
+        .insert((harness.clone(), session.clone()));
+    let mark_running = state
+        .sessions
+        .get(harness, session)
+        .is_some_and(|record| !record.running);
+    if mark_running
+        && let Some(event) = state.sessions.record_event(
+            harness,
+            None,
+            &HarnessEvent::SessionStatus {
+                session: session.clone(),
+                state: SessionState::Busy,
+            },
+        )
+    {
+        updates.event(RuntimeEvent::Session(event));
+    }
 }
 
 /// Clear stale `running` rows whose session is referenced by durable runs but
@@ -3347,6 +3397,7 @@ impl RuntimeService {
                 updates,
             );
             withdraw_asks_for_instance(state, &key, updates);
+            clear_running_sessions_for_instance(state, &key, updates);
             Ok(())
         })
         .await?;
@@ -3523,11 +3574,13 @@ impl RuntimeService {
     /// Run one harness-namespace call against the instance for an id and
     /// scope. The call is parsed before the instance is touched (a typo cannot
     /// start a harness), the instance starts on demand and the adapter runs on
-    /// a blocking worker. The result is the same typed JSON the harness call
-    /// vocabulary returns; errors keep its prefixes. Session creation and
-    /// listing with runtime ownership go through [`Self::create_session`] and
-    /// [`Self::refresh_sessions`]; a raw call only updates the index when its
-    /// adapter emits the matching session event.
+    /// a blocking worker — except `interrupt`, which never cold-starts a
+    /// stopped instance (see [`Self::interrupt_session_call`]). The result is
+    /// the same typed JSON the harness call vocabulary returns; errors keep
+    /// their prefixes. Session creation and listing with runtime ownership go
+    /// through [`Self::create_session`] and [`Self::refresh_sessions`]; a raw
+    /// call only updates the index when its adapter emits the matching session
+    /// event.
     pub async fn call(
         &self,
         harness: &HarnessId,
@@ -3537,6 +3590,9 @@ impl RuntimeService {
     ) -> Result<Value, ServiceError> {
         let key = self.resolve_key(harness, directory, true)?;
         let call = Call::parse(method, params, key.1.as_deref()).map_err(ServiceError::Call)?;
+        if let Call::Interrupt { session } = &call {
+            return self.interrupt_session_call(&key, session).await;
+        }
         let handle = self.ensure_started_key(key).await?;
         let result = tokio::task::spawn_blocking(move || {
             let mut instance = lock_harness(&handle);
@@ -3545,6 +3601,82 @@ impl RuntimeService {
         .await
         .map_err(|error| task_failure("call", &error))?;
         result.map_err(ServiceError::Call)
+    }
+
+    /// Direct session interrupt through `harness interrupt` (the GUI Stop
+    /// fallback when no cancelable durable run is mapped).
+    ///
+    /// Unlike ordinary harness calls it never cold-starts a stopped instance:
+    /// an absent/stopped instance means there is no tracked server process to
+    /// abort, and starting a fresh empty server only hides the stale row. On
+    /// success (or when nothing is running) it releases the quarantine and the
+    /// session's `running` row so a later follow-up is not rejected forever.
+    async fn interrupt_session_call(
+        &self,
+        key: &InstanceKey,
+        session: &SessionId,
+    ) -> Result<Value, ServiceError> {
+        let handle = {
+            let state = lock_state(&self.shared);
+            if state.phase != ServicePhase::Open {
+                return Err(ServiceError::Shutdown);
+            }
+            state
+                .instances
+                .get(key)
+                .map(|entry| Arc::clone(&entry.handle))
+        };
+        if let Some(handle) = handle {
+            let wait = self
+                .shared
+                .config
+                .cancel_settle_timeout
+                .min(Duration::from_secs(5))
+                .max(Duration::from_millis(1));
+            let valid = Arc::new(AtomicBool::new(true));
+            match tokio::time::timeout(
+                wait,
+                self.interrupt_session(&handle, session, Arc::clone(&valid)),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        "session interrupt for {session} failed: {}",
+                        ServiceError::from(error.clone())
+                    );
+                    return Err(ServiceError::from(error));
+                }
+                Err(_) => {
+                    valid.store(false, Ordering::SeqCst);
+                    return Err(ServiceError::from(HarnessError::Unavailable(format!(
+                        "harness interrupt did not answer within {} ms",
+                        wait.as_millis()
+                    ))));
+                }
+            }
+        }
+        let key_owned = key.clone();
+        let session_owned = session.clone();
+        self.transact(move |state, updates| {
+            state
+                .unconfirmed_busy_sessions
+                .remove(&(key_owned.0.clone(), session_owned.clone()));
+            if let Some(event) = state.sessions.record_event(
+                &key_owned.0,
+                key_owned.1.as_deref(),
+                &HarnessEvent::SessionStatus {
+                    session: session_owned,
+                    state: SessionState::Idle,
+                },
+            ) {
+                updates.event(RuntimeEvent::Session(event));
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(json!({"ok": true}))
     }
 
     /// Connect or disconnect a workspace's configured MCP servers as one
@@ -4261,12 +4393,14 @@ impl RuntimeService {
                     return Ok(Decision::Return(entry.record.clone()));
                 }
                 if entry.record.cancel_requested {
-                    // A repeated cancel re-asserts the interrupt intent, so a
-                    // later Busy may trigger the adapter interrupt again.
+                    // A repeated cancel re-asserts the interrupt intent. An
+                    // explicit repeated Stop after a failed abort also retries
+                    // the interrupt now instead of waiting out the fallback
+                    // timeout with `interrupt_issued` latched.
                     let sent = entry.record.sent
                         && !entry.prompt_sending
                         && entry.record.session.is_some()
-                        && !entry.interrupt_issued;
+                        && (!entry.interrupt_issued || entry.interrupt_error.is_some());
                     if sent {
                         let harness = entry.record.harness.clone();
                         let directory = entry.record.directory.clone();
@@ -5090,6 +5224,8 @@ impl RuntimeService {
                 RunProbeTick::Observation(observation) => match observation {
                     TurnObservation::Completed { result, cursor } => {
                         missing_confirm = false;
+                        self.clear_session_quarantine(&record.harness, &session)
+                            .await;
                         if record.cancel_requested {
                             tracing::info!(
                                 "run {run} completed while cancel was pending; settling cancelled"
@@ -5120,6 +5256,8 @@ impl RuntimeService {
                             "session {session} is missing from harness {}",
                             record.harness
                         );
+                        self.clear_session_quarantine(&record.harness, &session)
+                            .await;
                         tracing::warn!("run {run}: {reason}");
                         let outcome = if record.cancel_requested {
                             RunOutcome::Cancelled { error: None }
@@ -5134,6 +5272,8 @@ impl RuntimeService {
                     TurnObservation::IdleWithPrompt { .. } => {
                         completed_confirm = None;
                         missing_confirm = false;
+                        self.clear_session_quarantine(&record.harness, &session)
+                            .await;
                         if record.cancel_requested {
                             tracing::info!(
                                 "run {run}: session reported idle while cancel was pending"
@@ -5156,56 +5296,20 @@ impl RuntimeService {
         }
     }
 
-    /// Settle a run from live probe evidence, honoring a persisted cancel
-    /// intent and background-session retirement like the event path.
-    async fn quarantine_session_until_idle(&self, harness: &HarnessId, session: &SessionId) {
+    async fn clear_session_quarantine(&self, harness: &HarnessId, session: &SessionId) {
         let harness = harness.clone();
         let session = session.clone();
-        let result = self
+        if let Err(error) = self
             .transact(|state, updates| {
                 state
                     .unconfirmed_busy_sessions
-                    .insert((harness.clone(), session.clone()));
-                let mark_running = state
-                    .sessions
-                    .get(&harness, &session)
-                    .is_some_and(|record| !record.running);
-                if mark_running
-                    && let Some(event) = state.sessions.record_event(
-                        &harness,
-                        None,
-                        &HarnessEvent::SessionStatus {
-                            session: session.clone(),
-                            state: SessionState::Busy,
-                        },
-                    )
-                {
-                    updates.event(RuntimeEvent::Session(event));
-                }
+                    .remove(&(harness.clone(), session.clone()));
+                clear_session_running(state, &harness, &session, updates);
                 Ok(())
             })
-            .await;
-        if let Err(error) = result {
-            // Even if persistence fails, never let the in-memory busy check
-            // admit a follow-up into a turn that may still be running.
-            tracing::warn!("unconfirmed busy session quarantine journal write failed: {error}");
-            let mut state = lock_state(&self.shared);
-            state
-                .unconfirmed_busy_sessions
-                .insert((harness.clone(), session.clone()));
-            if let Some(record) = state.sessions.get(&harness, &session)
-                && !record.running
-            {
-                let directory = record.directory.clone();
-                let _ = state.sessions.record_event(
-                    &harness,
-                    directory.as_deref(),
-                    &HarnessEvent::SessionStatus {
-                        session: session.clone(),
-                        state: SessionState::Busy,
-                    },
-                );
-            }
+            .await
+        {
+            tracing::warn!("clearing session quarantine for {session} failed: {error}");
         }
     }
 
@@ -5213,6 +5317,19 @@ impl RuntimeService {
         &self,
         run: &RunId,
         preferred: RunOutcome,
+    ) -> Result<(), ServiceError> {
+        self.settle_probed_run_inner(run, preferred, false).await
+    }
+
+    /// Settle from probe evidence, optionally quarantining the run's session in
+    /// the same transaction. Quarantine lands with the terminal run record so
+    /// no reader ever observes "run cancelled, session idle" followed by the
+    /// session flipping back to busy a moment later.
+    async fn settle_probed_run_inner(
+        &self,
+        run: &RunId,
+        preferred: RunOutcome,
+        quarantine: bool,
     ) -> Result<(), ServiceError> {
         let target = run.clone();
         let actions = self
@@ -5259,6 +5376,9 @@ impl RuntimeService {
                 let record = record.expect("non-background settlement produced a record");
                 updates.settled(record.clone());
                 clear_session_running_after_settle(state, &record, updates);
+                if quarantine && let Some(session) = record.session.as_ref() {
+                    mark_session_quarantined(state, &record.harness, session, updates);
+                }
                 withdraw_asks_for_settled_run(state, &record, updates);
                 Ok(Vec::new())
             })
@@ -5674,6 +5794,7 @@ impl RuntimeService {
                     background: current.prompt.background,
                     attachments: Vec::new(),
                     command: None,
+                    skill: None,
                 }
             } else {
                 current.prompt.clone()
@@ -7776,16 +7897,12 @@ impl RuntimeService {
                 } else {
                     None
                 };
-                let session_harness = record.harness.clone();
+                // A failed abort plus no stop evidence leaves the server turn
+                // possibly live; the same transaction settles the run and holds
+                // the session until real stop evidence arrives.
                 let _ = self
-                    .settle_probed_run(run, RunOutcome::Cancelled { error })
+                    .settle_probed_run_inner(run, RunOutcome::Cancelled { error }, !interrupt_ok)
                     .await;
-                if !interrupt_ok {
-                    // A failed abort plus no stop evidence leaves the server
-                    // turn possibly live; hold the session until a real Idle.
-                    self.quarantine_session_until_idle(&session_harness, session)
-                        .await;
-                }
                 return;
             }
             let remaining = timeout.saturating_sub(started.elapsed());
@@ -10231,6 +10348,216 @@ mod liveness_tests {
             .submit_prompt(follow_up_request(&session))
             .await
             .expect("steered follow-up after accepted cancel is not quarantined");
+        service.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_after_failed_abort_retries_interrupt() {
+        let service = liveness_service(Duration::from_millis(10), Duration::from_millis(400));
+        let fake = FakeHarness::new("fake")
+            .with_probe_fallback_observation(TurnObservation::active())
+            .failing_next_interrupts(
+                1,
+                HarnessError::Unavailable("abort operation timed out".into()),
+            );
+        let interrupts = fake.interrupts.clone();
+        let (id, _handle) = probe_run_state(&service, fake);
+        let session = SessionId::new("s-probe");
+        seed_session(&service, &session, true);
+
+        let _ = service
+            .cancel_run(&id)
+            .await
+            .expect("first cancel accepted");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while interrupts.lock().expect("interrupt log").len() < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first interrupt attempted");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let failed = lock_state(&service.shared)
+                    .runs
+                    .get(&id)
+                    .is_some_and(|entry| entry.interrupt_error.is_some());
+                if failed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first interrupt failure recorded");
+
+        let record = service
+            .cancel_run(&id)
+            .await
+            .expect("repeated stop accepted");
+        assert!(
+            !record.is_terminal() || record.state == RunState::Cancelled,
+            "a repeated stop on a still nonterminal run must not be a no-op"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while interrupts.lock().expect("interrupt log").len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("repeated explicit Stop must retry the failed abort");
+        service.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn raw_interrupt_releases_quarantine_and_stopped_harness_clears_it() {
+        let service = liveness_service(Duration::from_millis(10), Duration::from_millis(80));
+        let fake = FakeHarness::new("fake")
+            .with_probe_fallback_observation(TurnObservation::active())
+            .failing_next_interrupts(
+                1,
+                HarnessError::Unavailable("abort operation timed out".into()),
+            );
+        let (id, _handle) = probe_run_state(&service, fake);
+        let session = SessionId::new("s-probe");
+        seed_session(&service, &session, true);
+
+        let _ = service.cancel_run(&id).await.expect("cancel accepted");
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("failed cancel settles")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Cancelled);
+        assert!(
+            service
+                .get_session(&HarnessId::new("fake"), &session)
+                .await
+                .unwrap()
+                .running
+        );
+
+        service
+            .call(
+                &HarnessId::new("fake"),
+                None,
+                "interrupt",
+                &json!({"session": session.as_str()}),
+            )
+            .await
+            .expect("raw interrupt succeeds");
+        assert!(
+            !service
+                .get_session(&HarnessId::new("fake"), &session)
+                .await
+                .unwrap()
+                .running,
+            "a successful raw interrupt clears the session running row"
+        );
+        assert!(
+            !lock_state(&service.shared)
+                .unconfirmed_busy_sessions
+                .contains(&(HarnessId::new("fake"), session.clone())),
+            "a successful raw interrupt releases the quarantine"
+        );
+        service.shutdown().await.expect("shutdown");
+
+        let service = liveness_service(Duration::from_millis(10), Duration::from_millis(60));
+        let fake = FakeHarness::new("fake")
+            .with_probe_fallback_observation(TurnObservation::active())
+            .failing_interrupt(HarnessError::Unavailable("abort timed out".into()));
+        let (id, _handle) = probe_run_state(&service, fake);
+        seed_session(&service, &session, true);
+        let _ = service.cancel_run(&id).await.expect("cancel accepted");
+        let _ = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("quarantine run settles");
+        service
+            .stop_harness(&HarnessId::new("fake"), None)
+            .await
+            .expect("stop harness succeeds");
+        assert!(
+            !service
+                .get_session(&HarnessId::new("fake"), &session)
+                .await
+                .unwrap()
+                .running,
+            "stopping the harness server must not leave a quarantined session running forever"
+        );
+        assert!(
+            !lock_state(&service.shared)
+                .unconfirmed_busy_sessions
+                .contains(&(HarnessId::new("fake"), session.clone())),
+            "quarantine is cleared when its harness server stops"
+        );
+
+        // Interrupting a session on an already stopped instance is a safe
+        // no-op on state, never a cold start of a brand-new server or an error.
+        seed_session(&service, &session, true);
+        service
+            .call(
+                &HarnessId::new("fake"),
+                None,
+                "interrupt",
+                &json!({"session": session.as_str()}),
+            )
+            .await
+            .expect("interrupt on a stopped instance is a no-op");
+        assert!(
+            !service
+                .get_session(&HarnessId::new("fake"), &session)
+                .await
+                .unwrap()
+                .running
+        );
+        assert!(
+            !lock_state(&service.shared)
+                .instances
+                .contains_key(&(HarnessId::new("fake"), None)),
+            "interrupt must not cold-start a new harness instance"
+        );
+        service.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn probe_completed_clears_existing_quarantine_and_running_row() {
+        let service = probe_service(Duration::from_millis(10), Duration::from_millis(200));
+        let observation = TurnObservation::Completed {
+            result: "late completion after failed abort".into(),
+            cursor: Some("a1".into()),
+        };
+        let (id, handle) = probe_run_state(
+            &service,
+            FakeHarness::new("fake")
+                .with_probe_observations(vec![observation.clone(), observation]),
+        );
+        let session = SessionId::new("s-probe");
+        seed_session(&service, &session, true);
+        {
+            let mut state = lock_state(&service.shared);
+            state
+                .unconfirmed_busy_sessions
+                .insert((HarnessId::new("fake"), session.clone()));
+        }
+        service.spawn_active_probe(&id, &handle);
+        let finished = tokio::time::timeout(Duration::from_secs(2), service.wait_run(&id))
+            .await
+            .expect("probe settles")
+            .expect("run snapshot");
+        assert_eq!(finished.state, RunState::Completed);
+        assert!(
+            !lock_state(&service.shared)
+                .unconfirmed_busy_sessions
+                .contains(&(HarnessId::new("fake"), session.clone())),
+            "probe-confirmed completion clears quarantine"
+        );
+        assert!(
+            !service
+                .get_session(&HarnessId::new("fake"), &session)
+                .await
+                .unwrap()
+                .running,
+            "session running row is cleared alongside quarantine"
+        );
         service.shutdown().await.expect("shutdown");
     }
     /// Item 6: a session-scoped Error while our POST send is in flight but not

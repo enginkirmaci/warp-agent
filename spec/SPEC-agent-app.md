@@ -141,9 +141,9 @@ rode the agent net thread.
   runs; a catalogue that lands after the transcript re-reads the tile's context
   limit so the header readout names a percentage.
   Switching a harness re-reads that harness's catalog and presets and clears a
-  draft's model/variant/agent when they belonged to the old harness (dsh's
-  "standard" preset is not an opencode agent). The composer agent picker is fed
-  from these presets.
+  draft's model/variant/agent when they belonged to the old harness (a preset
+  from one harness is not an agent on the other). The composer agent picker is
+  fed from these presets.
 - **Flow sheet:** `src/flow.rs` remains a client of warp-flow's own door and
   runs on a GUI-owned background runtime/thread (`src/flow_runtime.rs`) with its
   own event lane. It is not a runtime-owned feature and does not open the agent

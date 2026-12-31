@@ -14,15 +14,9 @@ impl Store {
         // a variant only makes sense next to a model; the model's own list
         // decides the rest when the tile is built
         let variant = model.as_ref().and_then(|_| self.seed_variant());
-        // only the shared dsh server has the "standard" preset the composer
-        // remembers; a workspace v1 server and an attached v2 service have
-        // their own agent catalogs, so a new draft there starts on the server
-        // default instead of inheriting the other harness's agent name
-        let agent = if crate::harness::shared_server(&harness) {
-            self.seed_agent()
-        } else {
-            None
-        };
+        // A new draft starts on the server default instead of inheriting the
+        // other harness's agent name: every current harness owns its catalog.
+        let agent = None;
         let mut tile = ChatTile::new(key.clone(), model, agent, variant);
         tile.harness = harness.clone();
         tile.apply_variant_list(
@@ -38,8 +32,8 @@ impl Store {
 
     /// The seed model for a new chat: the last model used, then the settings
     /// default, but only when the chosen harness lists it. The UI remembers
-    /// one last-used key across both backends, and an opencode key means
-    /// nothing to dsh.
+    /// one last-used key across harnesses, and a key means nothing to a
+    /// harness that did not list it.
     fn seed_model_for(&self, harness: HarnessId) -> Option<String> {
         seed_model_for_harness(
             self.ui.model.as_deref(),
@@ -70,8 +64,8 @@ impl Store {
             tile.harness = to.clone();
             tile.selected_model = None;
             tile.selected_variant = None;
-            // dsh's "standard" preset is not an opencode agent; a draft must
-            // not carry an agent the new harness never listed
+            // an agent preset from the old harness must not ride a draft the
+            // new harness never listed it on
             tile.selected_agent = None;
             changed = true;
         }
@@ -123,8 +117,7 @@ impl Store {
             self.cancel_prompt_optimize_for(tile_key);
             if let Some(tile) = self.tile_by_key_mut(tile_key) {
                 tile.harness = harness.clone();
-                // the two catalogs name different models (dsh's deepseek-flash is
-                // not opencode's deepseek-v4.1-flash) — a draft must not carry a
+                // catalogs name different models — a draft must not carry a
                 // model the new harness never listed; back to server default
                 tile.selected_model = None;
                 tile.selected_variant = None;
@@ -212,9 +205,9 @@ impl Store {
             .find(|t| t.key == key)
             .and_then(|t| t.session_id.clone());
         if let Some(sid) = session {
-            // a pending card must survive its chat closing: dsh offers no pull
-            // that could restore one, so the ask would be lost and the run
-            // behind it would stay blocked with nothing to answer
+            // a pending card must survive its chat closing: a harness may offer
+            // no pull that could restore one, so the ask would be lost and the
+            // run behind it would stay blocked with nothing to answer
             self.repark_pending_cards(&sid);
             self.tile_by_session.remove(&sid);
             self.forget_saved_tile(&sid);
@@ -1009,8 +1002,8 @@ fn next_model(models: &[String], current: Option<&str>, step: i32) -> Option<Str
 
 /// The seed model for a new chat: the last model used, then the settings
 /// default, but only when the chosen harness lists it. The UI remembers one
-/// last-used key across both backends, and an opencode key means nothing to
-/// dsh (and vice versa). An empty catalog cannot validate, so it keeps the
+/// last-used key across harnesses, and a key means nothing to a harness that
+/// did not list it. An empty catalog cannot validate, so it keeps the
 /// candidate rather than dropping it.
 fn seed_model_for_harness(
     last_used: Option<&str>,
@@ -1094,7 +1087,7 @@ mod seed_tests {
     fn the_last_used_model_only_wins_when_the_new_harness_lists_it() {
         let infos = [
             info("opencode/a", HarnessId::from("opencode")),
-            info("deepseek/b", HarnessId::from("dsh")),
+            info("opencode-v2/b", HarnessId::from("opencode-v2")),
         ];
 
         // same harness: the last-used key stays
@@ -1108,26 +1101,37 @@ mod seed_tests {
             .as_deref(),
             Some("opencode/a")
         );
-        // switched to dsh: the opencode key is dropped, the dsh default wins
+        // switched to opencode-v2: the opencode key is dropped, the v2 default
+        // wins
         assert_eq!(
             seed_model_for_harness(
                 Some("opencode/a"),
-                Some("deepseek/b"),
+                Some("opencode-v2/b"),
                 &infos,
-                &HarnessId::from("dsh")
+                &HarnessId::from("opencode-v2")
             )
             .as_deref(),
-            Some("deepseek/b")
+            Some("opencode-v2/b")
         );
-        // neither candidate is a dsh model: the server default is safer
+        // neither candidate is an opencode-v2 model: the server default is safer
         assert_eq!(
-            seed_model_for_harness(Some("opencode/a"), None, &infos, &HarnessId::from("dsh")),
+            seed_model_for_harness(
+                Some("opencode/a"),
+                None,
+                &infos,
+                &HarnessId::from("opencode-v2")
+            ),
             None
         );
         // an empty catalog cannot validate; keep the candidate
         assert_eq!(
-            seed_model_for_harness(Some("opencode/a"), None, &[], &HarnessId::from("dsh"))
-                .as_deref(),
+            seed_model_for_harness(
+                Some("opencode/a"),
+                None,
+                &[],
+                &HarnessId::from("opencode-v2")
+            )
+            .as_deref(),
             Some("opencode/a")
         );
     }

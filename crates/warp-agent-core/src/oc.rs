@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::base64_encode;
-use crate::harness::{HarnessId, HarnessReattach, LaunchSpec, ManagedChildIdentity, Readiness};
+use crate::harness::{HarnessId, HarnessReattach, LaunchSpec, ManagedChildIdentity};
 
 pub const ASK_CONFIG: &str = r#"{"$schema":"https://opencode.ai/config.json","permission":{"edit":"ask","bash":"ask","webfetch":"ask"}}"#;
 
@@ -134,9 +134,6 @@ pub struct QuestionRequestInfo {
 
 pub struct ServerProcess {
     pub base_url: String,
-    /// The launch credential a managed child prints on stdout, when the
-    /// descriptor's readiness waits for one (None for a server with none).
-    pub token: Option<String>,
     /// behind Arc+Mutex so the health poll can watch for an early exit while
     /// the runtime's workspace map keeps the owning handle; None for
     /// an attached (not spawned) server — there is nothing to watch
@@ -202,7 +199,6 @@ impl ServerProcess {
         let identity = self.identity.clone()?;
         Some(HarnessReattach {
             base_url: self.base_url.clone(),
-            token: self.token.clone(),
             identity,
         })
     }
@@ -210,16 +206,11 @@ impl ServerProcess {
     /// Wrap an already-running, verified managed child without spawning or
     /// taking ownership of a child handle. `stop` re-verifies its identity
     /// before signalling.
-    pub(crate) fn adopt(
-        base_url: &str,
-        token: Option<String>,
-        identity: ManagedChildIdentity,
-    ) -> Self {
+    pub(crate) fn adopt(base_url: &str, identity: ManagedChildIdentity) -> Self {
         let child: Arc<Mutex<Option<tokio::process::Child>>> = Arc::new(Mutex::new(None));
         let exit_probe = ExitProbe::new(Arc::clone(&child), Some(identity.clone()));
         Self {
             base_url: base_url.to_string(),
-            token,
             child,
             exit_probe,
             identity: Some(identity.clone()),
@@ -229,10 +220,10 @@ impl ServerProcess {
 
     /// Launch the managed child and wait for it to become reachable. The
     /// descriptor's [`LaunchSpec`] owns everything harness-specific: arguments,
-    /// environment, what "up" means and how long to wait. Each launch gets a
-    /// fresh loopback port of its own, so there is never an existing server to
-    /// attach to; a child whose endpoint reports an interactive login instead
-    /// keeps waiting inside `auth_timeout` rather than being killed.
+    /// environment and how long to wait. Each launch gets a fresh loopback port
+    /// of its own, so there is never an existing server to attach to; a child
+    /// whose endpoint reports an interactive login instead keeps waiting
+    /// inside `auth_timeout` rather than being killed.
     pub async fn start(
         spec: LaunchSpec,
         executable: &str,
@@ -263,9 +254,9 @@ impl ServerProcess {
         // No PR_SET_PDEATHSIG here. Linux delivers that signal when the
         // *parent thread* exits, and this start runs on a transient
         // spawn_blocking worker: the worker retiring killed every managed
-        // child ~20 s after launch (opencode restarts and dsh connection
-        // resets). The app owns the child through `kill_on_drop` and the
-        // runtime's StopServer; that is the lifetime that matches the app.
+        // child ~20 s after launch. The app owns the child through
+        // `kill_on_drop` and the runtime's StopServer; that is the lifetime
+        // that matches the app.
 
         let mut child = command
             .spawn()
@@ -285,9 +276,6 @@ impl ServerProcess {
             None => tracing::warn!("spawned managed child exited before job assignment"),
         }
 
-        // some children print a launch credential on stdout; the wait loop
-        // below polls it
-        let token_slot = Arc::new(Mutex::new(None::<String>));
         // stream stdout/stderr into the log; a line announcing a login page
         // also latches the interactive-login hint the readiness loop uses to
         // keep the still-alive child waiting for the human
@@ -301,25 +289,12 @@ impl ServerProcess {
         });
         if let Some(stdout) = child.stdout.take() {
             let log = log.clone();
-            let token_slot = Arc::clone(&token_slot);
             tokio::spawn(async move {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let reader = BufReader::new(stdout);
                 let mut lines = reader.lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let token = spec.capture_line.and_then(|capture| capture(&line));
-                    if let Some(token) = &token
-                        && token_slot.lock().expect("launch credential").is_none()
-                    {
-                        *token_slot.lock().expect("launch credential") = Some(token.clone());
-                    }
-                    // the URL line carries the /connect credential: keep the
-                    // URL and port in the log, never the credential value
-                    let logged = match &token {
-                        Some(token) => line.replace(token, "…"),
-                        None => line,
-                    };
-                    log(logged);
+                    log(line);
                 }
             });
         }
@@ -340,7 +315,7 @@ impl ServerProcess {
         let auth_grace = spec.auth_timeout;
         let mut auth_deadline: Option<std::time::Instant> = None;
         let mut login_detail: Option<String> = None;
-        let token = loop {
+        loop {
             let now = std::time::Instant::now();
             if let Some(until) = auth_deadline {
                 if now >= until {
@@ -377,46 +352,38 @@ impl ServerProcess {
                     return Err(anyhow!("the server exited with code {status}."));
                 }
             }
-            match spec.readiness {
-                Readiness::HttpHealth => match probe_health(&base_url).await {
-                    HealthProbe::Ready => break None,
-                    HealthProbe::AuthRequired(detail) => {
-                        if auth_grace == Duration::ZERO {
-                            tracing::warn!(%detail, "opencode requires an interactive login");
-                            return Err(anyhow!("auth-required: {detail}"));
-                        }
-                        if auth_deadline.is_none() {
-                            tracing::info!(
-                                %detail,
-                                "opencode is waiting for an interactive login; keeping the live child for up to {} s",
-                                auth_grace.as_secs()
-                            );
-                            auth_deadline = Some(std::time::Instant::now() + auth_grace);
-                        }
-                        login_detail = Some(detail);
+            match probe_health(&base_url).await {
+                HealthProbe::Ready => break,
+                HealthProbe::AuthRequired(detail) => {
+                    if auth_grace == Duration::ZERO {
+                        tracing::warn!(%detail, "opencode requires an interactive login");
+                        return Err(anyhow!("auth-required: {detail}"));
                     }
-                    HealthProbe::Unavailable => {
-                        if auth_grace > Duration::ZERO
-                            && auth_deadline.is_none()
-                            && login_hint.load(Ordering::SeqCst)
-                        {
-                            tracing::info!(
-                                "opencode is waiting for an interactive login; keeping the live child for up to {} s",
-                                auth_grace.as_secs()
-                            );
-                            auth_deadline = Some(std::time::Instant::now() + auth_grace);
-                        }
+                    if auth_deadline.is_none() {
+                        tracing::info!(
+                            %detail,
+                            "opencode is waiting for an interactive login; keeping the live child for up to {} s",
+                            auth_grace.as_secs()
+                        );
+                        auth_deadline = Some(std::time::Instant::now() + auth_grace);
                     }
-                },
-                Readiness::LaunchCredential => {
-                    let found = token_slot.lock().expect("launch credential").clone();
-                    if let Some(found) = found {
-                        break Some(found);
+                    login_detail = Some(detail);
+                }
+                HealthProbe::Unavailable => {
+                    if auth_grace > Duration::ZERO
+                        && auth_deadline.is_none()
+                        && login_hint.load(Ordering::SeqCst)
+                    {
+                        tracing::info!(
+                            "opencode is waiting for an interactive login; keeping the live child for up to {} s",
+                            auth_grace.as_secs()
+                        );
+                        auth_deadline = Some(std::time::Instant::now() + auth_grace);
                     }
                 }
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
-        };
+        }
         // Capture after readiness: an npm shim has exec'd its runtime by now,
         // so argv/exe describe the actual executing process. On Windows the
         // child's own process handle is preferred: it pins the exact process
@@ -435,7 +402,6 @@ impl ServerProcess {
         let exit_probe = ExitProbe::new(Arc::clone(&child), None);
         Ok(ServerProcess {
             base_url,
-            token,
             child,
             exit_probe,
             identity,
@@ -532,7 +498,6 @@ pub(crate) fn capture_managed_child_identity(pid: u32) -> Option<ManagedChildIde
 fn managed_child_command(identity: &ManagedChildIdentity) -> Option<(HarnessId, u16)> {
     let argv: Vec<&str> = identity.argv.iter().map(String::as_str).collect();
     match managed_child_from_argv(&argv)? {
-        ManagedChild::DshWeb { port } => Some((HarnessId::new("dsh"), port)),
         ManagedChild::OpencodeServe { port } => Some((HarnessId::new("opencode"), port)),
     }
 }
@@ -1283,7 +1248,6 @@ mod windows_process {
     fn executable_may_be_managed(exe_name: &str) -> bool {
         let stem = program_stem(exe_name);
         stem.eq_ignore_ascii_case("opencode")
-            || stem.eq_ignore_ascii_case("dsh")
             || JS_RUNTIMES
                 .iter()
                 .any(|runtime| stem.eq_ignore_ascii_case(runtime))
@@ -1316,7 +1280,7 @@ mod windows_process {
     /// `only` narrows the scan to an explicit pid allowlist. Production passes
     /// None (the full same-user exact-shape scan); the Windows process tests
     /// pass only their own fixture pids so `cargo test` can never inspect or
-    /// terminate an unrelated orphaned `opencode`/`dsh` on a developer machine.
+    /// terminate an unrelated orphaned `opencode` on a developer machine.
     fn report_orphans_scoped(only: Option<&[u32]>) -> Vec<(u32, HarnessId)> {
         let processes = snapshot_processes();
         let current = std::process::id();
@@ -1496,12 +1460,10 @@ mod windows_process {
 
 /// A managed harness child recognized from its command line.
 ///
-/// The two shapes are the launch argv the harness descriptors build:
-/// `dsh web --no-open --host 127.0.0.1 --port <n>` and
+/// The shape is the launch argv the opencode descriptor builds:
 /// `opencode serve --hostname 127.0.0.1 --port <n>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ManagedChild {
-    DshWeb { port: u16 },
     OpencodeServe { port: u16 },
 }
 
@@ -1510,7 +1472,6 @@ impl ManagedChild {
     /// The harness id, for a log line.
     fn harness(self) -> &'static str {
         match self {
-            Self::DshWeb { .. } => "dsh",
             Self::OpencodeServe { .. } => "opencode",
         }
     }
@@ -1518,14 +1479,13 @@ impl ManagedChild {
     /// The loopback port the child serves.
     fn port(self) -> u16 {
         match self {
-            Self::DshWeb { port } | Self::OpencodeServe { port } => port,
+            Self::OpencodeServe { port } => port,
         }
     }
 }
 
-/// The launch arguments of the two managed children, in the order the
-/// descriptors write them. The token after `--port` is parsed separately.
-const DSH_WEB_ARGS: &[&str] = &["web", "--no-open", "--host", "127.0.0.1", "--port"];
+/// The launch arguments of the managed child, in the order the descriptor
+/// writes them. The token after `--port` is parsed separately.
 const OPENCODE_SERVE_ARGS: &[&str] = &["serve", "--hostname", "127.0.0.1", "--port"];
 
 /// JavaScript runtimes an npm/bun bin shim uses to exec the harness script.
@@ -1535,11 +1495,10 @@ const JS_RUNTIMES: &[&str] = &["node", "nodejs", "bun", "deno"];
 /// a shape this app spawns.
 ///
 /// The executable part is not fixed to the binary's own name: the app spawns
-/// `dsh`, and an npm-installed `dsh` is a shell shim that execs
-/// `node …/@deepseek-ai/dsh/lib/bin.js`, so the kernel records the runtime and
-/// its script instead. [`managed_program`] accepts both forms. Anything else
-/// — another executable, extra or reordered flags, a different host, the
-/// user's own `dsh web --patch …` — is `None`.
+/// `opencode`, and an npm-installed one is a shell shim that execs a Node
+/// script, so the kernel records the runtime and its script instead.
+/// [`managed_program`] accepts both forms. Anything else — another executable,
+/// extra or reordered flags, a different host — is `None`.
 #[cfg(unix)]
 fn managed_child_from_cmdline(cmdline: &str) -> Option<ManagedChild> {
     let argv = argv_from_cmdline(cmdline);
@@ -1550,10 +1509,7 @@ fn managed_child_from_cmdline(cmdline: &str) -> Option<ManagedChild> {
 /// command line through `NtQueryInformationProcess` and splits it into argv,
 /// so both platforms share this one matcher.
 fn managed_child_from_argv(argv: &[&str]) -> Option<ManagedChild> {
-    if let Some(port) = managed_port(&argv, DSH_WEB_ARGS, "dsh") {
-        return Some(ManagedChild::DshWeb { port });
-    }
-    managed_port(&argv, OPENCODE_SERVE_ARGS, "opencode")
+    managed_port(argv, OPENCODE_SERVE_ARGS, "opencode")
         .map(|port| ManagedChild::OpencodeServe { port })
 }
 
@@ -1581,8 +1537,8 @@ fn managed_port(argv: &[&str], launch_args: &[&str], harness: &str) -> Option<u1
 }
 
 /// True when `program` is one of the ways `harness`'s executable appears in a
-/// command line: the binary itself (`dsh`, `opencode`, with or without
-/// `.exe`), or the JavaScript script an npm/bun bin shim execs in its place.
+/// command line: the binary itself (with or without `.exe`), or the JavaScript
+/// script an npm/bun bin shim execs in its place.
 /// The script path must carry the harness name, so an unrelated script run
 /// with the same arguments is not mistaken for a managed child.
 fn managed_program(program: &[&str], harness: &str) -> bool {
@@ -1651,8 +1607,8 @@ fn parent_pid_from_stat(stat: &str) -> Option<u32> {
 /// a clean quit stops it, but SIGTERM/SIGKILL leaves it parented to init
 /// (PPID 1) while it still holds its port and memory. The sweep only considers
 /// processes that are exactly one of this app's launch argv shapes, are
-/// orphans and belong to this user; the user's own `dsh web --patch …` and any
-/// server of a live instance (its parent is still alive) are never candidates.
+/// orphans and belong to this user; any server of a live instance (its parent
+/// is still alive) is never a candidate.
 /// A failure is logged and startup continues.
 #[cfg(unix)]
 pub fn reap_stale_children() {
@@ -3141,10 +3097,8 @@ mod tests {
         let spec = LaunchSpec {
             args: auth_node_args,
             env: || Vec::new(),
-            readiness: Readiness::HttpHealth,
             timeout: Duration::from_millis(800),
             auth_timeout: Duration::from_secs(3),
-            capture_line: None,
             timeout_message: "auth fake did not start",
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3204,10 +3158,8 @@ mod tests {
         let spec = LaunchSpec {
             args: auth_node_never_args,
             env: || Vec::new(),
-            readiness: Readiness::HttpHealth,
             timeout: Duration::from_millis(800),
             auth_timeout: Duration::from_millis(400),
-            capture_line: None,
             timeout_message: "auth fake did not start",
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3237,30 +3189,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_managed_child_outlives_the_spawn_blocking_worker() {
-        fn args(_port: u16) -> Vec<String> {
+        require_node_runtime();
+        fn args(port: u16) -> Vec<String> {
             vec![
-                "-c".into(),
-                "echo 'http://127.0.0.1:1/?token=abc'; sleep 5".into(),
+                "-e".into(),
+                "const http=require('http'); const p=Number(process.argv[1]); http.createServer((req,res)=>{ if(req.url==='/global/health'){ res.writeHead(200,{'content-type':'application/json'}); res.end('{}'); } else { res.writeHead(404); res.end(); } }).listen(p,'127.0.0.1'); setInterval(()=>{},1000);".into(),
+                port.to_string(),
             ]
         }
         fn env() -> Vec<(&'static str, &'static str)> {
             Vec::new()
         }
-        fn capture(line: &str) -> Option<String> {
-            crate::dsh::token_from_line(line).map(str::to_string)
-        }
         let spec = crate::harness::LaunchSpec {
             args,
             env,
-            readiness: crate::harness::Readiness::LaunchCredential,
             timeout: Duration::from_secs(5),
             auth_timeout: Duration::ZERO,
-            capture_line: Some(capture),
-            timeout_message: "fake child did not print its token",
+            timeout_message: "fake child did not become healthy",
         };
+        let port = find_free_port().expect("port");
         // the real start path runs on a spawn_blocking worker, and Linux's
         // parent-death signal is tied to that thread: the child must survive
         // the worker retiring, or every managed server dies ~20 s in
@@ -3269,7 +3219,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(ServerProcess::start(spec, "sh", ".", 0, |_| {}))
+            runtime.block_on(ServerProcess::start(spec, "node", ".", port, |_| {}))
         })
         .join()
         .expect("start thread")
@@ -3298,42 +3248,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_managed_dsh_child_is_recognized_in_every_launch_form() {
-        // the configured executable itself, bare or as a path
-        for argv in [
-            ["dsh", "web", "--no-open", "--host", "127.0.0.1", "--port", "4096"].as_slice(),
-            ["/usr/local/bin/dsh", "web", "--no-open", "--host", "127.0.0.1", "--port", "4096"]
-                .as_slice(),
-            // an npm-installed dsh is a shell shim that execs Node; the kernel
-            // records the runtime and the package script, not `dsh`
-            [
-                "node",
-                "/home/u/.local/share/mise/installs/npm-deepseek-ai-dsh/0.2.2/node_modules/@deepseek-ai/dsh/lib/bin.js",
-                "web",
-                "--no-open",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                "4096",
-            ]
-            .as_slice(),
-        ] {
-            assert_eq!(
-                managed_child_from_cmdline(&argv_line(argv)),
-                Some(ManagedChild::DshWeb { port: 4096 }),
-                "argv {argv:?}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_managed_opencode_child_is_recognized_in_every_launch_form() {
         for argv in [
             ["opencode", "serve", "--hostname", "127.0.0.1", "--port", "5123"].as_slice(),
             // the npm package ships its Linux binary with the Windows suffix
             [
                 "/home/u/.local/share/mise/installs/opencode/2.3.2/node_modules/@opencode/cli/bin/opencode.exe",
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                "5123",
+            ]
+            .as_slice(),
+            // an npm-installed opencode is a shell shim that execs Node; the
+            // kernel records the runtime and the package script
+            [
+                "node",
+                "/home/u/.local/share/mise/installs/opencode/2.3.2/node_modules/@opencode/cli/bin/opencode.js",
                 "serve",
                 "--hostname",
                 "127.0.0.1",
@@ -3353,67 +3285,44 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unmanaged_command_lines_are_left_alone() {
-        let dsh_script = "/home/u/.local/share/mise/installs/npm-deepseek-ai-dsh/0.2.2/node_modules/@deepseek-ai/dsh/lib/bin.js";
         for argv in [
-            // the user's own instance, the one shape called out by name
-            [
-                "dsh",
-                "web",
-                "--patch",
-                "/home/u/.dsh/remote-host.overlay.yml",
-                "--no-open",
-            ]
-            .as_slice(),
-            [
-                "node",
-                dsh_script,
-                "web",
-                "--patch",
-                "/tmp/overlay.yml",
-                "--no-open",
-            ]
-            .as_slice(),
             // a different host, a reordered flag, an extra flag
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "0.0.0.0",
                 "--port",
                 "4096",
             ]
             .as_slice(),
             [
-                "dsh",
-                "web",
-                "--no-open",
+                "opencode",
+                "serve",
                 "--port",
                 "4096",
-                "--host",
+                "--hostname",
                 "127.0.0.1",
             ]
             .as_slice(),
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--verbose",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
+                "--verbose",
                 "--port",
                 "4096",
             ]
             .as_slice(),
-            // opencode's shape with dsh's host flag
+            // the same launch flags under the wrong host-flag spelling
             ["opencode", "serve", "--host", "127.0.0.1", "--port", "4096"].as_slice(),
             // the same flags under a program that is not one of the harnesses
             [
                 "node",
                 "/tmp/other-app/lib/bin.js",
-                "web",
-                "--no-open",
-                "--host",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "4096",
@@ -3433,65 +3342,60 @@ mod tests {
             [
                 "bash",
                 "-c",
-                "dsh web --no-open --host 127.0.0.1 --port 4096",
+                "opencode serve --hostname 127.0.0.1 --port 4096",
             ]
             .as_slice(),
             // not a port the launch args could have written
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "0",
             ]
             .as_slice(),
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "+4096",
             ]
             .as_slice(),
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "04096",
             ]
             .as_slice(),
             [
-                "dsh",
-                "web",
-                "--no-open",
-                "--host",
+                "opencode",
+                "serve",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "65536",
             ]
             .as_slice(),
-            ["dsh", "web", "--no-open", "--host", "127.0.0.1", "--port"].as_slice(),
+            ["opencode", "serve", "--hostname", "127.0.0.1", "--port"].as_slice(),
             // an empty argument is not normalized away
             [
-                "dsh",
-                "web",
+                "opencode",
+                "serve",
                 "",
-                "--no-open",
-                "--host",
+                "--hostname",
                 "127.0.0.1",
                 "--port",
                 "4096",
             ]
             .as_slice(),
             // limits
-            ["dsh"].as_slice(),
+            ["opencode"].as_slice(),
             [""].as_slice(),
         ] {
             assert_eq!(
@@ -3522,16 +3426,24 @@ mod tests {
         assert_eq!(stale_managed_child(&opencode, 4321, 1000, 1000), None);
         // another user's process is not ours to touch
         assert_eq!(stale_managed_child(&opencode, 1, 1001, 1000), None);
-        // the user's own patch instance is never a managed shape
-        let patch = argv_line(&["dsh", "web", "--patch", "/tmp/overlay.yml", "--no-open"]);
-        assert_eq!(stale_managed_child(&patch, 1, 1000, 1000), None);
+        // the user's own instance with an extra flag is never a managed shape
+        let own = argv_line(&[
+            "opencode",
+            "serve",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            "5123",
+            "--extra",
+        ]);
+        assert_eq!(stale_managed_child(&own, 1, 1000, 1000), None);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_parent_pid_is_the_fourth_stat_field() {
         assert_eq!(
-            parent_pid_from_stat("4242 (dsh web) S 1 4242 4242 0 -1"),
+            parent_pid_from_stat("4242 (opencode serve) S 1 4242 4242 0 -1"),
             Some(1)
         );
         // comm may contain spaces and parentheses of its own
@@ -3540,7 +3452,7 @@ mod tests {
             Some(900)
         );
         assert_eq!(parent_pid_from_stat("not a stat line"), None);
-        assert_eq!(parent_pid_from_stat("7 (dsh) R"), None);
+        assert_eq!(parent_pid_from_stat("7 (opencode) R"), None);
         assert_eq!(parent_pid_from_stat(""), None);
     }
 
@@ -3625,7 +3537,7 @@ mod tests {
 
         let mut wrong = identity.clone();
         wrong.start_time = wrong.start_time.saturating_add(1);
-        let mut refused = ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, wrong);
+        let mut refused = ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), wrong);
         refused.stop();
         assert!(
             capture_managed_child_identity(pid).is_some(),
@@ -3633,8 +3545,7 @@ mod tests {
         );
         let mut wrong_pid = identity.clone();
         wrong_pid.pid = std::process::id();
-        let mut refused_pid =
-            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, wrong_pid);
+        let mut refused_pid = ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), wrong_pid);
         refused_pid.stop();
         assert!(
             std::fs::metadata(format!("/proc/{}", std::process::id())).is_ok(),
@@ -3642,7 +3553,7 @@ mod tests {
         );
 
         let mut adopted =
-            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), None, identity.clone());
+            ServerProcess::adopt(&format!("http://127.0.0.1:{port}"), identity.clone());
         adopted.stop();
         wait_identity_gone(pid);
         assert!(
@@ -3698,10 +3609,8 @@ mod tests {
         let spec = LaunchSpec {
             args: node_health_args,
             env: || Vec::new(),
-            readiness: Readiness::HttpHealth,
             timeout: Duration::from_secs(5),
             auth_timeout: Duration::ZERO,
-            capture_line: None,
             timeout_message: "node fake health server did not start",
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -3992,7 +3901,7 @@ mod tests {
         };
         let opencode = HarnessId::new("opencode");
         assert!(verify_managed_child_identity(&identity, &opencode, Some(&root)).is_ok());
-        let wrong_harness = HarnessId::new("dsh");
+        let wrong_harness = HarnessId::new("opencode-v2");
         assert!(
             verify_managed_child_identity(&identity, &wrong_harness, None).is_err(),
             "a mismatched harness association is rejected"
@@ -4253,7 +4162,7 @@ mod tests {
             "pid-based capture through a query handle matches the handle-based capture"
         );
         assert!(
-            verify_managed_child_identity(&identity, &HarnessId::new("dsh"), None).is_err(),
+            verify_managed_child_identity(&identity, &HarnessId::new("opencode-v2"), None).is_err(),
             "wrong harness is rejected"
         );
 
@@ -4336,7 +4245,7 @@ mod tests {
             "a non-harness script is not a managed child"
         );
         // Scoped to this fixture pid: the test seam can never touch an
-        // unrelated opencode/dsh process on the developer machine.
+        // unrelated opencode process on the developer machine.
         windows_process::reap_orphans_for_tests(&[], &[unrelated_pid]);
         assert!(
             unrelated.try_wait().expect("probe wait").is_none(),

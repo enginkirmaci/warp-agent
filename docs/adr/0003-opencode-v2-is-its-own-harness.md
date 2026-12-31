@@ -17,7 +17,7 @@ cannot hold two servers, two credentials, or run both at once), and v2 replacing
 v1 outright (cleanest, but no transition and no fallback).
 
 Consequences: `opencode-v2` joins the settings and door vocabulary, so the
-settings schema's "`HarnessKind` stays `opencode`/`dsh`" line moves; v1 can be
-disabled and later removed once v2 is the daily driver; and a harness is a
+settings schema's old `HarnessKind` line moves; v1 can be disabled and later
+removed once v2 is the daily driver; and a harness is a
 connection, not just an executable, because v2 may be a service the app attaches
 to rather than one it spawns.

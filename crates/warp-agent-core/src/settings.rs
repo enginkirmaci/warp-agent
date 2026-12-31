@@ -371,6 +371,13 @@ impl AppSettings {
     /// enabled harness" and default invariants. Returns true when anything
     /// changed, so load can persist the normalization.
     pub fn normalize_harnesses(&mut self) -> bool {
+        self.normalize_harnesses_for(&HarnessRegistry::builtin())
+    }
+
+    /// Same normalization against the built-in registry plus an active
+    /// service's own descriptors, so a host-registered harness row survives
+    /// while rows no registry knows are retired.
+    pub(crate) fn normalize_harnesses_for(&mut self, registry: &HarnessRegistry) -> bool {
         let defaults = default_harnesses();
         let mut changed = false;
         if self.harnesses.is_empty() {
@@ -392,10 +399,21 @@ impl AppSettings {
                 changed = true;
             }
         }
-        // The retired flow profile is not a harness any more. Drop a row a
-        // previous build persisted so it cannot outlive the profile.
-        let registry = HarnessRegistry::builtin();
-        if self.harnesses.remove("opencode-v2-flow").is_some() {
+        // Drop rows for harnesses this build no longer registers, so a retired
+        // adapter cannot outlive the registry entry that gave it meaning.
+        let builtin = HarnessRegistry::builtin();
+        let known = |id: &str| {
+            builtin.get(&HarnessId::new(id)).is_some()
+                || registry.get(&HarnessId::new(id)).is_some()
+        };
+        let retired: Vec<String> = self
+            .harnesses
+            .keys()
+            .filter(|id| !known(id.as_str()))
+            .cloned()
+            .collect();
+        for id in retired {
+            self.harnesses.remove(&id);
             changed = true;
         }
         if !self.harnesses.values().any(|entry| entry.enabled) {
@@ -406,11 +424,11 @@ impl AppSettings {
             }
             changed = true;
         }
-        if !registry
+        if !builtin
             .iter()
             .any(|descriptor| self.harness_enabled(descriptor.id.as_str()))
         {
-            let first = registry.default_id();
+            let first = builtin.default_id();
             if let Some(entry) = self.harnesses.get_mut(first.as_str()) {
                 entry.enabled = true;
             } else if let Some(entry) = self.harnesses.values_mut().next() {
@@ -418,8 +436,15 @@ impl AppSettings {
             }
             changed = true;
         }
-        if !self.harness_enabled(self.default_harness.as_str()) {
+        if !known(self.default_harness.as_str())
+            || !self.harness_enabled(self.default_harness.as_str())
+        {
             self.default_harness = self.default_harness_id();
+            changed = true;
+        }
+        if !known(self.prompt_optimizer.harness.as_str()) {
+            self.prompt_optimizer.harness = self.default_harness_id();
+            self.prompt_optimizer.model = None;
             changed = true;
         }
         changed
@@ -554,7 +579,7 @@ mod tests {
     #[test]
     fn a_settings_file_from_before_the_alerts_parses_with_their_defaults() {
         let without_alerts = r#"{
-            "default_harness": "dsh",
+            "default_harness": "opencode",
             "show_tooltips": true,
             "reduce_motion": false,
             "mcp_disabled": false,
@@ -588,7 +613,7 @@ mod tests {
     #[test]
     fn the_prompt_optimizer_switch_defaults_on_and_round_trips() {
         let without_optimizer = r#"{
-            "default_harness": "dsh",
+            "default_harness": "opencode",
             "show_tooltips": true,
             "reduce_motion": false,
             "mcp_disabled": false
@@ -599,15 +624,15 @@ mod tests {
         let disabled: AppSettings = serde_json::from_value(serde_json::json!({
             "prompt_optimizer": {
                 "enabled": false,
-                "harness": "dsh",
-                "model": "openkodo/deepseek-v4.1-flash"
+                "harness": "opencode",
+                "model": "opencode/deepseek-v4.1-flash"
             }
         }))
         .expect("a disabled optimizer parses");
         assert!(!disabled.prompt_optimizer.enabled);
         assert_eq!(
             disabled.prompt_optimizer.model.as_deref(),
-            Some("openkodo/deepseek-v4.1-flash")
+            Some("opencode/deepseek-v4.1-flash")
         );
 
         let written = serde_json::to_string(&disabled).expect("it serializes");
@@ -664,10 +689,9 @@ mod tests {
     fn the_harness_map_defaults_and_normalizes_missing_rows() {
         let settings = AppSettings::default();
         assert!(settings.harness_enabled("opencode"));
-        assert!(settings.harness_enabled("dsh"));
         assert!(!settings.harness_enabled("opencode-v2"));
         assert_eq!(settings.harness_executable("opencode"), DEFAULT_EXECUTABLE);
-        assert_eq!(settings.harness_executable("dsh"), "dsh");
+        assert_eq!(settings.harness_executable("opencode-v2"), "opencode");
 
         let mut partial: AppSettings = serde_json::from_str(
             r#"{
@@ -680,30 +704,41 @@ mod tests {
         .unwrap();
         assert!(partial.normalize_harnesses());
         assert_eq!(partial.harness_executable("opencode"), "/tmp/oc");
-        assert!(!partial.harness_enabled("opencode"));
-        assert_eq!(partial.harness_executable("dsh"), "dsh");
-        assert!(partial.harness_enabled("dsh"));
+        assert!(partial.harness_enabled("opencode"));
         assert!(!partial.harness_enabled("opencode-v2"));
-        assert_eq!(partial.default_harness, HarnessId::new("dsh"));
+        assert_eq!(partial.default_harness, HarnessId::new("opencode"));
     }
 
     #[test]
-    fn a_persisted_flow_profile_row_is_dropped_from_settings() {
+    fn a_persisted_unknown_harness_row_is_dropped_from_settings() {
         let mut settings: AppSettings = serde_json::from_str(
             r#"{
                 "harnesses": {
-                    "opencode-v2-flow": {"enabled": true, "executable": "opencode"}
+                    "retired-harness": {"enabled": true, "executable": "retired"}
                 },
-                "default_harness": "opencode-v2-flow"
+                "default_harness": "retired-harness",
+                "prompt_optimizer": {
+                    "enabled": true,
+                    "harness": "retired-harness",
+                    "model": "retired/optimizer"
+                }
             }"#,
         )
         .unwrap();
         assert!(settings.normalize_harnesses());
         assert!(
-            !settings.harnesses.contains_key("opencode-v2-flow"),
-            "the internal flow profile is not a settings row"
+            !settings.harnesses.contains_key("retired-harness"),
+            "a harness the registry no longer knows is not a settings row"
         );
-        assert_ne!(settings.default_harness, HarnessId::new("opencode-v2-flow"));
+        assert_eq!(settings.default_harness, HarnessId::new("opencode"));
+        assert_eq!(
+            settings.prompt_optimizer.harness,
+            HarnessId::new("opencode")
+        );
+        assert_eq!(
+            settings.prompt_optimizer.model, None,
+            "the retired harness's model cannot ride the fallback harness"
+        );
     }
 
     #[test]
@@ -717,9 +752,10 @@ mod tests {
 
         let mut settings = AppSettings::default();
         settings.harnesses.get_mut("opencode").unwrap().enabled = false;
+        settings.harnesses.get_mut("opencode-v2").unwrap().enabled = true;
         settings.default_harness = HarnessId::new("opencode");
         assert!(settings.normalize_harnesses());
-        assert_eq!(settings.default_harness, HarnessId::new("dsh"));
+        assert_eq!(settings.default_harness, HarnessId::new("opencode-v2"));
     }
 
     #[test]
@@ -728,7 +764,7 @@ mod tests {
         let id = HarnessId::new("opencode-v2");
         assert_eq!(registry.resolve(id.as_str()).unwrap().id, id);
         assert_eq!(registry.label_for(&id), "opencode v2");
-        assert_eq!(registry.iter().count(), 3);
+        assert_eq!(registry.iter().count(), 2);
 
         let mut settings = AppSettings::default();
         assert!(!settings.harness_enabled("opencode-v2"));
@@ -747,8 +783,8 @@ mod tests {
         let path = AppPaths::settings_file();
         std::fs::create_dir_all(path.parent().unwrap()).expect("settings folder");
         for document in [
-            r#"{"show_tooltips":false,"default_harness":"dsh"}"#,
-            r#"{"schema_version":0,"show_tooltips":false,"default_harness":"dsh"}"#,
+            r#"{"show_tooltips":false,"default_harness":"opencode-v2"}"#,
+            r#"{"schema_version":0,"show_tooltips":false,"default_harness":"opencode-v2"}"#,
             r#"[]"#,
         ] {
             std::fs::write(&path, document).unwrap();
@@ -782,13 +818,13 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(
             &path,
-            r#"{"schema_version":1,"default_harness":"dsh","later_flag":true}"#,
+            r#"{"schema_version":1,"default_harness":"opencode-v2","later_flag":true}"#,
         )
         .unwrap();
 
         let store = Store::<AppSettings>::new(path.clone()).preserving_unknown();
         let mut settings = store.load().expect("a newer file still loads");
-        assert_eq!(settings.default_harness, HarnessId::new("dsh"));
+        assert_eq!(settings.default_harness, HarnessId::new("opencode-v2"));
         settings.text_size = Some("large".into());
         store.save(&settings).unwrap();
 

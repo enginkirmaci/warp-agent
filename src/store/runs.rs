@@ -51,9 +51,9 @@ impl Store {
     }
 
     /// A closing chat gives its still-pending cards back to the parked maps, so
-    /// reopening it brings them back exactly once. dsh has no pull that could
-    /// restore a card the store dropped: closing without this loses the ask and
-    /// leaves the asking run blocked with nothing left to answer.
+    /// reopening it brings them back exactly once. A harness may have no pull
+    /// that could restore a card the store dropped: closing without this loses
+    /// the ask and leaves the asking run blocked with nothing left to answer.
     pub(super) fn repark_pending_cards(&mut self, session_id: &str) {
         let mut cards: Vec<PermissionItem> = Vec::new();
         let mut questions: Vec<QuestionItem> = Vec::new();

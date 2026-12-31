@@ -995,13 +995,16 @@ fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut Test
     std::fs::create_dir_all(&mixed).expect("mixed");
     let door = FakeDoor::start(&endpoint);
     door.filter_subscriptions(true);
+    door.set_settings(runtime_settings(|settings| {
+        settings["harnesses"]["opencode-v2"]["enabled"] = json!(true);
+    }));
     door.set_workspaces(json!([
         {
             "path": mixed.to_string_lossy(), "name": "mixed", "general": false,
             "connected": true, "running": false,
             "sessions": [
                 {"id": "s-a", "harness": "opencode", "title": "A", "ownership": "runtime", "running": false},
-                {"id": "s-b", "harness": "dsh", "title": "B", "ownership": "runtime", "running": false},
+                {"id": "s-b", "harness": "opencode-v2", "title": "B", "ownership": "runtime", "running": false},
                 {"id": "s-ext", "harness": "opencode", "title": "Flow", "ownership": "external", "running": false}
             ]
         }
@@ -1020,7 +1023,7 @@ fn status_prunes_absent_workspaces_tiles_and_delete_routes_runtime(cx: &mut Test
     assert!(
         store.read_with(cx, |store, _| {
             store.ui.harness_by_session.get("s-a") == Some(&HarnessId::new("opencode"))
-                && store.ui.harness_by_session.get("s-b") == Some(&HarnessId::new("dsh"))
+                && store.ui.harness_by_session.get("s-b") == Some(&HarnessId::new("opencode-v2"))
                 && !store.ui.harness_by_session.contains_key("s-ext")
                 && store
                     .workspaces

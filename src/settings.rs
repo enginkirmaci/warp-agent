@@ -289,7 +289,7 @@ mod tests {
                 "pins": {"ses_UPPER": true},
                 "favorites": {"/mnt/Repo": true},
                 "drafts": {"ses_DRAFT": "hello"},
-                "harness_by_session": {"ses_HARNESS": "dsh"},
+                "harness_by_session": {"ses_HARNESS": "opencode-v2"},
                 "mcp_disabled_workspaces": ["/mnt/Repo"],
                 "workspaces": [{"path": "/mnt/Repo", "sessions": ["ses_UPPER"]}]
             }"#,
@@ -303,7 +303,7 @@ mod tests {
         );
         assert_eq!(
             ui.harness_by_session.get("ses_HARNESS"),
-            Some(&HarnessId::new("dsh"))
+            Some(&HarnessId::new("opencode-v2"))
         );
         assert_eq!(ui.mcp_disabled_workspaces, vec!["/mnt/Repo"]);
         assert_eq!(ui.workspaces[0].path, "/mnt/Repo");
@@ -414,11 +414,11 @@ mod tests {
                 "s_stale_draft": "stale"
             },
             "harness_by_session": {
-                "s_session": "dsh",
+                "s_session": "opencode-v2",
                 "s_open": "opencode",
-                "s_active": "dsh",
+                "s_active": "opencode-v2",
                 "s_composer": "opencode-v2",
-                "s_draft": "dsh",
+                "s_draft": "opencode-v2",
                 "s_pinned": "opencode",
                 "s_stale": "opencode"
             },
@@ -543,8 +543,8 @@ mod tests {
             r#"{
                 "harness_by_session": {
                     "ses_one": "opencode",
-                    "ses_two": "dsh",
-                    "ses_three": "opencode-v2"
+                    "ses_two": "opencode-v2",
+                    "ses_three": "retired-harness"
                 },
                 "default_harness": "opencode-v2"
             }"#,
@@ -556,11 +556,11 @@ mod tests {
         );
         assert_eq!(
             ui.harness_by_session.get("ses_two"),
-            Some(&HarnessId::new("dsh"))
+            Some(&HarnessId::new("opencode-v2"))
         );
         assert_eq!(
             ui.harness_by_session.get("ses_three"),
-            Some(&HarnessId::new("opencode-v2"))
+            Some(&HarnessId::new("retired-harness"))
         );
         let settings: AppSettings =
             serde_json::from_str(r#"{"default_harness": "opencode-v2"}"#).unwrap();
@@ -568,7 +568,7 @@ mod tests {
 
         let saved = serde_json::to_string(&ui).unwrap();
         assert!(saved.contains("\"opencode-v2\""));
-        assert!(saved.contains("\"dsh\""));
+        assert!(saved.contains("\"retired-harness\""));
     }
 
     /// The B7 polish fields are additive on the current schema: a file from

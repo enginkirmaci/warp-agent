@@ -66,9 +66,9 @@ fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestA
     init_theme(cx);
     let page = ChatDefaultsPageEnv::on();
     let store = home.attach(cx);
-    let dsh = HarnessId::new("dsh");
+    let opencode = HarnessId::new("opencode");
     store.update(cx, |store, _| {
-        store.settings.default_harness = dsh.clone();
+        store.settings.default_harness = opencode.clone();
     });
     // Hold the answer open so the in-flight spinner is observable.
     home.door
@@ -111,7 +111,7 @@ fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestA
     cx.simulate_click(bounds.center(), gpui::Modifiers::default());
     assert!(
         store.read_with(cx, |store, _| store.models_refreshing.as_ref()
-            == Some(&dsh)),
+            == Some(&opencode)),
         "the one control spins while the catalog is in flight"
     );
     home.wait_until(
@@ -125,7 +125,7 @@ fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestA
     let requests = home.door.requests();
     assert!(
         requests.iter().any(|frame| {
-            frame["cmd"] == "models" && frame["harness"] == "dsh" && frame["refresh"] == true
+            frame["cmd"] == "models" && frame["harness"] == "opencode" && frame["refresh"] == true
         }),
         "the refresh asks the selected harness for its models through the runtime: {requests:?}"
     );
@@ -133,7 +133,7 @@ fn chat_defaults_has_one_refresh_and_it_rereads_models_and_agents(cx: &mut TestA
         requests.iter().any(|frame| {
             frame["cmd"] == "harness"
                 && frame["method"] == "agents"
-                && frame["params"]["harness"] == "dsh"
+                && frame["params"]["harness"] == "opencode"
         }),
         "the refresh also re-reads the selected harness's agent presets: {requests:?}"
     );

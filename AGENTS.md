@@ -17,7 +17,7 @@ library or GPUI, and never launches the GUI. Keep `default-run = "warp-agent"`
 and `gui_bin = "warp-agent"` in `app.toml`.
 
 `crates/warp-agent-core` is the UI-free runtime: paths, logging, settings and
-model cache, harness adapters (`harness/`, `oc.rs`, `dsh.rs`), the runtime
+model cache, harness adapters (`harness/`, `oc.rs`), the runtime
 service and durable state/recovery, the protocol-4 door server and blocking
 client, host lifecycle (`host.rs`), doctor (`doctor.rs`) and query payload
 mapping (`query.rs`). The GUI is a client: `src/startup.rs` resolves and
@@ -120,8 +120,8 @@ requests/answers and unsolicited pushes.
   non-disabled servers and rolls back its own changes on failure;
   `enabled: true` reconnects currently disabled ones) and answers `{ok,
   servers, changed}`. It touches no config file and never calls
-  `settings-set`. Adapters without runtime MCP management (e.g. `dsh`) fail
-  with `unsupported:`. For App-scoped multi-location `opencode-v2`,
+  `settings-set`. Adapters without runtime MCP management fail with
+  `unsupported:`. For App-scoped multi-location `opencode-v2`,
   `Harness::set_mcp_location` scopes `mcp_servers`/`connect_mcp`/
   `disconnect_mcp` to `location[directory]` on the shared service so one
   workspace's toggle does not sever another workspace's servers.
@@ -219,11 +219,10 @@ add a start verb, a tile kind or a second board here (ADR-0012).
 ## Harnesses
 
 `crates/warp-agent-core/src/oc.rs` owns the `opencode serve` children (one per
-workspace) and `dsh.rs` the one shared `dsh web`; `harness/` holds the
-`Harness` trait, the registry and the adapters that translate each wire format
-into the typed `HarnessEvent`. The host owns every managed child and its
-reaper; the GUI never spawns or reaps a harness child, and no store code parses
-a harness format.
+workspace); `harness/` holds the `Harness` trait, the registry and the adapters
+(opencode v1 and opencode v2) that translate each wire format into the typed
+`HarnessEvent`. The host owns every managed child and its reaper; the GUI never
+spawns or reaps a harness child, and no store code parses a harness format.
 
 - opencode v1 lock-held REST calls use bounded `*_within` deadlines (control
   10 s, reads 15 s), never the 60 s default or 600 s `compact` timeout. `compact`
@@ -248,26 +247,9 @@ a harness format.
   and leave settlement to probes/SSE instead of failing a possibly-running turn;
   `interrupt` bumps `send_epochs` on every attempt and `run_command` guards
   errors by epoch.
-- dsh's launch token is exchanged at `/connect` for a `dsh-auth-*` cookie that
-  dies with its WebSocket, so every reconnect re-exchanges it.
-- dsh's title projection has two shapes (`session/list` flattens the title, a
-  follow snapshot carries the object); reading only one made every chat show
-  "New chat".
-- dsh's live `assistant-stream` frames are presentation, never replay: the
-  follow opts in with `assistantStream: true` (an older server that refuses it
-  is retried without, so a chat never goes dark for a nicer stream), live part
-  ids follow `fold_assistant_message`'s numbering so the durable commit
-  replaces them in place, and a chunk gap or an abandoned attempt retracts the
-  rows instead of splicing text the log never committed.
-- A reconnect rebuilds that presentation from the follow's own baseline
-  (`assistantStream.activeAttempt.stream`, the compact runs the server keeps
-  for reconnecting followers) by folding it through the same rule: the text
-  that streamed while nobody was following is filled in rather than lost, and
-  a chat opened mid-answer starts with the text so far. `nextIndex` stays the
-  server's cursor; the replay only supplies what the deltas could not.
 - The transcript's "Working…" line is the turn's status, not a row. The typed
-  path draws it from a step part; dsh's raw follow stream has no typed payload,
-  so `session.status`/`session.idle` carry it. One text
+  path draws it from a step part; a raw-only adapter has no typed payload, so
+  `session.status`/`session.idle` carry it. One text
   (`store::notes::STEP_NOTE`) and one `tile_note_once`, or the drawer and the
   remover disagree and the line stays forever.
 - A live part's first frame is the whole text; after that the tail travels as
@@ -276,16 +258,6 @@ a harness format.
   mid-answer, a dropped frame), so the next full snapshot — a completed block,
   a 4 KiB keyframe, a reconnect — is what repairs the row. Never let a delta
   be the only form: it is lossy by construction.
-- A settled attempt that committed no message (`assistant/attempt`: failed,
-  interrupted, cancelled) still keeps its compact stream, so its text is
-  written with the live rows' ids and stays on screen — and a reload folds the
-  same record. The live `end` frame therefore must not retract: the durable
-  record that follows writes the same rows, and removing them first would
-  blink the answer.
-- A streamed `tool-call-delta` draws the tool row before the call commits (id
-  `tool-{callId}`, the durable `tool/call`'s own); its arguments may not parse
-  until complete, so the row carries the name and state and the input lands
-  when the prefix parses.
 - Composer slash commands and skills on OpenCode v1 and v2 go through tracked
   `run-prompt` (optional `command` / `skill` fields on `Prompt` and `RunPrompt`),
   never raw `harness run_command` — so the turn has a durable Run, Stop/cancel,
@@ -316,13 +288,10 @@ session's agent working" for chats and runs alike.
   `running_agents` from the running set, the parent map (`subagent_by_session`),
   the listed children (`subagent_chats`) and the pending cards, so no path can
   leave a row disagreeing with the state. Change the state, then call it.
-- The parent link is additive. A `session/title` fold carries no `parentID`,
-  and "the event did not mention a parent" is not "this session has no parent":
+- The parent link is additive. A title-only update carries no `parentID`, and
+  "the event did not mention a parent" is not "this session has no parent":
   pass `parent_known` and the mapping survives. Only an explicit no-parent row
   detaches a child.
-- dsh's `api-session/added` is the live source of a child's parent, origin and
-  running flag, so a subagent that starts and finishes inside one parent turn
-  is seen without waiting for a list. `api-session/removed` clears the row.
 - One tree, three readers: the flyout (`tile_agents`, re-based so a direct
   child reads depth 0), the title bar's panel (`panel_rows`), and the door's
   status. The chip and the OS title count **chats**, never runs.
@@ -335,9 +304,10 @@ session's agent working" for chats and runs alike.
 - Every ask lands in the **root chat** of its lineage (the ask contract's
   `owner_session`); a subagent's own chat shows *Needs you* on its row but
   draws no card. Closing a chat re-parks its pending cards
-  (`repark_pending_cards`), because dsh has no pull that could restore one.
-- Stop routes by depth: a child goes through `subagents/interruptByUser`,
-  a chat through `session/cancel` (`harness/dsh.rs`'s `interrupt_call`).
+  (`repark_pending_cards`), because a harness may offer no pull that could
+  restore one.
+- Stop routes through the harness interrupt; a chat stops through
+  `session/cancel`.
 - A successful direct `harness interrupt` clears the GUI's optimistic running
   state and turn start locally (an already-idle server emits no `session.idle`);
   authoritative `status` with `running=false` also clears a stale busy once the

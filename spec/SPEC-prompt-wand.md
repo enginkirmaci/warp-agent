@@ -150,8 +150,9 @@ apps.
   text is never rescanned. `{effort}` is always `off`. `{context}` carries the
   chat's recent user/assistant turns, capped at 8 turns / 1600 characters /
   600 per turn with an 800-character user floor, or the empty-context marker.
-- The built-in default is adapted from `@y1x1n/dsh-prompt-optimizer`
-  ([GitHub](https://github.com/Y1X1n/dsh-prompt-optimizer), MIT):
+- The built-in default is adapted from an MIT-licensed open-source prompt
+  optimizer (attribution and license link live in
+  `crates/warp-agent-core/src/prompt_optimize.rs`):
   - diagnose the draft internally against five dimensions (goal clarity,
     context completeness, constraints and boundaries, structure and wording,
     output specification), without printing the diagnosis;
@@ -188,7 +189,7 @@ apps.
 - A wand icon button sits inside the composer well at the right edge,
   vertically centred (the red box), with accessible name **Optimize prompt**
   and a tooltip naming the target, e.g.
-  `Optimize prompt for deepseek-v4.1-flash · dsh · effort off`.
+  `Optimize prompt for deepseek-v4.1-flash · opencode v2 · effort off`.
 - It is enabled only when the draft has non-whitespace text, the runtime is
   connected, a usable optimizer harness/model is configured, and no optimizer
   run is active for this tile. A disabled button is muted and exposes why
@@ -260,7 +261,7 @@ apps.
 - Turning the Prompt optimizer **Enabled** switch off removes the wand from
   the composer; turning it on brings it back. The switch, harness and model
   survive closing Settings and restarting the app.
-- With a draft on a DSH tile selected as `deepseek-v4.1-flash`, one click
+- With a draft on an opencode-v2 tile selected as `deepseek-v4.1-flash`, one click
   produces a rewritten prompt in the composer, written for that harness/model
   with effort `off`, without sending it and without adding a chat or session
   row or a transcript item.
@@ -302,7 +303,7 @@ apps.
   existing template behavior while moving it to the kit.
 - **Ask first:** changing Warp Station's template bodies, file names or
   settings rows beyond the kit move; adding a per-chat optimizer model or a
-  second model picker; installing a user-level DSH/opencode skill; changing the
+  second model picker; installing a user-level opencode skill; changing the
   protocol-4 door or adding a new command; changing `ui.json` schema;
   persisting the optimizer run id or history.
 - **Never:** auto-send the rewrite; auto-answer questions or request tools; add
@@ -317,8 +318,7 @@ apps.
 - A per-chat or per-target optimizer model; the Settings model is the one
   owner.
 - Streaming the rewrite into the composer.
-- Installing the skill into DSH/opencode skill catalogs or invoking it by
-  `/name`.
+- Installing the skill into opencode skill catalogs or invoking it by `/name`.
 - Sharing one skill file across both apps; each app keeps its own assistant
   folder (the kit component is shared).
 - Rewriting queued messages or transcript messages in place.

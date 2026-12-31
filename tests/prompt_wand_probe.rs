@@ -25,11 +25,11 @@ fn init_theme(cx: &mut TestAppContext) {
 
 fn settings_with_optimizer() -> Value {
     let mut value = serde_json::to_value(AppSettings::default()).expect("default settings");
-    value["harnesses"]["dsh"]["enabled"] = json!(true);
-    value["default_harness"] = json!("dsh");
+    value["harnesses"]["opencode-v2"]["enabled"] = json!(true);
+    value["default_harness"] = json!("opencode-v2");
     value["prompt_optimizer"] = json!({
         "enabled": true,
-        "harness": "dsh",
+        "harness": "opencode-v2",
         "model": "openkodo/deepseek-v4.1-flash-1214"
     });
     value
@@ -40,11 +40,11 @@ fn models_for_optimizer() -> Value {
         "models": ["openkodo/deepseek-v4.1-flash-1214"],
         "catalog": [{
             "key": "openkodo/deepseek-v4.1-flash-1214",
-            "harness": "dsh",
+            "harness": "opencode-v2",
             "variants": ["off", "low", "high"],
             "context_limit": 100000
         }],
-        "harnesses": [{"id": "dsh", "label": "DeepSeek (dsh)"}]
+        "harnesses": [{"id": "opencode-v2", "label": "opencode v2"}]
     })
 }
 
@@ -136,11 +136,11 @@ fn the_wand_rewrites_through_a_hidden_background_run_and_never_sends(cx: &mut Te
         .expect("run-prompt on the wire");
     assert_eq!(request["background"], true);
     assert_eq!(request["workspace"], "general");
-    assert_eq!(request["harness"], "dsh");
+    assert_eq!(request["harness"], "opencode-v2");
     assert_eq!(request["model"], "openkodo/deepseek-v4.1-flash-1214");
     assert_eq!(request["variant"], "off");
     let prompt = request["prompt"].as_str().expect("prompt text");
-    assert!(prompt.contains("Harness: DeepSeek (dsh) [dsh]"));
+    assert!(prompt.contains("Harness: opencode v2 [opencode-v2]"));
     assert!(prompt.contains("Model: openkodo/deepseek-v4.1-flash-1214"));
     assert!(prompt.contains("Reasoning effort: off"));
     assert!(prompt.contains("fix the failing tests"));
@@ -152,7 +152,7 @@ fn the_wand_rewrites_through_a_hidden_background_run_and_never_sends(cx: &mut Te
         "run": "run-1",
         "state": "completed",
         "owner": "runtime",
-        "harness": "dsh",
+        "harness": "opencode-v2",
         "workspace": "general",
         "background": true,
         "result": "```\nRewritten prompt for the failing tests\n```",
@@ -199,7 +199,7 @@ fn a_draft_edit_and_a_cancel_discard_the_rewrite(cx: &mut TestAppContext) {
         "run": "run-1",
         "state": "completed",
         "owner": "runtime",
-        "harness": "dsh",
+        "harness": "opencode-v2",
         "workspace": "general",
         "background": true,
         "result": "stale rewrite",
@@ -426,7 +426,7 @@ fn the_optimizer_harness_and_model_choices_survive_a_reopen(cx: &mut TestAppCont
     init_theme(cx);
     let probe = RuntimeProbe::begin("prompt-wand-saved");
     let mut settings = serde_json::to_value(AppSettings::default()).expect("default settings");
-    settings["harnesses"]["dsh"]["enabled"] = json!(true);
+    settings["harnesses"]["opencode-v2"]["enabled"] = json!(true);
     settings["prompt_optimizer"] = json!({
         "enabled": true,
         "harness": "opencode",
@@ -444,14 +444,14 @@ fn the_optimizer_harness_and_model_choices_survive_a_reopen(cx: &mut TestAppCont
             },
             {
                 "key": "openkodo/deepseek-v4.1-flash-1214",
-                "harness": "dsh",
+                "harness": "opencode-v2",
                 "variants": ["off", "low", "high"],
                 "context_limit": 100000
             }
         ],
         "harnesses": [
             {"id": "opencode", "label": "OpenCode"},
-            {"id": "dsh", "label": "DeepSeek (dsh)"}
+            {"id": "opencode-v2", "label": "opencode v2"}
         ]
     }));
     let store = probe.attach(cx);
@@ -461,9 +461,9 @@ fn the_optimizer_harness_and_model_choices_survive_a_reopen(cx: &mut TestAppCont
     click(cx, "rail-settings");
     click(cx, "settings-section-Prompt optimizer");
 
-    click(cx, "settings-optimizer-harness-dsh");
+    click(cx, "settings-optimizer-harness-opencode-v2");
     probe.wait_until(cx, &store, "the optimizer harness lands on disk", |_| {
-        saved_optimizer(&probe)["harness"] == json!("dsh")
+        saved_optimizer(&probe)["harness"] == json!("opencode-v2")
     });
     assert_eq!(
         saved_optimizer(&probe)["model"],
@@ -547,7 +547,6 @@ fn a_fresh_draft_on_an_app_scoped_harness_can_press_the_wand(cx: &mut TestAppCon
             "data": {
                 "workspaces": [],
                 "harnesses": [
-                    {"id": "dsh", "state": "ready"},
                     {"id": "opencode-v2", "state": "ready"}
                 ]
             }
@@ -559,7 +558,7 @@ fn a_fresh_draft_on_an_app_scoped_harness_can_press_the_wand(cx: &mut TestAppCon
         "the app-scoped harnesses report ready",
         |store| {
             store
-                .harness_server(&warp_agent::harness::HarnessId::new("dsh"))
+                .harness_server(&warp_agent::harness::HarnessId::new("opencode-v2"))
                 .live
         },
     );
@@ -571,7 +570,7 @@ fn a_fresh_draft_on_an_app_scoped_harness_can_press_the_wand(cx: &mut TestAppCon
     });
     store.update(cx, |store, _| {
         if let Some(tile) = store.tile_by_key_mut(&tile_key) {
-            tile.harness = warp_agent::harness::HarnessId::new("dsh");
+            tile.harness = warp_agent::harness::HarnessId::new("opencode-v2");
             tile.input = "hello".into();
         }
     });
@@ -618,7 +617,6 @@ fn undo_restores_the_original_draft_and_brings_the_wand_back(cx: &mut TestAppCon
             "data": {
                 "workspaces": [],
                 "harnesses": [
-                    {"id": "dsh", "state": "ready"},
                     {"id": "opencode-v2", "state": "ready"}
                 ]
             }
@@ -630,7 +628,7 @@ fn undo_restores_the_original_draft_and_brings_the_wand_back(cx: &mut TestAppCon
         "the app-scoped harnesses report ready",
         |store| {
             store
-                .harness_server(&warp_agent::harness::HarnessId::new("dsh"))
+                .harness_server(&warp_agent::harness::HarnessId::new("opencode-v2"))
                 .live
         },
     );
@@ -642,7 +640,7 @@ fn undo_restores_the_original_draft_and_brings_the_wand_back(cx: &mut TestAppCon
     });
     store.update(cx, |store, _| {
         if let Some(tile) = store.tile_by_key_mut(&tile_key) {
-            tile.harness = warp_agent::harness::HarnessId::new("dsh");
+            tile.harness = warp_agent::harness::HarnessId::new("opencode-v2");
             tile.input = "fix the failing tests".into();
         }
     });
@@ -659,7 +657,7 @@ fn undo_restores_the_original_draft_and_brings_the_wand_back(cx: &mut TestAppCon
         "run": "run-1",
         "state": "completed",
         "owner": "runtime",
-        "harness": "dsh",
+        "harness": "opencode-v2",
         "workspace": "general",
         "background": true,
         "result": "Rewritten prompt",
@@ -717,7 +715,7 @@ fn the_optimizer_prompt_carries_recent_conversation_context(cx: &mut TestAppCont
             tile.items
                 .push(Arc::new(warp_agent::store::ChatItem::UserMessage {
                     key: 1,
-                    text: "we use dsh in this repo".into(),
+                    text: "we use opencode-v2 in this repo".into(),
                     created_ms: 1,
                     attachments: Vec::new(),
                 }));
@@ -741,7 +739,7 @@ fn the_optimizer_prompt_carries_recent_conversation_context(cx: &mut TestAppCont
         .find(|frame| frame["cmd"] == "run-prompt")
         .expect("run-prompt on the wire");
     let prompt = request["prompt"].as_str().expect("prompt text");
-    assert!(prompt.contains("User: we use dsh in this repo"));
+    assert!(prompt.contains("User: we use opencode-v2 in this repo"));
     assert!(prompt.contains("Assistant: noted"));
     assert!(
         !prompt.contains("(no earlier messages in this chat)"),

@@ -31,8 +31,8 @@ durable mechanism and the safety limits.
 - Harness adapters can list sessions and read transcripts, but the current
   interface has no uniform query for "is this session's current turn still
   active, done, waiting, or interrupted". `send_prompt` can return before the
-  server accepts the prompt; only dsh has live running rows and active-attempt
-  state today.
+  server accepts the prompt; adapters differ in whether they expose live
+  running rows and active-attempt state.
 - Managed harness children are stopped on a clean quit and orphaned ones are
   reaped at startup. A crash therefore kills in-flight backend work unless the
   child happens to survive.
@@ -185,10 +185,10 @@ durable mechanism and the safety limits.
 The harness interface has a narrow, optional observation capability that lets
 recovery establish whether a session's current turn is active, waiting,
 terminal or indeterminate and where its transcript cursor is. Adapters that
-provide it implement `observe_turn` (dsh's follow/active-attempt state and
-opencode-v2's attached service are the first targets; opencode v1 proves a
-terminal answer from the stored transcript and uses adopted-vs-fresh child
-identity). A fresh opencode v1 child cannot still run the pre-restart turn and
+  provide it implement `observe_turn` (opencode-v2's attached service reports
+  live status; opencode v1 proves a terminal answer from the stored transcript
+  and uses adopted-vs-fresh child identity). A fresh opencode v1 child cannot
+  still run the pre-restart turn and
 its old pending permissions died with the old process, so once the questions
 pull answered, a recorded prompt with no terminal answer, unfinished tool or
 assistant error is a safe continuation point (`IdleWithPrompt` -> one

@@ -2752,7 +2752,7 @@ impl RuntimeService {
             )
         } else {
             (
-                load_settings_file(&paths.settings_file),
+                load_settings_file(&paths.settings_file, &registry),
                 load_model_cache_file(&paths.models_cache_file),
                 load_journal(&paths),
             )
@@ -3045,7 +3045,7 @@ impl RuntimeService {
         if self.is_shutdown() {
             return Err(ServiceError::Shutdown);
         }
-        let normalized = normalize_settings(candidate)
+        let normalized = normalize_settings(candidate, &self.shared.registry)
             .map_err(|message| ServiceError::Invalid(format!("settings: {message}")))?;
         let path = self.shared.config.paths.settings_file.clone();
         let to_save = normalized.clone();
@@ -8312,12 +8312,12 @@ mod tests {
 
         let service = scratch_service(HarnessRegistry::builtin());
         let handle: HarnessHandle = Arc::new(StdMutex::new(
-            Box::new(FakeHarness::new("dsh")) as Box<dyn Harness>
+            Box::new(FakeHarness::new("opencode-v2")) as Box<dyn Harness>,
         ));
         {
             let mut state = lock_state(&service.shared);
             state.instances.insert(
-                (HarnessId::new("dsh"), None),
+                (HarnessId::new("opencode-v2"), None),
                 RunningInstance {
                     handle: Arc::clone(&handle),
                     pump: None,
@@ -8339,12 +8339,12 @@ mod tests {
             .await
             .expect("harness status must not wait for the busy adapter")
             .expect("harness metadata");
-        let dsh = metadata
+        let tracked = metadata
             .iter()
-            .find(|metadata| metadata.id == HarnessId::new("dsh"))
-            .expect("dsh metadata");
+            .find(|metadata| metadata.id == HarnessId::new("opencode-v2"))
+            .expect("opencode-v2 metadata");
         assert_eq!(
-            dsh.health.state,
+            tracked.health.state,
             crate::harness::HealthState::Ready,
             "a tracked busy instance still reports alive instead of timing out"
         );
@@ -9170,7 +9170,6 @@ mod tests {
                 .scoped(directory.clone())
                 .with_managed_child(HarnessReattach {
                     base_url: "http://127.0.0.1:1".into(),
-                    token: None,
                     identity: dead_identity,
                 })
                 .with_stop_gate(FakeStopGate {
@@ -9276,8 +9275,11 @@ mod tests {
         let handle: HarnessHandle =
             Arc::new(std::sync::Mutex::new(Box::new(surface) as Box<dyn Harness>));
         let mut state = lock_state(&service.shared);
+        if let Some(entry) = state.settings.harnesses.get_mut("opencode-v2") {
+            entry.enabled = true;
+        }
         state.instances.insert(
-            (HarnessId::new("dsh"), None),
+            (HarnessId::new("opencode-v2"), None),
             RunningInstance { handle, pump: None },
         );
         calls
@@ -9290,13 +9292,13 @@ mod tests {
 
         let enable_calls = track_surface(
             &service,
-            SurfaceHarness::new("dsh").with_mcp_servers(vec![
+            SurfaceHarness::new("opencode-v2").with_mcp_servers(vec![
                 mcp_server_entry("alpha", McpStatus::Connected),
                 mcp_server_entry("beta", McpStatus::Disabled),
             ]),
         );
         let report = service
-            .set_mcp_enabled(&HarnessId::new("dsh"), None, true)
+            .set_mcp_enabled(&HarnessId::new("opencode-v2"), None, true)
             .await
             .expect("enable mcp");
         assert_eq!(report.servers, vec!["alpha", "beta"]);
@@ -9309,13 +9311,13 @@ mod tests {
 
         let disable_calls = track_surface(
             &service,
-            SurfaceHarness::new("dsh").with_mcp_servers(vec![
+            SurfaceHarness::new("opencode-v2").with_mcp_servers(vec![
                 mcp_server_entry("alpha", McpStatus::Connected),
                 mcp_server_entry("beta", McpStatus::Disabled),
             ]),
         );
         let report = service
-            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .set_mcp_enabled(&HarnessId::new("opencode-v2"), None, false)
             .await
             .expect("disable mcp");
         assert_eq!(report.changed, vec!["alpha"]);
@@ -9338,7 +9340,7 @@ mod tests {
         let service = scratch_service(HarnessRegistry::builtin());
         let calls = track_surface(
             &service,
-            SurfaceHarness::new("dsh")
+            SurfaceHarness::new("opencode-v2")
                 .with_mcp_servers(vec![
                     mcp_server_entry("alpha", McpStatus::Connected),
                     mcp_server_entry("beta", McpStatus::Connected),
@@ -9346,7 +9348,7 @@ mod tests {
                 .failing_mcp_server("beta"),
         );
         let error = service
-            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .set_mcp_enabled(&HarnessId::new("opencode-v2"), None, false)
             .await
             .expect_err("a partial failure must fail closed");
         assert!(error.to_string().contains("beta"), "{error}");
@@ -9365,18 +9367,21 @@ mod tests {
     async fn mcp_set_with_no_configured_servers_is_a_clean_noop() {
         use crate::harness::test_support::FakeHarness;
         let service = scratch_service(HarnessRegistry::builtin());
-        let handle: HarnessHandle = Arc::new(std::sync::Mutex::new(
-            Box::new(FakeHarness::new("dsh")) as Box<dyn Harness>,
-        ));
+        let handle: HarnessHandle = Arc::new(std::sync::Mutex::new(Box::new(FakeHarness::new(
+            "opencode-v2",
+        )) as Box<dyn Harness>));
         {
             let mut state = lock_state(&service.shared);
+            if let Some(entry) = state.settings.harnesses.get_mut("opencode-v2") {
+                entry.enabled = true;
+            }
             state.instances.insert(
-                (HarnessId::new("dsh"), None),
+                (HarnessId::new("opencode-v2"), None),
                 RunningInstance { handle, pump: None },
             );
         }
         let report = service
-            .set_mcp_enabled(&HarnessId::new("dsh"), None, false)
+            .set_mcp_enabled(&HarnessId::new("opencode-v2"), None, false)
             .await
             .expect("no mcp servers is not an error");
         assert!(report.servers.is_empty());

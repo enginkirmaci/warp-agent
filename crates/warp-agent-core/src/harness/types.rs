@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Stable wire id of a harness (`opencode`, `opencode-v2`, `dsh`).
+/// Stable wire id of a harness (`opencode`, `opencode-v2`).
 ///
 /// The registry, not a fixed enum, is the list of ids that exist; a string
 /// keeps a descriptor entry the only thing a new harness needs.
@@ -127,7 +127,7 @@ impl std::error::Error for HarnessError {}
 /// How the app reaches a harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionKind {
-    /// The app spawns and owns the process (opencode v1, dsh).
+    /// The app spawns and owns the process (opencode v1).
     Managed,
     /// The app attaches to a service someone else runs (opencode v2).
     Attached,
@@ -136,7 +136,7 @@ pub enum ConnectionKind {
 /// How many instances a harness has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstanceScope {
-    /// One instance for the whole app (dsh, opencode v2).
+    /// One instance for the whole app (opencode v2).
     App,
     /// One instance per workspace folder (opencode v1).
     Workspace,
@@ -154,9 +154,9 @@ pub struct HarnessCapabilities {
     pub skill_activation: bool,
     /// The harness asks multi-field structured forms (opencode v2).
     pub forms: bool,
-    /// The harness asks single-choice or free-text questions (opencode v1 and
-    /// dsh); they travel as a one-field form and are answered through the form
-    /// reply operation.
+    /// The harness asks single-choice or free-text questions (opencode v1);
+    /// they travel as a one-field form and are answered through the form reply
+    /// operation.
     pub questions: bool,
     pub permissions: bool,
     pub diffs: bool,
@@ -237,27 +237,6 @@ impl HarnessCapabilities {
         fork: true,
         multi_location: true,
     };
-
-    /// dsh keeps the app's existing feature set, minus opencode-only surfaces.
-    pub const DSH: Self = Self {
-        commands: true,
-        skills: true,
-        skill_activation: false,
-        forms: false,
-        questions: true,
-        permissions: true,
-        diffs: true,
-        subagents: true,
-        inbox: false,
-        revert: false,
-        shell: false,
-        background_sessions: false,
-        mcp_read: false,
-        mcp_management: false,
-        compaction: true,
-        fork: false,
-        multi_location: false,
-    };
 }
 
 /// Per-instance construction input: the configured executable and, for a
@@ -307,9 +286,6 @@ pub struct ManagedChildIdentity {
 pub struct HarnessReattach {
     /// Loopback base URL of the already-running child.
     pub base_url: String,
-    /// Launch credential (dsh token); None for unauthenticated v1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
     pub identity: ManagedChildIdentity,
 }
 
@@ -318,19 +294,18 @@ impl std::fmt::Debug for HarnessReattach {
         formatter
             .debug_struct("HarnessReattach")
             .field("base_url", &self.base_url)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("identity", &self.identity)
             .finish()
     }
 }
 
-/// One private durable managed-child record in `runtime.json`. The endpoint
-/// and launch credential are private data and are redacted from Debug.
+/// One private durable managed-child record in `runtime.json`. The endpoint is
+/// private data and is redacted from Debug.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedChildRecord {
     pub harness: HarnessId,
     /// The instance scope key (workspace folder for per-workspace harnesses,
-    /// None for an app-wide harness like dsh).
+    /// None for an app-wide harness like opencode v2).
     #[serde(default)]
     pub directory: Option<PathBuf>,
     pub reattach: HarnessReattach,
@@ -347,15 +322,6 @@ impl std::fmt::Debug for ManagedChildRecord {
     }
 }
 
-/// What "up" means for one managed child process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Readiness {
-    /// Poll `/global/health` until it answers.
-    HttpHealth,
-    /// Wait for the launch credential the process prints on stdout.
-    LaunchCredential,
-}
-
 /// How one managed harness's child process is launched.
 ///
 /// This is descriptor data, not a branch: the net thread and the adapters ask
@@ -367,16 +333,12 @@ pub struct LaunchSpec {
     pub args: fn(u16) -> Vec<String>,
     /// Environment additions for the child.
     pub env: fn() -> Vec<(&'static str, &'static str)>,
-    /// What "up" means for this child.
-    pub readiness: Readiness,
     /// Longest wait for readiness.
     pub timeout: Duration,
     /// Extra wait allowed while the child is alive and either its endpoint
     /// reports an interactive login is pending or its output asks for one.
     /// Zero means the plain readiness `timeout` is the whole budget.
     pub auth_timeout: Duration,
-    /// Parser for a launch credential printed on stdout (dsh's token).
-    pub capture_line: Option<fn(&str) -> Option<String>>,
     /// Failure sentence when readiness times out.
     pub timeout_message: &'static str,
 }
@@ -579,9 +541,8 @@ pub struct ToolSnapshot {
 ///
 /// The carriers all speak the same vocabulary: opencode v1 and v2 emit
 /// `pending`/`in_progress`/`completed`/`cancelled` (opencode's own todo
-/// schema, which it spells with `cancelled`), dsh emits
-/// `pending`/`in_progress`/`completed`, and the dsh bridge passes the list
-/// through verbatim. The app's transcript used to carry the raw string: a
+/// schema, which it spells with `cancelled`). The app's transcript used to
+/// carry the raw string: a
 /// consumer comparing it to `"in_progress"` to decide the spinner silently
 /// lost that decision the day a harness spelled it `"running"`. This enum is
 /// the one place the vocabulary lives; [`TaskStatus::as_wire`] is the single

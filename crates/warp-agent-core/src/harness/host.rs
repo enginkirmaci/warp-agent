@@ -2,7 +2,7 @@
 //! routes by stable id and instance scope.
 //!
 //! A per-workspace harness (opencode v1) has one instance per folder; an
-//! app-wide harness (dsh, opencode v2) has exactly one. Instances are created
+//! app-wide harness (opencode v2) has exactly one. Instances are created
 //! through the registry descriptor's factory, so the host never names a
 //! harness; the descriptor's scope fact is enforced here.
 //!

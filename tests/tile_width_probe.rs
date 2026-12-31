@@ -118,6 +118,14 @@ fn mount<'a>(
     store.update(cx, |store, cx| {
         store.add_workspace(&folder, cx);
         store.settings.chat_layout = ChatLayout::Grid;
+        // The lane's harness pill is a choice only when more than one
+        // harness is enabled; the ladder measures that chrome.
+        store
+            .settings
+            .harnesses
+            .get_mut("opencode-v2")
+            .unwrap()
+            .enabled = true;
         // The list takes 300 px off the stage and this probe sweeps the pane,
         // so the stage is the viewport less the rail alone.
         store.sidebar_visible = false;

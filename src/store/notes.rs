@@ -54,7 +54,8 @@ impl Store {
 
     /// Same note, but only into a tile that actually talks to `ws_key` — a
     /// server's connect/status notes must not surface in a chat that runs on
-    /// another server (a dsh draft must not greet with opencode's note).
+    /// another server (a draft on one harness must not greet with another
+    /// harness's note).
     pub(super) fn announce_for_key(&mut self, ws_key: &str, text: &str, cx: &mut Context<Self>) {
         let matches_key =
             |this: &Self, key: &str| this.tile_net_key_or(key).as_deref() == Some(ws_key);
@@ -99,9 +100,9 @@ impl Store {
 
     /// Draws a transient note at most once. Two paths can see the same step:
     /// the typed handler draws it from `PartPayload::StepStart` and then
-    /// forwards the step frame as raw JSON, and a raw-only adapter (dsh's
-    /// follow stream) has no typed payload at all. Asking the tile absorbs the
-    /// duplicate instead of stacking a second note.
+    /// forwards the step frame as raw JSON, and a raw-only adapter has no typed
+    /// payload at all. Asking the tile absorbs the duplicate instead of
+    /// stacking a second note.
     pub fn tile_note_once(&mut self, tile_key: &str, text: &str, cx: &mut Context<Self>) {
         let draw = match self.tile_by_key(tile_key) {
             Some(tile) => !tile.items.iter().any(|item| {

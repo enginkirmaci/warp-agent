@@ -1,6 +1,6 @@
 [package]
 name = "warp-agent"
-version = "0.1.178"
+version = "0.1.179"
 edition = "2024"
 description = "WarpAgent — a tile-grid chat client for opencode serve, rebuilt on GPUI"
 license = "GPL-3.0"
@@ -50,8 +50,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
-# dsh web client: plain ws:// on loopback, no TLS features needed
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -66,7 +64,7 @@ gpui-kit = { version = "1.0", features = ["test-support"] }
 warpui-kit-build = { git = "https://github.com/enginkirmaci/warp-suite", tag = "kits-v0.2.227", package = "warpui-kit-build" }
 
 [target.'cfg(unix)'.dependencies]
-# PR_SET_PDEATHSIG for the spawned serve/dsh children
+# PR_SET_PDEATHSIG for the spawned serve children
 libc = "0.2"
 
 # Dev/test profile: line tables only.

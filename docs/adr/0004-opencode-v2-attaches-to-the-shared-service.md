@@ -19,4 +19,4 @@ Consequences: disabling `opencode-v2` disconnects and hides it, it does not stop
 the service — the one exception to the hard-disable rule; an absent or
 unreachable service is a normal state the UI must show, not a crash; sessions
 and configuration are shared with the user's other OpenCode clients; and
-`opencode` v1 and `dsh` stay managed processes.
+`opencode` v1 stays a managed process.

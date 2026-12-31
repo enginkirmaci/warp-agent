@@ -817,13 +817,13 @@ fn handle_request(
                 .get("harness")
                 .and_then(Value::as_str)
                 .unwrap_or("opencode");
-            if harness == "dsh" {
+            if harness == "opencode-v2" {
                 Ok(json!({
-                    "models": ["model-d"],
-                    "catalog": [{"key": "model-d", "harness": "dsh", "variants": ["low"], "context_limit": 2000}],
+                    "models": ["model-v2"],
+                    "catalog": [{"key": "model-v2", "harness": "opencode-v2", "variants": ["low"], "context_limit": 2000}],
                     "harnesses": [
                         {"id": "opencode", "label": "OpenCode"},
-                        {"id": "dsh", "label": "DeepSeek Harness"}
+                        {"id": "opencode-v2", "label": "opencode v2"}
                     ]
                 }))
             } else {

@@ -23,7 +23,7 @@ query work headlessly against the same adapters the app uses today.
 - The GUI process starts everything: `warp-agent` builds a GPUI `Store`, spawns
   the net thread and starts the door inside `oc::net_main`; there is no
   runtime without a window.
-- Harness adapters and transports (`src/harness/**`, `src/oc.rs`, `src/dsh.rs`)
+- Harness adapters and transports (`src/harness/**`, `src/oc.rs`)
   already avoid GPUI, but are shaped around `oc::UiEvent` sent to the Store.
 - Door commands land in `Store::handle_ipc`; runs, tiles, backgrounds,
   pending asks, auto-allow countdowns, models and settings live in GPUI state.
@@ -33,9 +33,9 @@ query work headlessly against the same adapters the app uses today.
 - `src/oc.rs` starts warp-flow's client loop (`crate::flow::drive`) inside the
   same net runtime. The Flow sheet is a client of warp-flow's own door, not of
   this runtime.
-- Managed `opencode serve` children are per-workspace, `dsh web` is shared, and
-  `opencode-v2` can attach to an external shared service. Orphans are reaped
-  on startup by exact argv shape.
+- Managed `opencode serve` children are per-workspace, and `opencode-v2` can
+  attach to an external shared service. Orphans are reaped on startup by exact
+  argv shape.
 
 ## Accepted behavior
 
@@ -43,7 +43,7 @@ query work headlessly against the same adapters the app uses today.
 
 `crates/warp-agent-core` is the UI-free crate, with no `gpui` dependency. It
 owns the UI-free cluster — `paths`, `AppSettings` (the former settings module
-minus GUI-only `UiState`), `harness/**`, `dsh.rs`, `oc.rs`
+minus GUI-only `UiState`), `harness/**`, `oc.rs`
 transport/supervisor, `json`/test helpers that need no GPUI — and the runtime,
 recovery, door and host modules:
 
@@ -54,7 +54,7 @@ crates/warp-agent-core/src/
   logging.rs
   settings.rs            AppSettings + load/save/validation
   harness/               trait, types, registry, host, adapters and observation
-  oc.rs, dsh.rs          transport, managed children, server supervision
+  oc.rs                  transport, managed children, server supervision
   client.rs, host.rs     blocking protocol-4 client, serve/admission lifecycle
   doctor.rs, query.rs    read-only diagnostics, typed CLI report mapping
   door.rs, protocol.rs   protocol-4 server and wire payloads/ask contract
@@ -80,8 +80,8 @@ crates/warp-agent-core/src/
 
 The runtime service is the only owner of:
 
-1. **Harness lifecycle** — starting/stopping per-workspace `opencode serve`,
-   shared `dsh web` and attached `opencode-v2` services; the adapter registry;
+1. **Harness lifecycle** — starting/stopping per-workspace `opencode serve`
+   and attached `opencode-v2` services; the adapter registry;
    health, readiness, model catalogs and caches; child reaping and graceful
    shutdown. All harness processes and file/network work run off any UI thread.
    Managed children use the existing kill-on-drop/no-`PR_SET_PDEATHSIG` rules,

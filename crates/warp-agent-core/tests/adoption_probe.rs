@@ -14,8 +14,8 @@ use warp_agent_core::harness::test_support::FakeHarness;
 use warp_agent_core::harness::{
     ConnectionKind, Harness, HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessEvent,
     HarnessId, HarnessReattach, HarnessRegistry, InstanceScope, LaunchSpec, ManagedChildIdentity,
-    ManagedChildRecord, MessageRole, MessageSnapshot, PartPayload, PartSnapshot, Prompt, Readiness,
-    SessionId, SessionState, SessionSummary, TurnObservation,
+    MessageRole, MessageSnapshot, PartPayload, PartSnapshot, Prompt, SessionId, SessionState,
+    SessionSummary, TurnObservation,
 };
 use warp_agent_core::runtime::{
     RunPromptRequest, RunRecord, RunState, RuntimePaths, RuntimeService,
@@ -156,10 +156,8 @@ fn registry() -> (HarnessRegistry, HarnessId) {
             launch: Some(LaunchSpec {
                 args: fake_args,
                 env: fake_env,
-                readiness: Readiness::HttpHealth,
                 timeout: Duration::from_millis(50),
                 auth_timeout: Duration::ZERO,
-                capture_line: None,
                 timeout_message: "fake managed child did not start",
             }),
             factory: Some(factory),
@@ -434,14 +432,14 @@ struct Setup {
 }
 
 #[cfg(target_os = "linux")]
-async fn setup_active_run(tag: &str, token: Option<&str>) -> Setup {
-    let (setup, service) = setup_active_service(tag, token).await;
+async fn setup_active_run(tag: &str) -> Setup {
+    let (setup, service) = setup_active_service(tag).await;
     drop(service);
     setup
 }
 
 #[cfg(target_os = "linux")]
-async fn setup_active_service(tag: &str, token: Option<&str>) -> (Setup, RuntimeService) {
+async fn setup_active_service(tag: &str) -> (Setup, RuntimeService) {
     let root = scratch(tag);
     let child = spawn_fake_child(&root);
     let directory = child.directory.clone();
@@ -449,7 +447,6 @@ async fn setup_active_service(tag: &str, token: Option<&str>) -> (Setup, Runtime
     let session = SessionId::new("s-run");
     let attachment = HarnessReattach {
         base_url: format!("http://127.0.0.1:{}", child.port),
-        token: token.map(str::to_string),
         identity: child.identity.clone(),
     };
     reset_fixture(&directory, "s-run", Some(attachment), true, None);
@@ -512,11 +509,10 @@ async fn fresh_service(paths: &RuntimePaths) -> (RuntimeService, HarnessId) {
 #[tokio::test]
 async fn matched_child_is_adopted_kept_by_reaper_and_followed_without_prompt() {
     let _guard = test_lock().lock().await;
-    let setup = setup_active_run("matched", Some("adoption-secret-token")).await;
-    // The persisted child record lives in private 0600 runtime.json and the
-    // secret never appears in Debug/diagnostics.
+    let setup = setup_active_run("matched").await;
+    // The persisted child record lives in private 0600 runtime.json.
     let text = std::fs::read_to_string(&setup.paths.runtime_state_file).expect("runtime state");
-    assert!(text.contains("adoption-secret-token"));
+    assert!(text.contains("\"reattach\""));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -525,20 +521,8 @@ async fn matched_child_is_adopted_kept_by_reaper_and_followed_without_prompt() {
             .permissions()
             .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "child identity/secret file is private");
+        assert_eq!(mode, 0o600, "child identity file is private");
     }
-    let attachment = HarnessReattach {
-        base_url: format!("http://127.0.0.1:{}", setup.child.port),
-        token: Some("adoption-secret-token".into()),
-        identity: setup.child.identity.clone(),
-    };
-    let record = ManagedChildRecord {
-        harness: setup.workspace.clone(),
-        directory: Some(setup.directory.clone()),
-        reattach: attachment,
-    };
-    assert!(!format!("{record:?}").contains("adoption-secret-token"));
-
     reset_fixture(
         &setup.directory,
         "s-run",
@@ -560,16 +544,6 @@ async fn matched_child_is_adopted_kept_by_reaper_and_followed_without_prompt() {
         "the live-parent guard keeps the verified child out of the stale sweep"
     );
     assert_eq!(fresh.running_harnesses().await.expect("running").len(), 1);
-    assert!(
-        fresh
-            .diagnostics()
-            .await
-            .expect("diagnostics")
-            .iter()
-            .all(|diagnostic| !diagnostic.message.contains("adoption-secret-token")),
-        "diagnostics never carry child secrets"
-    );
-
     // Recovery uses the adopted instance: Active observation reattaches with
     // no prompt, then the adopted event stream drives the turn to completion.
     fresh.recover().await.expect("recover");
@@ -611,7 +585,7 @@ async fn matched_child_is_adopted_kept_by_reaper_and_followed_without_prompt() {
 #[tokio::test]
 async fn wrong_health_child_is_not_adopted_and_its_record_is_pruned_for_the_sweep() {
     let _guard = test_lock().lock().await;
-    let setup = setup_active_run("wrong-health", None).await;
+    let setup = setup_active_run("wrong-health").await;
     reset_fixture(
         &setup.directory,
         "s-run",
@@ -645,7 +619,7 @@ async fn wrong_health_child_is_not_adopted_and_its_record_is_pruned_for_the_swee
 async fn wrong_identity_endpoint_or_workspace_association_is_not_adopted() {
     let _guard = test_lock().lock().await;
     for variant in ["start-time", "workspace", "argv", "exe", "pid", "endpoint"] {
-        let setup = setup_active_run(&format!("wrong-{variant}"), None).await;
+        let setup = setup_active_run(&format!("wrong-{variant}")).await;
         edit_child_record(&setup.paths, |child| match variant {
             "start-time" => {
                 let start = child["reattach"]["identity"]["start_time"]
@@ -698,7 +672,7 @@ async fn wrong_identity_endpoint_or_workspace_association_is_not_adopted() {
 #[tokio::test]
 async fn client_runs_and_external_sessions_are_untouched_by_adoption_and_recovery() {
     let _guard = test_lock().lock().await;
-    let setup = setup_active_run("untouched", None).await;
+    let setup = setup_active_run("untouched").await;
     // Turn the active run into a client-owned run on an external session.
     let run_file = setup
         .paths
@@ -772,7 +746,7 @@ async fn client_runs_and_external_sessions_are_untouched_by_adoption_and_recover
 #[tokio::test]
 async fn completed_observation_after_adoption_settles_without_a_prompt() {
     let _guard = test_lock().lock().await;
-    let setup = setup_active_run("adopted-completed", None).await;
+    let setup = setup_active_run("adopted-completed").await;
     reset_fixture(
         &setup.directory,
         "s-run",
@@ -812,7 +786,7 @@ async fn completed_observation_after_adoption_settles_without_a_prompt() {
 #[tokio::test]
 async fn harness_exit_clears_the_persisted_child_record() {
     let _guard = test_lock().lock().await;
-    let (setup, service) = setup_active_service("exit-clear", None).await;
+    let (setup, service) = setup_active_service("exit-clear").await;
     assert_eq!(runtime_children(&setup.paths).len(), 1);
     fixture_sender()
         .expect("sender")
@@ -831,7 +805,7 @@ async fn harness_exit_clears_the_persisted_child_record() {
 #[tokio::test]
 async fn clean_shutdown_stops_children_and_preserves_recoverable_runs() {
     let _guard = test_lock().lock().await;
-    let (setup, service) = setup_active_service("clean-stop", None).await;
+    let (setup, service) = setup_active_service("clean-stop").await;
     assert!(fixture_started());
     let state_before = read_json(
         &setup

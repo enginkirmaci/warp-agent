@@ -187,7 +187,7 @@ protocol, UI and behavior unchanged.
 
 **Description:** Create `crates/warp-agent-core` (no GPUI) and mechanically
 move the UI-free cluster: paths, logging, `AppSettings` (split `UiState` stays
-GUI), harness types/interface/registry/adapters, `dsh.rs`, the UI-free
+GUI), harness types/interface/registry/adapters, the UI-free
 `oc.rs` transport and legacy net thread, and the legacy `ipc.rs` door relay,
 plus version/test helpers. The app calls the moved legacy net thread/door
 through re-exports until T22 removes that owner; keep it a clearly marked
@@ -224,7 +224,7 @@ pump. Do not fork copies.
       shows no `gpui*`, `warpui-kit-diff` or warp-flow entries
 
 **Evidence and notes (2026-12-20):**
-- `crates/warp-agent-core` created (no GPUI); moved `src/harness/**`, `dsh.rs`,
+- `crates/warp-agent-core` created (no GPUI); moved `src/harness/**`,
   `oc.rs`, `ipc.rs`, `paths.rs`, `logging.rs`; split `AppSettings`/model cache
   into core and left `UiState` in the app; legacy net thread/door clearly marked
   as core's compatibility section. Core `build.rs` exposes version/build facts.
@@ -236,7 +236,7 @@ pump. Do not fork copies.
   Flow sheet/Runtime probes pass; `on_flow_event` is exposed hidden for probes.
 - Review required fixes applied: MIT/source attribution in
   `harness/patch.rs`; one live patch helper (core) used by both live and
-  restored dsh diffs while `DiffDocument` stays kit-owned; `src/store/parsing.rs`
+  restored diffs while `DiffDocument` stays kit-owned; `src/store/parsing.rs`
   no longer imports `patch_from_hunks` from the kit. `scripts/version.py` now
   validates standalone nested locks (offline-first) and documents the drift
   rule; version check prints `0.1.115 is consistent`.
@@ -248,12 +248,12 @@ pump. Do not fork copies.
   feature-unifies GPUI, so only the standalone manifest-path tree is the
   no-GPUI evidence.
 - The copied pure patch helper is documented as temporary until
-  `warpui-kit-diff` exposes its pure half; live/restored dsh now share it.
+  `warpui-kit-diff` exposes its pure half; live/restored diffs now share it.
 
 **Dependencies:** T03.  
 **Files likely touched:** `Cargo.toml`, new
 `crates/warp-agent-core/{Cargo.toml,build.rs,src/lib.rs,...}`, moved
-`src/harness/**`, `src/dsh.rs`, `src/oc.rs`, `src/ipc.rs`, `src/settings.rs`
+`src/harness/**`, `src/oc.rs`, `src/ipc.rs`, `src/settings.rs`
 (AppSettings/UiState split), `src/paths.rs`, `src/logging.rs`, `src/lib.rs`,
 `src/flow_runtime.rs`, `src/store/{mod,events,flow,harness_events,parsing}.rs`,
 Flow probes, `scripts/version.py`, root/core lockfiles.  
@@ -600,7 +600,7 @@ Add the needed turn-observation capability to harness adapters.
 - [x] External/unmanaged sessions without a runtime-owned turn are never
       auto-prompted, auto-answered or auto-deleted; questions never
       auto-answer; auto-allow follows current settings during recovery.
-- [x] Observation is adapter-neutral (dsh and opencode-v2 provide active/
+- [x] Observation is adapter-neutral (opencode-v2 provides active/
       terminal information where available; opencode v1 uses conservative
       evidence); no adapter branches leak into the runtime state machine.
 
@@ -617,8 +617,8 @@ Add the needed turn-observation capability to harness adapters.
 - New harness observation seam `Harness::observe_turn` with typed
   `TurnObservation` (Completed/Active/Waiting/IdleWithPrompt/NeverAccepted/
   MissingSession/Indeterminate/Unsupported), shared classifier in
-  `harness/observation.rs`; adapter evidence implemented for dsh (follow/turn
-  end/history completeness/asks), opencode-v2 (live SSE status with attach
+  `harness/observation.rs`; adapter evidence implemented for opencode-v2
+  (live SSE status with attach
   seeding/invalidation + server asks + transcript), opencode-v1 conservative
   live status/asks with Indeterminate fallback. Local HTTP/stub tests added.
 - New pure `recovery/{mod,reconcile}.rs` policy + explicit async
@@ -641,16 +641,16 @@ Add the needed turn-observation capability to harness adapters.
   use T09 transact/journal before events/wakeups.
 - Independent review `t10-review` failed on eight safety defects (eager
   Completed classification, NeverAccepted without durable sent facts, v1
-  nonconservative, dsh asks read before follow, attempt reset on prompt echoes,
+  nonconservative, asks read before follow, attempt reset on prompt echoes,
   background capability mask, cancel-created-session leak, v2 status stale);
   all fixed with classifier/adapter/probe tests and re-reviewed PASS.
-  Deferred non-blocking seams: dsh brand-new/no-turn-end stays conservative
-  Indeterminate; pre-existing run-created session cancelled before resend may
+  Deferred non-blocking seams: a brand-new/no-turn-end session stays
+  conservative Indeterminate; pre-existing run-created session cancelled before resend may
   not retire (T11/T12 cleanup); T11 child adoption/reaper handoff remains.
 
 **Dependencies:** T07, T09.  
 **Files likely touched:** `crates/warp-agent-core/src/recovery/{mod,reconcile,
-observation}.rs`, harness interface/adapters (`dsh`, `opencode`, `opencode_v2`),
+observation}.rs`, harness interface/adapters (`opencode`, `opencode_v2`),
 core recovery tests.  
 **Estimated scope:** Large (keep adapter evidence behind the observation
 interface; split adapter additions into a follow-up if needed).
@@ -702,8 +702,8 @@ preserves runs for next-start recovery.
   pruned and remainder reaped by the unchanged exact-shape sweep. Reaper keeps
   production PPID-1 orphan guard (systemd --user not treated as orphan);
   test-only parent seam and live-parent/systemd tests added.
-- Reattach via `HarnessConfig.reattach`; v1/dsh attach to existing endpoint/
-  token and resume pumps/observation; v2/attached has no managed child.
+- Reattach via `HarnessConfig.reattach`; v1 attaches to the existing endpoint
+  and resumes pumps/observation; v2/attached has no managed child.
   Adopted stop re-verifies identity before signaling via pidfd/bounded kill.
   `RuntimeService::adopt_managed_children()` / `adopt_and_reap_managed_children()`
   and `AdoptionReport` expose T14 handoff; `recover()` does not auto-adopt.

@@ -2,14 +2,15 @@
 
 A desktop chat client for coding agents, backed by a headless runtime it shares
 with the rest of the suite. The `warp-agent-cli` host supervises the harness
-processes (one `opencode serve` per workspace, a shared `dsh web`) and attaches
-to an OpenCode v2 shared service; it owns the model catalogs, settings, durable
-sessions and prompt runs, and the protocol-4 loopback door. The GPUI window
-attaches to that host as a client; Warp Station and warp-flow use the same door.
+processes (one `opencode serve` per workspace) and attaches to an OpenCode v2
+shared service; it owns the model catalogs, settings, durable sessions and
+prompt runs, and the protocol-4 loopback door. The GPUI window attaches to that
+host as a client; Warp Station and warp-flow use the same door.
 
 The window has a shared tile grid of chats, streaming markdown replies, inline
 permission and question cards, queued messages and per-chat worktrees. Chats
-can also run on DeepSeek Harness, and each chat can run in its own git worktree.
+can run on OpenCode v1 or the attached OpenCode v2 service, and each chat can
+run in its own git worktree.
 
 Part of the [warp suite](https://github.com/enginkirmaci/warp-suite). Rust and
 GPUI.
@@ -17,7 +18,7 @@ GPUI.
 The install bundle, the per-app release assets and the app table are in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#the-suite).
 
-![Warp Agent: a DeepSeek Harness chat answering from the repository](docs/screenshots/chat.png)
+![Warp Agent: a chat answering from the repository](docs/screenshots/chat.png)
 
 ## Run
 
@@ -52,11 +53,11 @@ leaves the runtime, its harness children and runtime-owned work running; use
 attachment, focuses the existing window and forwards its launch folders as
 `open-workspace`.
 
-Warp Agent needs a harness to talk to: `opencode` on your `PATH`, or `dsh` for
-DeepSeek Harness chats. The runtime works with no Warp Agent window open;
-Warp Station's wands/summaries and warp-flow's step sessions reach the same
-host. Warp Agent's Flow sheet remains an independent client of warp-flow's own
-door.
+Warp Agent needs a harness to talk to: `opencode` on your `PATH` (v1 is a
+managed per-workspace server; `opencode-v2` attaches to a shared service). The
+runtime works with no Warp Agent window open; Warp Station's wands/summaries
+and warp-flow's step sessions reach the same host. Warp Agent's Flow sheet
+remains an independent client of warp-flow's own door.
 
 ## What it does
 

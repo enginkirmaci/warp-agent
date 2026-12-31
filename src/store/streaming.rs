@@ -21,9 +21,7 @@ impl Store {
             .unwrap_or("");
         let data = evt.get("properties").unwrap_or(evt);
         match type_ {
-            // raw: `oc::forward_events` on every successful attach. The dsh
-            // pump emits the same frame for its own tiles, but its adapter
-            // consumes it before the store sees it.
+            // raw: `oc::forward_events` on every successful attach.
             "server.connected" => {
                 let harness = crate::harness::harness_for_key(ws_key)
                     .map(|id| crate::harness::label(&id))
@@ -40,10 +38,9 @@ impl Store {
                     let tracked_id = info.get("id").and_then(serde_json::Value::as_str);
                     let parent_id = info.get("parentID").and_then(serde_json::Value::as_str);
                     let agent = info.get("agent").and_then(serde_json::Value::as_str);
-                    // the server owns the title: dsh publishes it as
-                    // `session/title` and opencode revises it as the chat
-                    // earns a better one. Adopt it live so the tile header
-                    // and the sidebar row do not wait for a list refresh.
+                    // the server owns the title and revises it as the chat
+                    // earns a better one. Adopt it live so the tile header and
+                    // the sidebar row do not wait for a list refresh.
                     if let Some(id) = tracked_id
                         && let Some(title) = info.get("title").and_then(serde_json::Value::as_str)
                     {
@@ -55,7 +52,7 @@ impl Store {
                     let running = info.get("running").and_then(serde_json::Value::as_bool);
                     let origin = info.get("origin").and_then(serde_json::Value::as_str);
                     // an event that carries no `parentID` says nothing about
-                    // lineage: dsh's `session/title` folds into one, and
+                    // lineage: a title-only update can fold into one, and
                     // treating that as "no parent" wiped the child's row
                     let parent_known = info.get("parentID").is_some();
                     if self.track_session_parent(tracked_id, parent_id, parent_known, agent, origin)
@@ -98,8 +95,8 @@ impl Store {
                 }
                 return;
             }
-            // the append form of the same update: dsh's live text streams as a
-            // tail instead of a growing full snapshot, so a long answer does not
+            // the append form of the same update: live text streams as a tail
+            // instead of a growing full snapshot, so a long answer does not
             // resend itself on every flush
             "message.part.delta" => {
                 if let Some(tile_key) = self.tile_from_data(data, ws_key) {
@@ -132,8 +129,8 @@ impl Store {
                         self.set_running(Some(sid), busy);
                         // the transcript's "Working…" line is the turn's status,
                         // not a row: the typed path draws it from a step part,
-                        // and a raw-only adapter (dsh's follow stream) has no
-                        // step part to forward, so the status carries it
+                        // and a raw-only adapter has no step part to forward,
+                        // so the status carries it
                         if let Some(tile_key) =
                             self.tile_for_session(sid).map(|tile| tile.key.clone())
                         {
@@ -151,9 +148,8 @@ impl Store {
                 let idle_session = read_session_id(data);
                 if let Some(sid) = idle_session {
                     // a harness reports a session it has only just added as
-                    // idle before its first turn starts (dsh folds
-                    // `api-session/added` with running=false into this event).
-                    // Settling a door run on that idle answers it with no text
+                    // idle before its first turn starts. Settling a door run
+                    // on that idle answers it with no text
                     // and retires the background chat, which aborts the very
                     // turn the run is waiting for, so only a session that
                     // actually ran — or one that already has text — may answer

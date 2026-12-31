@@ -5361,7 +5361,7 @@ impl TileView {
         move |_, window, cx| listener(&(), window, cx)
     }
 
-    /// Harness pill: toggles opencode ↔ dsh on a draft; a chat that already
+    /// Harness pill: toggles harnesses on a draft; a chat that already
     /// has a session is bound to the server it was created on.
     fn toggle_tile_harness(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.key.clone();
@@ -8372,7 +8372,7 @@ fn composer_model_data(
     let selected_value = selected(cx);
     let filter = filter.to_lowercase();
     // the draft's own harness scopes the rows: the two catalogs overlap on
-    // names, and an opencode key means nothing to a dsh server
+    // names, and a model key means nothing to a server that did not list it
     let harness = store
         .read(cx)
         .tile_by_key(key)

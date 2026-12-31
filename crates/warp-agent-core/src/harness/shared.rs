@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use super::patch::{HunkText, patch_from_hunks};
 use super::types::{
     Command, FileDiff, FormAnswer, FormRequest, HarnessEvent, PermissionRequest, SessionId, Skill,
 };
@@ -169,53 +168,6 @@ pub(crate) fn filediffs(messages: Vec<crate::oc::StoredMessage>) -> Vec<FileDiff
                     diffs.insert(path.to_string(), patch.to_string());
                 }
                 continue;
-            }
-            // dsh reports applied hunks as before/after text, not a patch.
-            let mut hunks: Vec<HunkText<'_>> = Vec::new();
-            for entry in metadata
-                .get("diffs")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let Some(path) = entry.get("path").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let new = entry
-                    .get("newText")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                let old = entry.get("oldText").and_then(serde_json::Value::as_str);
-                hunks.push(HunkText { path, old, new });
-            }
-            if hunks.is_empty() {
-                if metadata
-                    .get("operation")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("create")
-                {
-                    continue;
-                }
-                let Some(path) = metadata.get("path").and_then(serde_json::Value::as_str) else {
-                    continue;
-                };
-                let Some(content) = state
-                    .pointer("/input/content")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                if content.is_empty() {
-                    continue;
-                }
-                hunks.push(HunkText {
-                    path,
-                    old: None,
-                    new: content,
-                });
-            }
-            if let Some(path) = hunks.first().map(|hunk| hunk.path) {
-                diffs.insert(path.to_string(), patch_from_hunks(&hunks));
             }
         }
     }

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use warpui_kit_platform::config::Store;
 
 use super::persistence::write_versioned_json;
-use crate::harness::HarnessId;
+use crate::harness::{HarnessId, HarnessRegistry};
 use crate::paths::AppPaths;
 use crate::settings::{AppSettings, ModelInfo};
 
@@ -98,14 +98,18 @@ fn default_settings() -> AppSettings {
 pub fn validate_settings_value(value: &serde_json::Value) -> Result<AppSettings, String> {
     let candidate: AppSettings =
         serde_json::from_value(value.clone()).map_err(|error| format!("settings: {error}"))?;
-    normalize_settings(candidate).map_err(|message| format!("settings: {message}"))
+    normalize_settings(candidate, &HarnessRegistry::builtin())
+        .map_err(|message| format!("settings: {message}"))
 }
 
 /// Normalize harness rows/defaults and validate the value ranges the runtime
 /// relies on. Mutates only the caller's candidate; persistence happens only
 /// after this returns `Ok`.
-pub(super) fn normalize_settings(mut settings: AppSettings) -> Result<AppSettings, String> {
-    settings.normalize_harnesses();
+pub(super) fn normalize_settings(
+    mut settings: AppSettings,
+    registry: &HarnessRegistry,
+) -> Result<AppSettings, String> {
+    settings.normalize_harnesses_for(registry);
     validate_range(
         "auto_allow_default_min_seconds",
         "auto_allow_default_max_seconds",
@@ -155,10 +159,10 @@ fn validate_range(min_name: &str, max_name: &str, min: i64, max: i64) -> Result<
 /// defaults and stays untouched; a current valid document is normalized in
 /// memory only (the next explicit save persists the normalized shape and
 /// carries unknown keys forward).
-pub(super) fn load_settings_file(path: &Path) -> AppSettings {
+pub(super) fn load_settings_file(path: &Path, registry: &HarnessRegistry) -> AppSettings {
     let store = Store::<AppSettings>::new(path.to_path_buf()).preserving_unknown();
     match store.load() {
-        Ok(settings) => match normalize_settings(settings) {
+        Ok(settings) => match normalize_settings(settings, registry) {
             Ok(settings) => settings,
             Err(message) => {
                 tracing::warn!(
@@ -255,24 +259,24 @@ mod tests {
             auto_allow_default_min_seconds: -1,
             ..AppSettings::default()
         };
-        assert!(normalize_settings(settings).is_err());
+        assert!(normalize_settings(settings, &HarnessRegistry::builtin()).is_err());
 
         let settings = AppSettings {
             auto_allow_away_min_seconds: 30,
             auto_allow_away_max_seconds: 10,
             ..AppSettings::default()
         };
-        assert!(normalize_settings(settings).is_err());
+        assert!(normalize_settings(settings, &HarnessRegistry::builtin()).is_err());
 
         let settings = AppSettings {
             lunch_start_hour: 25,
             ..AppSettings::default()
         };
-        assert!(normalize_settings(settings).is_err());
+        assert!(normalize_settings(settings, &HarnessRegistry::builtin()).is_err());
 
         let mut settings = AppSettings::default();
         settings.notifications.sound_volume = 101;
-        assert!(normalize_settings(settings).is_err());
+        assert!(normalize_settings(settings, &HarnessRegistry::builtin()).is_err());
     }
 
     #[test]
@@ -288,11 +292,11 @@ mod tests {
             model("", "opencode"),
             model("(parser)", "opencode"),
             model("opencode/x", "opencode"),
-            model("opencode/x", "dsh"),
+            model("opencode/x", "opencode-v2"),
         ]);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key, "opencode/x");
         assert_eq!(entries[0].harness, HarnessId::new("opencode"));
-        assert_eq!(entries[1].harness, HarnessId::new("dsh"));
+        assert_eq!(entries[1].harness, HarnessId::new("opencode-v2"));
     }
 }

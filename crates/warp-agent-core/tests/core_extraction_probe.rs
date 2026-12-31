@@ -144,12 +144,15 @@ fn settings_paths_and_model_cache_roundtrip_in_the_core() {
     );
 
     let settings = AppSettings {
-        default_harness: HarnessId::new("dsh"),
+        default_harness: HarnessId::new("opencode"),
         ..AppSettings::default()
     };
     settings.save();
     assert!(AppPaths::settings_file().is_file());
-    assert_eq!(AppSettings::load().default_harness, HarnessId::new("dsh"));
+    assert_eq!(
+        AppSettings::load().default_harness,
+        HarnessId::new("opencode")
+    );
 
     let model = ModelInfo {
         key: "opencode/x".into(),

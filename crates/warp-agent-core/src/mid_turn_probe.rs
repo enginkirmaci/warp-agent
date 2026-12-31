@@ -167,7 +167,6 @@ mod tests {
         };
         *fixture_reattach().lock().expect("fixture identity lock") = Some(HarnessReattach {
             base_url: format!("http://127.0.0.1:{port}"),
-            token: None,
             identity: identity.clone(),
         });
         CALLS.store(0, Ordering::SeqCst);
@@ -366,7 +365,6 @@ mod tests {
         };
         *fixture_reattach().lock().expect("fixture identity lock") = Some(HarnessReattach {
             base_url: format!("http://127.0.0.1:{port}"),
-            token: None,
             identity: identity.clone(),
         });
         CALLS.store(0, Ordering::SeqCst);

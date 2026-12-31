@@ -51,7 +51,6 @@ fn factory(config: HarnessConfig) -> Box<dyn Harness> {
     if call % 2 == 0 {
         fake = fake.with_managed_child(HarnessReattach {
             base_url: "http://127.0.0.1:1".into(),
-            token: None,
             identity: dead_identity(),
         });
     }

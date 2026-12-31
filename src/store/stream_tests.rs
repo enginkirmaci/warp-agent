@@ -71,8 +71,8 @@ fn harness_event(
 
 fn part(payload: serde_json::Value) -> serde_json::Value {
     json!({
-        "id": "dsh-1-1-t0",
-        "message_id": "dsh-1-1",
+        "id": "part-1-1-t0",
+        "message_id": "msg-1-1",
         "payload": payload,
     })
 }
@@ -233,11 +233,11 @@ fn a_retracted_live_part_leaves_the_transcript(cx: &mut gpui::TestAppContext) {
         })
     });
     let mut live = part(json!({"kind": "text", "text": "half an ans"}));
-    live["id"] = json!("dsh-1-1-t0");
-    push_frame(&store, cx, harness_event("dsh", "s1", "part", live));
+    live["id"] = json!("part-1-1-t0");
+    push_frame(&store, cx, harness_event("opencode", "s1", "part", live));
     let mut grown = part(json!({"kind": "text", "text": "half an answer"}));
-    grown["id"] = json!("dsh-1-1-t0");
-    push_frame(&store, cx, harness_event("dsh", "s1", "part", grown));
+    grown["id"] = json!("part-1-1-t0");
+    push_frame(&store, cx, harness_event("opencode", "s1", "part", grown));
     store.read_with(cx, |store, _| {
         let tile = store.tile_by_key(&key).expect("the tile is open");
         let texts: Vec<&str> = tile
@@ -254,7 +254,12 @@ fn a_retracted_live_part_leaves_the_transcript(cx: &mut gpui::TestAppContext) {
     push_frame(
         &store,
         cx,
-        harness_event("dsh", "s1", "part-removed", json!({"id": "dsh-1-1-t0"})),
+        harness_event(
+            "opencode",
+            "s1",
+            "part-removed",
+            json!({"id": "part-1-1-t0"}),
+        ),
     );
     store.read_with(cx, |store, _| {
         let tile = store.tile_by_key(&key).expect("the tile is open");
@@ -362,8 +367,8 @@ fn a_live_part_delta_grows_the_row_and_refuses_a_mismatch(cx: &mut gpui::TestApp
             "properties": {
                 "sessionID": "delta-1",
                 "part": {
-                    "id": "dsh-1-1-t0",
-                    "messageID": "dsh-1-1",
+                    "id": "part-1-1-t0",
+                    "messageID": "msg-1-1",
                     "type": "text",
                     "delta": delta,
                     "length": length,
@@ -387,8 +392,8 @@ fn a_live_part_delta_grows_the_row_and_refuses_a_mismatch(cx: &mut gpui::TestApp
             "properties": {
                 "sessionID": "delta-1",
                 "part": {
-                    "id": "dsh-1-1-t0",
-                    "messageID": "dsh-1-1",
+                    "id": "part-1-1-t0",
+                    "messageID": "msg-1-1",
                     "type": "text",
                     "text": "half an answer and more",
                 },

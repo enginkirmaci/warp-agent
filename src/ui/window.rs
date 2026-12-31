@@ -6381,12 +6381,7 @@ fn model_data(
     if models.is_empty() {
         rows.push(PickerRow::Message {
             id: "model-message".into(),
-            label: if crate::harness::shared_server(&harness) {
-                format!(
-                    "No {} models yet. Refresh once it is running.",
-                    crate::harness::label(&harness)
-                )
-            } else if crate::harness::attached(&harness) {
+            label: if crate::harness::attached(&harness) {
                 format!(
                     "No {} models yet. Refresh once the service is available.",
                     crate::harness::label(&harness)
@@ -6906,18 +6901,18 @@ mod harness_tests {
     use super::harness_choices;
     use crate::harness::HarnessId;
 
-    /// The regression this pins: a display label ("DeepSeek (dsh)") used as
-    /// the choice key made every click select opencode, and the dsh button
+    /// The regression this pins: a display label ("opencode v2") used as the
+    /// choice key made every click select opencode, and the opencode-v2 button
     /// never rendered as selected.
     #[test]
     fn the_harness_choice_keys_are_wire_ids_and_exactly_one_is_selected() {
         for (current, expected) in [
             (HarnessId::from("opencode"), "opencode"),
-            (HarnessId::from("dsh"), "dsh"),
+            (HarnessId::from("opencode-v2"), "opencode-v2"),
         ] {
             let choices = harness_choices(
                 current.clone(),
-                &[HarnessId::from("opencode"), HarnessId::from("dsh")],
+                &[HarnessId::from("opencode"), HarnessId::from("opencode-v2")],
             );
             assert_eq!(choices.len(), 2);
             let selected: Vec<&str> = choices
@@ -6927,14 +6922,14 @@ mod harness_tests {
                 .collect();
             assert_eq!(selected, [expected], "current = {current:?}");
 
-            let dsh = choices
+            let v2 = choices
                 .iter()
-                .find(|choice| choice.key == "dsh")
-                .expect("the dsh choice is keyed by its wire id");
-            assert_eq!(dsh.label.as_ref(), "DeepSeek (dsh)");
+                .find(|choice| choice.key == "opencode-v2")
+                .expect("the opencode-v2 choice is keyed by its wire id");
+            assert_eq!(v2.label.as_ref(), "opencode v2");
             // the display label is not a wire id: a past regression compared
-            // against "DeepSeek (dsh)" and could never select the harness
-            assert_eq!(HarnessId::from_wire("DeepSeek (dsh)"), None);
+            // against "opencode v2" and could never select the harness
+            assert_eq!(HarnessId::from_wire("opencode v2"), None);
         }
     }
 }
@@ -6961,14 +6956,14 @@ mod variant_rows_tests {
 
     #[test]
     fn an_empty_model_asks_for_one_instead_of_listing_nothing() {
-        let rows = variant_rows("", &[], "", true, "DeepSeek (dsh)");
+        let rows = variant_rows("", &[], "", true, "opencode v2");
         assert_eq!(labels(&rows), ["Default"]);
         assert_eq!(message(&rows), Some("Pick a model to see its variants."));
     }
 
     #[test]
     fn a_model_without_tiers_explains_the_empty_list() {
-        let rows = variant_rows("zai/glm", &[], "", true, "DeepSeek (dsh)");
+        let rows = variant_rows("zai/glm", &[], "", true, "opencode v2");
         assert_eq!(labels(&rows), ["Default"]);
         assert_eq!(message(&rows), Some("This model reports no variants."));
     }
@@ -6977,10 +6972,10 @@ mod variant_rows_tests {
     /// refresh instead of claiming the model has no tiers.
     #[test]
     fn an_unread_catalog_points_at_the_refresh() {
-        let rows = variant_rows("zai/glm", &[], "", false, "DeepSeek (dsh)");
+        let rows = variant_rows("zai/glm", &[], "", false, "opencode v2");
         assert_eq!(
             message(&rows),
-            Some("No DeepSeek (dsh) variants yet — refresh once it reports its models.")
+            Some("No opencode v2 variants yet — refresh once it reports its models.")
         );
     }
 
@@ -6991,7 +6986,7 @@ mod variant_rows_tests {
             &["low".into(), "max".into()],
             "max",
             true,
-            "DeepSeek (dsh)",
+            "opencode v2",
         );
         assert_eq!(labels(&rows), ["Default", "low", "max"]);
         assert_eq!(message(&rows), None);

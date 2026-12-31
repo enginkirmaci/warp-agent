@@ -1721,15 +1721,7 @@ impl Store {
         self.repaint(cx);
     }
 
-    fn spec_harness(&self, harness: &str) -> HarnessId {
-        HarnessId::new(harness)
-    }
-
-    fn runtime_ws_key(&self, harness: &str, session: Option<&str>) -> String {
-        let harness = self.spec_harness(harness);
-        if crate::harness::shared_server(&harness) {
-            return self.shared_key();
-        }
+    fn runtime_ws_key(&self, session: Option<&str>) -> String {
         session
             .and_then(|session| self.runtime_session_workspace.get(session).cloned())
             .or_else(|| session.and_then(|session| self.workspace_by_session.get(session).cloned()))
@@ -2347,16 +2339,12 @@ impl Store {
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return;
         };
-        let harness = frame
-            .get("harness")
-            .and_then(Value::as_str)
-            .unwrap_or("opencode");
         let session = frame.get("session").and_then(Value::as_str);
         if session.is_some_and(|session| self.runtime_external_sessions.contains(session)) {
             return;
         }
         let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
-        let ws_key = self.runtime_ws_key(harness, session);
+        let ws_key = self.runtime_ws_key(session);
         // The runtime's ask lane is the one source of pending cards and
         // notices; raw harness ask frames are not a second UI source.
         if matches!(
@@ -2728,11 +2716,7 @@ impl Store {
                 workspace,
             } => {
                 self.runtime_draft_creating.remove(&tile_key);
-                let ws_key = if crate::harness::shared_server(&harness) {
-                    harness.as_str().to_string()
-                } else {
-                    workspace.clone().unwrap_or_default()
-                };
+                let ws_key = workspace.clone().unwrap_or_default();
                 match result {
                     Ok(record) => {
                         if let Some(session) = self.runtime_adopt_created_session(
@@ -2846,9 +2830,7 @@ impl Store {
                             }
                         }
                         self.commands.insert(ws_key.clone(), merged);
-                        if !self.is_shared_key(&ws_key) {
-                            self.ensure_local_opencode_commands(&ws_key);
-                        }
+                        self.ensure_local_opencode_commands(&ws_key);
                     }
                     Err(error) => {
                         tracing::debug!("command catalog refresh failed for {ws_key}: {error}");
@@ -3007,14 +2989,6 @@ impl Store {
         self.commands_loading.insert(ws_key.clone());
         if crate::harness::workspace_scoped(&harness) {
             self.ensure_local_opencode_commands(&ws_key);
-        }
-        // The shared dsh server scopes both catalogs to a session. A draft has
-        // none yet, so create and adopt one first; this is also the session
-        // `/compact` and later messages then reuse.
-        if session.is_none() && crate::harness::shared_server(&harness) {
-            self.runtime_create_draft_session(tile_key, cx);
-            self.repaint(cx);
-            return;
         }
         let Some(sender) = self.client.clone() else {
             self.commands_loading.remove(&ws_key);
@@ -3207,11 +3181,11 @@ impl Store {
         );
     }
 
-    /// Slash-command routing for the runtime send path: opencode's compact
-    /// is app-owned, dsh's compact and every listed command/skill go through
-    /// the harness command route. A draft gets its runtime-owned session
-    /// first, is adopted into the tile, and then runs the command; the
-    /// session is the same one later messages use.
+    /// Slash-command routing for the runtime send path: opencode's compact is
+    /// app-owned, while listed commands and skills go through the harness
+    /// command route. A draft gets its runtime-owned session first, is adopted
+    /// into the tile, and then runs the command; the session is the same one
+    /// later messages use.
     fn runtime_try_slash(&mut self, tile_key: &str, text: &str, cx: &mut Context<Self>) -> bool {
         let Some(tile) = self.tile_by_key(tile_key) else {
             return false;
@@ -3288,24 +3262,11 @@ impl Store {
             }
             return true;
         }
-        // dsh expands `/compact` through its command RPC, whether or not the
-        // catalog already listed it, and whether the chat is a draft or not.
-        if crate::harness::shared_server(&harness) && slash_name == "compact" {
-            self.runtime_try_command(
-                tile_key,
-                text,
-                "compact".into(),
-                slash_args,
-                session.as_deref(),
-                cx,
-            );
-            return true;
-        }
         // OpenCode (v1 and v2) commands and skills run through the durable,
         // runtime-owned `run-prompt` path carrying `command` / `skill` so the
         // run is tracked (spinner, Stop/cancel, recovery) and composer model,
         // agent, variant, attachments, draft creation and the busy queue all
-        // behave identically to normal prompts. dsh still uses its command RPC.
+        // behave identically to normal prompts.
         if let Some((name, args)) = parse_slash_command(text, &commands) {
             if crate::harness::workspace_scoped(&harness) || crate::harness::attached(&harness) {
                 return false;
@@ -3991,7 +3952,7 @@ impl Store {
     /// Resolve a slash prompt (`/name args`) against the tile's catalog.
     /// `SlashRouting` carries `(command, skill)` for a tracked run-prompt.
     ///
-    /// Commands (and dsh's RPC commands) map to `command` (`(name, args)`).
+    /// Commands (and command-RPC commands) map to `command` (`(name, args)`).
     /// On OpenCode v2 skills map to `skill` (`(skill_id, args)`); on OpenCode v1
     /// skills also go through the harness's command map (`command` with the
     /// skill id, since v1's `GET /command` and `POST /command` share one map).
@@ -4094,8 +4055,8 @@ impl Store {
         }
         // A busy session with no mapped durable run (a running subagent, or a
         // turn the GUI attached to without a run record, or a terminal run
-        // whose session is still busy) stops through the harness itself. The
-        // runtime interrupt routes a dsh child through subagents/interruptByUser
+        // whose session is still busy) stops through the harness itself: the
+        // runtime interrupt routes a child through subagents/interruptByUser
         // and a chat through session/cancel.
         if !self.is_busy(session_id) {
             return false;

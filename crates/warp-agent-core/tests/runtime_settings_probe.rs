@@ -245,7 +245,7 @@ async fn settings_round_trip_and_live_defaults() {
     );
 
     let mut candidate = AppSettings {
-        default_harness: HarnessId::new("dsh"),
+        default_harness: HarnessId::new("opencode-v2"),
         default_model: Some("opencode/big".into()),
         default_variant: Some("high".into()),
         default_variant_highest: true,
@@ -265,11 +265,16 @@ async fn settings_round_trip_and_live_defaults() {
         server_idle_stop_minutes: 9,
         prompt_optimizer: PromptOptimizerSettings {
             enabled: false,
-            harness: HarnessId::new("dsh"),
-            model: Some("dsh/optimizer".into()),
+            harness: HarnessId::new("opencode-v2"),
+            model: Some("opencode-v2/deepseek-v4.1-flash".into()),
         },
         ..AppSettings::default()
     };
+    candidate
+        .harnesses
+        .get_mut("opencode-v2")
+        .expect("default v2 row")
+        .enabled = true;
     candidate.notifications.sound_volume = 42;
 
     let saved = service
@@ -294,7 +299,7 @@ async fn settings_round_trip_and_live_defaults() {
     }
     let document = read_json(&paths.settings_file);
     assert_eq!(document["schema_version"], 1);
-    assert_eq!(document["default_harness"], "dsh");
+    assert_eq!(document["default_harness"], "opencode-v2");
     assert_eq!(document["default_model"], "opencode/big");
     assert_eq!(document["default_variant"], "high");
     assert_eq!(document["default_agent"], "build");
@@ -303,8 +308,11 @@ async fn settings_round_trip_and_live_defaults() {
     assert_eq!(document["auto_allow_default_min_seconds"], 3);
     assert_eq!(document["notifications"]["sound_volume"], 42);
     assert_eq!(document["prompt_optimizer"]["enabled"], false);
-    assert_eq!(document["prompt_optimizer"]["harness"], "dsh");
-    assert_eq!(document["prompt_optimizer"]["model"], "dsh/optimizer");
+    assert_eq!(document["prompt_optimizer"]["harness"], "opencode-v2");
+    assert_eq!(
+        document["prompt_optimizer"]["model"],
+        "opencode-v2/deepseek-v4.1-flash"
+    );
     assert!(
         !root.join("ui.json").exists(),
         "runtime settings never create or touch ui.json"
@@ -316,14 +324,14 @@ async fn settings_round_trip_and_live_defaults() {
         "set_settings applies the auto-allow policy live"
     );
     let defaults = service.runtime_defaults();
-    assert_eq!(defaults.harness, HarnessId::new("dsh"));
+    assert_eq!(defaults.harness, HarnessId::new("opencode-v2"));
     assert_eq!(defaults.model.as_deref(), Some("opencode/big"));
     assert_eq!(defaults.variant.as_deref(), Some("high"));
     assert!(defaults.variant_highest);
     assert_eq!(defaults.agent.as_deref(), Some("build"));
 
     let mut second = candidate.clone();
-    second.default_model = Some("dsh/other".into());
+    second.default_model = Some("opencode/other".into());
     second.default_variant = Some("low".into());
     second.default_variant_highest = false;
     second.default_agent = Some("plan".into());
@@ -332,8 +340,8 @@ async fn settings_round_trip_and_live_defaults() {
         .await
         .expect("second settings save");
     let defaults = service.runtime_defaults();
-    assert_eq!(defaults.harness, HarnessId::new("dsh"));
-    assert_eq!(defaults.model.as_deref(), Some("dsh/other"));
+    assert_eq!(defaults.harness, HarnessId::new("opencode-v2"));
+    assert_eq!(defaults.model.as_deref(), Some("opencode/other"));
     assert_eq!(defaults.variant.as_deref(), Some("low"));
     assert!(!defaults.variant_highest);
     assert_eq!(defaults.agent.as_deref(), Some("plan"));
@@ -366,7 +374,8 @@ async fn current_schema_with_unknown_keys_and_partial_rows_normalizes_in_memory_
     let paths = RuntimePaths::under(&root);
     let original = r#"{
         "schema_version": 1,
-        "default_harness": "dsh",
+        "harnesses": {"opencode-v2": {"enabled": true}},
+        "default_harness": "opencode-v2",
         "show_tooltips": false,
         "future_flag": true,
         "notifications": {"enabled": true, "future_notification_flag": 7}
@@ -376,12 +385,10 @@ async fn current_schema_with_unknown_keys_and_partial_rows_normalizes_in_memory_
     let service = RuntimeService::with_paths(registry, paths.clone());
 
     let loaded = service.settings().await.expect("settings load");
-    assert_eq!(loaded.default_harness, HarnessId::new("dsh"));
+    assert_eq!(loaded.default_harness, HarnessId::new("opencode-v2"));
     assert!(!loaded.show_tooltips);
     assert!(
-        loaded.harnesses.contains_key("opencode")
-            && loaded.harnesses.contains_key("dsh")
-            && loaded.harnesses.contains_key("opencode-v2"),
+        loaded.harnesses.contains_key("opencode") && loaded.harnesses.contains_key("opencode-v2"),
         "current-schema harness rows are normalized in memory"
     );
     assert_eq!(
@@ -391,14 +398,14 @@ async fn current_schema_with_unknown_keys_and_partial_rows_normalizes_in_memory_
     );
 
     let mut changed = loaded.clone();
-    changed.default_model = Some("dsh/after".into());
+    changed.default_model = Some("opencode/after".into());
     service
         .set_settings(changed.clone())
         .await
         .expect("settings save");
     let document = read_json(&paths.settings_file);
     assert_eq!(document["schema_version"], 1);
-    assert_eq!(document["default_model"], "dsh/after");
+    assert_eq!(document["default_model"], "opencode/after");
     assert_eq!(
         document["future_flag"], true,
         "unknown top-level keys survive a current-schema save"
@@ -407,7 +414,7 @@ async fn current_schema_with_unknown_keys_and_partial_rows_normalizes_in_memory_
         document["notifications"]["future_notification_flag"], 7,
         "unknown nested keys survive a current-schema save"
     );
-    assert!(document["harnesses"]["dsh"].is_object());
+    assert!(document["harnesses"]["opencode-v2"].is_object());
 }
 
 #[tokio::test]
@@ -420,18 +427,21 @@ async fn set_settings_normalizes_harness_rows_before_saving() {
     let mut candidate = AppSettings::default();
     candidate.harnesses.clear();
     candidate.harnesses.insert(
-        "dsh".into(),
+        "retired-harness".into(),
         warp_agent_core::settings::HarnessEntry::new(false, "  "),
     );
-    candidate.default_harness = HarnessId::new("dsh");
+    candidate.default_harness = HarnessId::new("retired-harness");
     let saved = service
         .set_settings(candidate)
         .await
         .expect("normalized candidate is saved");
     assert!(saved.harnesses.contains_key("opencode"));
     assert!(saved.harnesses.contains_key("opencode-v2"));
-    assert!(saved.harnesses.contains_key("dsh"));
-    assert_eq!(saved.harnesses["dsh"].executable, "dsh");
+    assert!(
+        !saved.harnesses.contains_key("retired-harness"),
+        "an unregistered harness row is retired"
+    );
+    assert_eq!(saved.harnesses["opencode-v2"].executable, "opencode");
     assert!(
         saved.harness_enabled("opencode"),
         "the one-enabled-harness invariant is restored"
@@ -460,15 +470,15 @@ async fn missing_unsupported_newer_corrupt_and_invalid_files_read_defaults_untou
     let documents = [
         (
             "unversioned",
-            r#"{"default_harness":"dsh","show_tooltips":false}"#,
+            r#"{"default_harness":"opencode-v2","show_tooltips":false}"#,
         ),
         (
             "older",
-            r#"{"schema_version":0,"default_harness":"dsh","show_tooltips":false}"#,
+            r#"{"schema_version":0,"default_harness":"opencode-v2","show_tooltips":false}"#,
         ),
         (
             "newer",
-            r#"{"schema_version":99,"default_harness":"dsh","future":true}"#,
+            r#"{"schema_version":99,"default_harness":"opencode-v2","future":true}"#,
         ),
         ("corrupt", "{not json"),
         ("non-object", "[]"),
@@ -506,11 +516,11 @@ async fn explicit_settings_save_replaces_unsupported_but_never_a_newer_document(
     let documents = [
         (
             "unversioned",
-            r#"{"default_harness":"dsh","show_tooltips":false}"#,
+            r#"{"default_harness":"opencode-v2","show_tooltips":false}"#,
         ),
         (
             "older",
-            r#"{"schema_version":0,"default_harness":"dsh","show_tooltips":false}"#,
+            r#"{"schema_version":0,"default_harness":"opencode-v2","show_tooltips":false}"#,
         ),
         ("corrupt", "{not json"),
         ("non-object", "[]"),
@@ -543,7 +553,7 @@ async fn explicit_settings_save_replaces_unsupported_but_never_a_newer_document(
     let root = scratch("settings-replace-newer");
     std::fs::create_dir_all(&root).expect("root");
     let paths = RuntimePaths::under(&root);
-    let newer = r#"{"schema_version":99,"default_harness":"dsh","future":true}"#;
+    let newer = r#"{"schema_version":99,"default_harness":"opencode-v2","future":true}"#;
     std::fs::write(&paths.settings_file, newer).expect("write newer settings");
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
@@ -576,7 +586,7 @@ async fn invalid_candidate_and_save_failure_change_nothing() {
     let (registry, _workspace) = workspace_registry();
     let service = RuntimeService::with_paths(registry, paths.clone());
     let baseline = AppSettings {
-        default_harness: HarnessId::new("dsh"),
+        default_harness: HarnessId::new("opencode"),
         show_tooltips: false,
         ..AppSettings::default()
     };
@@ -606,7 +616,7 @@ async fn invalid_candidate_and_save_failure_change_nothing() {
     );
     assert_eq!(
         service.runtime_defaults().harness,
-        HarnessId::new("dsh"),
+        HarnessId::new("opencode"),
         "live defaults are unchanged"
     );
 
@@ -1447,7 +1457,7 @@ async fn current_schema_cache_placeholders_filter_memory_without_rewriting() {
     {"key": "", "harness": "opencode"},
     {"key": "(parser)", "harness": "opencode"},
     {"key": "opencode/x", "harness": "opencode"},
-    {"key": "opencode/x", "harness": "dsh"}
+    {"key": "opencode/x", "harness": "opencode-v2"}
   ]
 }"#;
     std::fs::write(&paths.models_cache_file, original).expect("write cache");
@@ -1457,7 +1467,7 @@ async fn current_schema_cache_placeholders_filter_memory_without_rewriting() {
         service.model_cache().await.expect("cache read"),
         vec![
             model("opencode/x", "opencode", &["fast"], 10),
-            model("opencode/x", "dsh", &[], 0),
+            model("opencode/x", "opencode-v2", &[], 0),
         ],
         "placeholders and duplicates are filtered in memory"
     );

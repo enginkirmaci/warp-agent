@@ -2,8 +2,8 @@
 //!
 //! This crate is the migration home for the UI-free cluster: paths, logging,
 //! `AppSettings` and the model cache, the compiled-in harness adapters and
-//! their host, the opencode/dsh transports, the headless runtime service and
-//! the headless runtime service and its protocol-4 door. There is no
+//! their host, the opencode transports, the headless runtime service and
+//! its protocol-4 door. There is no
 //! in-process net thread or legacy GUI door: the CLI host owns every harness.
 
 mod util;
@@ -12,7 +12,6 @@ pub use util::{base64_encode, decode_base64, variant_rank};
 pub mod client;
 pub mod doctor;
 pub mod door;
-pub mod dsh;
 pub mod harness;
 pub mod host;
 pub mod logging;

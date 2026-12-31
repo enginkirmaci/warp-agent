@@ -93,12 +93,12 @@ The following choices were confirmed by the user before specification:
 - GUI: GPUI `=0.3.0`, `gpui-kit 1.0`, existing `warpui-kit-*` kits pinned by
   tag in `Cargo.toml`; the app remains the `warp-agent` package.
 - New headless crate: `crates/warp-agent-core`, no GPUI dependency, with the
-  existing harness adapters (opencode v1/v2, dsh), transport, runtime state,
+  existing harness adapters (opencode v1/v2), transport, runtime state,
   door server and protocol helpers. The CLI binary is
   `src/bin/warp-agent-cli.rs` in the `warp-agent` package and links the headless
   crate, not the GPUI application library.
 - Existing third-party stack: `tokio`, `serde`/`serde_json`, `reqwest`,
-  `tokio-tungstenite`, `anyhow`, `tracing`, `chrono`; `warpui-kit-platform`
+  `anyhow`, `tracing`, `chrono`; `warpui-kit-platform`
   owns the shared door framing and companion-CLI resolution/launch helper.
 - `warp-agent-cli` is a companion binary resolved beside the registered
   `warp-agent` executable; it is not a second suite app or desktop entry.
@@ -181,7 +181,7 @@ spec/
 crates/warp-agent-core/              UI-free runtime crate (new)
   src/lib.rs
   src/harness/                       moved adapters, trait, registry, host
-  src/oc.rs, src/dsh.rs              transport and managed children
+  src/oc.rs                          transport and managed children
   src/runtime/                       service, state, journal, sessions, runs, permissions
   src/door.rs, src/protocol.rs       CLI-owned door and wire helpers
   src/recovery/                      adoption, reconciliation

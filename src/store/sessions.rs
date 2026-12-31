@@ -7,7 +7,7 @@ impl Store {
         self.sessions.sort_by_key(session_recency);
     }
 
-    /// Adopts a title the server published for a chat: a dsh `session/title`
+    /// Adopts a title the server published for a chat: a title-only update
     /// folded into `session.updated`, opencode's session info, or a rename
     /// reply. The title map, the open tile, the sidebar mirror and the
     /// workspace's own section move together, so the header, the row and a

@@ -10,8 +10,6 @@ pub mod flow_runtime;
 // The UI-free cluster lives in `crates/warp-agent-core`; these re-exports keep
 // the app's existing `crate::oc` / `crate::harness` paths working through the
 // extraction. The GUI speaks protocol 4 to the CLI-owned runtime.
-#[cfg(test)]
-use warp_agent_core::dsh;
 pub use warp_agent_core::{harness, oc};
 use warp_agent_core::{logging, paths};
 pub mod notices;

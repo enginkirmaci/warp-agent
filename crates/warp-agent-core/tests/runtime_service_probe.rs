@@ -141,7 +141,7 @@ fn fake_registry() -> (HarnessRegistry, HarnessId, HarnessId, HarnessId) {
             "Fake shared",
             ConnectionKind::Managed,
             InstanceScope::App,
-            HarnessCapabilities::DSH,
+            HarnessCapabilities::OPENCODE_V1,
             shared_factory,
         ))
         .expect("shared descriptor");
@@ -282,7 +282,7 @@ async fn headless_service_starts_harnesses_reports_catalogs_and_tracks_sessions(
     assert_eq!(shared_meta.scope, InstanceScope::App);
     assert_eq!(shared_meta.availability, HarnessAvailability::Available);
     assert_eq!(shared_meta.health, HarnessHealth::ready());
-    assert_eq!(shared_meta.capabilities, HarnessCapabilities::DSH);
+    assert_eq!(shared_meta.capabilities, HarnessCapabilities::OPENCODE_V1);
     assert_eq!(shared_meta.directory, None);
     assert!(shared_started.load(Ordering::SeqCst));
 
@@ -2339,7 +2339,7 @@ fn stop_harness_releases_a_private_runtime_adapter_off_an_async_worker() {
             "Private runtime",
             ConnectionKind::Managed,
             InstanceScope::App,
-            HarnessCapabilities::DSH,
+            HarnessCapabilities::OPENCODE_V1,
             private_runtime_factory,
         ))
         .expect("private runtime descriptor");

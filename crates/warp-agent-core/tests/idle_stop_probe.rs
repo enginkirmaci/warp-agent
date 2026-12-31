@@ -3,8 +3,8 @@
 //!
 //! Pins the semantics of `server_idle_stop_minutes`:
 //! - zero disables idle stopping;
-//! - only workspace-scoped managed instances are candidates (the shared dsh
-//!   singleton and a workspace-scoped attached service are exempt);
+//! - only workspace-scoped managed instances are candidates (the shared app-wide
+//!   managed singleton and a workspace-scoped attached service are exempt);
 //! - an instance is stopped only after the configured window without activity,
 //!   through the ordinary adapter stop path, so status stops listing it and a
 //!   later prompt starts exactly one fresh healthy server.
@@ -73,8 +73,8 @@ fn opencode_factory(config: HarnessConfig) -> Box<dyn Harness> {
     Box::new(fake)
 }
 
-fn dsh_factory(_config: HarnessConfig) -> Box<dyn Harness> {
-    Box::new(FakeHarness::new("dsh"))
+fn app_managed_factory(_config: HarnessConfig) -> Box<dyn Harness> {
+    Box::new(FakeHarness::new("app-managed"))
 }
 
 fn attached_factory(config: HarnessConfig) -> Box<dyn Harness> {
@@ -115,10 +115,10 @@ fn registry() -> HarnessRegistry {
         .expect("workspace descriptor registers");
     registry
         .register(descriptor(
-            "dsh",
+            "app-managed",
             ConnectionKind::Managed,
             InstanceScope::App,
-            dsh_factory,
+            app_managed_factory,
         ))
         .expect("shared descriptor registers");
     registry
@@ -156,7 +156,7 @@ async fn expired_idle_workspace_server_stops_cleanly_and_a_prompt_respawns_once(
     let workspace = root.join("workspace");
     let attached_root = root.join("attached");
     let opencode = HarnessId::new("opencode");
-    let dsh = HarnessId::new("dsh");
+    let shared = HarnessId::new("app-managed");
     let attached = HarnessId::new("attached-ws");
     let service = RuntimeService::with_paths(registry(), scratch_paths());
 
@@ -165,7 +165,7 @@ async fn expired_idle_workspace_server_stops_cleanly_and_a_prompt_respawns_once(
         .await
         .expect("workspace server starts");
     service
-        .start_harness(&dsh, None)
+        .start_harness(&shared, None)
         .await
         .expect("shared server starts");
     service
@@ -252,7 +252,7 @@ async fn expired_idle_workspace_server_stops_cleanly_and_a_prompt_respawns_once(
         "stopped workspace server is no longer a connected/running harness"
     );
     assert!(
-        running.iter().any(|metadata| metadata.id == dsh),
+        running.iter().any(|metadata| metadata.id == shared),
         "the shared app-wide server is exempt from idle stop"
     );
     assert!(

@@ -44,16 +44,16 @@ fn long_folder_and_chat_names_stop_before_the_hover_actions(cx: &mut TestAppCont
         // A single enabled harness hides the sidebar's backend label, leaving
         // `now` as the whole meta slot exercise the min-width rule.
         for (id, entry) in store.settings.harnesses.iter_mut() {
-            entry.enabled = id == "dsh";
+            entry.enabled = id == "opencode";
         }
-        store.settings.default_harness = HarnessId::new("dsh");
+        store.settings.default_harness = HarnessId::new("opencode");
         store.sidebar_visible = true;
         store.settings.chat_layout = ChatLayout::Grid;
         store.add_workspace(&folder, cx);
         store
             .ui
             .harness_by_session
-            .insert("long-chat".to_string(), HarnessId::new("dsh"));
+            .insert("long-chat".to_string(), HarnessId::new("opencode"));
         let key = store.seed_probe_tile(
             &folder,
             "long-chat",

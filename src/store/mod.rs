@@ -1374,10 +1374,7 @@ impl Store {
             .unwrap_or(&[])
     }
 
-    /// Fire a /command refresh for the tile's workspace (menu open). A dsh
-    /// draft has no session yet, so ask for one first: both `commands/list`
-    /// and `skills/list` are agent-scoped, and the menu would otherwise stay
-    /// empty until the first message creates the session.
+    /// Fire a /command refresh for the tile's workspace (menu open).
     pub fn refresh_commands(&mut self, tile_key: &str, cx: &mut Context<Self>) {
         self.runtime_refresh_commands(tile_key, cx);
     }
@@ -1869,11 +1866,11 @@ impl Store {
 
     pub fn has_runtime(&self, session_id: &str) -> bool {
         let harness = self.session_harness(session_id);
-        // The app-scoped harnesses (dsh's managed server, opencode v2's
-        // attached service) have no per-workspace entry in `runtimes`; their
-        // status-snapshot row is the one connection fact. Without this a
-        // ready dsh chat reads as disconnected, so a queued follow-up never
-        // drains and Steer's queued prompt stays parked.
+        // An app-scoped harness (opencode v2's attached service) has no
+        // per-workspace entry in `runtimes`; its status-snapshot row is the
+        // one connection fact. Without this a ready chat reads as
+        // disconnected, so a queued follow-up never drains and Steer's queued
+        // prompt stays parked.
         if crate::harness::app_scope(&harness)
             && self
                 .runtime_harnesses
@@ -1890,10 +1887,10 @@ impl Store {
     /// Whether a tile's composer has a live runtime to send to or optimize for.
     ///
     /// A bound chat follows its session's runtime. A fresh draft follows its
-    /// harness: the app-scoped harnesses (dsh's managed server, opencode v2's
-    /// attached service) have no per-workspace `runtimes` entry, so their
-    /// ready status row is the connection fact; a workspace-scoped draft
-    /// follows the selected workspace's runtime.
+    /// harness: an app-scoped harness (opencode v2's attached service) has no
+    /// per-workspace `runtimes` entry, so its ready status row is the
+    /// connection fact; a workspace-scoped draft follows the selected
+    /// workspace's runtime.
     pub fn tile_connected(&self, tile: &ChatTile) -> bool {
         if let Some(session_id) = tile.session_id.as_deref() {
             return self.has_runtime(session_id);
@@ -2272,23 +2269,9 @@ impl Store {
         )
     }
 
-    /// The registry's managed app-wide harness key (its id).
-    pub fn shared_key(&self) -> String {
-        crate::harness::shared_server_key()
-    }
-
-    /// Whether a workspace key names the shared app-wide server.
-    pub fn is_shared_key(&self, key: &str) -> bool {
-        crate::harness::is_shared_key(key)
-    }
-
     /// The net-thread key a session's server lives on: the workspace folder
-    /// for a per-workspace harness, the harness id for a shared app-wide one.
+    /// for a per-workspace harness, the harness id for an app-wide one.
     fn net_key_for_session(&self, session_id: &str) -> Option<String> {
-        let harness = self.session_harness(session_id);
-        if crate::harness::shared_server(&harness) {
-            return Some(harness.as_str().to_string());
-        }
         self.effective_workspace_path(session_id)
     }
 
@@ -2296,9 +2279,6 @@ impl Store {
     /// the harness pill the composer is showing.
     fn tile_net_key_or(&self, tile_key: &str) -> Option<String> {
         if let Some(tile) = self.tile_by_key(tile_key) {
-            if crate::harness::shared_server(&tile.harness) {
-                return Some(tile.harness.as_str().to_string());
-            }
             if let Some(sid) = &tile.session_id {
                 return self.net_key_for_session(sid);
             }
@@ -2420,9 +2400,9 @@ impl Store {
     /// Re-reads one harness's settings catalogs: models (and their variants)
     /// and the agent presets. Starts the backend when it is not up; a managed
     /// server answers with `ModelsLoaded`/`AgentsLoaded`, while an attached
-    /// adapter (opencode v2) loads both synchronously once it is in. The dsh
-    /// path shares the one `dsh web` server; opencode uses the built-in General
-    /// workspace, the same place the door's first models request goes.
+    /// adapter (opencode v2) loads both synchronously once it is in. opencode
+    /// uses the built-in General workspace, the same place the door's first
+    /// models request goes.
     pub fn refresh_catalog(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
         // Runtime owns models/harness startup; a refresh is a protocol-4
         // models request (plus the agent presets), never a GUI-side start.
@@ -3392,7 +3372,7 @@ mod variant_lookup_tests {
     fn variants_resolve_per_harness_and_model() {
         let infos = [
             info("zai/glm", HarnessId::from("opencode"), &["low", "max"]),
-            info("zai/glm", HarnessId::from("dsh"), &["max"]),
+            info("zai/glm", HarnessId::from("opencode-v2"), &["max"]),
             info("no/tiers", HarnessId::from("opencode"), &[]),
         ];
         assert_eq!(
@@ -3400,7 +3380,7 @@ mod variant_lookup_tests {
             ["low", "max"]
         );
         assert_eq!(
-            variants_for_entry(&infos, &HarnessId::from("dsh"), "zai/glm"),
+            variants_for_entry(&infos, &HarnessId::from("opencode-v2"), "zai/glm"),
             ["max"]
         );
         assert!(variants_for_entry(&infos, &HarnessId::from("opencode"), "no/tiers").is_empty());
@@ -3532,7 +3512,7 @@ mod command_flow_tests {
         })
     }
 
-    /// A dsh `session/title` arrives as a harness `session-changed` frame; the
+    /// A title-only update arrives as a harness `session-changed` frame; the
     /// tile header and the sidebar row must both take the server's title,
     /// without waiting for a list refresh.
     #[gpui_kit::gpui::test]
@@ -4006,7 +3986,7 @@ mod command_flow_tests {
 
     /// The plan's slice 5: a card that is still pending when its chat closes
     /// goes back to the parked map, so reopening the chat brings it back once —
-    /// dsh has no pull that could restore a card the store dropped.
+    /// A harness may have no pull that could restore a card the store dropped.
     #[gpui_kit::gpui::test]
     fn closing_a_chat_with_a_pending_card_parks_it_and_reopening_restores_one(
         cx: &mut gpui::TestAppContext,
@@ -4192,14 +4172,14 @@ mod lineage_tests {
     #[test]
     fn a_subagent_inherits_its_owners_harness() {
         let mut harnesses = KeyMap::new();
-        harnesses.insert("session-root".to_string(), HarnessId::from("dsh"));
+        harnesses.insert("session-root".to_string(), HarnessId::from("opencode-v2"));
         let mut subagents = HashMap::new();
         subagents.insert("child".to_string(), subagent("session-root"));
         subagents.insert("grandchild".to_string(), subagent("child"));
 
         assert_eq!(
             lineage_harness("grandchild", &harnesses, &subagents),
-            HarnessId::from("dsh"),
+            HarnessId::from("opencode-v2"),
             "an unmarked subagent follows the chat that spawned it"
         );
     }
@@ -4207,7 +4187,7 @@ mod lineage_tests {
     #[test]
     fn a_subagents_own_harness_wins_over_the_lineage() {
         let mut harnesses = KeyMap::new();
-        harnesses.insert("session-root".to_string(), HarnessId::from("dsh"));
+        harnesses.insert("session-root".to_string(), HarnessId::from("opencode-v2"));
         harnesses.insert("child".to_string(), HarnessId::from("opencode"));
         let mut subagents = HashMap::new();
         subagents.insert("child".to_string(), subagent("session-root"));
@@ -4248,22 +4228,22 @@ mod stream_state_tests {
             store
                 .ui
                 .harness_by_session
-                .insert("s-dsh".into(), HarnessId::from("dsh"));
+                .insert("s-v2".into(), HarnessId::from("opencode-v2"));
             store.runtime_harnesses.insert(
-                HarnessId::from("dsh"),
+                HarnessId::from("opencode-v2"),
                 RuntimeHarness {
                     state: "ready".into(),
                 },
             );
-            assert!(store.has_runtime("s-dsh"));
+            assert!(store.has_runtime("s-v2"));
             store.runtime_harnesses.insert(
-                HarnessId::from("dsh"),
+                HarnessId::from("opencode-v2"),
                 RuntimeHarness {
                     state: "stopped".into(),
                 },
             );
             assert!(
-                !store.has_runtime("s-dsh"),
+                !store.has_runtime("s-v2"),
                 "a stopped managed harness is not a live runtime"
             );
         });
@@ -4367,21 +4347,27 @@ mod harness_settings_tests {
         let _lock = lock_home();
         let _home = HomeGuard::new();
         let store = super::test_support::test_store(cx);
-        store.update(cx, |store, _| {
-            store.settings.default_harness = HarnessId::from("dsh");
+        store.update(cx, |store, cx| {
+            store
+                .set_harness_enabled("opencode-v2", true, cx)
+                .expect("opencode-v2 can be enabled");
+            store.settings.default_harness = HarnessId::from("opencode-v2");
         });
         store.update(cx, |store, cx| {
             store
                 .set_harness_enabled("opencode", false, cx)
-                .expect("opencode can be disabled while dsh is on");
+                .expect("opencode can be disabled while opencode-v2 is on");
         });
         store.read_with(cx, |store, _| {
             assert!(!store.harness_id_enabled("opencode"));
-            assert_eq!(store.settings.default_harness, HarnessId::from("dsh"));
+            assert_eq!(
+                store.settings.default_harness,
+                HarnessId::from("opencode-v2")
+            );
         });
         store.update(cx, |store, cx| {
-            assert!(store.set_harness_enabled("dsh", false, cx).is_err());
-            assert!(store.harness_id_enabled("dsh"));
+            assert!(store.set_harness_enabled("opencode-v2", false, cx).is_err());
+            assert!(store.harness_id_enabled("opencode-v2"));
         });
     }
 
@@ -4409,7 +4395,7 @@ mod harness_settings_tests {
                             "workspaces": [],
                             "harnesses": [
                                 {"id": "opencode-v2", "state": "starting"},
-                                {"id": "dsh", "state": "ready"},
+                                {"id": "opencode", "state": "ready"},
                             ],
                         },
                     }),
@@ -4421,10 +4407,10 @@ mod harness_settings_tests {
             let starting = store.harness_server(&attached);
             assert!(starting.connecting, "starting is the connecting state");
             assert!(!starting.live);
-            let dsh = store.harness_server(&HarnessId::new("dsh"));
-            assert!(dsh.live);
-            assert!(!dsh.connecting);
-            assert_eq!(dsh.state, "ready");
+            let opencode = store.harness_server(&HarnessId::new("opencode"));
+            assert!(opencode.live);
+            assert!(!opencode.connecting);
+            assert_eq!(opencode.state, "ready");
         });
     }
 
@@ -4441,10 +4427,10 @@ mod harness_settings_tests {
             store.new_chat(cx);
             let key = store.focused_tile.clone().expect("draft");
             if let Some(tile) = store.tile_by_key_mut(&key) {
-                tile.harness = HarnessId::from("dsh");
+                tile.harness = HarnessId::from("opencode-v2");
                 tile.input = "hello".into();
             }
-            if let Some(entry) = store.settings.harnesses.get_mut("dsh") {
+            if let Some(entry) = store.settings.harnesses.get_mut("opencode-v2") {
                 entry.enabled = false;
             }
             store.send_from_tile(&key, cx);
@@ -4512,10 +4498,10 @@ mod harness_settings_tests {
         });
     }
 
-    /// A workspace-scoped draft must not inherit dsh's "standard" agent: its
+    /// A workspace-scoped draft must not inherit the remembered agent preset: its
     /// catalog never lists that name.
     #[gpui_kit::gpui::test]
-    fn a_v1_draft_does_not_inherit_the_dsh_agent(cx: &mut gpui::TestAppContext) {
+    fn a_v1_draft_does_not_inherit_a_remembered_agent(cx: &mut gpui::TestAppContext) {
         let _lock = lock_home();
         let _home = HomeGuard::new();
         let store = super::test_support::test_store(cx);
@@ -4527,16 +4513,16 @@ mod harness_settings_tests {
                 assert_eq!(tile.harness, HarnessId::from("opencode"));
                 assert!(
                     tile.selected_agent.is_none(),
-                    "v1 must not carry dsh's standard agent"
+                    "v1 must not carry the remembered agent"
                 );
             });
         });
     }
 
-    /// The attached v2 catalog has its own agents too; dsh's "standard" must
+    /// The attached v2 catalog has its own agents too; the remembered preset must
     /// not ride a v2 draft either.
     #[gpui_kit::gpui::test]
-    fn a_v2_draft_does_not_inherit_the_dsh_agent(cx: &mut gpui::TestAppContext) {
+    fn a_v2_draft_does_not_inherit_a_remembered_agent(cx: &mut gpui::TestAppContext) {
         let _lock = lock_home();
         let _home = HomeGuard::new();
         let store = super::test_support::test_store(cx);
@@ -4547,14 +4533,14 @@ mod harness_settings_tests {
                     .expect("v2 can be enabled");
                 store
                     .set_harness_enabled("opencode", false, cx)
-                    .expect("dsh keeps the app usable");
+                    .expect("opencode-v2 keeps the app usable");
                 store.settings.default_harness = HarnessId::from("opencode-v2");
                 store.ui.agent = Some("standard".into());
                 let tile = store.create_tile(cx);
                 assert_eq!(tile.harness, HarnessId::from("opencode-v2"));
                 assert!(
                     tile.selected_agent.is_none(),
-                    "v2 must not carry dsh's standard agent"
+                    "v2 must not carry the remembered agent"
                 );
             });
         });

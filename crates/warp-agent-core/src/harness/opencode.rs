@@ -195,10 +195,8 @@ pub(crate) fn launch_spec() -> LaunchSpec {
     LaunchSpec {
         args: launch_args,
         env: launch_env,
-        readiness: Readiness::HttpHealth,
         timeout: Duration::from_secs(60),
         auth_timeout: Duration::from_secs(240),
-        capture_line: None,
         timeout_message: "opencode serve did not become healthy within 60 s.",
     }
 }
@@ -820,11 +818,7 @@ impl Harness for OpenCodeV1Harness {
                 self.set_health(HarnessHealth::unavailable(detail.clone()));
                 return Err(HarnessError::Unavailable(detail));
             }
-            ServerProcess::adopt(
-                &reattach.base_url,
-                reattach.token.clone(),
-                reattach.identity,
-            )
+            ServerProcess::adopt(&reattach.base_url, reattach.identity)
         } else {
             tracing::info!(
                 "opencode v1 starting managed child for {}",
@@ -1243,9 +1237,10 @@ impl Harness for OpenCodeV1Harness {
         // runtime so an approval or an interrupt can still reach this instance
         self.runtime.spawn(async move {
             // Agent validation happens OFF the adapter lock. A draft may carry
-            // the dsh "standard" preset; v1's catalog has build/explore/general,
-            // so an unknown name is dropped — but only when the catalog pull
-            // actually answered. On fetch error/timeout keep the caller's agent.
+            // an agent preset another harness listed; v1's catalog has
+            // build/explore/general, so an unknown name is dropped — but only
+            // when the catalog pull actually answered. On fetch error/timeout
+            // keep the caller's agent.
             let mut choice = choice;
             if let Some(agent) = choice.agent.clone() {
                 match tokio::time::timeout(CONTROL_HTTP_TIMEOUT, client.get_agents()).await {
@@ -1708,7 +1703,7 @@ fn remember_stream_part(properties: &Value, state: &mut V1StreamState) {
 
 fn grow_stream_part(properties: &Value, state: &mut V1StreamState) -> Option<HarnessEvent> {
     // v1's live frame is flat (`partID`/`field`/`delta` next to the session);
-    // the nested `part` spelling is accepted too, like the dsh stream's.
+    // the nested `part` spelling is accepted too.
     let part = properties.get("part").unwrap_or(properties);
     let id = part
         .get("partID")
@@ -3060,7 +3055,6 @@ mod tests {
         let mut harness = OpenCodeV1Harness::new(HarnessConfig {
             reattach: Some(HarnessReattach {
                 base_url: server.url.clone(),
-                token: None,
                 identity: ManagedChildIdentity {
                     pid: 0,
                     start_time: 0,
@@ -3932,7 +3926,6 @@ mod tests {
         let server = FakeV1Http::start();
         let attachment = HarnessReattach {
             base_url: server.url.clone(),
-            token: None,
             identity: ManagedChildIdentity {
                 pid: 0,
                 start_time: 0,

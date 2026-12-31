@@ -350,9 +350,9 @@ mod tests {
             Some("standard".into()),
             None,
         );
-        tile.harness = crate::harness::HarnessId::new("dsh");
+        tile.harness = crate::harness::HarnessId::new("opencode-v2");
         let target = Store::prompt_target_for_tile(&tile);
-        assert_eq!(target.harness, "DeepSeek (dsh) [dsh]");
+        assert_eq!(target.harness, "opencode v2 [opencode-v2]");
         assert_eq!(target.model, "openkodo/deepseek-v4.1-flash-1214");
         assert_eq!(target.agent, "standard");
     }

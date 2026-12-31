@@ -582,14 +582,14 @@ fn loading_ui_state_prunes_harness_by_session_to_referenced_sessions(cx: &mut Te
                 "s_stale_draft": "stale"
             },
             "harness_by_session": {
-                "s_session": "dsh",
+                "s_session": "opencode-v2",
                 "s_open": "opencode",
                 "s_active": "opencode",
                 "s_composer": "opencode-v2",
-                "s_draft": "dsh",
+                "s_draft": "opencode-v2",
                 "s_pinned": "opencode",
                 "s_stale_a": "opencode",
-                "s_stale_b": "dsh",
+                "s_stale_b": "opencode-v2",
             },
         }),
     );
@@ -620,7 +620,7 @@ fn loading_ui_state_prunes_harness_by_session_to_referenced_sessions(cx: &mut Te
                 .harness_by_session
                 .get("s_session")
                 .map(|h| h.as_str()),
-            Some("dsh")
+            Some("opencode-v2")
         );
         assert_eq!(
             store

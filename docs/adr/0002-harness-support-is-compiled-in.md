@@ -15,8 +15,7 @@ Considered options: runtime plugins (dylib or wasm) for third-party harnesses â€
 the most literal reading of "plugin", but Rust has no stable ABI and the
 versioning and sandboxing work is a separate project; and a process-level
 harness protocol every runtime would implement â€” the cleanest long-term shape,
-but `opencode` and `dsh` would both need a bridge before the first new harness
-runs.
+but each existing adapter would need a bridge before the first new harness runs.
 
 Consequences: a new harness or protocol ships with an app release, so adding one
 is a code change rather than a user action; disabling a harness hides it from

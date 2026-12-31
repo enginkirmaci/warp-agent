@@ -1193,8 +1193,8 @@ mod tests {
             "unknown: harness nope"
         );
         assert_eq!(
-            error_string(HarnessError::Disabled("dsh".into())),
-            "disabled: harness dsh is disabled"
+            error_string(HarnessError::Disabled("opencode-v2".into())),
+            "disabled: harness opencode-v2 is disabled"
         );
         assert_eq!(
             error_string(HarnessError::Unavailable("not attached".into())),

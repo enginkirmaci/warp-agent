@@ -1543,7 +1543,7 @@ fn recovery_state_machine_has_no_adapter_specific_branches_or_names() {
     ] {
         let text = std::fs::read_to_string(root.join(relative)).expect("recovery source reads");
         let lower = text.to_ascii_lowercase();
-        for forbidden in ["opencode", "dsh", "fake-recovery"] {
+        for forbidden in ["opencode", "fake-recovery"] {
             assert!(
                 !lower.contains(forbidden),
                 "{relative} must stay adapter-neutral; found {forbidden}"
@@ -1563,7 +1563,7 @@ fn recovery_state_machine_has_no_adapter_specific_branches_or_names() {
         .next()
         .unwrap_or(service.as_str());
     let lower = service.to_ascii_lowercase();
-    for forbidden in ["opencode", "dsh"] {
+    for forbidden in ["opencode", "opencode-v2"] {
         assert!(
             !lower.contains(forbidden),
             "runtime recovery must not name adapter {forbidden}"

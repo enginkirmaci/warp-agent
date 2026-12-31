@@ -428,9 +428,9 @@ fn file_search_and_rename_route_through_protocol_4(cx: &mut TestAppContext) {
         // Another open chat in the same workspace runs on a different harness;
         // the @ lookup must use the requesting tile's harness, not the first
         // open tile's backend.
-        let other = store.seed_probe_tile(&folder, "s-dsh", "Dsh chat", Vec::new(), false, cx);
+        let other = store.seed_probe_tile(&folder, "s-v2", "V2 chat", Vec::new(), false, cx);
         if let Some(tile) = store.tile_by_key_mut(&other) {
-            tile.harness = HarnessId::new("dsh");
+            tile.harness = HarnessId::new("opencode-v2");
         }
         if let Some(ws) = store.workspace_by_path_mut(&folder) {
             ws.chats.push(warp_agent::store::SessionItem {
@@ -709,100 +709,6 @@ fn draft_slash_commands_create_adopt_then_run_command(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn dsh_draft_opens_its_catalog_with_a_created_session_and_runs_compact(cx: &mut TestAppContext) {
-    let probe = HomeGuard::new("controls-draft-dsh");
-    probe.door.set_harness_response(
-        "create",
-        json!({"session": "s-dsh", "session_id": "s-dsh", "title": "New chat"}),
-    );
-    probe.door.set_harness_response(
-        "commands",
-        json!({"commands": [{"name": "review", "description": "Review"}]}),
-    );
-    probe
-        .door
-        .set_harness_response("skills", json!({"skills": []}));
-    let folder = workspace(&probe);
-    let store = probe.attach(cx);
-    store.update(cx, |store, cx| store.add_workspace(&folder, cx));
-    let key = store.update(cx, |store, cx| {
-        store.new_chat(cx);
-        let key = store.focused_tile_key().expect("dsh draft");
-        if let Some(tile) = store.tile_by_key_mut(&key) {
-            tile.harness = HarnessId::new("dsh");
-        }
-        store.refresh_commands(&key, cx);
-        key
-    });
-    let created = wait_requests(&probe, cx, &store, "create", 1);
-    assert!(
-        created.iter().any(|frame| {
-            frame["params"]["harness"] == "dsh"
-                && frame["params"]["ownership"] == "runtime"
-                && frame["params"]["workspace"] == folder
-        }),
-        "the dsh draft asks for the session its catalog needs: {created:?}"
-    );
-    let listed = wait_requests(&probe, cx, &store, "commands", 1);
-    assert!(
-        listed.iter().any(|frame| {
-            frame["params"]["harness"] == "dsh"
-                && frame["params"]["session"] == "s-dsh"
-                && frame["params"]["workspace"] == folder
-        }),
-        "the dsh catalog is requested on the created session: {listed:?}"
-    );
-    probe.wait_until(cx, &store, "the dsh catalog lands", |store| {
-        store
-            .tile_commands(&key)
-            .iter()
-            .any(|command| command.name == "review")
-    });
-    store.read_with(cx, |store, _| {
-        let tile = store.tile_by_key(&key).expect("tile");
-        assert_eq!(tile.session_id.as_deref(), Some("s-dsh"));
-        let ws = store
-            .workspaces
-            .iter()
-            .find(|ws| ws.folder_path() == folder)
-            .expect("workspace");
-        assert!(ws.chats.iter().any(|chat| chat.id == "s-dsh"));
-    });
-
-    store.update(cx, |store, cx| {
-        if let Some(tile) = store.tile_by_key_mut(&key) {
-            tile.input = "/compact".into();
-        }
-        store.send_from_tile(&key, cx);
-    });
-    let compacted = wait_requests(&probe, cx, &store, "run_command", 1);
-    assert!(
-        compacted.iter().any(|frame| {
-            frame["params"]["session"] == "s-dsh"
-                && frame["params"]["command"] == "compact"
-                && frame["params"]["text"] == ""
-                && frame["params"]["harness"] == "dsh"
-        }),
-        "dsh /compact runs through the command route on the adopted session: {compacted:?}"
-    );
-    assert_eq!(
-        probe.door.request_count("run-prompt"),
-        0,
-        "a dsh draft command never becomes a model prompt"
-    );
-    store.read_with(cx, |store, _| {
-        let tile = store.tile_by_key(&key).expect("tile");
-        assert!(
-            !tile.items.iter().any(|item| matches!(
-                item.as_ref(),
-                ChatItem::UserMessage { text, .. } if text == "/compact"
-            )),
-            "a dsh command must not appear as a model message"
-        );
-    });
-}
-
-#[gpui::test]
 fn status_snapshot_hides_subagent_and_disabled_harness_rows_from_the_sidebar(
     cx: &mut TestAppContext,
 ) {
@@ -825,7 +731,7 @@ fn status_snapshot_hides_subagent_and_disabled_harness_rows_from_the_sidebar(
                 "parent": "s-root", "origin": "subagent", "updated_ms": 20,
             },
             {
-                "id": "s-off", "harness": "dsh", "title": "Disabled",
+                "id": "s-off", "harness": "opencode-v2", "title": "Disabled",
                 "ownership": "runtime", "running": false,
             },
         ],
@@ -838,11 +744,11 @@ fn status_snapshot_hides_subagent_and_disabled_harness_rows_from_the_sidebar(
             .iter()
             .any(|workspace| workspace.folder_path() == folder)
     });
-    // Disable dsh, then let another authoritative status snapshot land: the
-    // disabled harness row must be filtered and pruned.
+    // Disable opencode-v2, then let another authoritative status snapshot
+    // land: the disabled harness row must be filtered and pruned.
     store.update(cx, |store, cx| {
         store
-            .set_harness_enabled("dsh", false, cx)
+            .set_harness_enabled("opencode-v2", false, cx)
             .expect("opencode keeps the app usable");
     });
     let status = json!({

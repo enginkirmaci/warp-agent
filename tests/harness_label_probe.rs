@@ -75,7 +75,7 @@ fn setup(
 
 #[gpui_kit::gpui::test]
 fn the_sole_enabled_harness_names_itself_nowhere(cx: &mut TestAppContext) {
-    let (_home, store, key) = setup(cx, "harness-label-single", &["dsh"], "dsh");
+    let (_home, store, key) = setup(cx, "harness-label-single", &["opencode-v2"], "opencode-v2");
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
 
@@ -105,7 +105,12 @@ fn the_sole_enabled_harness_names_itself_nowhere(cx: &mut TestAppContext) {
 
 #[gpui_kit::gpui::test]
 fn more_than_one_enabled_harness_keeps_the_names(cx: &mut TestAppContext) {
-    let (_home, store, key) = setup(cx, "harness-label-multiple", &["dsh", "opencode-v2"], "dsh");
+    let (_home, store, key) = setup(
+        cx,
+        "harness-label-multiple",
+        &["opencode-v2", "opencode"],
+        "opencode-v2",
+    );
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
 
@@ -124,14 +129,14 @@ fn more_than_one_enabled_harness_keeps_the_names(cx: &mut TestAppContext) {
         tile.read_with(cx, |tile, _| tile
             .composer_placeholder_for_probe()
             .to_string()),
-        "Ask DeepSeek (dsh)…",
+        "Ask opencode v2…",
         "the placeholder names the harness while there is a choice"
     );
 }
 
 #[gpui_kit::gpui::test]
 fn a_chat_bound_to_another_backend_keeps_its_label(cx: &mut TestAppContext) {
-    let (_home, store, key) = setup(cx, "harness-label-other", &["dsh"], "opencode");
+    let (_home, store, key) = setup(cx, "harness-label-other", &["opencode-v2"], "opencode");
     let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
     draw(cx);
 

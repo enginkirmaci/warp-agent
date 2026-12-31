@@ -5,7 +5,7 @@
 fn main() {
     warpui_kit_build::emit(warpui_kit_build::AppInfo::new(
         "Warp Agent",
-        "Chat client over opencode serve and dsh web",
+        "Chat client over opencode serve",
         "warp-agent.exe",
     ));
 }

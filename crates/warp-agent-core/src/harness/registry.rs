@@ -4,7 +4,6 @@
 //! settings page, the composer pill, the door's harness list and the model
 //! pickers iterate this table rather than matching on an enum.
 
-use super::dsh::DshHarness;
 use super::interface::Harness;
 use super::opencode::OpenCodeV1Harness;
 use super::opencode_v2::OpenCodeV2Harness;
@@ -51,11 +50,7 @@ impl HarnessRegistry {
     /// table is the one list those callers iterate.
     pub fn builtin() -> Self {
         Self {
-            entries: vec![
-                opencode_descriptor(),
-                opencode_v2_descriptor(),
-                dsh_descriptor(),
-            ],
+            entries: vec![opencode_descriptor(), opencode_v2_descriptor()],
         }
     }
 
@@ -94,16 +89,6 @@ impl HarnessRegistry {
             .unwrap_or_else(|| HarnessId::new("opencode"))
     }
 
-    /// The one managed app-wide harness (dsh), when the registry has one.
-    pub fn shared_server_id(&self) -> Option<HarnessId> {
-        self.entries
-            .iter()
-            .find(|entry| {
-                entry.scope == InstanceScope::App && entry.connection == ConnectionKind::Managed
-            })
-            .map(|entry| entry.id.clone())
-    }
-
     /// The one attached harness (opencode v2), when the registry has one.
     pub fn attached_id(&self) -> Option<HarnessId> {
         self.entries
@@ -129,13 +114,6 @@ impl HarnessRegistry {
     pub fn is_app_scope(&self, id: &HarnessId) -> bool {
         self.get(id)
             .is_some_and(|entry| entry.scope == InstanceScope::App)
-    }
-
-    /// Whether the harness is one managed app-wide process (dsh).
-    pub fn is_shared_server(&self, id: &HarnessId) -> bool {
-        self.get(id).is_some_and(|entry| {
-            entry.scope == InstanceScope::App && entry.connection == ConnectionKind::Managed
-        })
     }
 
     /// Whether the harness has one instance per workspace folder (v1).
@@ -225,21 +203,4 @@ fn opencode_v2_descriptor() -> HarnessDescriptor {
 
 fn opencode_v2_factory(config: HarnessConfig) -> Box<dyn Harness> {
     Box::new(OpenCodeV2Harness::new(config))
-}
-
-fn dsh_descriptor() -> HarnessDescriptor {
-    let mut descriptor = descriptor(
-        "dsh",
-        "DeepSeek (dsh)",
-        "dsh",
-        ConnectionKind::Managed,
-        HarnessCapabilities::DSH,
-    );
-    descriptor.factory = Some(dsh_factory);
-    descriptor.launch = Some(super::dsh::launch_spec());
-    descriptor
-}
-
-fn dsh_factory(config: HarnessConfig) -> Box<dyn Harness> {
-    Box::new(DshHarness::new(config))
 }

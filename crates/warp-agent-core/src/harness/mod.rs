@@ -1,24 +1,21 @@
 //! The app-level harness interface, registry, host and the compiled-in
-//! opencode v1, dsh and opencode v2 adapters. The registry is the one list of
+//! opencode v1 and opencode v2 adapters. The registry is the one list of
 //! harnesses the settings page, the composer pill, the door and the model
 //! pickers read; ids are wire strings ([`HarnessId`]), never an enum. Chat
 //! traffic runs through these adapters: the net thread owns one instance per
-//! workspace for opencode v1 and one app-wide dsh singleton, and the store
-//! consumes their typed event streams.
+//! workspace for opencode v1 and one app-wide service for opencode v2, and the
+//! store consumes their typed event streams.
 
 #[doc(hidden)]
 pub mod bridge;
 #[doc(hidden)]
 pub mod call;
-mod dsh;
 mod host;
 mod interface;
 mod observation;
 #[doc(hidden)]
 pub mod opencode;
 mod opencode_v2;
-#[doc(hidden)]
-pub mod patch;
 mod registry;
 mod shared;
 mod types;
@@ -28,7 +25,6 @@ mod types;
 #[doc(hidden)]
 pub mod test_support;
 
-pub use dsh::DshHarness;
 pub use host::{HarnessHandle, HarnessHost};
 pub use interface::Harness;
 pub use opencode::OpenCodeV1Harness;
@@ -45,11 +41,6 @@ pub fn registry() -> &'static HarnessRegistry {
 /// The display name of a harness id.
 pub fn label(id: &HarnessId) -> &'static str {
     registry().label_for(id)
-}
-
-/// The harness's one managed app-wide process (dsh), if it has one.
-pub fn shared_server(id: &HarnessId) -> bool {
-    registry().is_shared_server(id)
 }
 
 /// The harness attaches to a service the app does not own (opencode v2).
@@ -75,25 +66,6 @@ pub fn workspace_harness() -> Option<HarnessId> {
 /// The registry's one attached harness (opencode v2).
 pub fn attached_id() -> Option<HarnessId> {
     registry().attached_id()
-}
-
-/// The id of the registry's one managed app-wide harness (dsh).
-pub fn shared_server_id() -> Option<HarnessId> {
-    registry().shared_server_id()
-}
-
-/// The net key of the shared app-wide server: its harness id.
-pub fn shared_server_key() -> String {
-    shared_server_id()
-        .map(|id| id.as_str().to_string())
-        .unwrap_or_default()
-}
-
-/// Whether a net key names the shared app-wide server.
-pub fn is_shared_key(key: &str) -> bool {
-    registry()
-        .shared_server_id()
-        .is_some_and(|id| id.as_str() == key)
 }
 
 /// The key a harness instance or its net server is registered under.
@@ -134,12 +106,12 @@ mod tests {
     }
 
     #[test]
-    fn builtin_registry_resolves_the_three_stable_ids() {
+    fn builtin_registry_resolves_the_two_stable_ids() {
         let registry = HarnessRegistry::builtin();
         let ids: Vec<&str> = registry.iter().map(|entry| entry.id.as_str()).collect();
-        assert_eq!(ids, vec!["opencode", "opencode-v2", "dsh"]);
+        assert_eq!(ids, vec!["opencode", "opencode-v2"]);
 
-        for wire in ["opencode", "opencode-v2", "dsh"] {
+        for wire in ["opencode", "opencode-v2"] {
             let descriptor = registry.resolve(wire).expect("builtin harness");
             assert_eq!(descriptor.id.as_str(), wire);
         }
@@ -161,11 +133,9 @@ mod tests {
         let registry = HarnessRegistry::builtin();
         let v1 = registry.resolve("opencode").unwrap();
         let v2 = registry.resolve("opencode-v2").unwrap();
-        let dsh = registry.resolve("dsh").unwrap();
 
         assert_eq!(v1.connection, ConnectionKind::Managed);
         assert_eq!(v2.connection, ConnectionKind::Attached);
-        assert_eq!(dsh.connection, ConnectionKind::Managed);
 
         assert!(v1.capabilities.questions);
         assert!(v1.capabilities.skills);
@@ -173,13 +143,10 @@ mod tests {
         assert!(v2.capabilities.forms);
         assert!(v2.capabilities.inbox);
         assert!(v2.capabilities.multi_location);
-        assert!(dsh.capabilities.skills);
-        assert!(!dsh.capabilities.inbox);
         assert_eq!(v2.default_executable, "opencode");
         assert_eq!(v1.scope, InstanceScope::Workspace);
         assert_eq!(v2.scope, InstanceScope::App);
         assert!(v2.factory.is_some());
-        assert!(dsh.factory.is_some());
     }
 
     #[test]
@@ -192,23 +159,6 @@ mod tests {
             .expect("the v1 adapter has a factory");
         let mut adapter = factory(HarnessConfig::new("opencode"));
         assert_eq!(adapter.id().as_str(), "opencode");
-        assert_eq!(adapter.health().state, HealthState::Starting);
-        assert!(matches!(
-            adapter.sessions().unwrap_err(),
-            HarnessError::Unavailable(_)
-        ));
-    }
-
-    #[test]
-    fn the_dsh_descriptor_builds_the_real_adapter() {
-        let registry = HarnessRegistry::builtin();
-        let factory = registry
-            .resolve("dsh")
-            .unwrap()
-            .factory
-            .expect("the dsh adapter has a factory");
-        let mut adapter = factory(HarnessConfig::new("dsh"));
-        assert_eq!(adapter.id().as_str(), "dsh");
         assert_eq!(adapter.health().state, HealthState::Starting);
         assert!(matches!(
             adapter.sessions().unwrap_err(),
@@ -280,12 +230,12 @@ mod tests {
         ));
 
         // an app-wide harness has one instance whatever folder is asked for
-        let shared = HarnessId::new("dsh");
+        let shared = HarnessId::new("opencode-v2");
         let first = host
-            .ensure_instance(&shared, "dsh", Some(folder))
-            .expect("the dsh factory makes an instance");
+            .ensure_instance(&shared, "opencode", Some(folder))
+            .expect("the v2 factory makes an instance");
         let second = host
-            .ensure_instance(&shared, "dsh", None)
+            .ensure_instance(&shared, "opencode", None)
             .expect("the app-wide key ignores the folder");
         assert!(std::sync::Arc::ptr_eq(&first, &second));
         assert!(host.contains_at(&shared, None));
@@ -386,7 +336,6 @@ mod tests {
     fn instance_keys_follow_the_descriptor_scope() {
         let registry = HarnessRegistry::builtin();
         let workspace = HarnessId::new("opencode");
-        let shared = HarnessId::new("dsh");
         let attached = HarnessId::new("opencode-v2");
 
         // a per-workspace harness is keyed by its folder
@@ -395,11 +344,13 @@ mod tests {
             "/tmp/repo"
         );
         // an app-wide one is keyed by its id, whatever folder it is asked for
-        assert_eq!(registry.instance_key(&shared, Some("/tmp/repo")), "dsh");
+        assert_eq!(
+            registry.instance_key(&attached, Some("/tmp/repo")),
+            "opencode-v2"
+        );
         assert_eq!(registry.instance_key(&attached, None), "opencode-v2");
 
         // and a net key resolves back to the harness it names
-        assert_eq!(registry.harness_for_key("dsh"), Some(shared));
         assert_eq!(registry.harness_for_key("opencode-v2"), Some(attached));
         assert_eq!(registry.harness_for_key("/tmp/repo"), Some(workspace));
     }
@@ -408,16 +359,13 @@ mod tests {
     fn scope_and_connection_predicates_come_from_the_descriptors() {
         let registry = HarnessRegistry::builtin();
         let workspace = HarnessId::new("opencode");
-        let shared = HarnessId::new("dsh");
         let attached = HarnessId::new("opencode-v2");
 
         assert!(registry.is_workspace_scope(&workspace));
         assert!(!registry.is_app_scope(&workspace));
-        assert!(registry.is_shared_server(&shared));
-        assert!(!registry.is_shared_server(&attached));
+        assert!(registry.is_app_scope(&attached));
         assert!(registry.is_attached(&attached));
-        assert!(!registry.is_attached(&shared));
-        assert_eq!(registry.shared_server_id(), Some(shared));
+        assert!(!registry.is_attached(&workspace));
         assert_eq!(registry.workspace_id(), Some(workspace));
         assert_eq!(registry.attached_id(), Some(attached.clone()));
         assert_eq!(registry.label_for(&attached), "opencode v2");

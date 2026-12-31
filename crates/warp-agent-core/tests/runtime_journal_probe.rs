@@ -3230,7 +3230,6 @@ async fn duplicate_child_records_are_diagnosed_and_one_copy_is_kept() {
         directory: Some(directory.clone()),
         reattach: HarnessReattach {
             base_url: "http://127.0.0.1:4567".into(),
-            token: None,
             identity: ManagedChildIdentity {
                 pid: 4242,
                 start_time: 7,

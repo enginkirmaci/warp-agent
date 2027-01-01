@@ -119,8 +119,10 @@ requests/answers and unsolicited pushes.
   back on as one batch in `RuntimeService::set_mcp_enabled`. It reuses
   `mcp_servers`/`disconnect_mcp`/`connect_mcp` (`enabled: false` disconnects
   non-disabled servers and rolls back its own changes on failure;
-  `enabled: true` reconnects currently disabled ones) and answers `{ok,
-  servers, changed}`. It touches no config file and never calls
+  `enabled: true` reconnects what that took down and leaves a server the person
+  switched off alone; without such a record, which lives as long as the host,
+  it reconnects every disabled one) and answers `{ok, servers, changed}`. The
+  GUI's MCP toggles use it too. It touches no config file and never calls
   `settings-set`. Adapters without runtime MCP management fail with
   `unsupported:`. For App-scoped multi-location `opencode-v2`,
   `Harness::set_mcp_location` scopes `mcp_servers`/`connect_mcp`/
@@ -136,12 +138,14 @@ requests/answers and unsolicited pushes.
   gets `gui-already-attached` and the live GUI gets a `focus` push.
   `gui-call`/`gui-reply` proxy `open-workspace`/`new-chat`/`open-session` with
   bounded waits; without a GUI they answer `gui-required:`, and a mid-call
-  disconnect answers `gui-disconnected:`. `open-session` (required `session`)
-  reveals an existing session as a focused live tile in the GUI without
-  changing its runtime ownership or adopting it: a revealed external (Flow)
+  disconnect answers `gui-disconnected:`. `open-session` (required `session`;
+  an unknown or hidden one is `not-found:`) reveals an existing session as a
+  focused live tile in the GUI without changing its runtime ownership or
+  adopting it. A runtime-owned one opens as an ordinary chat. Otherwise: a revealed external (Flow)
   session stays out of the sidebar and `ui.json` `open_sessions` restore while
   its live harness events reach the open tile, and the tile is passive (no GUI
-  auto-retry, queue drain or turn-finished alert). Closing the GUI connection
+  auto-retry, queue drain or turn-finished alert, and no composer) until it is
+  closed. Closing the GUI connection
   detaches it and never stops the runtime.
 - Pending asks: `asks` (and `status.asks`, refreshed by status pushes) expose
   pending permissions/questions plus the runtime auto-allow policy; `ask`
@@ -256,6 +260,12 @@ spawns or reaps a harness child, and no store code parses a harness format.
   and leave settlement to probes/SSE instead of failing a possibly-running turn;
   `interrupt` bumps `send_epochs` on every attempt and `run_command` guards
   errors by epoch.
+- Only sending (a prompt, a command, the session created for one, a resumed run)
+  or an explicit Start may run `opencode service start` (ADR-0017). Every other
+  path attaches: `Harness::start_attached`, `StartIntent` in
+  `runtime/service.rs`, `sends_a_prompt` in the adapter.
+- A harness error without a session is a warning and settles no run; a dead
+  server is reported by `Exited`/`Disconnected`.
 - opencode v2 stream loss is not service death: the pump emits `Reconnecting`
   and only reports `Disconnected` (which fails the runs) once, after
   `RECONNECT_MAX_ATTEMPTS` failed attaches. After a reattach `catch_up` re-reads
@@ -269,6 +279,10 @@ spawns or reaps a harness child, and no store code parses a harness format.
   `session.status`/`session.idle` carry it. One text
   (`store::notes::STEP_NOTE`) and one `tile_note_once`, or the drawer and the
   remover disagree and the line stays forever.
+- Streamed text travels as whole `PartSnapshot`s today; the instance pump
+  (`coalesce_text`) keeps only the newest version of each block per 50 ms and
+  never lets another event overtake one. The delta path below is the store's
+  contract for an adapter that sends tails.
 - A live part's first frame is the whole text; after that the tail travels as
   `message.part.delta` with the length the row must reach. The store appends
   and **refuses a delta whose length does not fit** (a transcript fetched

@@ -131,7 +131,7 @@ entries, 8 KiB per entry and 128 KiB total.
 
 The warp-agent door is a token-authenticated NDJSON server on `127.0.0.1`,
 owned by the CLI host, at protocol 4. Warp Station and warp-flow are clients;
-`open-workspace` and `new-chat` require an attached Warp Agent window and
+`open-workspace`, `new-chat` and `open-session` require an attached Warp Agent window and
 otherwise answer `gui-required:`. Changing its commands, fields, file names or
 location is a cross-app contract change: update the contract in
 [warp-suite's README](https://github.com/enginkirmaci/warp-suite#cross-app-contracts)

@@ -109,8 +109,8 @@ apps.
 
 - Add a `prompt_optimizer` section to `AppSettings` (runtime-owned
   `settings.json`): the optimizer harness id and optional optimizer model key.
-  Defaults: the app's default harness and no explicit model (the harness
-  default).
+  Defaults: the app's default harness and no model, which keeps the wand
+  disabled until one is selected.
 - Add a **Prompt optimizer** section to Warp Agent Settings with:
   - an **Enabled** master switch (default on): when off, the composer hides
     the wand; when on, the composer shows it (disabled until a model is

@@ -2053,6 +2053,9 @@ fn relaunch_restores_saved_open_chats_and_recovered_results(cx: &mut TestAppCont
     wait_attached(&events_rx);
     let sender = runtime.sender();
     let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    store.update(cx, |store, cx| {
+        store.restore_previous_session(cx);
+    });
     pump(cx, &store, &events_rx, |store| {
         store
             .workspaces
@@ -2745,6 +2748,36 @@ fn open_session_gui_call_reveals_external_flow_session_as_live_tile(cx: &mut Tes
             .count()),
         1
     );
+
+    // Only its owner prompts it: Enter here sends nothing and keeps the text.
+    store.update(cx, |store, cx| {
+        assert!(store.is_watched_session(Some("s-flow")));
+        store.tile_by_key_mut(&tile_key).unwrap().input = "hi".into();
+        store.send_from_tile(&tile_key, cx);
+        assert_eq!(store.tile_by_key(&tile_key).unwrap().input, "hi");
+    });
+    assert_eq!(door.request_count("run-prompt"), 0);
+
+    // Our own chat opened the same way stays an ordinary chat.
+    door.push_gui_call("gui-open-own", "open-session", json!({"session": "s-1"}));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_for_session("s-1").is_some()
+    });
+    store.update(cx, |store, cx| {
+        assert!(!store.is_watched_session(Some("s-1")));
+        store.save_state();
+        assert!(
+            store
+                .ui
+                .workspaces
+                .iter()
+                .any(|ws| ws.open_sessions == ["s-1"]),
+            "it is remembered for the next launch"
+        );
+        // A closed debug tile ends the watching.
+        store.close_tile(&tile_key, cx);
+        assert!(!store.is_watched_session(Some("s-flow")));
+    });
     store.update(cx, |store, _| store.shutdown());
 }
 

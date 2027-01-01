@@ -164,7 +164,8 @@ not duplicate the retry/detached-spawn logic.
   run-prompt/cancel/auto-answer is sent on Flow's behalf.
 - **Gates/engine:** existing question/approval, pause/resume, retry, held-result
   and dry-run tests remain unchanged and green; no CLI auto-allow is applied to
-  Flow-owned gates.
+  Flow-owned gates (harness permission asks follow the host's auto-allow
+  setting).
 - **UI copy:** waiting/error texts and titlebar launch behavior update; no
   test opens a GUI window.
 - **Regression:** app host, warp-flow-cli and workflow editor catalog all work
@@ -177,8 +178,8 @@ not duplicate the retry/detached-spawn logic.
   keep Flow sessions external/client-owned; keep all workflow gates and retry
   semantics; use scratch homes/fake CLI.
 - **Ask first:** changing Flow's error taxonomy after session creation, adding
-  reconnection/resume to Flow steps, adding auto-approval or auto-allow to
-  Flow-owned sessions, changing the Flow sheet protocol, or changing how a
+  reconnection/resume to Flow steps, adding auto-approval to
+  Flow's own gates, changing the Flow sheet protocol, or changing how a
   run starts.
 - **Never:** launch the GUI for a run; auto-continue Flow's harness sessions;
   send run-prompt/open-workspace/new-chat for Flow steps; auto-answer Flow

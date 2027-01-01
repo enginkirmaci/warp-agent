@@ -1738,8 +1738,8 @@ fn run_state(run: &str, state: &str, workspace: &str) -> Value {
 fn files_that_outgrow_one_message_are_skipped_with_a_note(cx: &mut TestAppContext) {
     let (_probe, store, _alpha, key) = attach_alpha(cx, "store-big-paste");
     store.update(cx, |store, cx| {
-        store.attach_image(&key, vec![0; 3 * 1024 * 1024], cx);
-        store.attach_image(&key, vec![0; 3 * 1024 * 1024], cx);
+        store.attach_image(&key, "image/png", vec![0; 3 * 1024 * 1024], cx);
+        store.attach_image(&key, "image/png", vec![0; 3 * 1024 * 1024], cx);
         store.attach_file(&key, "a.txt".into(), "text/plain".into(), vec![0; 9], cx);
         let tile = store.tile_by_key_mut(&key).unwrap();
         let names: Vec<_> = tile
@@ -1915,4 +1915,216 @@ fn missed_events_are_caught_up_from_the_transcript(cx: &mut TestAppContext) {
     store.read_with(cx, |store, _| {
         assert_eq!(answers(store), ["the missed answer"]);
     });
+}
+
+fn deletes(probe: &RuntimeProbe) -> Vec<String> {
+    probe
+        .door
+        .requests()
+        .iter()
+        .filter(|frame| frame["cmd"] == "harness" && frame["method"] == "delete")
+        .map(|frame| {
+            frame["params"]["session"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Removing a folder stops and deletes its own chats, never another app's, and
+/// the folder stays gone while the host still reports its record.
+#[gpui::test]
+fn removing_a_folder_deletes_its_chats_and_keeps_it_away(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-remove-folder");
+    let (alpha, beta) = (dir(&probe, "alpha"), dir(&probe, "beta"));
+    let mut external = session("s-flow", "Flow step");
+    external["ownership"] = json!("external");
+    let listed = json!([
+        workspace(
+            &alpha,
+            "alpha",
+            json!([
+                session("s-busy", "Busy"),
+                session("s-pin", "Pinned"),
+                external
+            ])
+        ),
+        workspace(&beta, "beta", json!([session("s-beta", "Beta")])),
+    ]);
+    probe.door.set_workspaces(listed.clone());
+    let store = probe.attach(cx);
+    store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-busy", "Busy", Vec::new(), true, cx);
+        store.toggle_pin("s-pin", cx);
+        store.select_workspace(&alpha, cx);
+        store.new_chat(cx);
+        assert_eq!(store.workspace_removal(&alpha), (2, 1, 1));
+        store.remove_workspace(&alpha, cx);
+        assert!(store.open_tiles.is_empty(), "its chats and drafts close");
+    });
+    probe.wait_until(cx, &store, "both chats are deleted", |_| {
+        deletes(&probe).len() == 2
+    });
+    assert_eq!(deletes(&probe), ["s-busy", "s-pin"]);
+    let requests = probe.door.requests();
+    let at = |method: &str| {
+        requests
+            .iter()
+            .position(|frame| frame["method"] == method)
+            .expect("request")
+    };
+    assert!(at("interrupt") < at("delete"), "the agent stops first");
+
+    // The host still names the folder, for the other app's session in it.
+    let mut again: Vec<Value> = serde_json::from_value(listed).unwrap();
+    again[1]["sessions"][0]["title"] = json!("Beta again");
+    probe.push(cx, &store, status_event(again));
+    probe.wait_until(cx, &store, "the snapshot lands", |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|ws| ws.chats.iter().any(|chat| chat.title == "Beta again"))
+    });
+    store.read_with(cx, |store, _| {
+        assert!(store.workspaces.iter().all(|ws| ws.folder_path() != alpha));
+    });
+    // A new chat another client started there brings it back.
+    probe.push(
+        cx,
+        &store,
+        status_event(vec![workspace(
+            &alpha,
+            "alpha",
+            json!([session("s-new", "New")]),
+        )]),
+    );
+    probe.wait_until(cx, &store, "the folder is back", |store| {
+        store.workspaces.iter().any(|ws| ws.folder_path() == alpha)
+    });
+}
+
+/// A chat that could not be deleted is not hidden with its folder.
+#[gpui::test]
+fn a_failed_delete_brings_the_folder_back(cx: &mut TestAppContext) {
+    let (probe, store, alpha, _) = attach_alpha(cx, "store-remove-fails");
+    probe.door.fail_harness("delete", "unavailable: no");
+    store.update(cx, |store, cx| store.remove_workspace(&alpha, cx));
+    store.read_with(cx, |store, _| {
+        assert!(store.workspaces.iter().all(|ws| ws.folder_path() != alpha));
+    });
+    probe.wait_until(cx, &store, "the folder is listed again", |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|ws| ws.folder_path() == alpha && ws.state.sessions == ["s-alpha"])
+    });
+}
+
+/// A draft runs where it was opened, whatever the sidebar shows when it is
+/// sent.
+#[gpui::test]
+fn a_draft_keeps_the_folder_it_was_opened_in(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-draft-folder");
+    let (alpha, beta) = (dir(&probe, "alpha"), dir(&probe, "beta"));
+    probe.door.set_workspaces(json!([
+        workspace(&alpha, "alpha", json!([])),
+        workspace(&beta, "beta", json!([])),
+    ]));
+    let store = probe.attach(cx);
+    let key = store.update(cx, |store, cx| {
+        store.new_chat_for_workspace(&alpha, cx);
+        let key = store.focused_tile_key().expect("draft");
+        store.select_workspace(&beta, cx);
+        assert_eq!(store.tile_ws_key(&key).as_deref(), Some(alpha.as_str()));
+        key
+    });
+    send(cx, &store, &key, "run here");
+    probe.wait_until(cx, &store, "the prompt is sent", |_| {
+        !run_prompts(&probe).is_empty()
+    });
+    assert_eq!(run_prompts(&probe)[0]["workspace"], alpha);
+}
+
+/// The last launch's chats wait for Restore; every status push and a chat the
+/// person opens meanwhile leave the question standing.
+#[gpui::test]
+fn saved_chats_open_only_when_asked_for(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-restore-asks");
+    let alpha = dir(&probe, "alpha");
+    let listed = workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-one", "One"), session("s-two", "Two")]),
+    );
+    probe.door.set_workspaces(json!([listed.clone()]));
+    std::fs::create_dir_all(probe.agent_dir()).unwrap();
+    std::fs::write(
+        probe.ui_path(),
+        json!({"schema_version": 1, "workspaces": [{"path": alpha,
+            "sessions": ["s-one", "s-two"], "open_sessions": ["s-one", "s-two"]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let store = probe.attach(cx);
+    probe.push(cx, &store, status_event(vec![listed]));
+    store.update(cx, |store, cx| {
+        assert!(store.open_tiles.is_empty());
+        assert!(store.show_restore_prompt);
+        store.select_session("s-one", cx);
+    });
+    probe.wait_until(cx, &store, "the picked chat opens", |store| {
+        store.tile_for_session("s-one").is_some()
+    });
+    store.update(cx, |store, cx| {
+        assert!(store.show_restore_prompt);
+        assert_eq!(store.restore_prompt_text, "1 chat was open last time");
+        store.restore_previous_session(cx);
+    });
+    probe.wait_until(cx, &store, "the other one opens", |store| {
+        store.tile_for_session("s-two").is_some()
+    });
+    assert!(!store.read_with(cx, |store, _| store.show_restore_prompt));
+}
+
+/// A Flow step's permission that auto-allow leaves alone is reachable, and
+/// opening it shows the card.
+#[gpui::test]
+fn another_apps_waiting_permission_can_be_opened(cx: &mut TestAppContext) {
+    let probe = RuntimeProbe::begin("store-external-ask");
+    let alpha = dir(&probe, "alpha");
+    let mut external = session("s-flow", "Flow step");
+    external["ownership"] = json!("external");
+    probe
+        .door
+        .set_workspaces(json!([workspace(&alpha, "alpha", json!([external]))]));
+    let store = probe.attach(cx);
+    probe.wait_until(cx, &store, "the folder is listed", |store| {
+        store.workspaces.iter().any(|ws| ws.folder_path() == alpha)
+    });
+    let ask = |id: &str, countdown: Value| {
+        json!({"event": "ask", "action": "asked", "ask": {
+            "id": id, "kind": "permission", "harness": "opencode", "directory": alpha,
+            "session": "s-flow", "owner_session": "s-flow", "auto_countdown": countdown,
+            "request": {"kind": "permission", "action": "bash", "resources": ["ls"]}}})
+    };
+    probe.push(cx, &store, ask("p-auto", json!(9)));
+    assert!(store.read_with(cx, |store, _| store.waiting_external_sessions().is_empty()));
+    probe.push(cx, &store, ask("p-manual", Value::Null));
+    probe.wait_until(cx, &store, "the ask lands", |store| {
+        !store.waiting_external_sessions().is_empty()
+    });
+    assert_eq!(
+        store.read_with(cx, |store, _| store.waiting_external_sessions()),
+        [("s-flow".to_string(), "Flow step".to_string())]
+    );
+    store.update(cx, |store, cx| store.open_external_session("s-flow", cx));
+    probe.wait_until(cx, &store, "the card is on its tile", |store| {
+        store.tile_for_session("s-flow").is_some_and(|tile| {
+            tile.items
+                .iter()
+                .any(|item| matches!(item.as_ref(), ChatItem::Permission(p) if p.id == "p-manual"))
+        })
+    });
+    assert!(store.read_with(cx, |store, _| store.waiting_external_sessions().is_empty()));
 }

@@ -1653,7 +1653,7 @@ async fn stop_harness_settles_a_running_turn_without_hanging() {
 }
 
 #[tokio::test]
-async fn harness_death_and_server_errors_settle_active_runs() {
+async fn harness_death_settles_active_runs() {
     let cases = [
         ("exited", HarnessEvent::Exited, "exited"),
         (
@@ -1662,15 +1662,6 @@ async fn harness_death_and_server_errors_settle_active_runs() {
                 reason: Some("stream closed".into()),
             },
             "stream closed",
-        ),
-        (
-            "server-error",
-            HarnessEvent::Error {
-                session: None,
-                message: "server died".into(),
-                retryable: false,
-            },
-            "server died",
         ),
     ];
     for (tag, event, expected) in cases {
@@ -1707,6 +1698,54 @@ async fn harness_death_and_server_errors_settle_active_runs() {
         assert!(error.contains(expected), "{tag}: {error}");
         service.shutdown().await.expect("shutdown");
     }
+}
+
+/// An error that names no session (a broken SKILL.md) is a warning: the turns
+/// around it go on and end by their own events.
+#[tokio::test]
+async fn an_error_without_a_session_leaves_runs_alone() {
+    let directory = workspace_dir("sessionless-error");
+    let (registry, workspace) = workspace_registry();
+    let service = RuntimeService::with_paths(registry, scratch_paths());
+    let fake = FakeHarness::new(WORKSPACE)
+        .scoped(directory.clone())
+        .seed_session(summary("s-warned", "Warned chat", Some(&directory)));
+    let sender = fake.event_sender();
+    let records = FakeRecords::new(&fake);
+    service
+        .register_instance(Box::new(fake))
+        .expect("workspace fake registers");
+    let events = service.subscribe();
+    let submitted = service
+        .submit_prompt(RunPromptRequest::new(
+            workspace,
+            Some(directory.clone()),
+            prompt("live", ModelChoice::default()),
+        ))
+        .await
+        .expect("run accepted");
+    wait_until(|| records.prompt_calls().len() == 1).await;
+    sender
+        .try_send(HarnessEvent::Error {
+            session: None,
+            message: "bad SKILL.md".into(),
+            retryable: false,
+        })
+        .expect("error is queued");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !matches!(
+            events.recv().await.expect("event"),
+            RuntimeEvent::Harness {
+                event: HarnessEvent::Error { session: None, .. },
+                ..
+            }
+        ) {}
+    })
+    .await
+    .expect("the warning is published");
+    let run = service.get_run(&submitted.id).await.expect("run");
+    assert!(!run.is_terminal(), "{run:?}");
+    service.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]

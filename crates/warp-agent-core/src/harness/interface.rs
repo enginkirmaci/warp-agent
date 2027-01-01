@@ -36,6 +36,19 @@ pub trait Harness: Send + Sync {
     /// Start the managed process or attach to the shared service.
     fn start(&mut self) -> Result<(), HarnessError>;
 
+    /// Start without waking a shared service its owner stopped: an operation
+    /// that only reads must not bring one back. A managed child is this host's
+    /// own, so by default there is nothing to hold back.
+    fn start_attached(&mut self) -> Result<(), HarnessError> {
+        self.start()
+    }
+
+    /// An explicit Start of an instance that is already tracked: an attached
+    /// adapter checks its service and may start it again.
+    fn revive(&mut self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+
     /// Stop the managed process, or disconnect from the attached service.
     fn stop(&mut self) -> Result<(), HarnessError>;
 

@@ -1284,7 +1284,27 @@ async fn open_session_command(
     caller_id: u64,
     request: &Value,
 ) -> Result<Value, String> {
-    required_string(request, "session")?;
+    let session = SessionId::new(required_string(request, "session")?);
+    let harness = optional_string(request, "harness")?.map(HarnessId::new);
+    // The window could only answer "ok" and then fail to read it.
+    let known = shared
+        .runtime
+        .list_sessions()
+        .await
+        .map_err(door_error)?
+        .iter()
+        .any(|record| {
+            record.id == session
+                && harness
+                    .as_ref()
+                    .is_none_or(|harness| record.harness == *harness)
+                && !shared
+                    .runtime
+                    .is_session_hidden(&record.harness, &record.id)
+        });
+    if !known && gui_attached(shared) {
+        return Err(format!("not-found: session {session}"));
+    }
     proxy_ui_command(shared, caller_id, protocol::CMD_OPEN_SESSION, request).await
 }
 

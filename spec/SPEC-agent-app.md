@@ -102,12 +102,23 @@ rode the agent net thread.
   drawing standalone rows. Sending consumes the composer copies; a rejected
   send returns them to the composer.
 - **Draft slash commands and catalog sessions:** a draft's slash command or
-  slash-command catalog refresh that needs a session creates one through
-  `harness create` with `"ownership": "runtime"` and a draft title, adopts the
-  returned session into the tile, then executes the pending command or refresh
-  on that session. Without the runtime ownership flag the session would be
-  external and never promptable from the GUI. Normal `harness create` calls for
-  other clients keep the default external ownership.
+  skill is an ordinary first send: `run-prompt` with the `command`/`skill`
+  field, so it has a durable run. Only a catalog refresh that needs a session
+  creates one first, through `harness create` with `"ownership": "runtime"`
+  and a draft title, and adopts it into the tile. Without the runtime ownership
+  flag the session would be external and never promptable from the GUI. Normal
+  `harness create` calls for other clients keep the default external ownership.
+- **Draft folder:** a draft runs in the folder it was opened in, whatever the
+  sidebar selects before it is sent.
+- **Launch:** the chats that were open last time are not reopened by
+  themselves. A strip names how many there are until Restore or Ignore is
+  pressed.
+- **Remove workspace:** the confirm click names how many chats (pinned and
+  working ones counted) it deletes for good. Working agents are stopped first.
+  Another app's sessions in the folder and the folder on disk are not touched.
+  The folder stays out of the sidebar (`ui.json` `removed_workspaces`) until it
+  is opened again or a chat turns up in it, which includes one whose delete
+  failed.
 - **Sessions/workspaces:** the runtime snapshot/list is authoritative; the GUI
   renders runtime-owned sessions and workspaces and may still open unmanaged
   backend sessions for compatibility. A runtime-owned prompt into an unmanaged
@@ -269,7 +280,7 @@ have no replacement.
   follow-ups use the runtime-owned path; no duplicate session/tile when the
   session appears; streamed text/tool/permission/question events reconstruct
   the existing UI; model refresh, agent presets and sessions load via protocol 4;
-  draft slash commands create a runtime-owned session and execute on it.
+  draft slash commands send `run-prompt` with their command field.
 - **Settings/permissions:** each settings save path sends `settings-set` and
   applies the returned snapshot; failure surfaces; auto-allow cards/countdowns
   reflect runtime events only; no UI auto-answer; question cards wait and

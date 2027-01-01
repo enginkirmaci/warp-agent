@@ -555,6 +555,13 @@ pub struct Store {
     /// Saved open chats this launch has not tiled yet. They stay saved: the
     /// grid being empty so far is not the person having closed them.
     unrestored_sessions: HashSet<String>,
+    /// Restore was pressed: the last launch's chats open as they turn up.
+    restore_accepted: bool,
+    /// Chats a removed workspace is deleting. They stay out of every snapshot
+    /// unless their delete fails.
+    removing_sessions: HashSet<String>,
+    /// The MCP master switch as the running servers last saw it.
+    mcp_master_applied: bool,
     /// Chats whose current turn reported an error nothing will retry.
     failed_turns: HashSet<String>,
     /// Sessions whose queue an explicit plain Stop parked. Only an explicit
@@ -759,6 +766,12 @@ struct PendingPromptOptimize {
 /// One asynchronous protocol-4 result delivered back to the GPUI store.
 #[allow(clippy::large_enum_variant)]
 enum RuntimeOutcome {
+    /// A removed workspace's chats were deleted; the ones that were not.
+    WorkspaceChatsDeleted {
+        path: String,
+        deleted: Vec<String>,
+        failed: Vec<(String, String)>,
+    },
     /// An open chat's transcript, re-read after events were missed.
     TranscriptRefresh {
         session_id: String,
@@ -1023,6 +1036,9 @@ impl Store {
             runtime_refresh_due: false,
             runtime_resync_scheduled: false,
             unrestored_sessions: HashSet::new(),
+            restore_accepted: false,
+            removing_sessions: HashSet::new(),
+            mcp_master_applied: settings.mcp_disabled,
             failed_turns: HashSet::new(),
             drain_parked_by_session: HashSet::new(),
             steer_requested_by_session: HashSet::new(),
@@ -1110,18 +1126,6 @@ impl Store {
         for ws in &mut store.ui.workspaces {
             ws.open_sessions.retain(|id| ws.sessions.contains(id));
         }
-        let pending_tiles: usize = store
-            .ui
-            .workspaces
-            .iter()
-            .map(|w| w.open_sessions.len())
-            .sum();
-        store.restore_prompt_text = if pending_tiles == 1 {
-            "1 chat was open last time".into()
-        } else {
-            format!("{pending_tiles} chats were open last time")
-        };
-        store.show_restore_prompt = pending_tiles > 0;
         store.unrestored_sessions = store
             .ui
             .workspaces
@@ -1260,6 +1264,18 @@ impl Store {
         // persist_tiles (and most mutations) write the runtime WorkspaceItems;
         // ui.workspaces is the mirror that actually gets serialized, so copy
         // the persisted fields back before saving
+        // a folder the host named is kept like one opened here, or its star and
+        // open chats would not survive a relaunch
+        for item in &self.workspaces {
+            if !self
+                .ui
+                .workspaces
+                .iter()
+                .any(|ws| ws.path == item.folder_path())
+            {
+                self.ui.workspaces.push(item.state.clone());
+            }
+        }
         for ws in &mut self.ui.workspaces {
             if let Some(item) = self.workspaces.iter().find(|i| i.folder_path() == ws.path) {
                 ws.sessions = item.state.sessions.clone();
@@ -1540,13 +1556,11 @@ impl Store {
         self.tile_by_key(tile_key)
             .and_then(|t| t.session_id.clone())
             .and_then(|sid| self.workspace_by_session.get(&sid).cloned())
-            .or_else(|| self.selected_workspace.clone())
+            .or_else(|| self.draft_parent_workspace(tile_key))
     }
 
-    /// The workspace an unsent draft will create its session on: the
-    /// selected one, unless the draft belongs to a background door run —
-    /// that run's own workspace, so a hidden send never rides the user's
-    /// selection.
+    /// The workspace an unsent draft will create its session on: its
+    /// worktree once there is one, else the folder it was opened in.
     fn draft_workspace(&self, tile_key: &str) -> Option<String> {
         self.tile_by_key(tile_key)
             .and_then(|tile| tile.worktree.as_ref())
@@ -1555,9 +1569,12 @@ impl Store {
     }
 
     /// The workspace a draft is filed under, before any worktree exists: the
-    /// selected one, unless the draft belongs to a background door run.
-    fn draft_parent_workspace(&self, _tile_key: &str) -> Option<String> {
-        self.selected_workspace.clone()
+    /// one it was opened in. The selection answers only for a draft older than
+    /// any selection.
+    fn draft_parent_workspace(&self, tile_key: &str) -> Option<String> {
+        self.tile_by_key(tile_key)
+            .and_then(|tile| tile.workspace.clone())
+            .or_else(|| self.selected_workspace.clone())
     }
 
     /// What the composer's worktree toggle and restore affordance read for a
@@ -1794,7 +1811,7 @@ impl Store {
         } else {
             self.mcp_disabled.remove(&ws_key);
         }
-        self.runtime_mcp_toggle(&ws_key, &harness, names, disabling);
+        self.runtime_mcp_toggle(&ws_key, &harness, disabling);
         tracing::info!(
             "mcp {} for {ws_key}",
             if disabling { "disabled" } else { "enabled" }
@@ -2492,9 +2509,8 @@ impl Store {
                 .and_then(|worktree| worktree.folder.as_deref())
                 .and_then(|folder| self.workspace_name_of_folder(folder))
                 .or_else(|| {
-                    self.selected_workspace
-                        .as_deref()
-                        .and_then(|folder| self.workspace_name_of_folder(folder))
+                    self.draft_parent_workspace(tile_key)
+                        .and_then(|folder| self.workspace_name_of_folder(&folder))
                 })
                 .unwrap_or_default(),
         }
@@ -2523,7 +2539,7 @@ impl Store {
                 .worktree
                 .as_ref()
                 .and_then(|worktree| worktree.folder.clone())
-                .or_else(|| self.selected_workspace.clone())?,
+                .or_else(|| self.draft_parent_workspace(tile_key))?,
         };
         self.branch_by_folder.get(&folder).cloned()
     }
@@ -2682,6 +2698,9 @@ impl Store {
             path: normalized.clone(),
             ..Default::default()
         };
+        self.ui
+            .removed_workspaces
+            .retain(|path| *path != normalized);
         self.ui.workspaces.push(state.clone());
         let item = WorkspaceItem::new(state, &self.ui.favorites);
         self.workspaces.push(item);
@@ -2693,6 +2712,27 @@ impl Store {
         true
     }
 
+    /// What removing a folder deletes: its chats, the pinned and the running
+    /// ones among them. Another app's sessions are not listed and never counted.
+    pub fn workspace_removal(&self, path: &str) -> (usize, usize, usize) {
+        let sessions = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.folder_path() == path)
+            .map(|workspace| workspace.state.sessions.as_slice())
+            .unwrap_or_default();
+        (
+            sessions.len(),
+            sessions
+                .iter()
+                .filter(|id| self.ui.pins.contains_key(*id))
+                .count(),
+            sessions.iter().filter(|id| self.is_busy(id)).count(),
+        )
+    }
+
+    /// Removes a folder from the sidebar and deletes its chats for good,
+    /// stopping the ones still working. The folder on disk is not touched.
     pub fn remove_workspace(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(index) = self.workspaces.iter().position(|w| w.folder_path() == path) else {
             return;
@@ -2703,10 +2743,13 @@ impl Store {
                 return; // built in, always there
             }
         }
+        let session_ids: Vec<String> = self.workspaces[index].state.sessions.clone();
+        if !self.runtime_delete_workspace_chats(path, &session_ids, cx) {
+            return;
+        }
         let was_selected = self.selected_workspace.as_deref() == Some(path);
         self.runtimes.remove(path);
         self.drop_subagent_rows(path);
-        let session_ids: Vec<String> = self.workspaces[index].state.sessions.clone();
         for sid in &session_ids {
             self.set_running(Some(sid), false);
         }
@@ -2724,18 +2767,22 @@ impl Store {
         let tiles_to_remove: Vec<String> = self
             .open_tiles
             .iter()
-            .filter(|t| {
-                t.session_id
-                    .as_ref()
-                    .map(|sid| session_ids.contains(sid))
-                    .unwrap_or(false)
+            .filter(|t| match &t.session_id {
+                Some(sid) => session_ids.contains(sid),
+                None => t.workspace.as_deref() == Some(path),
             })
             .map(|t| t.key.clone())
             .collect();
         for key in tiles_to_remove {
             self.detach_tile(&key, cx);
         }
+        for sid in &session_ids {
+            self.unrestored_sessions.remove(sid);
+        }
         self.ui.workspaces.retain(|w| w.path != path);
+        if !self.ui.removed_workspaces.iter().any(|gone| gone == path) {
+            self.ui.removed_workspaces.push(path.to_string());
+        }
         self.workspaces.remove(index);
         // the folder is gone; its star would sort nothing
         self.ui.favorites.remove(path);
@@ -2749,7 +2796,9 @@ impl Store {
                 self.select_workspace(&next, cx);
             }
         }
+        self.refresh_restore_prompt();
         self.save_state();
+        self.repaint(cx);
     }
 
     pub fn shutdown(&mut self) {
@@ -2838,8 +2887,16 @@ impl Store {
         false
     }
 
-    pub fn attach_image(&mut self, tile_key: &str, png: Vec<u8>, cx: &mut Context<Self>) {
-        if !self.attachment_fits(tile_key, "The pasted image", &png, cx) {
+    /// A pasted picture, sent as the format the clipboard held: a model told
+    /// "PNG" about a JPEG refuses it.
+    pub fn attach_image(
+        &mut self,
+        tile_key: &str,
+        mime: &str,
+        data: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.attachment_fits(tile_key, "The pasted image", &data, cx) {
             return;
         }
         let akey = self.next_key;
@@ -2847,9 +2904,12 @@ impl Store {
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
             let count = tile.attachments.len() + 1;
             tile.attachments.push(AttachmentItem {
-                file_name: format!("paste-{count}.png"),
-                mime: "image/png".into(),
-                data: Arc::new(png),
+                file_name: format!(
+                    "paste-{count}.{}",
+                    mime.trim_start_matches("image/").trim_end_matches("+xml")
+                ),
+                mime: mime.into(),
+                data: Arc::new(data),
                 key: akey,
             });
         }
@@ -3039,19 +3099,23 @@ impl Store {
         // mirrors it, so a settings save cannot re-enable what the composer
         // turned off
         self.apply_settings_presentation(cx);
-        // push the MCP master switch into running servers right away: disable
-        // severs every configured server, re-enabling reconnects all but the
-        // ones the user individually toggled off (best-effort, ignores 404)
-        let mcp: Vec<(String, Vec<String>)> = self
+        // push the MCP master switch into running servers when it moved:
+        // disable severs every configured server, re-enabling reconnects all
+        // but the folders toggled off here (best-effort, ignores 404). Any
+        // other setting leaves the servers alone: another client may have
+        // switched some off.
+        let moved = self.mcp_master_applied != self.settings.mcp_disabled;
+        self.mcp_master_applied = self.settings.mcp_disabled;
+        let mcp: Vec<String> = self
             .mcp_names
             .iter()
-            .filter(|(_, names)| !names.is_empty())
-            .map(|(ws_key, names)| (ws_key.clone(), names.clone()))
+            .filter(|(_, names)| moved && !names.is_empty())
+            .map(|(ws_key, _)| ws_key.clone())
             .collect();
-        for (ws_key, names) in mcp {
+        for ws_key in mcp {
             let disabled = self.settings.mcp_disabled || self.mcp_disabled.contains(&ws_key);
             let harness = self.default_workspace_harness(&ws_key);
-            self.runtime_mcp_toggle(&ws_key, &harness, names, disabled);
+            self.runtime_mcp_toggle(&ws_key, &harness, disabled);
         }
         self.save_settings(cx);
         self.save_state();

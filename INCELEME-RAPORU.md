@@ -277,7 +277,7 @@ Düzeltme: kayıtlı süreç kimliklerini kanıt olarak kullan.
 | 68 | "(default)" efor seçimi v2'de etkisiz | opencode_v2.rs:466 |
 | 69 | Çıktı vermeden başarısız olan iş geçmişte görünmüyor | opencode_v2.rs:2239 |
 | 70 | Tek kilit bütün klasörlere hizmet ediyor; takılan `opencode service` komutu hepsini bekletiyor | opencode_v2.rs:1242 |
-| 71 | Hata metninde "404" geçmesi "oturum yok" sayılıyor | opencode_v2.rs:745 |
+| 71 | Hata metninde "404" geçmesi "oturum yok" sayılıyor — **DÜZELTİLDİ** | opencode_v2.rs:745 |
 | 72 | Düşük: wand kod bloğunu bozabiliyor; `reply_form` eksik değeri boş cevap sayıyor; kaldırılan harness satırı ayar dosyasında kalıyor; harness kimlikleri kayıt dışında sabit yazılmış | prompt_optimize.rs:403, call.rs:211, persistence.rs:51, settings.rs:252 |
 
 ### Door, host, CLI
@@ -295,11 +295,11 @@ Düzeltme: kayıtlı süreç kimliklerini kanıt olarak kullan.
 ### Commit edilmemiş `open-session` değişikliği
 | # | Bulgu | Yer |
 |---|---|---|
-| 81 | Kendi sohbetin de "dış oturum" işaretleniyor; kuyruk, tekrar deneme, bitiş uyarısı ve geri yükleme kapanıyor ✔ | src/store/runtime.rs:3663 |
-| 82 | İşaret hiç kaldırılmıyor; tile kapansa da olaylar işleniyor ✔ | src/store/mod.rs:479 |
-| 83 | Gizli veya var olmayan oturum için de `ok` dönüyor | door.rs:1196 |
-| 84 | Tile "pasif" ama mesaj kutusu açık, gönderince hata veriyor | src/store/runtime.rs:3621 |
-| 85 | `SPEC-agent-ipc`, `SPEC-agent-app`, `docs/cli.md` ve README güncellenmemiş; ortak kit sabiti eklenmemiş | – |
+| 81 | Kendi sohbetin de "dış oturum" işaretleniyor; kuyruk, tekrar deneme, bitiş uyarısı ve geri yükleme kapanıyor ✔ — **DÜZELTİLDİ** | src/store/runtime.rs:3663 |
+| 82 | İşaret hiç kaldırılmıyor; tile kapansa da olaylar işleniyor ✔ — **DÜZELTİLDİ** | src/store/mod.rs:479 |
+| 83 | Gizli veya var olmayan oturum için de `ok` dönüyor — **DÜZELTİLDİ** | door.rs:1196 |
+| 84 | Tile "pasif" ama mesaj kutusu açık, gönderince hata veriyor — **DÜZELTİLDİ** | src/store/runtime.rs:3621 |
+| 85 | `SPEC-agent-ipc`, `SPEC-agent-app`, `docs/cli.md` ve README güncellenmemiş; ortak kit sabiti eklenmemiş — **DÜZELTİLDİ** | – |
 
 ### Store ve bildirimler
 | # | Bulgu | Yer |
@@ -319,37 +319,37 @@ Düzeltme: kayıtlı süreç kimliklerini kanıt olarak kullan.
 | 98 | Alt ajanlar yanlış üst sohbetin altında listelenebiliyor ✔ — **DÜZELTİLDİ** (testi yok) | src/store/runs.rs:510 |
 | 99 | Flow cevap vermezse ekran süresiz donuk kalıyor; 10 saniyelik sınır tanımlı ama kullanılmıyor ✔ — **DÜZELTİLDİ** (testi yok) | src/flow.rs:80 |
 | 100 | Dosya okuma ve `ui.json` yazma arayüz iş parçacığında; büyük dosya bırakınca pencere donuyor ✔ | src/store/mod.rs:2795, 1217 |
-| 101 | Host'tan öğrenilen klasörler kaydedilmiyor, yıldızı ve açık sohbetleri kayboluyor | src/store/runtime.rs:1395 |
+| 101 | Host'tan öğrenilen klasörler kaydedilmiyor, yıldızı ve açık sohbetleri kayboluyor — **DÜZELTİLDİ** | src/store/runtime.rs:1395 |
 | 102 | Ayar kayıtları sıra dışı dönerse yeni değişikliği geri alabiliyor | src/store/runtime.rs:168 |
 
 ### Sohbet tile'ı
 | # | Bulgu | Yer |
 |---|---|---|
 | 103 | Yazılan özel cevap, seçilen seçeneklerin yerine sessizce geçiyor ✔ — **DÜZELTİLDİ** (testi yok) | src/store/items.rs:217 |
-| 104 | Sohbet kapatılıp açılınca gizli kalan eski özel cevap gönderilebiliyor | src/store/runs.rs:57 |
+| 104 | Sohbet kapatılıp açılınca gizli kalan eski özel cevap gönderilebiliyor — **DÜZELTİLDİ** | src/store/runs.rs:57 |
 | 105 | Öneri menüsü kısa tile'da kesiliyor ve tıklamayı alta geçiriyor | src/ui/tile.rs:8182 |
 | 106 | "Jump to latest" sabit 150 px; mesaj kutusunun üstüne binebiliyor | src/ui/tile.rs:7678 |
 | 107 | Trackpad ile kaydırma model/efor seçimini hızla atlatıyor | src/ui/tile.rs:1315 |
 | 108 | Yüklenen veya yüklenemeyen sohbet, boş yeni sohbet gibi görünüyor | src/ui/tile.rs:7561 |
 | 109 | İzin ve sorular klavyeyle cevaplanamıyor | src/ui/tile.rs:3398, 3760 |
-| 110 | İkinci araç çağrısı gelince açık detaylar kapanıyor | src/ui/tile.rs:449 |
+| 110 | İkinci araç çağrısı gelince açık detaylar kapanıyor — **DÜZELTİLDİ** | src/ui/tile.rs:449 |
 | 111 | Her tuş vuruşu bütün tile'ı yeniden çiziyor | src/ui/tile.rs:8190 |
 | 112 | Düşük: çözülen soruda seçilen cevap kayboluyor ✔; yeni mesajın saati yok ✔; yapıştırılan görsel hep PNG sayılıyor ✔; detay önbelleği boşuna siliniyor; kilitli seçenekler tıklanabilir görünüyor | permissions.rs:345, runtime.rs:3944, mod.rs:2766, tile.rs:7183, 3760 |
 
 ### Pencere, sidebar, Flow ekranı
 | # | Bulgu | Yer |
 |---|---|---|
-| 113 | Ctrl+N veya sohbet açma sonrası imleç mesaj kutusuna gelmiyor | src/store/chat_flow.rs:81 |
-| 114 | Ayarlar açıkken Ctrl+N/Ctrl+W görünmeyen sohbet açıp kapatıyor | src/ui/window.rs:1389 |
-| 115 | Çöp kutusuna çift tık sohbeti kalıcı siliyor; onay durumu zaman aşımına uğramıyor | src/ui/window.rs:4216 |
+| 113 | Ctrl+N veya sohbet açma sonrası imleç mesaj kutusuna gelmiyor — **DÜZELTİLDİ** | src/store/chat_flow.rs:81 |
+| 114 | Ayarlar açıkken Ctrl+N/Ctrl+W görünmeyen sohbet açıp kapatıyor — **DÜZELTİLDİ** | src/ui/window.rs:1389 |
+| 115 | Çöp kutusuna çift tık sohbeti kalıcı siliyor; onay durumu zaman aşımına uğramıyor — **DÜZELTİLDİ** | src/ui/window.rs:4216 |
 | 116 | Sağ tık menüsü pencere dışına taşabiliyor, Escape kapatmıyor | src/ui/window.rs:1470 |
-| 117 | Yeniden adlandırmada Escape iptal etmiyor; Enter sonrası kısayollar ölüyor | src/ui/window.rs:1640 |
+| 117 | Yeniden adlandırmada Escape iptal etmiyor; Enter sonrası kısayollar ölüyor — **DÜZELTİLDİ** | src/ui/window.rs:1640 |
 | 118 | Dar pencerede Ctrl+K ve sidebar düğmesi görünür bir şey yapmıyor | src/ui/window.rs:1207 |
 | 119 | Odaklı sohbet kapanınca sidebar hâlâ onu gösteriyor | src/store/chat_flow.rs:184 |
-| 120 | Son harness'ı kapatma sessizce başarısız oluyor | src/ui/window.rs:5692 |
+| 120 | Son harness'ı kapatma sessizce başarısız oluyor — **DÜZELTİLDİ** | src/ui/window.rs:5692 |
 | 121 | Sunucu sağlığı yalnızca büyütme simgesinin rengiyle anlatılıyor | src/ui/window.rs:2263 |
 | 122 | Flow cevabına çift tık iki istek gönderiyor; durum satırı yanlış olabiliyor — **KISMEN**: çift tık düzeltildi | src/ui/flow.rs:605 |
-| 123 | Flow bağlantı hatası hep "not running" diyor | src/ui/flow.rs:399 |
+| 123 | Flow bağlantı hatası hep "not running" diyor — **DÜZELTİLDİ** | src/ui/flow.rs:399 |
 | 124 | Açılış 120 saniyeye kadar penceresiz bekleyebiliyor; hata ekranında düğme yok | src/startup.rs:26, 310 |
 | 125 | Düşük: lisans penceresi klavyeyle kapanmıyor; "need attention" sayıları uyuşmuyor; klasör adıyla arama worktree sohbetlerini gizliyor; pencere boyutu saklanmıyor; kısayol listesi istisnaları söylemiyor; çizim sırasında `hyprctl` çalışıyor | src/ui/window.rs:1567, 3034, 3343, 2263; src/lib.rs:158; src/shortcuts.rs:23 |
 
@@ -369,6 +369,18 @@ MD'ler bu noktalarda birbiriyle çelişiyor veya niyeti açık bırakıyor.
 | K6 | `mcp_set enabled:true` senin elle kapattıklarını da açsın mı? | v2'de açıyor | Yalnızca kendi kapattığını açsın |
 | K7 | Kullanıcının durdurduğu v2 servisini her istek yeniden başlatsın mı? | Başlatıyor | Yalnızca mesaj gönderme veya açık başlatma |
 | K8 | ADR-0015 kabul edilmiş halde yerinde değiştirilmiş, kural "değiştirme, yenisini yaz" diyor. | Değiştirildi | Yeni bir ADR yaz |
+
+**Verilen kararlar (2027-01-02):**
+
+- K1: Flow izinleri otomatik onaylanmaya devam etsin; otomatik onay kapalıyken görünür bir "dış izinler" alanına düşsün.
+- K2: "Remove workspace" klasörün sohbetlerini kalıcı silsin. Onay, sohbet ve sabitlenmiş sohbet sayısını yazsın; sabitlenenler de silinsin; çalışan ajan durdurulup silinsin.
+- K3: Açılışta sohbetler sorulsun; Restore'a basılınca açılsın.
+- K4: Canlı metinde önce güncellemeler yaklaşık 50 ms'de bir birleştirilsin; gerçek parça akışı sonraya.
+- K5: Taslak, açıldığı klasörde kalsın.
+- K6: Toplu MCP açma yalnızca toplu kapatmanın kapattıklarını açsın.
+- K7: Durdurulan v2 servisini yalnızca mesaj gönderme veya açık başlatma açsın.
+- K8: ADR-0015 kabul edilmiş haline dönsün, değişiklikler yeni ADR'ye yazılsın.
+- 8: Oturumu belli olmayan hata uyarı olsun, çalışan işleri düşürmesin.
 
 Yalnızca metin düzeltmesi gerekenler:
 - Taslakta slash komut akışı `SPEC-agent-app.md:104, 272` içinde eski halde.
@@ -390,7 +402,7 @@ Yalnızca metin düzeltmesi gerekenler:
 
 ## 5. Durum ve kalan sıra
 
-Düzeltilen maddeler yukarıda işaretli. İlk grup `fix/audit-findings` dalında commit edildi (`ce7ab22`); 6, 7, 20, 37, 43, 63 ve gönderim anındaki hata henüz commit edilmedi. Hiçbiri canlı uygulamada denenmedi.
+Düzeltilen maddeler yukarıda işaretli. İlk grup `fix/audit-findings` dalında commit edildi (`ce7ab22`); 6, 7, 20, 37, 43, 63 ve gönderim anındaki hata `e5f94e7` ile commit edildi. Hiçbiri canlı uygulamada denenmedi.
 
 **Testin kanıtladıkları:** 1, 3, 4, 5 (v1 kısmı), 6, 7, 9, 11, 15, 17, 20, 24, 37, 43, 63, 96, gönderim anındaki hata, Flow'da basılı Enter ve Stop'un bekleyen tekrarı iptal etmesi. Düzeltme bozulunca bu testler düşüyor.
 
@@ -411,3 +423,13 @@ Kalanlar:
 |---|---|---|---|
 | `run_prompt_is_immediate_durable_idempotent_and_queryable_across_reconnect` | 74 | 0 | Testin kendi kurulumu: sahte harness'ta ikinci iş için oturum kalmıyordu. İptal cevabı doğruydu |
 | `a_follow_up_error_without_busy_fails_the_run` | 10 | 0 | Gerçek hata: istem alındıktan hemen sonra gelen hata yok sayılıyor, iş "running" kalıyordu |
+
+### Üçüncü tur (2027-01-02, henüz commit yok)
+
+- **Kararlar uygulandı:** K1–K8 ve 8. madde. K8 için ADR-0015 kabul edilen metnine döndü; 0016 ve 0017 yazıldı.
+- **Düzeltilen maddeler:** 8, 38, 39, 71, 81–85, 101, 104, 110, 113, 114, 115, 117, 120, 123.
+- **Kısmen:** 92 (harness değişince ajan sıfırlanıyor, listeler hâlâ karışık), 112 (yapıştırılan görselin türü ve yeni mesajın saati düzeldi).
+- **Testi olmayanlar:** 92, 104, 112, 114, 115, 117, 120, 123. Gerçek pencerede de denenmediler.
+- **Sınır (K6):** Toplu MCP kapatma kaydı host'la birlikte yaşar. Host yeniden başlarsa "aç" bütün kapalı sunucuları açar.
+- **Kalan küçük maddeler:** 59, 64–68, 86, 87, 89, 94 (Edit), 95, 97, 100, 102, 105–109, 111, 116, 118, 119, 121, 122 (durum satırı), 124, 125.
+- **26** için OpenCode v1 gerekiyor. `open-session` sabiti warp-suite deposunda ayrıca eklenmeli.

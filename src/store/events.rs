@@ -204,8 +204,7 @@ impl Store {
                     self.unrestored_sessions.remove(&session_id);
                     tile.rev = Some(cx.new(|_| ()));
                     self.open_tiles.push(tile);
-                    // a tile just opened: the restore banner has served its purpose
-                    self.show_restore_prompt = false;
+                    self.refresh_restore_prompt();
                     // the tile's Agents section is built from the tree as it
                     // stands now, not as it stood when the tile was created
                     self.sync_run_rows();

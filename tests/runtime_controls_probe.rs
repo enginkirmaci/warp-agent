@@ -87,28 +87,35 @@ fn mcp_names_and_toggles_route_through_protocol_4(cx: &mut TestAppContext) {
     });
     // first click disables both configured servers through the harness route
     store.update(cx, |store, cx| store.toggle_mcp(&key, cx));
-    let offline = wait_requests(&probe, cx, &store, "mcp_disconnect", 2);
-    for name in ["github", "docs"] {
-        assert!(
-            offline.iter().any(|frame| {
-                frame["params"]["name"] == name
-                    && frame["params"]["workspace"] == folder
-                    && frame["params"]["harness"] == "opencode"
-            }),
-            "disconnect names {name}: {offline:?}"
-        );
-    }
+    let offline = wait_requests(&probe, cx, &store, "mcp_set", 1);
+    assert_eq!(offline[0]["params"]["enabled"], false);
+    assert_eq!(offline[0]["params"]["workspace"], folder);
+    assert_eq!(offline[0]["params"]["harness"], "opencode");
     assert!(store.read_with(cx, |store, _| store.mcp_disabled.contains(&folder)));
 
     // the second click reconnects them
     store.update(cx, |store, cx| store.toggle_mcp(&key, cx));
-    let online = wait_requests(&probe, cx, &store, "mcp_connect", 2);
-    assert!(
-        online
-            .iter()
-            .any(|frame| frame["params"]["name"] == "github")
-    );
+    let online = wait_requests(&probe, cx, &store, "mcp_set", 2);
+    assert_eq!(online[1]["params"]["enabled"], true);
     assert!(store.read_with(cx, |store, _| !store.mcp_disabled.contains(&folder)));
+
+    // A setting that is not about MCP says nothing to the servers; the master
+    // switch does.
+    store.update(cx, |store, cx| {
+        store.settings.reduce_motion = !store.settings.reduce_motion;
+        store.apply_saved_settings(cx);
+    });
+    assert!(
+        !probe.pump_until(cx, &store, std::time::Duration::from_millis(200), |_| {
+            harness_requests(&probe.door, "mcp_set").len() > 2
+        })
+    );
+    store.update(cx, |store, cx| {
+        store.settings.mcp_disabled = true;
+        store.apply_saved_settings(cx);
+    });
+    let master = wait_requests(&probe, cx, &store, "mcp_set", 3);
+    assert_eq!(master[2]["params"]["enabled"], false);
 }
 
 #[gpui::test]

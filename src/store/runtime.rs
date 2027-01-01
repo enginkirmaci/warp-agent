@@ -37,6 +37,15 @@ struct StatusSession {
 /// How often one unconfirmed prompt is asked about before the person is told.
 const MAX_PROMPT_RESENDS: u8 = 3;
 
+/// The clock a message the person just sent is stamped with, until the
+/// transcript brings the server's own.
+pub(super) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// A submission key no other launch can mint: process ids and counters both
 /// repeat, and a repeated key makes the runtime answer with the old run.
 pub(super) fn idempotency_key(prefix: &str, sequence: usize) -> String {
@@ -411,6 +420,11 @@ impl Store {
         }) {
             Ok(settings) => {
                 self.settings = settings;
+                if self.mcp_names.is_empty() {
+                    // no server was told anything yet: the names' arrival is
+                    // what asserts the switch
+                    self.mcp_master_applied = self.settings.mcp_disabled;
+                }
                 self.apply_settings_presentation(cx);
                 self.fonts = theme::active_tokens();
                 self.accent = theme::accent_colors();
@@ -703,6 +717,7 @@ impl Store {
                 }
                 Err(error) => {
                     self.runtime_opening_sessions.remove(&session_id);
+                    self.revealed_external_sessions.remove(&session_id);
                     self.runtime_fail(format!("chat open failed: {error}"), cx);
                 }
             },
@@ -721,6 +736,31 @@ impl Store {
                 // The chat keeps what it shows; opening it again reads it anew.
                 Err(error) => tracing::warn!("transcript refresh failed: {error}"),
             },
+            RuntimeOutcome::WorkspaceChatsDeleted {
+                path,
+                deleted,
+                failed,
+            } => {
+                for session in &deleted {
+                    self.forget_session(session, cx);
+                }
+                if let Some((_, error)) = failed.first() {
+                    for (session, _) in &failed {
+                        self.removing_sessions.remove(session);
+                    }
+                    self.announce(
+                        &format!(
+                            "{} of the chats in {path} could not be deleted, so the folder stays: {error}",
+                            failed.len()
+                        ),
+                        true,
+                        cx,
+                    );
+                    self.request_runtime_snapshots(cx);
+                }
+                self.save_state();
+                self.repaint(cx);
+            }
             RuntimeOutcome::Deleted { session_id, result } => match result {
                 Ok(_) => {
                     self.forget_session(&session_id, cx);
@@ -1479,6 +1519,10 @@ impl Store {
                 if session.get("ownership").and_then(Value::as_str) == Some("external") {
                     if let Some(id) = session.get("id").and_then(Value::as_str) {
                         self.runtime_external_sessions.insert(id.to_string());
+                        if let Some(title) = session.get("title").and_then(Value::as_str) {
+                            self.title_by_session
+                                .insert(id.to_string(), title.to_string());
+                        }
                         // A session explicitly revealed as a debug tile keeps
                         // its metadata fresh and survives status pruning,
                         // without joining the sidebar's `rows`/`chats`.
@@ -1507,6 +1551,13 @@ impl Store {
                 let Some(id) = session.get("id").and_then(Value::as_str) else {
                     continue;
                 };
+                if self.removing_sessions.contains(id) {
+                    continue;
+                }
+                // The host's word on ownership: a session of ours is an
+                // ordinary chat however it was opened.
+                self.runtime_external_sessions.remove(id);
+                self.revealed_external_sessions.remove(id);
                 let harness = session
                     .get("harness")
                     .and_then(Value::as_str)
@@ -1575,6 +1626,14 @@ impl Store {
                         .and_then(Value::as_i64)
                         .unwrap_or(0),
                 });
+            }
+            if self.ui.removed_workspaces.iter().any(|gone| gone == path) {
+                if rows.is_empty() {
+                    continue;
+                }
+                // a chat turned up in it (another client, or a delete that
+                // failed): a folder with work in it is never hidden
+                self.ui.removed_workspaces.retain(|gone| gone != path);
             }
             changes.push((path.to_string(), rows, connected));
         }
@@ -2535,7 +2594,9 @@ impl Store {
                 self.runtime_session_workspace
                     .insert(id.to_string(), directory.clone());
             }
-            if !self.workspaces.iter().any(|w| w.folder_path() == directory) {
+            if !self.workspaces.iter().any(|w| w.folder_path() == directory)
+                && !self.ui.removed_workspaces.contains(directory)
+            {
                 let state = WorkspaceState {
                     path: directory.clone(),
                     ..Default::default()
@@ -3205,7 +3266,7 @@ impl Store {
                             && !names.is_empty()
                         {
                             let harness = self.default_workspace_harness(&ws_key);
-                            self.runtime_mcp_toggle(&ws_key, &harness, names, true);
+                            self.runtime_mcp_toggle(&ws_key, &harness, true);
                         }
                         self.repaint(cx);
                     }
@@ -3446,30 +3507,18 @@ impl Store {
         &mut self,
         ws_key: &str,
         harness: &HarnessId,
-        names: Vec<String>,
         disabling: bool,
     ) {
         let Some(sender) = self.client.clone() else {
             return;
         };
-        let method = if disabling {
-            "mcp_disconnect"
-        } else {
-            "mcp_connect"
-        };
-        let params: Vec<(String, Value)> = names
-            .into_iter()
-            .map(|name| {
-                (
-                    name.clone(),
-                    json!({
-                        "harness": harness.as_str(),
-                        "workspace": ws_key,
-                        "name": name,
-                    }),
-                )
-            })
-            .collect();
+        // One batch, so the host knows which servers this switch took down and
+        // brings back those alone.
+        let params = json!({
+            "harness": harness.as_str(),
+            "workspace": ws_key,
+            "enabled": !disabling,
+        });
         let tx = self.runtime_tx.clone();
         Self::spawn_call(
             sender,
@@ -3478,12 +3527,7 @@ impl Store {
                 ws_key: ws_key.to_string(),
                 disabling,
             },
-            move |sender| {
-                for (_, params) in params {
-                    sender.harness_call(method, params).recv_blocking()?;
-                }
-                Ok(json!({"ok": true}))
-            },
+            move |sender| sender.harness_call("mcp_set", params).recv_blocking(),
         );
     }
 
@@ -3909,42 +3953,175 @@ impl Store {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "invalid: session is required".to_string())?
             .to_string();
-        if let Some(workspace) = params
-            .get("workspace")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            self.workspace_by_session
-                .insert(session.clone(), workspace.to_string());
-            self.runtime_session_workspace
-                .insert(session.clone(), workspace.to_string());
+        // One of this window's own chats opens as the ordinary chat it is: its
+        // queue, retries and alerts stay on, and the caller's hints add nothing.
+        if !self.runtime_origin_sessions.contains(&session) {
+            if let Some(workspace) = params
+                .get("workspace")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                self.workspace_by_session
+                    .insert(session.clone(), workspace.to_string());
+                self.runtime_session_workspace
+                    .insert(session.clone(), workspace.to_string());
+            }
+            if let Some(harness) = params
+                .get("harness")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                self.ui
+                    .harness_by_session
+                    .insert(session.clone(), HarnessId::new(harness));
+            }
+            if let Some(title) = params
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+            {
+                self.title_by_session
+                    .insert(session.clone(), title.to_string());
+            }
+            self.runtime_external_sessions.insert(session.clone());
+            self.revealed_external_sessions.insert(session.clone());
         }
-        if let Some(harness) = params
-            .get("harness")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            self.ui
-                .harness_by_session
-                .insert(session.clone(), HarnessId::new(harness));
-        }
-        if let Some(title) = params
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            self.title_by_session
-                .insert(session.clone(), title.to_string());
-        }
-        self.revealed_external_sessions.insert(session.clone());
         self.is_settings_open = false;
         self.is_about_open = false;
         self.runtime_open_session(&session, cx);
         let tile = self.tile_by_session.get(&session).cloned();
         self.repaint(cx);
         Ok(json!({"session": session, "tile": tile}))
+    }
+
+    /// Another app's session shown in a tile here: watched, and answered when
+    /// it asks, but prompted only by its owner.
+    pub fn is_watched_session(&self, session: Option<&str>) -> bool {
+        session.is_some_and(|session| self.revealed_external_sessions.contains(session))
+    }
+
+    /// Another app's sessions that wait for an answer nobody else gives: an
+    /// ask the runtime's auto-allow will not take, in a session no tile shows.
+    /// Each with its title.
+    pub fn waiting_external_sessions(&self) -> Vec<(String, String)> {
+        let permissions = self
+            .pending_by_session
+            .iter()
+            .filter(|(_, cards)| {
+                cards
+                    .iter()
+                    .any(|card| card.is_pending() && !card.has_auto_countdown())
+            })
+            .map(|(session, _)| session);
+        let questions = self
+            .pending_questions_by_session
+            .iter()
+            .filter(|(_, cards)| cards.iter().any(|card| card.is_pending()))
+            .map(|(session, _)| session);
+        let mut waiting: Vec<(String, String)> = permissions
+            .chain(questions)
+            .filter(|session| {
+                self.runtime_external_sessions.contains(*session)
+                    && !self.tile_by_session.contains_key(*session)
+            })
+            .map(|session| (session.clone(), self.title_for(session)))
+            .collect();
+        waiting.sort();
+        waiting.dedup();
+        waiting
+    }
+
+    /// Opens another app's waiting session as a watched tile.
+    pub fn open_external_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        self.revealed_external_sessions.insert(session.to_string());
+        self.runtime_open_session(session, cx);
+        self.repaint(cx);
+    }
+
+    /// Stops and deletes a folder's chats through the runtime, off this
+    /// thread. False, with the reason on screen, when nobody could do it.
+    pub(super) fn runtime_delete_workspace_chats(
+        &mut self,
+        path: &str,
+        sessions: &[String],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if sessions.is_empty() {
+            return true;
+        }
+        let Some(sender) = self.client.clone() else {
+            self.announce(
+                "The Warp Agent host is not connected, so this folder's chats cannot be deleted.",
+                true,
+                cx,
+            );
+            return false;
+        };
+        struct Doomed {
+            session: String,
+            run: Option<String>,
+            busy: bool,
+            params: Value,
+        }
+        let doomed: Vec<Doomed> = sessions
+            .iter()
+            .map(|session| Doomed {
+                session: session.clone(),
+                run: self
+                    .runtime_session_runs
+                    .get(session)
+                    .filter(|run| !self.run_is_terminal(run))
+                    .cloned(),
+                busy: self.is_busy(session),
+                params: json!({
+                    "harness": self.session_harness(session).as_str(),
+                    "session": session,
+                    "workspace": path,
+                }),
+            })
+            .collect();
+        for chat in &doomed {
+            self.removing_sessions.insert(chat.session.clone());
+            self.user_stopped_by_session.insert(chat.session.clone());
+        }
+        let tx = self.runtime_tx.clone();
+        let path = path.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("runtime-remove-workspace".into())
+            .spawn(move || {
+                let (mut deleted, mut failed) = (Vec::new(), Vec::new());
+                for chat in doomed {
+                    // The agent stops first: deleting the chat under a running
+                    // one would leave it working with nothing to show it.
+                    let stopped = if let Some(run) = &chat.run {
+                        stop_run(&sender, run)
+                    } else if chat.busy {
+                        sender
+                            .harness_call("interrupt", chat.params.clone())
+                            .recv_blocking()
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    match stopped.and_then(|()| {
+                        sender
+                            .harness_call("delete", chat.params)
+                            .recv_blocking()
+                            .map(|_| ())
+                    }) {
+                        Ok(()) => deleted.push(chat.session),
+                        Err(error) => failed.push((chat.session, error.to_string())),
+                    }
+                }
+                let _ = tx.send_blocking(RuntimeOutcome::WorkspaceChatsDeleted {
+                    path,
+                    deleted,
+                    failed,
+                });
+            });
+        spawned.is_ok()
     }
 
     /// Open a runtime-owned chat: fetch its transcript through the runtime
@@ -3991,6 +4168,15 @@ impl Store {
         let text = tile.input.trim().to_string();
         let tile_harness = tile.harness.clone();
         if text.is_empty() && tile.attachments.is_empty() {
+            return;
+        }
+        if self.is_watched_session(tile.session_id.as_deref()) {
+            self.tile_note_once(
+                tile_key,
+                "Another app runs this chat, so it cannot be prompted from here.",
+                cx,
+            );
+            self.repaint(cx);
             return;
         }
         if !self.harness_enabled(&tile.harness) {
@@ -4223,7 +4409,7 @@ impl Store {
                 tile.items.push(Arc::new(ChatItem::UserMessage {
                     key,
                     text: text.clone(),
-                    created_ms: 0,
+                    created_ms: now_ms(),
                     attachments: payload.attachments.clone(),
                 }));
             }
@@ -4557,6 +4743,24 @@ enum RuntimeOutcomeTag {
     Interrupted {
         session: String,
     },
+}
+
+/// Cancels a run and waits, bounded, until the host calls it over.
+fn stop_run(sender: &ClientSender, run: &str) -> Result<(), ClientError> {
+    sender.cancel(run).recv_blocking()?;
+    for _ in 0..50 {
+        let record = sender.run(run).recv_blocking()?;
+        if matches!(
+            record.get("state").and_then(Value::as_str),
+            Some("completed" | "failed" | "interrupted" | "cancelled")
+        ) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(ClientError::Refused(
+        "its agent did not stop in time".to_string(),
+    ))
 }
 
 fn runtime_recovered_note(run: &str, state: &str, detail: &Value) -> String {

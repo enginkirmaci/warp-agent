@@ -104,6 +104,9 @@ pub struct ChatTile {
     /// Grid-stable key; differs from the session id so unsent drafts are addressable.
     pub key: String,
     pub session_id: Option<String>,
+    /// The folder a draft was opened in and will run in, whatever the sidebar
+    /// selects meanwhile. A bound chat's folder comes from its session.
+    pub workspace: Option<String>,
     pub title: String,
     pub input: String,
     /// Backend this chat runs on; a draft carries the choice until its first
@@ -222,6 +225,7 @@ impl ChatTile {
         ChatTile {
             key,
             session_id: None,
+            workspace: None,
             title: DRAFT_TITLE.into(),
             input: String::new(),
             harness: HarnessId::default(),

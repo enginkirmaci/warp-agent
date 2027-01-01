@@ -432,6 +432,11 @@ impl Row {
 /// one, and it is stable across frames so the splice treats it as the tail.
 const THINKING_ROW_KEY: &str = "row:thinking";
 
+/// The mark in `expanded` of a tool group the person folded.
+fn folded_key(group: &str) -> String {
+    format!("folded:{group}")
+}
+
 /// Flattens the tile's items into transcript rows: a run of two or more
 /// consecutive tool calls becomes one collapsible row, everything else one
 /// row each, and a working chat gets the thinking row at the tail.
@@ -454,8 +459,19 @@ fn transcript_rows(
             }
             if end - idx >= 2 {
                 let key = format!("toolgroup:{}", items[idx].id());
+                // A call whose details are being read becomes a group when the
+                // next one arrives; the group opens with it instead of
+                // shutting it, until the group itself is folded.
+                let reading = || {
+                    items[idx..end].iter().any(|item| {
+                        let id = item.id();
+                        expanded.contains(&format!("{id}:details"))
+                            || expanded.contains(&format!("{id}:diff"))
+                    })
+                };
                 rows.push(Row::ToolGroup {
-                    open: expanded.contains(&key),
+                    open: expanded.contains(&key)
+                        || (!expanded.contains(&folded_key(&key)) && reading()),
                     key,
                     members: (idx..end).map(|at| (at, items[at].id())).collect(),
                 });
@@ -894,6 +910,12 @@ impl TileView {
 
     /// The transcript's focus handle, for the real-view keyboard probe.
     #[doc(hidden)]
+    /// Puts the caret in the message box.
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut gpui::App) {
+        let focus = self.composer.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     pub fn transcript_focus_handle(&self) -> FocusHandle {
         self.transcript_focus.clone()
     }
@@ -3203,8 +3225,11 @@ impl TileView {
             .hover(|s| s.bg(theme::raised()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.expanded.contains(&key) {
+                if open {
                     this.expanded.remove(&key);
+                    if key.starts_with("toolgroup:") {
+                        this.expanded.insert(folded_key(&key));
+                    }
                     // a closed fold's body is gone; its offset would only
                     // reopen at a stale position, so the handle goes with it
                     this.fold_scrolls.remove(&key);
@@ -3213,6 +3238,7 @@ impl TileView {
                     this.diff_scrolls.remove(&key);
                 } else {
                     this.expanded.insert(key.clone());
+                    this.expanded.remove(&folded_key(&key));
                     // the body grows below the header — stop pinning to the
                     // tail or the expanded content lands above the viewport
                     this.list_state.pause_following_tail();
@@ -3674,8 +3700,16 @@ impl TileView {
             let qid = question.id.clone();
             let this_key = self.key.clone();
             let tile = cx.entity();
+            // A chat closed and opened again still holds what was typed: show
+            // it, or Answer would send text nobody sees.
+            let typed = entry.custom_text.clone();
             let field = cx.new(|cx| {
-                let state = cx.new(|cx| InputState::new(window, cx).placeholder("custom answer…"));
+                let filled = !typed.trim().is_empty();
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("custom answer…")
+                        .default_value(typed)
+                });
                 cx.subscribe(
                     &state,
                     move |this: &mut QuestionField, field, event: &InputEvent, cx| {
@@ -3709,7 +3743,7 @@ impl TileView {
                     tile_key: this_key,
                     question_id: qid,
                     qi,
-                    filled: false,
+                    filled,
                 }
             });
             slot.insert(field);
@@ -3949,6 +3983,8 @@ struct TileSnap {
     attachments: Vec<crate::store::AttachmentItem>,
     has_queue: bool,
     has_messages: bool,
+    /// Another app runs this chat: it is followed here, never prompted.
+    watched: bool,
     has_variants: bool,
     selected_variant: String,
     selected_model_short: String,
@@ -7324,6 +7360,7 @@ impl Render for TileView {
                 attachments: tile.attachments.clone(),
                 has_queue: tile.has_queue_rows(),
                 has_messages: tile.has_messages(),
+                watched: store.is_watched_session(tile.session_id.as_deref()),
                 has_variants: tile.has_variants(),
                 selected_variant: tile.selected_variant.clone().unwrap_or_default(),
                 selected_model_short: tile.selected_model_short(),
@@ -7539,7 +7576,19 @@ impl Render for TileView {
         let flyout = self.render_flyout(&snap, window, cx);
         let picker_el = self.render_picker(&snap, window, cx);
         let menu_el = self.render_menu(&snap, cx);
-        let composer_frame = self.render_composer_frame(&snap, window, cx);
+        let composer_frame = if snap.watched {
+            div()
+                .debug_selector(|| "tile-watched".into())
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .text_size(px(snap.fonts.font_meta))
+                .text_color(theme::text_muted())
+                .child("Another app runs this chat. Follow it here and answer it when it asks.")
+                .into_any_element()
+        } else {
+            self.render_composer_frame(&snap, window, cx)
+        };
 
         // an opened chat with no messages yet explains itself; the hint is a
         // plain overlay (no handlers), so wheel events reach the transcript
@@ -8280,9 +8329,10 @@ impl Render for ComposerField {
                             _ => None,
                         });
                         if let Some(image) = image {
-                            let png = image.bytes.clone();
+                            let data = image.bytes.clone();
+                            let mime = image.format.mime_type();
                             let key = key.clone();
-                            store.update(cx, move |s, cx| s.attach_image(&key, png, cx));
+                            store.update(cx, move |s, cx| s.attach_image(&key, mime, data, cx));
                             true
                         } else {
                             false
@@ -8538,6 +8588,21 @@ mod transcript_row_tests {
         let items = [tool("a"), tool("b"), reply("p1"), tool("c"), tool("d")];
         let rows = transcript_rows(&items, &HashSet::new(), false);
         assert_eq!(keys(&rows), ["toolgroup:ta", "ap1", "toolgroup:tc"]);
+    }
+
+    /// Reading a call's details is not interrupted by the next call; folding
+    /// the group still folds it.
+    #[test]
+    fn a_group_opens_around_details_being_read() {
+        let items = [tool("a"), tool("b")];
+        let open = |expanded: &HashSet<String>| {
+            let rows = transcript_rows(&items, expanded, false);
+            matches!(&rows[0], Row::ToolGroup { open: true, .. })
+        };
+        let mut expanded = HashSet::from([format!("{}:details", items[0].id())]);
+        assert!(open(&expanded));
+        expanded.insert(super::folded_key("toolgroup:ta"));
+        assert!(!open(&expanded));
     }
 
     #[test]

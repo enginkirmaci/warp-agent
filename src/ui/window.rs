@@ -54,6 +54,9 @@ struct SectionWorkspace<'a> {
     bypass_collapsed: bool,
 }
 
+/// How long a chat row's trash stays armed for its confirming click.
+const DELETE_ARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// One sidebar row's pitch: a workspace or a chat, both one fixed line, so the
 /// virtualized list can size itself without measuring.
 const SIDEBAR_ROW_HEIGHT: f32 = 40.;
@@ -740,6 +743,27 @@ fn ws_menu_rows(store: &Store, path: &str) -> Vec<SideMenuAction> {
     rows
 }
 
+/// The second click's words: what removing the folder deletes for good.
+fn removal_label((chats, pinned, running): (usize, usize, usize)) -> SharedString {
+    if chats == 0 {
+        return "Confirm".into();
+    }
+    let mut detail = Vec::new();
+    if pinned > 0 {
+        detail.push(format!("{pinned} pinned"));
+    }
+    if running > 0 {
+        detail.push(format!("{running} still working"));
+    }
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", detail.join(", "))
+    };
+    let plural = if chats == 1 { "" } else { "s" };
+    format!("Delete {chats} chat{plural}{detail} for good").into()
+}
+
 fn chat_menu_rows(store: &Store, id: &str) -> Vec<SideMenuAction> {
     let pinned = store.ui.pins.contains_key(id);
     vec![
@@ -867,6 +891,11 @@ pub struct WarpWindow {
     /// id. First click arms (the icon turns red), the second deletes — the
     /// same arm-then-run dance the ⋯ menu's Delete row plays.
     delete_armed: Option<String>,
+    /// Counts the arms, so an old arm's timeout leaves a newer one alone.
+    delete_arm_seq: u64,
+    /// A chat this window just opened for typing; its view does not exist
+    /// before the next frame.
+    focus_new_chat: bool,
     /// The note the store could not place in a tile (no chat was open), held
     /// here so the strip under the title bar can draw it. `(text, is_error)`.
     /// The store hands it over once; the strip stays until it is dismissed,
@@ -1027,6 +1056,8 @@ impl WarpWindow {
             sidebar_labels_minute: -1,
             splitter_drag: std::rc::Rc::new(std::cell::Cell::new(None)),
             delete_armed: None,
+            delete_arm_seq: 0,
+            focus_new_chat: false,
             banner: None,
             image_preview: None,
             image_preview_focus: cx.focus_handle(),
@@ -1300,6 +1331,12 @@ impl Render for WarpWindow {
                 // answers: first the title bar's running panel, then each
                 // tile's own popovers (flyout, composer pickers, image menu).
                 if key == "escape" {
+                    if let Some((id, _, _)) = &this.rename {
+                        let id = id.clone();
+                        this.store.update(cx, |s, cx| s.cancel_rename(&id, cx));
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.running_open {
                         this.running_open = false;
                         cx.notify();
@@ -1398,6 +1435,11 @@ impl Render for WarpWindow {
                     && key == "w"
                     && !in_field
                 {
+                    // Settings covers the chats: nothing unseen is closed.
+                    if this.store.read(cx).is_settings_open {
+                        cx.stop_propagation();
+                        return;
+                    }
                     let keys: Vec<String> = if modifiers.shift {
                         // collected before the loop: a close re-focuses as it
                         // goes, and `open_tiles` is borrowed for the walk
@@ -1430,6 +1472,10 @@ impl Render for WarpWindow {
                     && key == "n"
                     && !in_field
                 {
+                    if this.store.read(cx).is_settings_open {
+                        this.close_settings(cx);
+                    }
+                    this.close_about(cx);
                     let target = {
                         let store = this.store.read(cx);
                         if modifiers.shift {
@@ -1446,6 +1492,8 @@ impl Render for WarpWindow {
                             .update(cx, |s, cx| s.new_chat_for_workspace(&path, cx)),
                         None => this.store.update(cx, |s, cx| s.new_chat(cx)),
                     }
+                    this.focus_new_chat = true;
+                    cx.notify();
                     cx.stop_propagation();
                 }
             }))
@@ -1480,9 +1528,16 @@ impl Render for WarpWindow {
                         .menu_armed
                         .as_deref()
                         .is_some_and(|k| k == key);
+                let label = match &action {
+                    SideMenuAction::RemoveWorkspace(path) if armed => {
+                        removal_label(self.store.read(cx).workspace_removal(path))
+                    }
+                    _ if armed => "Confirm".into(),
+                    _ => SharedString::from(action.label()),
+                };
                 rows = rows.child(menu_row(
                     gpui::ElementId::NamedInteger("menu".into(), i as u64),
-                    if armed { "Confirm" } else { action.label() },
+                    label,
                     // the sidebar and chat menus have no keyboard shortcuts:
                     // a row prints no keycap rather than inventing one
                     None,
@@ -1624,6 +1679,24 @@ struct SettingsFields {
 }
 
 impl WarpWindow {
+    /// Arms one row's trash for a few seconds: a forgotten arm must not turn a
+    /// later single click into a delete.
+    fn arm_delete(&mut self, id: String, cx: &mut Context<Self>) {
+        self.delete_armed = Some(id);
+        self.delete_arm_seq += 1;
+        let seq = self.delete_arm_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DELETE_ARM_TIMEOUT).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.delete_arm_seq == seq && this.delete_armed.take().is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn sync_rename_field(
         &mut self,
         editing: Option<String>,
@@ -1667,7 +1740,12 @@ impl WarpWindow {
                 window.focus(&focus, cx);
                 self.rename = Some((id, entity, leaf));
             }
-            (None, Some(_)) => {
+            (None, Some((_, entity, _))) => {
+                // The field goes away with its focus; without a new owner the
+                // window's shortcuts would be dead until the next click.
+                if entity.read(cx).focus_handle(cx).is_focused(window) {
+                    window.focus(&self.root_focus, cx);
+                }
                 self.rename = None;
             }
             _ => {}
@@ -4217,18 +4295,27 @@ impl WarpWindow {
                                     .items_center()
                                     .justify_center()
                                     .hover(|s| s.bg(theme::HOVER))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        // the row must not select behind the button
-                                        cx.stop_propagation();
-                                        if this.delete_armed.as_deref() == Some(id_del.as_str()) {
-                                            this.delete_armed = None;
-                                            let store = this.store.clone();
-                                            store.update(cx, |s, cx| s.delete_session(&id_del, cx));
-                                        } else {
-                                            this.delete_armed = Some(id_del.clone());
-                                            cx.notify();
-                                        }
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, _, cx| {
+                                            // the row must not select behind the button
+                                            cx.stop_propagation();
+                                            // a double click is one intent, not
+                                            // the delete and its confirmation
+                                            if event.click_count() > 1 {
+                                                return;
+                                            }
+                                            if this.delete_armed.as_deref() == Some(id_del.as_str())
+                                            {
+                                                this.delete_armed = None;
+                                                let store = this.store.clone();
+                                                store.update(cx, |s, cx| {
+                                                    s.delete_session(&id_del, cx)
+                                                });
+                                            } else {
+                                                this.arm_delete(id_del.clone(), cx);
+                                            }
+                                        },
+                                    )),
                                 if delete_armed {
                                     "Confirm delete"
                                 } else {
@@ -4665,6 +4752,15 @@ impl WarpWindow {
                 self.tile_views.insert(key.clone(), view);
             }
         }
+        if std::mem::take(&mut self.focus_new_chat)
+            && let Some(view) = self
+                .store
+                .read(cx)
+                .focused_tile_key()
+                .and_then(|key| self.tile_views.get(&key).cloned())
+        {
+            view.update(cx, |view, cx| view.focus_composer(window, cx));
+        }
         self.tile_views.retain(|key, view| {
             if keys.contains(key) {
                 return true;
@@ -4823,6 +4919,62 @@ impl WarpWindow {
                             this.banner = None;
                             cx.notify();
                         }),
+                    )),
+            );
+        }
+        // Another app's session (a Flow step) that waits for an answer has no
+        // sidebar row to reach it by, so the strip is its way in.
+        let waiting = self.store.read(cx).waiting_external_sessions();
+        if let Some((session, title)) = waiting.first().cloned() {
+            let store = self.store.clone();
+            let accent = self.store.read(cx).accent.accent;
+            let text = match waiting.len() {
+                1 => format!("“{title}” runs in another app and needs an answer"),
+                more => format!(
+                    "“{title}” and {} more from another app need an answer",
+                    more - 1
+                ),
+            };
+            main = main.child(
+                div()
+                    .id("external-asks")
+                    .debug_selector(|| "external-asks".into())
+                    .role(Role::Alert)
+                    .aria_label(SharedString::from(text.clone()))
+                    .flex_shrink_0()
+                    .mx(px(GRID_GAP))
+                    .mt(px(GRID_GAP))
+                    .mr_auto()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .bg(theme::surface())
+                    .px_3()
+                    .py_2()
+                    .child(crate::ui::icon(
+                        "icons/icon-warn.svg",
+                        px(fonts.icon_small),
+                        theme::text(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(fonts.font_body))
+                            .text_color(theme::text())
+                            .child(SharedString::from(text)),
+                    )
+                    .child(crate::ui::button(
+                        "external-asks-open",
+                        "Open",
+                        BtnKind::Outline,
+                        accent,
+                        fonts.font_control,
+                        true,
+                        move |_, _, cx| {
+                            store.update(cx, |s, cx| s.open_external_session(&session, cx));
+                        },
                     )),
             );
         }
@@ -5698,6 +5850,8 @@ impl WarpWindow {
                                     store.set_harness_enabled(&toggle_id, enable, cx)
                                 }) {
                                     tracing::warn!("harness toggle failed: {err}");
+                                    this.banner = Some((err, true));
+                                    cx.notify();
                                     return;
                                 }
                                 this.settings_buffers =

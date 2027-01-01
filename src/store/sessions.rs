@@ -168,6 +168,17 @@ impl Store {
         let _ = cx;
     }
 
+    /// Escape in the rename field: the title stays as it was.
+    pub fn cancel_rename(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        for ws in &mut self.workspaces {
+            if let Some(chat) = ws.chats.iter_mut().find(|c| c.id == session_id) {
+                chat.is_editing = false;
+                chat.draft_title.clear();
+            }
+        }
+        self.repaint(cx);
+    }
+
     /// The rename field's current text, applied before commit.
     pub fn set_rename_draft(&mut self, session_id: &str, text: String) {
         for ws in &mut self.workspaces {
@@ -316,13 +327,37 @@ impl Store {
     /// The restore banner's explicit action: reopens every chat the last
     /// session left tiled and only then drops leftover untouched drafts.
     pub fn restore_previous_session(&mut self, cx: &mut Context<Self>) {
+        self.restore_accepted = true;
         self.restore_open_sessions(cx);
         self.prune_untouched_drafts(cx);
         self.repaint(cx);
     }
 
-    /// A runtime status refresh reopens saved chats that are not tiled yet,
-    /// but never prunes drafts: a chat the person just opened with `+` is not
+    /// The strip asks for as long as chats of the last launch wait for an
+    /// answer and the runtime still knows them.
+    pub(super) fn refresh_restore_prompt(&mut self) {
+        let waiting = self
+            .unrestored_sessions
+            .iter()
+            .filter(|id| {
+                self.subagent_by_session.contains_key(*id)
+                    || self
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.state.sessions.contains(*id))
+            })
+            .count();
+        self.show_restore_prompt = waiting > 0 && !self.restore_accepted;
+        self.restore_prompt_text = if waiting == 1 {
+            "1 chat was open last time".into()
+        } else {
+            format!("{waiting} chats were open last time")
+        };
+    }
+
+    /// A runtime status refresh reopens chats this window had open and lost
+    /// (a restarted host), never the last launch's before the person asked for
+    /// them, and never prunes drafts: a chat the person just opened with `+` is not
     /// an artifact of the restore and must survive every snapshot push.
     pub(super) fn reconcile_open_sessions(&mut self, cx: &mut Context<Self>) {
         self.restore_open_sessions(cx);
@@ -330,7 +365,7 @@ impl Store {
     }
 
     fn restore_open_sessions(&mut self, cx: &mut Context<Self>) {
-        self.show_restore_prompt = false;
+        self.refresh_restore_prompt();
         let wanted_by_ws: Vec<(String, Vec<String>)> = self
             .workspaces
             .iter()
@@ -343,6 +378,7 @@ impl Store {
                     .iter()
                     .filter(|id| !self.tile_by_session.contains_key(*id))
                     .filter(|id| !self.runtime_opening_sessions.contains(*id))
+                    .filter(|id| self.restore_accepted || !self.unrestored_sessions.contains(*id))
                     .filter(|id| {
                         w.state.sessions.contains(id) || self.subagent_by_session.contains_key(*id)
                     })
@@ -361,11 +397,13 @@ impl Store {
     }
 
     pub fn dismiss_restore_prompt(&mut self, cx: &mut Context<Self>) {
-        self.show_restore_prompt = false;
         for ws in &mut self.workspaces {
-            ws.state.open_sessions.clear();
+            ws.state
+                .open_sessions
+                .retain(|id| !self.unrestored_sessions.contains(id));
         }
         self.unrestored_sessions.clear();
+        self.refresh_restore_prompt();
         self.save_state();
         let _ = cx;
     }
@@ -377,8 +415,6 @@ impl Store {
         wanted: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        // tiles are (re)opening: the restore banner has served its purpose
-        self.show_restore_prompt = false;
         for id in wanted {
             let known = self
                 .workspaces

@@ -37,12 +37,31 @@ impl GuiEnv {
         Self::start_inner(tag, None)
     }
 
+    /// A host whose index already holds one external session.
+    fn start_with_session(tag: &str, harness: &str, session: &str) -> Self {
+        let root = scratch(tag);
+        std::fs::create_dir_all(root.join("state")).expect("state dir");
+        let paths = RuntimePaths::under(root.join("state"));
+        std::fs::write(
+            &paths.runtime_state_file,
+            json!({"schema_version": 1, "sessions": [{
+                "harness": harness, "id": session, "title": "Flow step",
+                "ownership": "external"}]})
+            .to_string(),
+        )
+        .expect("runtime state");
+        Self::start_at(root, None)
+    }
+
     fn start_with_timeout(tag: &str, ui_timeout: Duration) -> Self {
         Self::start_inner(tag, Some(ui_timeout))
     }
 
     fn start_inner(tag: &str, ui_timeout: Option<Duration>) -> Self {
-        let root = scratch(tag);
+        Self::start_at(scratch(tag), ui_timeout)
+    }
+
+    fn start_at(root: PathBuf, ui_timeout: Option<Duration>) -> Self {
         let paths = RuntimePaths::under(root.join("state"));
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -411,7 +430,7 @@ fn ui_commands_forward_all_fields_and_gui_replies_resolve_callers() {
 
 #[test]
 fn open_session_proxies_to_gui_and_validates_session_and_attachment() {
-    let env = GuiEnv::start("open-session");
+    let env = GuiEnv::start_with_session("open-session", "opencode-v2", "s-flow");
     let mut unattached_caller = env.authed();
     assert_eq!(
         unattached_caller.call_err(
@@ -429,6 +448,17 @@ fn open_session_proxies_to_gui_and_validates_session_and_attachment() {
             .call_err("open-session", json!({"harness": "opencode"}))
             .starts_with("invalid:")
     );
+    for request in [
+        json!({"session": "s-gone"}),
+        json!({"session": "s-flow", "harness": "opencode"}),
+    ] {
+        assert!(
+            caller
+                .call_err("open-session", request)
+                .starts_with("not-found: session"),
+            "a session nobody can read is not opened"
+        );
+    }
 
     caller.say(&json!({
         "id": 21,

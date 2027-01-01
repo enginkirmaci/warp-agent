@@ -305,6 +305,14 @@ fn chords_ctrl_n_opens_exactly_one_focused_chat(cx: &mut TestAppContext) {
             .is_some()),
         "the new chat renders a view"
     );
+    // The caret is already in the message box, so typing needs no click.
+    draw(cx);
+    cx.simulate_input("hello");
+    draw(cx);
+    assert_eq!(
+        store.read_with(cx, |store, _| store.open_tiles[0].input.clone()),
+        "hello"
+    );
 }
 
 #[gpui::test]

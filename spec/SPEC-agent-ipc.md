@@ -80,6 +80,7 @@ ordinary request/answer shape.
 | `gui-reply` | GUI's reply to a forwarded UI command (`gui-call` push); carries the forwarded correlation id plus `result` or `error`. The CLI acks `{correlation, acknowledged: true}` and answers the original caller. Object results pass through; non-object results are wrapped as `{"result": <payload>}`. Unknown/duplicate correlations answer `not-found: gui call ...`. |
 | `open-workspace` | Requires an attached GUI. Without one answers `gui-required: no Warp Agent window is attached`. With one, the CLI proxies the command to the GUI and returns the GUI's result/error at the normal answer timeout. |
 | `new-chat` | Same GUI requirement and proxying as `open-workspace`; request fields (`workspace` folder or `general`, `prefill`, `auto_send`, model/variant/harness) stay. |
+| `open-session` | Same GUI requirement and proxying. `session` is required, `harness`/`workspace`/`title` are optional hints. Opens an existing session as a focused live tile without changing its ownership; a session the host does not know or keeps hidden answers `not-found: session ...`. A runtime-owned session opens as the ordinary chat it is. An external one is watched: no sidebar row, no restore, no composer, and its asks can be answered. |
 | `shutdown` | Requests a graceful host stop (same path as CLI `stop`): answer `{shutting_down: true}` then stop accepting work, persist recoverable runs, stop children, unpublish and exit. Used only by CLI lifecycle commands. |
 
 ### Durable run frames
@@ -143,7 +144,10 @@ state to protocol-4 clients without ever including prompt or transcript bodies:
   subagent ask even when the card is drawn in the root chat. The GUI never arms
   a countdown or auto-answers; the runtime ticks auto-allow and emits
   `updated`/`resolved` facts. Questions are never auto-answered, and Flow's
-  workflow gates remain outside the auto-allow policy.
+  workflow gates (its own approvals and questions) remain outside the policy.
+  The harness permissions of Flow's external sessions are inside it. With
+  auto-allow off they wait, and the GUI names the waiting session in a strip
+  that opens it.
 - A hidden background run's session stays hidden from `status`, `chat list`,
   `harness sessions` and `harness session`. Its raw harness-event pushes
   (`session-*`, `message-*`, `part-*`, `command-output`, errors, catalogs and

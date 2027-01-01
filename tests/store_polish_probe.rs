@@ -159,6 +159,7 @@ fn attached_completion_is_not_recovered_again_after_gui_relaunch(cx: &mut TestAp
     shutdown(cx, store);
 
     let reopened = probe.attach(cx);
+    reopened.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(
         cx,
         &reopened,
@@ -262,6 +263,7 @@ fn closed_gui_completion_recovers_once_then_never_again(cx: &mut TestAppContext)
 
     // Following relaunch: the handled run stays quiet.
     let reopened = probe.attach(cx);
+    reopened.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(
         cx,
         &reopened,
@@ -354,6 +356,7 @@ fn closed_visible_note_survives_quit_before_open_then_dedupes_after_delivery(
     // Second launch: the detail is fetched again. Opening the chat delivers
     // the queued note once and only then persists the run as handled.
     let reopened = probe.attach(cx);
+    reopened.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(
         cx,
         &reopened,
@@ -401,6 +404,7 @@ fn closed_visible_note_survives_quit_before_open_then_dedupes_after_delivery(
 
     // Third launch: the now-handled run is not fetched or announced again.
     let third = probe.attach(cx);
+    third.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(cx, &third, "the saved open chat restores", |store| {
         store.tile_for_session("s-queued").is_some()
     });
@@ -532,6 +536,7 @@ fn per_session_composer_picks_survive_gui_relaunch(cx: &mut TestAppContext) {
     shutdown(cx, store);
 
     let reopened = probe.attach(cx);
+    reopened.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(cx, &reopened, "both saved chats restore", |store| {
         store.tile_for_session("s-low").is_some() && store.tile_for_session("s-other").is_some()
     });
@@ -641,6 +646,7 @@ fn draft_variant_low_survives_first_send_binding_and_relaunch(cx: &mut TestAppCo
         json!([session("s-new", "New chat")])
     )]));
     let reopened = probe.attach(cx);
+    reopened.update(cx, |store, cx| store.restore_previous_session(cx));
     probe.wait_until(cx, &reopened, "the bound chat restores", |store| {
         store.tile_for_session("s-new").is_some()
     });

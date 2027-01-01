@@ -411,7 +411,7 @@ impl FlowSheet {
         let mut children: Vec<AnyElement> = Vec::new();
         let mut rows: Vec<Row> = Vec::new();
         match status {
-            FlowStatus::Absent { .. } => {
+            FlowStatus::Absent { reason } => {
                 children.push(
                     div()
                         .debug_selector(|| "flow-absent".into())
@@ -424,10 +424,16 @@ impl FlowSheet {
                                 .text_size(px(fonts.font_note))
                                 .text_color(theme::text())
                                 .child(format!(
-                                    "{} is not running. Start {}, then retry.",
-                                    flow::APP,
+                                    "Cannot reach {}. Start it if it is not running, then retry.",
                                     flow::APP
                                 )),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "flow-absent-reason".into())
+                                .text_size(px(fonts.font_meta))
+                                .text_color(theme::text_muted())
+                                .child(reason.clone()),
                         )
                         .into_any_element(),
                 );
@@ -1228,7 +1234,7 @@ impl Render for FlowSheet {
                 format!("{} waiting · {} moving", waiting.len(), moving.len()),
                 theme::text_muted(),
             ),
-            FlowStatus::Absent { .. } => ("not running".to_owned(), theme::WARN),
+            FlowStatus::Absent { .. } => ("not connected".to_owned(), theme::WARN),
         };
 
         shell::dialog_scrim()

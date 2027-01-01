@@ -126,8 +126,8 @@ impl OpenCodeV2Harness {
             .or_else(|| self.config.directory.clone())
     }
 
-    fn discover_service(&self) -> Result<(String, String), HarnessError> {
-        discover(&self.config.executable)
+    fn discover_service(&self, launch: bool) -> Result<(String, String), HarnessError> {
+        discover(&self.config.executable, launch)
     }
 
     fn credentials(&self) -> Option<(String, String)> {
@@ -217,6 +217,62 @@ impl OpenCodeV2Harness {
         });
         self.pump = Some(handle);
         self.pump_stop = Some(stop);
+    }
+
+    /// Attach to the shared service. `launch` says whether a stopped one may be
+    /// started for it.
+    fn attach(&mut self, launch: bool) -> Result<(), HarnessError> {
+        if let Some((base, password)) = self.credentials() {
+            // An attached service may have stopped or restarted at another
+            // URL since these credentials were cached. Verify the cached
+            // endpoint without spawning anything for a healthy service, and
+            // drop the stale credentials so discovery runs again on failure.
+            let healthy = matches!(
+                self.block_on(self.probe_info(&base, &password)),
+                Ok(ref info) if info.get("version").is_some()
+            );
+            if healthy {
+                self.set_health(HarnessHealth::ready());
+                self.start_event_pump();
+                return Ok(());
+            }
+            self.stop_event_pump();
+            self.detach();
+        }
+        let (base_url, password) = match self.discover_service(launch) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.set_health(HarnessHealth::unavailable(format!("{err:?}")));
+                return Err(err);
+            }
+        };
+        self.set_credentials(base_url, password);
+        let mut probe = self.probe_current();
+        if !matches!(&probe, Ok(info) if info.get("version").is_some())
+            && let Ok((registered_base, registered_password)) = read_registration()
+            && self.credentials() != Some((registered_base.clone(), registered_password.clone()))
+        {
+            // `service status` and the registration file can briefly disagree
+            // while a restarted service rewrites its state; try the registered
+            // endpoint once before giving up.
+            self.set_credentials(registered_base, registered_password);
+            probe = self.probe_current();
+        }
+        match probe {
+            Ok(info) if info.get("version").is_some() => {
+                self.set_health(HarnessHealth::ready());
+                self.start_event_pump();
+                Ok(())
+            }
+            Ok(_) => {
+                self.detach();
+                Err(self.fail("opencode v2 did not return /api/info"))
+            }
+            Err(err) => {
+                self.detach();
+                Err(self.fail(format!("{err:?}")))
+            }
+        }
     }
 
     /// Probe `/api/info` on one endpoint without the retry/rediscovery path,
@@ -344,10 +400,12 @@ impl OpenCodeV2Harness {
                         continue;
                     }
                     // the service may have stopped or restarted somewhere the
-                    // registration file does not name yet; ask discovery
-                    // (which starts a stopped attached service) and retry
-                    // once against the refreshed credentials
-                    if !rediscovered && let Ok((next_base, next_password)) = self.discover_service()
+                    // registration file does not name yet; ask discovery and
+                    // retry once against the refreshed credentials. Only a
+                    // prompt may start a service its owner stopped.
+                    if !rediscovered
+                        && let Ok((next_base, next_password)) =
+                            self.discover_service(sends_a_prompt(&method, path))
                     {
                         self.set_credentials(next_base, next_password);
                         rediscovered = true;
@@ -525,57 +583,15 @@ impl Harness for OpenCodeV2Harness {
     }
 
     fn start(&mut self) -> Result<(), HarnessError> {
-        if let Some((base, password)) = self.credentials() {
-            // An attached service may have stopped or restarted at another
-            // URL since these credentials were cached. Verify the cached
-            // endpoint without spawning anything for a healthy service, and
-            // drop the stale credentials so discovery runs again on failure.
-            let healthy = matches!(
-                self.block_on(self.probe_info(&base, &password)),
-                Ok(ref info) if info.get("version").is_some()
-            );
-            if healthy {
-                self.set_health(HarnessHealth::ready());
-                self.start_event_pump();
-                return Ok(());
-            }
-            self.stop_event_pump();
-            self.detach();
-        }
-        let (base_url, password) = match self.discover_service() {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.set_health(HarnessHealth::unavailable(format!("{err:?}")));
-                return Err(err);
-            }
-        };
-        self.set_credentials(base_url, password);
-        let mut probe = self.probe_current();
-        if !matches!(&probe, Ok(info) if info.get("version").is_some())
-            && let Ok((registered_base, registered_password)) = read_registration()
-            && self.credentials() != Some((registered_base.clone(), registered_password.clone()))
-        {
-            // `service status` and the registration file can briefly disagree
-            // while a restarted service rewrites its state; try the registered
-            // endpoint once before giving up.
-            self.set_credentials(registered_base, registered_password);
-            probe = self.probe_current();
-        }
-        match probe {
-            Ok(info) if info.get("version").is_some() => {
-                self.set_health(HarnessHealth::ready());
-                self.start_event_pump();
-                Ok(())
-            }
-            Ok(_) => {
-                self.detach();
-                Err(self.fail("opencode v2 did not return /api/info"))
-            }
-            Err(err) => {
-                self.detach();
-                Err(self.fail(format!("{err:?}")))
-            }
-        }
+        self.attach(true)
+    }
+
+    fn start_attached(&mut self) -> Result<(), HarnessError> {
+        self.attach(false)
+    }
+
+    fn revive(&mut self) -> Result<(), HarnessError> {
+        self.attach(true)
     }
 
     fn stop(&mut self) -> Result<(), HarnessError> {
@@ -771,7 +787,8 @@ impl Harness for OpenCodeV2Harness {
         let _summary = match self.session(session) {
             Ok(summary) => summary,
             Err(HarnessError::Failed(message) | HarnessError::Unavailable(message))
-                if message.contains("404") || message.contains("not found") =>
+                // the status, not any text that happens to hold the number
+                if message.starts_with("opencode v2 404") =>
             {
                 return Ok(TurnObservation::MissingSession);
             }
@@ -1338,12 +1355,22 @@ enum ServiceStatus {
     Stopped,
 }
 
-fn discover(executable: &str) -> Result<(String, String), HarnessError> {
+/// The requests that stand for "send this": creating the session a prompt
+/// goes to, a prompt and a command.
+fn sends_a_prompt(method: &reqwest::Method, path: &str) -> bool {
+    *method == reqwest::Method::POST
+        && (path == "/api/session" || path.ends_with("/prompt") || path.ends_with("/command"))
+}
+
+fn discover(executable: &str, launch: bool) -> Result<(String, String), HarnessError> {
     match service_status(executable)? {
         ServiceStatus::Running(url) => {
             let (_, password) = read_registration()?;
             Ok((url, password))
         }
+        ServiceStatus::Stopped if !launch => Err(HarnessError::Unavailable(
+            "the OpenCode v2 service is stopped; send a message or press Start to start it".into(),
+        )),
         ServiceStatus::Stopped => {
             service_start(executable)?;
             let mut running = None;
@@ -4759,6 +4786,36 @@ mod tests {
         harness.start().expect("starts and attaches");
         assert_eq!(harness.health().state, HealthState::Ready);
         assert!(xdg.dir().join("started").exists(), "service start ran");
+    }
+
+    /// Reading never wakes a service its owner stopped; sending does.
+    #[test]
+    fn only_a_prompt_or_a_start_wakes_a_stopped_service() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("stopped");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let cli = fake_cli(xdg.dir(), &server.url, true);
+        let started = xdg.dir().join("started");
+        let mut harness = v2_harness(&cli);
+        let error = harness.start_attached().unwrap_err();
+        assert!(format!("{error:?}").contains("stopped"), "{error:?}");
+        assert!(!started.exists());
+
+        harness.start().expect("an explicit start");
+        std::fs::remove_file(&started).expect("the owner stops it");
+        let gone = || Some("http://127.0.0.1:1".to_string());
+        xdg.write_registration("http://127.0.0.1:1", "secret");
+        *harness.base_url.lock().expect("base") = gone();
+        assert!(harness.sessions().is_err());
+        assert!(!started.exists(), "a list does not start it");
+        let _ = harness.create_session(NewSession::default());
+        assert!(started.exists(), "a new chat does");
+
+        std::fs::remove_file(&started).expect("stopped again");
+        *harness.base_url.lock().expect("base") = gone();
+        let _ = harness.revive();
+        assert!(started.exists(), "Start on a tracked instance does");
     }
 
     #[test]

@@ -651,6 +651,10 @@ struct ServiceShared {
     /// across blocking I/O.
     journal_gate: tokio::sync::Mutex<()>,
     journal: JournalWriter,
+    /// Per harness and folder, the MCP servers the last disabling
+    /// [`RuntimeService::set_mcp_enabled`] switched off. Lives as long as the
+    /// host.
+    mcp_taken_down: Mutex<BTreeMap<InstanceKey, BTreeSet<String>>>,
     /// Serializes explicit recovery passes.
     recovery: tokio::sync::Mutex<()>,
     /// Flips to true once the service enters Closing so run waiters wake with
@@ -705,7 +709,16 @@ fn lock_harness(handle: &HarnessHandle) -> MutexGuard<'_, Box<dyn Harness>> {
 /// joined it. `None` while the start is still in flight.
 type StartOutcome = Result<HarnessMetadata, ServiceError>;
 
+/// Whether a start may wake an attached service its owner stopped. Sending and
+/// an explicit Start may; reading may not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartIntent {
+    Launch,
+    Attach,
+}
+
 struct StartFlight {
+    intent: StartIntent,
     result: tokio::sync::watch::Sender<Option<StartOutcome>>,
 }
 
@@ -802,6 +815,51 @@ fn publish_events(state: &mut ServiceState, events: &[RuntimeEvent]) {
     }
 }
 
+/// How long a growing block of text may wait for its next version. Every
+/// version carries the whole text, so the ones in between are only cost: each
+/// one is journalled, pushed and drawn.
+const TEXT_COALESCE: Duration = Duration::from_millis(50);
+
+/// The part a streamed text event redraws; `None` for everything else.
+fn streamed_text(event: &HarnessEvent) -> Option<(&SessionId, &str)> {
+    match event {
+        HarnessEvent::PartSnapshot { part }
+            if matches!(
+                part.payload,
+                crate::harness::PartPayload::Text(_) | crate::harness::PartPayload::Reasoning(_)
+            ) =>
+        {
+            Some((&part.session, part.id.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Takes the events that arrived within one [`TEXT_COALESCE`] of `first`, with
+/// each streamed text kept once in its newest form. Anything that is not
+/// streamed text ends the wait, so nothing is ever overtaken by it.
+async fn coalesce_text(first: HarnessEvent, events: &Receiver<HarnessEvent>) -> Vec<HarnessEvent> {
+    let mut batch = vec![first];
+    if streamed_text(&batch[0]).is_none() {
+        return batch;
+    }
+    let deadline = tokio::time::Instant::now() + TEXT_COALESCE;
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv()).await {
+        let Some(part) = streamed_text(&event) else {
+            batch.push(event);
+            break;
+        };
+        match batch
+            .iter()
+            .position(|held| streamed_text(held) == Some(part))
+        {
+            Some(held) => batch[held] = event,
+            None => batch.push(event),
+        }
+    }
+    batch
+}
+
 fn spawn_pump(
     shared: &Arc<ServiceShared>,
     key: InstanceKey,
@@ -816,9 +874,11 @@ fn spawn_pump(
             let service = RuntimeService {
                 shared: Arc::clone(&shared),
             };
-            let actions = shared.publish_harness_event(&key, event).await;
-            if !actions.is_empty() {
-                service.handle_run_actions(actions).await;
+            for event in coalesce_text(event, &events).await {
+                let actions = shared.publish_harness_event(&key, event).await;
+                if !actions.is_empty() {
+                    service.handle_run_actions(actions).await;
+                }
             }
         }
     })
@@ -849,14 +909,24 @@ fn set_mcp_on_instance(
     harness: &mut dyn Harness,
     directory: Option<&Path>,
     enabled: bool,
+    taken_down: Option<&BTreeSet<String>>,
 ) -> Result<McpSetReport, HarnessError> {
     harness.set_mcp_location(directory.map(Path::to_path_buf));
-    let result = set_mcp_batch(harness, enabled);
+    let result = set_mcp_batch(harness, enabled, taken_down);
     harness.set_mcp_location(None);
     result
 }
 
-fn set_mcp_batch(harness: &mut dyn Harness, enabled: bool) -> Result<McpSetReport, HarnessError> {
+/// `taken_down` names what the last disabling batch switched off: enabling
+/// brings back exactly those, so a server the person switched off alone stays
+/// off. Their reported status is not asked, because an adapter may report its
+/// configuration, not its live servers. Without a record (this host never
+/// disabled any) every disabled server comes back.
+fn set_mcp_batch(
+    harness: &mut dyn Harness,
+    enabled: bool,
+    taken_down: Option<&BTreeSet<String>>,
+) -> Result<McpSetReport, HarnessError> {
     let mut servers = harness.mcp_servers()?;
     for _ in 0..2 {
         if !servers.is_empty() {
@@ -868,12 +938,10 @@ fn set_mcp_batch(harness: &mut dyn Harness, enabled: bool) -> Result<McpSetRepor
     let names: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
     let targets: Vec<String> = servers
         .into_iter()
-        .filter(|server| {
-            if enabled {
-                server.status == McpStatus::Disabled
-            } else {
-                server.status != McpStatus::Disabled
-            }
+        .filter(|server| match (enabled, taken_down) {
+            (true, Some(names)) => names.contains(&server.name),
+            (true, None) => server.status == McpStatus::Disabled,
+            (false, _) => server.status != McpStatus::Disabled,
         })
         .map(|server| server.name)
         .collect();
@@ -2424,11 +2492,9 @@ impl ServiceShared {
                             None => format!("unavailable: harness {} disconnected", key.0),
                         }))
                     }
-                    HarnessEvent::Error {
-                        session: None,
-                        message,
-                        ..
-                    } => Some(RunOutcome::Failed(message.clone())),
+                    // An error that names no session (a broken SKILL.md, a failed
+                    // config read) says nothing about a turn: it is published as
+                    // the warning it is. A dead server reports Exited.
                     _ => None,
                 };
                 let mut actions = Vec::new();
@@ -2883,6 +2949,7 @@ impl RuntimeService {
                 storage: tokio::sync::Mutex::new(()),
                 journal_gate: tokio::sync::Mutex::new(()),
                 journal,
+                mcp_taken_down: Mutex::new(BTreeMap::new()),
                 recovery: tokio::sync::Mutex::new(()),
                 closing: watch::channel(false).0,
                 idle: Mutex::new(BTreeMap::new()),
@@ -3404,7 +3471,18 @@ impl RuntimeService {
         directory: Option<&Path>,
     ) -> Result<HarnessMetadata, ServiceError> {
         let key = self.resolve_key(harness, directory, true)?;
-        self.start_key(key).await
+        let tracked = lock_state(&self.shared)
+            .instances
+            .get(&key)
+            .map(|entry| Arc::clone(&entry.handle));
+        let metadata = self.start_key(key, StartIntent::Launch).await?;
+        if let Some(handle) = tracked {
+            tokio::task::spawn_blocking(move || lock_harness(&handle).revive())
+                .await
+                .map_err(|error| task_failure("start", &error))?
+                .map_err(ServiceError::from)?;
+        }
+        Ok(metadata)
     }
 
     /// Stop one harness instance and remove it from the service. Stopping an
@@ -3641,7 +3719,12 @@ impl RuntimeService {
         if let Call::Interrupt { session } = &call {
             return self.interrupt_session_call(&key, session).await;
         }
-        let handle = self.ensure_started_key(key).await?;
+        let intent = if matches!(call, Call::SendPrompt { .. } | Call::RunCommand { .. }) {
+            StartIntent::Launch
+        } else {
+            StartIntent::Attach
+        };
+        let handle = self.ensure_started(key, intent).await?;
         let result = tokio::task::spawn_blocking(move || {
             let mut instance = lock_harness(&handle);
             call.execute(instance.as_mut())
@@ -3750,9 +3833,34 @@ impl RuntimeService {
         let key = self.resolve_key(harness, directory, true)?;
         let handle = self.ensure_started_key(key).await?;
         let location = directory.map(Path::to_path_buf);
+        let scope = (harness.clone(), location.clone());
+        let shared = Arc::clone(&self.shared);
         let report = tokio::task::spawn_blocking(move || {
             let mut instance = lock_harness(&handle);
-            set_mcp_on_instance(instance.as_mut(), location.as_deref(), enabled)
+            // The adapter's lock already makes two switches of one folder take
+            // turns, so the records are only locked to be read and written.
+            let records = || {
+                shared
+                    .mcp_taken_down
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+            let taken_down = records().get(&scope).cloned();
+            let report = set_mcp_on_instance(
+                instance.as_mut(),
+                location.as_deref(),
+                enabled,
+                taken_down.as_ref(),
+            )?;
+            if enabled {
+                records().remove(&scope);
+            } else if !report.changed.is_empty() {
+                records()
+                    .entry(scope)
+                    .or_default()
+                    .extend(report.changed.iter().cloned());
+            }
+            Ok::<_, HarnessError>(report)
         })
         .await
         .map_err(|error| task_failure("mcp_set", &error))?;
@@ -3789,7 +3897,9 @@ impl RuntimeService {
             spec.directory = key.1.clone();
         }
         let requested_directory = spec.directory.clone();
-        let handle = self.ensure_started_key(key.clone()).await?;
+        let handle = self
+            .ensure_started(key.clone(), StartIntent::Launch)
+            .await?;
         let summary =
             tokio::task::spawn_blocking(move || lock_harness(&handle).create_session(spec))
                 .await
@@ -5105,7 +5215,8 @@ impl RuntimeService {
             &record.harness,
             record.directory.as_deref(),
         );
-        self.ensure_started_key(key).await
+        // resuming an accepted prompt is part of sending it
+        self.ensure_started(key, StartIntent::Launch).await
     }
 
     async fn observe_recovered_turn(
@@ -6897,16 +7008,39 @@ impl RuntimeService {
     /// that key when one exists. The leader runs on a detached task so a
     /// dropped caller (for example an aborted door handler) cannot abandon a
     /// spawn-blocking start halfway and leave every other waiter hanging.
-    async fn start_key(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
-        let mut receiver = {
+    async fn start_key(
+        &self,
+        key: InstanceKey,
+        intent: StartIntent,
+    ) -> Result<HarnessMetadata, ServiceError> {
+        loop {
+            let (joined, result) = self.join_start(&key, intent).await;
+            // A start that was not allowed to wake the service does not answer
+            // for one that is.
+            if result.is_err() && intent == StartIntent::Launch && joined == StartIntent::Attach {
+                continue;
+            }
+            return result;
+        }
+    }
+
+    /// Leads the key's start or waits for the one in flight; also says which
+    /// intent that start had.
+    async fn join_start(
+        &self,
+        key: &InstanceKey,
+        intent: StartIntent,
+    ) -> (StartIntent, StartOutcome) {
+        let (mut receiver, joined) = {
             let mut flights = lock_start_flights(&self.shared);
-            if let Some(flight) = flights.get(&key) {
-                flight.result.subscribe()
+            if let Some(flight) = flights.get(key) {
+                (flight.result.subscribe(), flight.intent)
             } else {
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 flights.insert(
                     key.clone(),
                     StartFlight {
+                        intent,
                         result: sender.clone(),
                     },
                 );
@@ -6920,25 +7054,32 @@ impl RuntimeService {
                         key: flight_key.clone(),
                         sender: Some(sender),
                     };
-                    let result = service.start_key_leader(flight_key).await;
+                    let result = service.start_key_leader(flight_key, intent).await;
                     let _ = guard.finish(result);
                 });
-                receiver
+                (receiver, intent)
             }
         };
         loop {
             if let Some(result) = receiver.borrow_and_update().clone() {
-                return result;
+                return (joined, result);
             }
             if receiver.changed().await.is_err() {
-                return Err(ServiceError::Unavailable(
-                    "harness start task ended without a result".into(),
-                ));
+                return (
+                    joined,
+                    Err(ServiceError::Unavailable(
+                        "harness start task ended without a result".into(),
+                    )),
+                );
             }
         }
     }
 
-    async fn start_key_leader(&self, key: InstanceKey) -> Result<HarnessMetadata, ServiceError> {
+    async fn start_key_leader(
+        &self,
+        key: InstanceKey,
+        intent: StartIntent,
+    ) -> Result<HarnessMetadata, ServiceError> {
         // Shared side: a cold start may take tens of seconds (a slow machine
         // or an interactive login), so other keys' starts and status reads
         // must not queue behind it. Stop, shutdown and settings/cache writes
@@ -7007,7 +7148,11 @@ impl RuntimeService {
                 let events = {
                     let mut instance = lock_harness(&handle);
                     tracing::info!("replacement worker acquired adapter");
-                    instance.start().map_err(ServiceError::from)?;
+                    match intent {
+                        StartIntent::Launch => instance.start(),
+                        StartIntent::Attach => instance.start_attached(),
+                    }
+                    .map_err(ServiceError::from)?;
                     tracing::info!("replacement adapter start returned");
                     instance.events()
                 };
@@ -7191,6 +7336,14 @@ impl RuntimeService {
     }
 
     async fn ensure_started_key(&self, key: InstanceKey) -> Result<HarnessHandle, ServiceError> {
+        self.ensure_started(key, StartIntent::Attach).await
+    }
+
+    async fn ensure_started(
+        &self,
+        key: InstanceKey,
+        intent: StartIntent,
+    ) -> Result<HarnessHandle, ServiceError> {
         // A tracked instance is reused only while its managed child is still
         // the same live process. A child that died since the last request is
         // replaced by start_key under the lifecycle lock, so the caller sends
@@ -7216,7 +7369,7 @@ impl RuntimeService {
             // the normal start path, which waits for that stop and creates
             // one fresh healthy server for this caller.
         }
-        self.start_key(key.clone()).await?;
+        self.start_key(key.clone(), intent).await?;
         let state = lock_state(&self.shared);
         if state.phase != ServicePhase::Open {
             return Err(ServiceError::Shutdown);
@@ -8238,7 +8391,10 @@ impl RuntimeService {
             }
         };
 
-        let handle = match self.ensure_started_key(plan.key.clone()).await {
+        let handle = match self
+            .ensure_started(plan.key.clone(), StartIntent::Launch)
+            .await
+        {
             Ok(handle) => handle,
             Err(error) => {
                 let cancelled = self.run_cancel_requested(&run_id);
@@ -9558,6 +9714,79 @@ mod tests {
                 "{calls:?}"
             );
         }
+    }
+
+    /// A server the person switched off alone stays off, also when the adapter
+    /// reports the ones the batch took down as configured.
+    #[tokio::test]
+    async fn mcp_set_brings_back_only_what_it_switched_off() {
+        use crate::harness::test_support::SurfaceHarness;
+        let service = scratch_service(HarnessRegistry::builtin());
+        let id = HarnessId::new("opencode-v2");
+        let servers = || {
+            vec![
+                mcp_server_entry("alpha", McpStatus::Connected),
+                mcp_server_entry("by-hand", McpStatus::Disabled),
+            ]
+        };
+        track_surface(
+            &service,
+            SurfaceHarness::new("opencode-v2").with_mcp_servers(servers()),
+        );
+        service
+            .set_mcp_enabled(&id, None, false)
+            .await
+            .expect("off");
+        // Switched off twice, and alpha is listed by its configuration again.
+        service
+            .set_mcp_enabled(&id, None, false)
+            .await
+            .expect("still off");
+        track_surface(
+            &service,
+            SurfaceHarness::new("opencode-v2").with_mcp_servers(servers()),
+        );
+        let report = service.set_mcp_enabled(&id, None, true).await.expect("on");
+        assert_eq!(report.changed, ["alpha"]);
+    }
+
+    /// Ten versions of one growing answer cost one event, and what follows
+    /// them never overtakes the last one.
+    #[tokio::test]
+    async fn streamed_text_is_published_in_its_newest_form() {
+        let (tx, rx) = async_channel::unbounded();
+        let text = |part: &str, text: &str| HarnessEvent::PartSnapshot {
+            part: crate::harness::PartSnapshot {
+                id: part.into(),
+                message_id: "m".into(),
+                session: SessionId::new("s"),
+                payload: crate::harness::PartPayload::Text(text.into()),
+            },
+        };
+        let idle = HarnessEvent::SessionStatus {
+            session: SessionId::new("s"),
+            state: SessionState::Idle,
+        };
+        for event in [
+            text("a", "1"),
+            text("a", "12"),
+            text("b", "x"),
+            text("a", "123"),
+            idle.clone(),
+            text("a", "late"),
+        ] {
+            tx.try_send(event).expect("queued");
+        }
+        let first = rx.recv().await.expect("first");
+        assert_eq!(
+            coalesce_text(first, &rx).await,
+            [text("a", "123"), text("b", "x"), idle]
+        );
+        // A lone block waits no longer than one interval.
+        let late = rx.recv().await.expect("late");
+        let waited = Instant::now();
+        assert_eq!(coalesce_text(late, &rx).await, [text("a", "late")]);
+        assert!(waited.elapsed() < TEXT_COALESCE * 10);
     }
 
     #[tokio::test]

@@ -82,6 +82,10 @@ pub struct UiState {
     /// a workspace path.
     pub favorites: KeyMap<bool>,
     pub workspaces: Vec<WorkspaceState>,
+    /// Folders the person removed. The runtime still reports their records, so
+    /// this is what keeps them out of the sidebar until they are opened again
+    /// or a chat turns up in them.
+    pub removed_workspaces: Vec<String>,
     pub active_workspace: Option<String>,
     pub model: Option<String>,
     pub variant: Option<String>,

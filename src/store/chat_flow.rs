@@ -19,6 +19,7 @@ impl Store {
         let agent = None;
         let mut tile = ChatTile::new(key.clone(), model, agent, variant);
         tile.harness = harness.clone();
+        tile.workspace = self.selected_workspace.clone();
         tile.apply_variant_list(
             &self.variants_by_model,
             self.settings.default_variant_highest,
@@ -90,9 +91,14 @@ impl Store {
             .last()
             .map(|t| t.is_untouched())
             .unwrap_or(false);
-        self.show_restore_prompt = false; // a tile is about to be on screen
         if untouched_last {
             let key = self.open_tiles.last().unwrap().key.clone();
+            // nothing was written in it yet, so the reused draft is this
+            // folder's new chat
+            if let Some(tile) = self.tile_by_key_mut(&key) {
+                tile.workspace = Some(ws_path);
+            }
+            self.probe_selected_repository();
             self.focus_tile(&key, cx);
         } else {
             let key = {
@@ -121,6 +127,8 @@ impl Store {
                 // model the new harness never listed; back to server default
                 tile.selected_model = None;
                 tile.selected_variant = None;
+                // an agent preset is the old harness's own too
+                tile.selected_agent = None;
             }
         }
         // the runtime owns every harness: a switch asks it for nothing here;
@@ -219,6 +227,9 @@ impl Store {
                 }
             }
             self.unrestored_sessions.remove(&sid);
+            // a closed debug tile is an ordinary external session again: its
+            // events are not this window's
+            self.revealed_external_sessions.remove(&sid);
             self.tile_by_session.remove(&sid);
             self.forget_saved_tile(&sid);
         }

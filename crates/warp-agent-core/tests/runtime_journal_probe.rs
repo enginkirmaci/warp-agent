@@ -799,8 +799,17 @@ async fn terminal_state_is_persisted_before_the_completion_event_and_waiter_wake
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let run = service.get_run(&submitted.id).await.expect("run");
-            if run.accepted && run.last_progress.is_some() {
+            // The text is the last of them, and its own write must be over
+            // before the next one is made to fail.
+            if drain_events(&events).iter().any(|event| {
+                matches!(
+                    event,
+                    warp_agent_core::runtime::RuntimeEvent::Harness {
+                        event: HarnessEvent::PartSnapshot { .. },
+                        ..
+                    }
+                )
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;

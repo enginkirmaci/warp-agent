@@ -73,6 +73,9 @@ pub struct SessionComposerChoice {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "snake_case", default)]
 pub struct UiState {
+    /// The file on disk belongs to another build: never written over.
+    #[serde(skip)]
+    read_only: bool,
     pub pins: KeyMap<bool>,
     /// Favorite workspace folder paths (the station repos list's star). Chats
     /// are kept by pins, not favorites; the store prunes anything that is not
@@ -169,14 +172,14 @@ impl UiState {
                     "{} was written by a newer build ({err}); leaving it alone",
                     path.display()
                 );
-                Self::default()
+                Self::read_only()
             }
             Err(err) if unsupported_schema(&err) => {
                 tracing::warn!(
                     "{} has an unsupported schema ({err}); leaving it alone, using defaults",
                     path.display()
                 );
-                Self::default()
+                Self::read_only()
             }
             Err(err) => {
                 // move the corrupt file aside: falling back to defaults and
@@ -207,7 +210,18 @@ impl UiState {
         true
     }
 
+    /// Defaults standing in for a document this build must not touch.
+    fn read_only() -> Self {
+        Self {
+            read_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn save(&self) {
+        if self.read_only {
+            return;
+        }
         if let Err(err) = Store::<UiState>::new(AppPaths::ui_state_file())
             .preserving_unknown()
             .save(self)
@@ -381,6 +395,27 @@ mod tests {
                 !AppPaths::prompt_history_file().exists(),
                 "a corrupt document never seeds the prompt-history log"
             );
+        }
+    }
+
+    /// A document this build cannot read is somebody else's: it is neither
+    /// replaced on load nor by the next save.
+    #[test]
+    fn a_foreign_ui_state_survives_a_save() {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        let path = AppPaths::ui_state_file();
+        std::fs::create_dir_all(path.parent().unwrap()).expect("ui folder");
+        for foreign in [
+            r#"{"schema_version": 999, "pins": {"s": true}}"#,
+            r#"{"pins": {"s": true}}"#,
+        ] {
+            std::fs::write(&path, foreign).expect("foreign document");
+            let mut ui = UiState::load();
+            assert!(ui.pins.is_empty());
+            ui.pins.insert("mine".into(), true);
+            ui.save();
+            assert_eq!(std::fs::read_to_string(&path).expect("document"), foreign);
         }
     }
 

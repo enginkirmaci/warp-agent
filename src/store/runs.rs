@@ -15,7 +15,7 @@ impl Store {
     pub(super) fn drop_retries(&mut self, session_ids: &[String]) {
         for sid in session_ids {
             self.last_prompt_by_session.remove(sid);
-            self.retry_due_by_session.remove(sid);
+            self.cancel_auto_retry(sid);
         }
     }
 
@@ -410,7 +410,7 @@ impl Store {
             row.needs_attention = waiting.contains(&row.session_id);
             row.is_running = self.running_by_session.contains(&row.session_id);
         }
-        let order: Vec<(u64, Vec<u64>, usize, String)> =
+        let order: Vec<Vec<(u64, String)>> =
             rows.iter().map(|row| self.run_order_key(row)).collect();
         let mut keyed: Vec<(_, RunningAgentItem)> = order.into_iter().zip(rows).collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -512,15 +512,19 @@ impl Store {
     /// ancestor's own sequence down to this row, so a child can never sort
     /// beside its parent's next sibling — that is what makes the list
     /// pre-order rather than merely grouped.
-    fn run_order_key(&self, row: &RunningAgentItem) -> (u64, Vec<u64>, usize, String) {
+    fn run_order_key(&self, row: &RunningAgentItem) -> Vec<(u64, String)> {
+        // The id rides along at every level: runs without a start sequence
+        // (a restored tree) all tie, and a tie broken only at the end would
+        // file one root's children under another.
         let mut chain = self.lineage(&row.session_id);
         chain.reverse();
-        let path: Vec<u64> = chain
-            .iter()
-            .map(|id| self.running_order.get(id).copied().unwrap_or(u64::MAX))
-            .collect();
-        let root_seq = path.first().copied().unwrap_or(u64::MAX);
-        (root_seq, path, row.depth, row.title.clone())
+        chain
+            .into_iter()
+            .map(|id| {
+                let sequence = self.running_order.get(&id).copied().unwrap_or(u64::MAX);
+                (sequence, id.to_string())
+            })
+            .collect()
     }
 
     /// Mirrors the tree into each open chat's flyout. A tile's rows are its

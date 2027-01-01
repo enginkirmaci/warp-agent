@@ -41,6 +41,22 @@ impl Store {
                         .join("\n")
                 })
                 .unwrap_or_default();
+            // the exact command (or the harness's own sentence) under the
+            // resources, unless they already say it
+            if let Some(message) = data.get("message").and_then(serde_json::Value::as_str)
+                && !message.trim().is_empty()
+                && !detail.lines().any(|line| line == message)
+            {
+                if !detail.is_empty() {
+                    detail.push('\n');
+                }
+                detail.push_str(message);
+            }
+            diff = data
+                .get("diff")
+                .and_then(serde_json::Value::as_str)
+                .filter(|diff| !diff.is_empty())
+                .map(str::to_string);
         } else {
             kind = data
                 .get("permission")
@@ -120,7 +136,7 @@ impl Store {
         self.drain_runtime(cx);
     }
 
-    fn find_permission(&self, permission_id: &str) -> Option<&PermissionItem> {
+    pub(super) fn find_permission(&self, permission_id: &str) -> Option<&PermissionItem> {
         for tile in &self.open_tiles {
             for item in &tile.items {
                 if let ChatItem::Permission(p) = item.as_ref()
@@ -147,7 +163,12 @@ impl Store {
         is_auto: bool,
         cx: &mut Context<Self>,
     ) {
+        // Runtime owns auto-allow: the GUI never auto-answers.
+        if is_auto {
+            return;
+        }
         // close the buttons immediately so a slow reply cannot be clicked twice
+        let sending = PermissionItem::sending_label(response);
         let mut session_id = None;
         for tile in &mut self.open_tiles {
             for item in &mut tile.items {
@@ -155,11 +176,7 @@ impl Store {
                     && p.id == permission_id
                     && p.is_pending()
                 {
-                    p.answer = Some(if is_auto {
-                        "auto-allowing…".into()
-                    } else {
-                        "sending…".into()
-                    });
+                    p.answer = Some(sending.into());
                     p.was_auto_answered = is_auto;
                     p.auto_countdown = None;
                     session_id = Some(p.session_id.clone());
@@ -169,11 +186,7 @@ impl Store {
         for pending in self.pending_by_session.values_mut() {
             for item in pending {
                 if item.id == permission_id && item.is_pending() {
-                    item.answer = Some(if is_auto {
-                        "auto-allowing…".into()
-                    } else {
-                        "sending…".into()
-                    });
+                    item.answer = Some(sending.into());
                     item.was_auto_answered = is_auto;
                     item.auto_countdown = None;
                     session_id = Some(item.session_id.clone());
@@ -181,11 +194,7 @@ impl Store {
             }
         }
         let Some(session_id) = session_id else { return };
-        // Runtime owns auto-allow: the GUI never auto-answers. A manual click
-        // is forwarded through the harness namespace instead.
-        if is_auto {
-            return;
-        }
+        // A manual click is forwarded through the harness namespace.
         let harness = self.session_harness(&session_id);
         let decision = match response {
             "always" => "always",
@@ -215,7 +224,7 @@ impl Store {
             for item in &mut tile.items {
                 if let ChatItem::Permission(p) = Arc::make_mut(item)
                     && p.id == permission_id
-                    && p.is_pending()
+                    && p.awaits_resolution()
                 {
                     p.answer = Some(label.clone());
                     p.was_auto_answered = is_auto;
@@ -225,7 +234,7 @@ impl Store {
         }
         for pending in self.pending_by_session.values_mut() {
             for item in pending {
-                if item.id == permission_id && item.is_pending() {
+                if item.id == permission_id && item.awaits_resolution() {
                     item.answer = Some(label.clone());
                     item.was_auto_answered = is_auto;
                     item.auto_countdown = None;
@@ -262,6 +271,7 @@ impl Store {
             .map(|question| question.question.trim().to_string())
             .unwrap_or_default();
         if let Some(tile_key) = self.tile_by_session.get(&owner).cloned() {
+            let mut asked = false;
             if let Some(tile) = self.tile_by_key_mut(&tile_key)
                 && !tile
                     .items
@@ -269,22 +279,29 @@ impl Store {
                     .any(|i| matches!(i.as_ref(), ChatItem::Question(q) if q.id == built.id))
             {
                 tile.items.push(Arc::new(ChatItem::Question(built)));
+                asked = true;
             }
             // the row for the asking run is derived: without this the child
             // keeps reading "Running" while it is actually blocked on the
             // question — the permission path's `mark_attention` is what makes
             // the two kinds of ask agree
             self.mark_attention(&request.session_id, true);
-            self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
+            // every refresh repeats the open asks; only a new one rings
+            if asked {
+                self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
+            }
             self.repaint(cx);
             return;
         }
         let pending = self.pending_questions_by_session.entry(owner).or_default();
-        if !pending.iter().any(|i| i.id == built.id) {
+        let asked = !pending.iter().any(|i| i.id == built.id);
+        if asked {
             pending.push(built);
         }
         self.mark_attention(&request.session_id, true);
-        self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
+        if asked {
+            self.alert_needs_you(&request.session_id, &alert_detail, false, cx);
+        }
         self.repaint(cx);
     }
 

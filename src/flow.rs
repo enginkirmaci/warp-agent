@@ -828,8 +828,13 @@ impl Connection {
         self.conn.next_id += 1;
         let id = self.conn.next_id;
         let frame = kit::request_frame(id, cmd, params);
-        self.conn.write_frame(&frame).await?;
-        let answer = self.conn.read_frame().await?;
+        let exchange = async {
+            self.conn.write_frame(&frame).await?;
+            self.conn.read_frame().await
+        };
+        let answer = tokio::time::timeout(CALL_TIMEOUT, exchange)
+            .await
+            .map_err(|_| CallError::Closed(format!("warp-flow did not answer {cmd} in time.")))??;
         if answer.get("id").and_then(Value::as_u64) != Some(id) {
             return Err(CallError::Closed(
                 "warp-flow answered a different request than the one asked.".to_owned(),
@@ -882,7 +887,14 @@ pub async fn subscribe_in(dir: &Path) -> Result<Subscription, Absent> {
     if let Err(err) = conn.write_frame(&frame).await {
         return Err(Absent::new(err.sentence()));
     }
-    match conn.read_frame().await {
+    let answer = tokio::time::timeout(CALL_TIMEOUT, conn.read_frame())
+        .await
+        .unwrap_or_else(|_| {
+            Err(CallError::Closed(
+                "warp-flow did not answer subscribe in time.".to_owned(),
+            ))
+        });
+    match answer {
         Ok(answer) if answer.get("ok").and_then(Value::as_bool) == Some(true) => {
             Ok(Subscription { conn })
         }

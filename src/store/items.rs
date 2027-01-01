@@ -168,7 +168,37 @@ pub struct PermissionItem {
     pub auto_countdown: Option<i64>,
 }
 
+/// The label a permission card shows while its reply travels, and the one it
+/// settles on once the runtime accepted that reply.
+const PERMISSION_REPLIES: [(&str, &str, &str); 3] = [
+    ("once", "allowing once…", "allowed once"),
+    ("always", "allowing always…", "always allowed"),
+    ("reject", "denying…", "denied"),
+];
+
 impl PermissionItem {
+    /// The in-flight label for a decision; an unknown word means allow once,
+    /// as it does on the wire.
+    pub(super) fn sending_label(decision: &str) -> &'static str {
+        PERMISSION_REPLIES
+            .iter()
+            .find(|(word, _, _)| *word == decision)
+            .unwrap_or(&PERMISSION_REPLIES[0])
+            .1
+    }
+    /// The settled label of a reply still in flight; None when nothing is.
+    pub(super) fn in_flight_result(&self) -> Option<&'static str> {
+        let answer = self.answer.as_deref()?;
+        PERMISSION_REPLIES
+            .iter()
+            .find(|(_, sending, _)| *sending == answer)
+            .map(|(_, _, settled)| *settled)
+    }
+    /// Whether the harness has yet to confirm this ask: undecided, or decided
+    /// here with the reply still in flight.
+    pub(super) fn awaits_resolution(&self) -> bool {
+        self.is_pending() || self.in_flight_result().is_some()
+    }
     pub fn is_pending(&self) -> bool {
         self.answer.is_none()
     }
@@ -214,17 +244,21 @@ impl QuestionEntry {
     pub fn has_answer(&self) -> bool {
         self.custom_filled() || self.options.iter().any(|o| o.is_selected)
     }
-    /// A typed custom answer wins over the picked options; multi-select keeps every picked label.
+    /// A typed custom answer wins over a single pick; multi-select keeps every
+    /// picked label and adds the typed one.
     pub fn answer(&self) -> Vec<String> {
-        if self.custom_filled() {
-            vec![self.custom_text.trim().to_string()]
-        } else {
-            self.options
-                .iter()
-                .filter(|o| o.is_selected)
-                .map(|o| o.label.clone())
-                .collect()
+        let custom = self
+            .custom_filled()
+            .then(|| self.custom_text.trim().to_string());
+        if custom.is_some() && !self.multiple {
+            return custom.into_iter().collect();
         }
+        self.options
+            .iter()
+            .filter(|o| o.is_selected)
+            .map(|o| o.label.clone())
+            .chain(custom)
+            .collect()
     }
 }
 

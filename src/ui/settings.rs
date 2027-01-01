@@ -175,7 +175,9 @@ impl SettingsBuffers {
             set.default_model = null_if_blank(&self.default_model);
             set.default_variant = null_if_blank(&self.default_variant);
             set.default_variant_highest = self.variant_highest;
-            set.default_agent = null_if_blank(&self.default_agent);
+            // the picker's placeholder row is no agent's name
+            set.default_agent = null_if_blank(&self.default_agent)
+                .filter(|agent| agent != crate::store::DEFAULT_AGENT_ENTRY);
             set.prompt_optimizer.enabled = self.optimizer_enabled;
             set.prompt_optimizer.harness = if set.harness_enabled(self.optimizer_harness.as_str()) {
                 self.optimizer_harness.clone()
@@ -225,6 +227,21 @@ impl SettingsBuffers {
                 set.auto_allow_away_max_seconds,
                 600,
             );
+            // The runtime refuses a whole save over one value out of range, and
+            // every later save with it. Bring them in range here instead.
+            for (min, max) in [
+                (
+                    &mut set.auto_allow_default_min_seconds,
+                    &mut set.auto_allow_default_max_seconds,
+                ),
+                (
+                    &mut set.auto_allow_away_min_seconds,
+                    &mut set.auto_allow_away_max_seconds,
+                ),
+            ] {
+                *min = (*min).max(0);
+                *max = (*max).max(*min);
+            }
             set.server_idle_stop_minutes =
                 Self::parse_int(&self.server_idle_min, set.server_idle_stop_minutes, 10)
                     .clamp(0, 1440);
@@ -234,10 +251,46 @@ impl SettingsBuffers {
                 Self::parse_int(&self.off_hours_start, set.off_hours_start_hour, 18);
             set.workday_start_hour =
                 Self::parse_int(&self.workday_start, set.workday_start_hour, 8);
+            for hour in [
+                &mut set.lunch_start_hour,
+                &mut set.lunch_end_hour,
+                &mut set.off_hours_start_hour,
+                &mut set.workday_start_hour,
+            ] {
+                *hour = (*hour).clamp(0, 24);
+            }
             if s.settings.prompt_optimizer != before_optimizer {
                 s.cancel_all_prompt_optimizes(cx);
             }
             s.apply_saved_settings(cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingsBuffers;
+    use crate::store::test_support::{HomeGuard, lock_home, test_store};
+
+    /// The runtime checks the whole document: one value out of range would
+    /// refuse every later save, and a placeholder row is no agent.
+    #[gpui_kit::gpui::test]
+    fn a_save_sends_only_what_the_runtime_takes(cx: &mut gpui::TestAppContext) {
+        let _lock = lock_home();
+        let _home = HomeGuard::new();
+        cx.update(gpui_kit::init);
+        let store = test_store(cx);
+        let mut settings = store.read_with(cx, |store, _| store.settings.clone());
+        settings.default_agent = Some(crate::store::DEFAULT_AGENT_ENTRY.into());
+        settings.lunch_start_hour = 99;
+        settings.auto_allow_default_min_seconds = 30;
+        settings.auto_allow_default_max_seconds = 5;
+        cx.update(|cx| SettingsBuffers::from_settings(&settings).save(&store, cx));
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.settings.default_agent, None);
+            assert_eq!(store.settings.lunch_start_hour, 24);
+            assert_eq!(store.settings.auto_allow_default_min_seconds, 30);
+            assert_eq!(store.settings.auto_allow_default_max_seconds, 30);
         });
     }
 }

@@ -297,6 +297,7 @@ impl Store {
             ws.chats.retain(|c| c.id != id);
         }
         self.title_by_session.remove(id);
+        self.unrestored_sessions.remove(id);
         self.sessions.retain(|s| s.id != id);
         self.ui.pins.remove(id);
         self.drop_queue(&[id.to_string()]);
@@ -333,8 +334,23 @@ impl Store {
         let wanted_by_ws: Vec<(String, Vec<String>)> = self
             .workspaces
             .iter()
-            .filter(|w| !w.state.open_sessions.is_empty())
-            .map(|w| (w.folder_path().to_string(), w.state.open_sessions.clone()))
+            .map(|w| {
+                // only what is still to open: a chat already on screen must
+                // not unfold a section the person folded
+                let missing: Vec<String> = w
+                    .state
+                    .open_sessions
+                    .iter()
+                    .filter(|id| !self.tile_by_session.contains_key(*id))
+                    .filter(|id| !self.runtime_opening_sessions.contains(*id))
+                    .filter(|id| {
+                        w.state.sessions.contains(id) || self.subagent_by_session.contains_key(*id)
+                    })
+                    .cloned()
+                    .collect();
+                (w.folder_path().to_string(), missing)
+            })
+            .filter(|(_, missing)| !missing.is_empty())
             .collect();
         for (path, wanted) in wanted_by_ws {
             if let Some(ws) = self.workspace_by_path_mut(&path) {
@@ -349,6 +365,7 @@ impl Store {
         for ws in &mut self.workspaces {
             ws.state.open_sessions.clear();
         }
+        self.unrestored_sessions.clear();
         self.save_state();
         let _ = cx;
     }

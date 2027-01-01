@@ -163,6 +163,13 @@ fn a_queue_is_one_line_until_it_is_opened(cx: &mut TestAppContext) {
         cx.debug_bounds("queue-row").is_some(),
         "opening the strip draws the queued messages",
     );
+    let toggle = bounds(cx, "queue-toggle");
+    cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    draw(cx);
+    assert!(
+        cx.debug_bounds("queue-row").is_none(),
+        "the same header hides them again",
+    );
 }
 
 #[gpui_kit::gpui::test]
@@ -417,4 +424,64 @@ fn a_permission_patch_can_take_the_whole_tile(cx: &mut TestAppContext) {
         fitted.size.width,
         narrow.size.width,
     );
+}
+
+/// Two asks can wait in one chat. Each card's buttons answer that card: shared
+/// element ids made the first card swallow the second one's clicks.
+#[gpui_kit::gpui::test]
+fn each_of_two_pending_permissions_answers_its_own_card(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("two-permissions");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let fonts = warp_agent::theme::active_tokens();
+        warp_agent::theme::apply_kit_theme(warp_agent::theme::accent_colors(), &fonts, cx);
+    });
+    let workspace = home.home.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace folder");
+    let folder = workspace.to_string_lossy().to_string();
+    let card = |id: &str| {
+        ChatItem::Permission(PermissionItem {
+            id: id.into(),
+            session_id: "probe-chat-0".into(),
+            kind: "bash".into(),
+            detail: "ls".into(),
+            is_v2: true,
+            diff: None,
+            answer: None,
+            was_auto_answered: false,
+            auto_countdown: None,
+        })
+    };
+    let store = home.attach(cx);
+    let key = store.update(cx, |store, cx| {
+        store.add_workspace(&folder, cx);
+        let items = vec![card("perm-upper"), card("perm-lower")];
+        let key = store.seed_probe_tile(&folder, "probe-chat-0", "Two asks", items, false, cx);
+        store.focus_tile(&key, cx);
+        key
+    });
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    draw(cx);
+    let pending = |cx: &VisualTestContext| -> Vec<String> {
+        store.read_with(cx, |store, _| {
+            store
+                .tile_by_key(&key)
+                .expect("the tile is open")
+                .items
+                .iter()
+                .filter_map(|item| match item.as_ref() {
+                    ChatItem::Permission(card) if card.is_pending() => Some(card.id.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    };
+    // Both cards draw the same selector; the last one painted is the lower.
+    let deny = bounds(cx, "answer-deny");
+    cx.simulate_click(deny.center(), gpui::Modifiers::default());
+    assert_eq!(pending(cx), ["perm-upper"], "the lower card took its click");
+    draw(cx);
+    let deny = bounds(cx, "answer-deny");
+    cx.simulate_click(deny.center(), gpui::Modifiers::default());
+    assert!(pending(cx).is_empty(), "and the upper card still answers");
 }

@@ -398,6 +398,9 @@ async fn wait_true(rx: &mut watch::Receiver<bool>) -> bool {
     }
 }
 
+/// Pause after a failed accept before listening again.
+const ACCEPT_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
 async fn accept_loop(listener: TcpListener, shared: Arc<DoorShared>) {
     let mut shutdown = shared.shutdown_tx.subscribe();
     loop {
@@ -405,7 +408,19 @@ async fn accept_loop(listener: TcpListener, shared: Arc<DoorShared>) {
             biased;
             _ = wait_true(&mut shutdown) => break,
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else { break };
+                let (stream, _peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // A failed accept (an aborted connection, no free file
+                        // descriptor) is about that connection, not the
+                        // listener: ending the loop would leave a live host
+                        // nobody can reach. The pause keeps a lasting shortage
+                        // from spinning.
+                        tracing::warn!("door accept failed, still listening: {error}");
+                        tokio::time::sleep(ACCEPT_RETRY_PAUSE).await;
+                        continue;
+                    }
+                };
                 let push_rx = shared.push_tx.subscribe();
                 let closing_rx = shared.closing_tx.subscribe();
                 let task_shared = Arc::clone(&shared);

@@ -2007,6 +2007,9 @@ async fn a_failed_interrupt_is_recorded_and_waits_for_idle() {
         .expect("cancel latches");
     assert!(!latch.state.is_terminal());
     wait_until(|| !records.interrupts().is_empty()).await;
+    // The fake logs the call before it returns; the service notes the failure
+    // only after, and nothing outside shows when.
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let active = service.get_run(&submitted.id).await.expect("run");
     assert!(
         !active.state.is_terminal(),

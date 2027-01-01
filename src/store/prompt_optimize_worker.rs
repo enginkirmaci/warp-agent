@@ -92,10 +92,9 @@ fn run(
         variant: request.config.variant.clone(),
         agent: None,
         background: true,
-        idempotency: Some(format!(
-            "warp-agent-optimize-{}-{}",
-            std::process::id(),
-            request.token
+        idempotency: Some(super::runtime::idempotency_key(
+            "warp-agent-optimize",
+            request.token as usize,
         )),
         attachments: Vec::new(),
         command: None,

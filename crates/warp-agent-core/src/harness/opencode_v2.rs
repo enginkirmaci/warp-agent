@@ -304,6 +304,15 @@ impl OpenCodeV2Harness {
             }
             let response = match request.send().await {
                 Ok(response) => response,
+                // Only a connection that was never made proves the service did
+                // not see the request. Anything later (a timeout, a dropped
+                // answer) may have run it: a second POST would be a second
+                // prompt or shell command.
+                Err(err) if method != reqwest::Method::GET && !err.is_connect() => {
+                    return Err(HarnessError::Failed(format!(
+                        "opencode v2 request failed: {err}"
+                    )));
+                }
                 Err(err) => {
                     // the shared service may have restarted on another port
                     // (or rotated its password): the registration file is the
@@ -1043,8 +1052,24 @@ impl Harness for OpenCodeV2Harness {
         &mut self,
         session: &SessionId,
         form: &str,
-        answer: FormAnswer,
+        mut answer: FormAnswer,
     ) -> Result<(), HarnessError> {
+        // The card shows labels and collects text; the service checks values
+        // and types, and a refused reply leaves the agent blocked. The form
+        // itself says what each field takes.
+        match self.get(&format!("/api/session/{}/form", session.as_str()), false) {
+            Ok(value) => {
+                if let Some(raw) = list_values(&value).find(|raw| {
+                    raw.get("id")
+                        .or_else(|| raw.get("formID"))
+                        .and_then(Value::as_str)
+                        == Some(form)
+                }) {
+                    shape_form_answer(raw, &mut answer);
+                }
+            }
+            Err(err) => tracing::warn!("form {form} could not be read before its reply: {err}"),
+        }
         self.block_on(self.request(
             reqwest::Method::POST,
             &format!("/api/session/{}/form/{}/reply", session.as_str(), form),
@@ -1523,6 +1548,67 @@ fn form_field(value: &Value) -> Option<FormField> {
     })
 }
 
+/// Rewrites an answer to the values and types the raw form's fields take.
+/// What it cannot read stays as it was given, for the service to judge.
+fn shape_form_answer(form: &Value, answer: &mut FormAnswer) {
+    for raw in form
+        .get("fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(field) = form_field(raw) else {
+            continue;
+        };
+        let Some(given) = answer.values.get(&field.id).cloned() else {
+            continue;
+        };
+        let by_label = |given: Value| -> Value {
+            let Some(text) = given.as_str() else {
+                return given;
+            };
+            raw.get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|option| option.get("label").and_then(Value::as_str) == Some(text))
+                .and_then(|option| option.get("value").cloned())
+                .unwrap_or(given)
+        };
+        let shaped = match (field.kind, given) {
+            (FormFieldKind::Multiselect, Value::Array(items)) => {
+                Value::Array(items.into_iter().map(by_label).collect())
+            }
+            (FormFieldKind::Multiselect, one) => Value::Array(vec![by_label(one)]),
+            // the GUI's shape for "nothing entered"
+            (_, Value::Array(items)) if items.is_empty() => {
+                answer.values.remove(&field.id);
+                continue;
+            }
+            (kind, one) => {
+                let one = by_label(one);
+                let text = one.as_str().map(str::trim).unwrap_or_default();
+                let typed = match kind {
+                    FormFieldKind::Integer => text.parse::<i64>().ok().map(Value::from),
+                    FormFieldKind::Number => text
+                        .parse::<i64>()
+                        .ok()
+                        .map(Value::from)
+                        .or_else(|| text.parse::<f64>().ok().map(Value::from)),
+                    FormFieldKind::Boolean => match text.to_ascii_lowercase().as_str() {
+                        "true" | "yes" => Some(Value::Bool(true)),
+                        "false" | "no" => Some(Value::Bool(false)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                typed.unwrap_or(one)
+            }
+        };
+        answer.values.insert(field.id, shaped);
+    }
+}
+
 /// A v2 option names its answer in `value` but shows `label`; fall back to a
 /// plain string for the pre-v2 shape.
 fn form_options(value: Option<&Value>) -> Vec<String> {
@@ -1802,6 +1888,14 @@ async fn event_pump(
                         let Some(value) = sse_data(&frame) else {
                             continue;
                         };
+                        // An interruption is two facts: the turn did not
+                        // finish, and the session is idle. The idle alone
+                        // reads as a completed turn with half an answer.
+                        if let Some(event) = interruption_error(&value)
+                            && tx.try_send(event).is_err()
+                        {
+                            return;
+                        }
                         if let Some(event) = translate_v2_event(&value, &mut state) {
                             note_v2_session_status(&session_status, &event);
                             if tx.try_send(event).is_err() {
@@ -1902,6 +1996,31 @@ fn sse_data(frame: &str) -> Option<Value> {
     }
 }
 
+/// The error half of an interrupted turn. A turn the service replaced with a
+/// newer prompt goes on under that prompt and is no failure.
+fn interruption_error(value: &Value) -> Option<HarnessEvent> {
+    let kind = value.get("type").and_then(Value::as_str)?;
+    if !matches!(
+        kind,
+        "session.execution.interrupted" | "session.execution.cancelled"
+    ) {
+        return None;
+    }
+    let data = value.get("data").unwrap_or(value);
+    let reason = data.get("reason").and_then(Value::as_str);
+    if reason == Some("superseded") {
+        return None;
+    }
+    Some(HarnessEvent::Error {
+        session: Some(event_session(data)?),
+        message: match reason {
+            Some(reason) => format!("turn interrupted ({reason})"),
+            None => "turn interrupted".into(),
+        },
+        retryable: false,
+    })
+}
+
 fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<HarnessEvent> {
     let kind = value
         .get("type")
@@ -1964,7 +2083,10 @@ fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<Harnes
             session: event_session(data)?,
             state: SessionState::Retry,
         }),
-        "session.tool.called"
+        // `input.started` is the only live event that names the tool; `called`
+        // carries its input and no name
+        "session.tool.input.started"
+        | "session.tool.called"
         | "session.tool.progress"
         | "session.tool.success"
         | "session.tool.failed" => tool_part(state, data, kind),
@@ -2169,6 +2291,7 @@ fn tool_part(state: &mut V2StreamState, data: &Value, kind: &str) -> Option<Harn
         "session.tool.failed" => ToolState::Failed {
             message: error_message(data),
         },
+        "session.tool.input.started" => ToolState::Pending,
         _ => ToolState::Running,
     };
     state.tools.insert(key, tool.clone());
@@ -2957,7 +3080,8 @@ mod tests {
             json!({"type":"session.text.delta","data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":1,"delta":"Hello"}}),
             json!({"type":"session.text.delta","data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":2,"delta":" world"}}),
             json!({"type":"session.reasoning.delta","data":{"sessionID":"s1","assistantMessageID":"m1","ordinal":1,"delta":"think"}}),
-            json!({"type":"session.tool.called","data":{"sessionID":"s1","assistantMessageID":"m1","id":"t1","name":"bash","input":{"command":"ls"},"executed":true}}),
+            json!({"type":"session.tool.input.started","data":{"sessionID":"s1","assistantMessageID":"m1","id":"t1","name":"bash"}}),
+            json!({"type":"session.tool.called","data":{"sessionID":"s1","assistantMessageID":"m1","id":"t1","input":{"command":"ls"},"executed":true}}),
             json!({"type":"session.tool.success","data":{"sessionID":"s1","assistantMessageID":"m1","id":"t1","content":[{"type":"text","text":"ok"}],"metadata":{},"executed":true}}),
             json!({"type":"session.step.ended","data":{"sessionID":"s1","assistantMessageID":"m1"}}),
             json!({"type":"permission.asked","data":{"id":"p1","sessionID":"s1","action":"edit","resources":["src/main.rs"],"message":"Allow edit?"}}),
@@ -3299,6 +3423,10 @@ mod tests {
                         PartPayload::Reasoning(value) => reasoning = Some(value),
                         PartPayload::Tool(snapshot) => {
                             if let ToolState::Completed { output } = &snapshot.state {
+                                assert_eq!(
+                                    snapshot.name, "bash",
+                                    "the live row keeps the name only input.started carries"
+                                );
                                 tool = Some(output.clone());
                             }
                         }
@@ -3963,6 +4091,103 @@ mod tests {
                 state: SessionState::Idle,
             }),
             "an interrupted turn must clear the running state"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_an_error_and_a_superseded_one_is_not() {
+        let event = |kind: &str, reason: Option<&str>| json!({ "type": kind, "data": { "sessionID": "s1", "reason": reason } });
+        for kind in [
+            "session.execution.interrupted",
+            "session.execution.cancelled",
+        ] {
+            assert_eq!(
+                interruption_error(&event(kind, Some("shutdown"))),
+                Some(HarnessEvent::Error {
+                    session: Some(SessionId::new("s1")),
+                    message: "turn interrupted (shutdown)".into(),
+                    retryable: false,
+                })
+            );
+            assert_eq!(interruption_error(&event(kind, Some("superseded"))), None);
+        }
+        assert_eq!(
+            interruption_error(&event("session.execution.succeeded", None)),
+            None
+        );
+    }
+
+    /// A card answers with labels and typed text; the service wants the
+    /// option's value and a number, a boolean or a list.
+    #[test]
+    fn a_form_answer_takes_the_values_and_types_its_fields_ask_for() {
+        let form = json!({ "fields": [
+            { "key": "where", "type": "string",
+              "options": [{ "value": "prod-eu", "label": "Production" }] },
+            { "key": "envs", "type": "multiselect",
+              "options": [{ "value": "d", "label": "Dev" }, { "value": "p", "label": "Prod" }] },
+            { "key": "count", "type": "integer" },
+            { "key": "ratio", "type": "number" },
+            { "key": "sure", "type": "boolean" },
+            { "key": "note", "type": "string" },
+            { "key": "odd", "type": "integer" },
+        ]});
+        let mut answer = FormAnswer::default();
+        for (key, value) in [
+            ("where", json!("Production")),
+            ("envs", json!("Prod")),
+            ("count", json!("3")),
+            ("ratio", json!("1.5")),
+            ("sure", json!("Yes")),
+            ("note", json!([])),
+            ("odd", json!("many")),
+        ] {
+            answer.values.insert(key.into(), value);
+        }
+        shape_form_answer(&form, &mut answer);
+        assert_eq!(answer.values.get("where"), Some(&json!("prod-eu")));
+        assert_eq!(answer.values.get("envs"), Some(&json!(["p"])));
+        assert_eq!(answer.values.get("count"), Some(&json!(3)));
+        assert_eq!(answer.values.get("ratio"), Some(&json!(1.5)));
+        assert_eq!(answer.values.get("sure"), Some(&json!(true)));
+        assert_eq!(answer.values.get("note"), None, "nothing was entered");
+        assert_eq!(
+            answer.values.get("odd"),
+            Some(&json!("many")),
+            "what cannot be read is left for the service to refuse"
+        );
+    }
+
+    /// A dropped answer does not say whether the service ran the request, so
+    /// only a read is asked again.
+    #[test]
+    fn a_post_whose_answer_was_lost_is_not_sent_twice() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("lost-answer");
+        let server = FakeV2::start("secret");
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("dropping listener");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let drops = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the request arrives");
+            let mut chunk = [0u8; 1024];
+            let _ = stream.read(&mut chunk);
+        });
+        *harness.base_url.lock().expect("v2 base") = Some(url);
+        let session = SessionId::new("s1");
+        harness
+            .reply_permission(&session, "p1", PermissionDecision::Once)
+            .expect_err("the answer was lost");
+        drops.join().expect("the listener saw it");
+        assert!(
+            !server
+                .requests()
+                .iter()
+                .any(|request| request.contains("/permission/p1/reply")),
+            "the rediscovered service must not get the request a second time"
         );
     }
 

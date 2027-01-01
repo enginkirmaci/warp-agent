@@ -219,6 +219,15 @@ fn is_child_warning_line(line: &str) -> bool {
 }
 
 /// True when a send failed in the connect phase (nothing reached the server).
+fn interrupt_count(counts: &Mutex<HashMap<SessionId, u64>>, session: &SessionId) -> u64 {
+    counts
+        .lock()
+        .expect("interrupt counts")
+        .get(session)
+        .copied()
+        .unwrap_or(0)
+}
+
 fn is_connect_blip(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
@@ -311,6 +320,9 @@ pub struct OpenCodeV1Harness {
     /// POST that fails after the abort drops its error instead of failing the
     /// next (steered) turn in the same session.
     send_epochs: Arc<Mutex<HashMap<SessionId, u64>>>,
+    /// How often each session was interrupted; a send compares it before every
+    /// try.
+    interrupts: Arc<Mutex<HashMap<SessionId, u64>>>,
     /// False once a `GET /permission` pull answers 404 (older opencode v1 build
     /// without the route): subsequent permission reads use local SSE-tracked
     /// state without repeating a known-unsupported HTTP call.
@@ -345,6 +357,7 @@ impl OpenCodeV1Harness {
             last_model: Arc::new(Mutex::new(HashMap::new())),
             session_status: Arc::new(Mutex::new(HashMap::new())),
             send_epochs: Arc::new(Mutex::new(HashMap::new())),
+            interrupts: Arc::default(),
             permissions_pull_supported: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -1229,6 +1242,8 @@ impl Harness for OpenCodeV1Harness {
             *slot = slot.wrapping_add(1);
             *slot
         };
+        let interrupts = Arc::clone(&self.interrupts);
+        let interrupts_at_send = interrupt_count(&interrupts, session);
         let wire_attachments: Vec<(String, String, std::sync::Arc<Vec<u8>>)> = attachments
             .into_iter()
             .map(|attachment| (attachment.filename, attachment.mime, attachment.bytes))
@@ -1265,6 +1280,13 @@ impl Harness for OpenCodeV1Harness {
             // phase never reached the server, so a re-POST cannot double-send
             let mut blips = 0u32;
             let result = loop {
+                // A Stop pressed while the agent list was being read, or
+                // between two connect tries, found no turn to abort: the
+                // prompt must not start one behind it.
+                if interrupt_count(&interrupts, &error_session) != interrupts_at_send {
+                    tracing::info!("send to {session_id} dropped: interrupted before it left");
+                    return;
+                }
                 let attempt = match &command {
                     Some(command) => {
                         client
@@ -1322,6 +1344,12 @@ impl Harness for OpenCodeV1Harness {
             let slot = epochs.entry(session.clone()).or_insert(0);
             *slot = slot.wrapping_add(1);
         }
+        *self
+            .interrupts
+            .lock()
+            .expect("interrupt counts")
+            .entry(session.clone())
+            .or_insert(0) += 1;
         self.session_status
             .lock()
             .expect("v1 session status")
@@ -4161,6 +4189,50 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "message POST arrived");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Stop while the send is still reading the agent list finds no turn to
+    /// abort; the prompt must not start one afterwards.
+    #[test]
+    fn v1_interrupt_before_the_prompt_left_keeps_it_from_leaving() {
+        let server = FakeV1Http::start();
+        let mut harness = OpenCodeV1Harness::new(HarnessConfig::new("fake"));
+        harness.client = Some(ApiClient::new(&server.url));
+        let s1 = SessionId::new("s1");
+        let prompt = crate::harness::Prompt {
+            text: "never sent".into(),
+            choice: crate::harness::ModelChoice {
+                agent: Some("build".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        {
+            // Holding the fake's state holds its agent list back.
+            let state = Arc::clone(&server.state);
+            let held = state.lock().expect("fake state");
+            harness.send_prompt(&s1, prompt).expect("send is accepted");
+            std::thread::sleep(Duration::from_millis(100));
+            std::thread::scope(|scope| {
+                let stop = scope.spawn(|| harness.interrupt(&s1));
+                std::thread::sleep(Duration::from_millis(100));
+                drop(held);
+                stop.join().expect("stop joins").expect("stop answers");
+            });
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let requests = server.requests.lock().expect("requests");
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.contains("/agent"))
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.method == "POST" && request.path.ends_with("/message")),
+            "a stopped prompt must not reach the server"
+        );
     }
 
     #[test]

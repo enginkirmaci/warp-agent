@@ -52,6 +52,19 @@ impl AppPaths {
     }
 }
 
+/// `path` as an absolute folder, read against this process's directory. Symlinks
+/// stay as typed, since a workspace is known by the path the person uses; only
+/// a path with `..` is resolved on disk, where its meaning depends on them.
+pub fn absolute_folder(path: &std::path::Path) -> std::path::PathBuf {
+    let has_parent = path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir);
+    if has_parent && let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +88,18 @@ mod tests {
             AppPaths::assistant_dir(),
             AppPaths::config_dir().join("assistant")
         );
+    }
+
+    #[test]
+    fn a_folder_argument_becomes_absolute_in_the_callers_directory() {
+        use std::path::Path;
+        let here = std::env::current_dir().expect("cwd");
+        assert_eq!(super::absolute_folder(Path::new(".")), here);
+        assert_eq!(super::absolute_folder(Path::new("src")), here.join("src"));
+        assert_eq!(
+            super::absolute_folder(Path::new("src/..")),
+            here.canonicalize().expect("cwd on disk")
+        );
+        assert_eq!(super::absolute_folder(&here), here);
     }
 }

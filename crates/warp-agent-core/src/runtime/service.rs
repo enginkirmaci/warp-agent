@@ -349,6 +349,10 @@ struct RunEntry {
     /// the same turn a second time.
     suppress_next_busy_interrupt: bool,
     settling: bool,
+    /// Recovery left this run waiting on an ask it could not read back. The
+    /// empty ask list is then no proof the ask was answered; only the turn
+    /// moving again is.
+    held_waiting: bool,
 }
 
 impl RunEntry {
@@ -454,7 +458,6 @@ enum RecoveryBegin {
         session: SessionId,
         attempt: u32,
         continuation: bool,
-        send_abort: Arc<AtomicBool>,
     },
     CancelRequested,
     Interrupt {
@@ -511,7 +514,7 @@ enum SendCommit {
     /// The service entered Closing after the run was scheduled but before
     /// this send could be committed: preserve the run, never settle it.
     Shutdown,
-    Send(Arc<AtomicBool>),
+    Send,
 }
 
 fn commit_send(state: &mut ServiceState, run_id: &RunId, key: &InstanceKey) -> SendCommit {
@@ -533,7 +536,7 @@ fn commit_send(state: &mut ServiceState, run_id: &RunId, key: &InstanceKey) -> S
         return SendCommit::Cancel;
     }
     entry.prompt_sending = true;
-    SendCommit::Send(Arc::clone(&entry.send_abort))
+    SendCommit::Send
 }
 
 #[derive(Clone)]
@@ -1344,6 +1347,7 @@ fn clone_staging_state(live: &ServiceState) -> ServiceState {
                     interrupt_issued: entry.interrupt_issued,
                     suppress_next_busy_interrupt: entry.suppress_next_busy_interrupt,
                     settling: entry.settling,
+                    held_waiting: entry.held_waiting,
                 },
             )
         })
@@ -1502,6 +1506,7 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
                     interrupt_issued: draft_entry.interrupt_issued,
                     suppress_next_busy_interrupt: draft_entry.suppress_next_busy_interrupt,
                     settling: draft_entry.settling,
+                    held_waiting: draft_entry.held_waiting,
                 },
             );
             continue;
@@ -1538,6 +1543,9 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
         }
         if base_entry.suppress_next_busy_interrupt != draft_entry.suppress_next_busy_interrupt {
             live_entry.suppress_next_busy_interrupt = draft_entry.suppress_next_busy_interrupt;
+        }
+        if base_entry.held_waiting != draft_entry.held_waiting {
+            live_entry.held_waiting = draft_entry.held_waiting;
         }
         if base_entry.settling != draft_entry.settling {
             live_entry.settling = draft_entry.settling;
@@ -1747,6 +1755,20 @@ fn pending_ask_roots(asks: &BTreeMap<AskKey, AskEntry>) -> BTreeSet<(HarnessId, 
     asks.values()
         .flat_map(|entry| ask_roots(&entry.record))
         .collect()
+}
+
+/// Evidence that this session's turn is going on past whatever held it.
+fn event_moves_turn(event: &HarnessEvent, run_session: &SessionId) -> bool {
+    match event {
+        HarnessEvent::SessionStatus { session, state } => {
+            session == run_session && matches!(state, SessionState::Busy | SessionState::Retry)
+        }
+        HarnessEvent::MessageSnapshot { message } => &message.session == run_session,
+        HarnessEvent::PartSnapshot { part } => &part.session == run_session,
+        HarnessEvent::PermissionReplied { session, .. }
+        | HarnessEvent::QuestionResolved { session, .. } => session.as_ref() == Some(run_session),
+        _ => false,
+    }
 }
 
 fn ask_on_instance(record: &AskRecord, key: &InstanceKey) -> bool {
@@ -2050,6 +2072,9 @@ fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> V
         if entry.record.state != RunState::Waiting {
             continue;
         }
+        if entry.held_waiting && !entry.record.cancel_requested && !entry.idle_seen {
+            continue;
+        }
         if entry.record.cancel_requested {
             entry.record.state = RunState::Running;
             entry.record.updated_ms = now_ms();
@@ -2067,6 +2092,9 @@ fn reconcile_run_asks(state: &mut ServiceState, updates: &mut StateUpdates) -> V
     }
     for record in &settled {
         clear_session_running_after_settle(state, record, updates);
+        if record.state == RunState::Cancelled {
+            withdraw_asks_for_settled_run(state, record, updates);
+        }
     }
     actions
 }
@@ -2448,6 +2476,9 @@ impl ServiceShared {
                     let Some(run_session) = entry.record.session.clone() else {
                         continue;
                     };
+                    if event_moves_turn(&event, &run_session) {
+                        entry.held_waiting = false;
+                    }
                     let mut outcome = None;
                     match &event {
                         HarnessEvent::SessionStatus { session, state }
@@ -2622,6 +2653,10 @@ impl ServiceShared {
                 }
                 for record in &settled {
                     clear_session_running_after_settle(state, record, updates);
+                    if record.state == RunState::Cancelled {
+                        // The stopped turn asked; nobody is left to hear it.
+                        withdraw_asks_for_settled_run(state, record, updates);
+                    }
                 }
                 if instance_outcome.is_some() {
                     // After this instance's own runs settled above (or were
@@ -2819,6 +2854,7 @@ impl RuntimeService {
                         interrupt_issued: false,
                         suppress_next_busy_interrupt: false,
                         settling: false,
+                        held_waiting: false,
                     },
                 )
             })
@@ -4211,6 +4247,7 @@ impl RuntimeService {
                         interrupt_issued: false,
                         suppress_next_busy_interrupt: false,
                         settling: false,
+                        held_waiting: false,
                     },
                 );
                 if let Some(key) = &idempotency_key {
@@ -5705,6 +5742,7 @@ impl RuntimeService {
                 entry.prompt_sending = false;
                 entry.awaiting_turn_start = false;
                 entry.idle_seen = false;
+                entry.held_waiting = true;
                 entry.settling = false;
                 let record = entry.record.clone();
                 updates.updated(record.clone());
@@ -5815,7 +5853,6 @@ impl RuntimeService {
                 !current.session_created_by_run
             };
             let entry = state.runs.get_mut(&run).expect("run was looked up");
-            let send_abort = Arc::clone(&entry.send_abort);
             if new_session {
                 entry.record.session = Some(session.clone());
                 entry.record.session_ownership = Some(SessionOwnership::Runtime);
@@ -5841,10 +5878,20 @@ impl RuntimeService {
                 session,
                 attempt,
                 continuation,
-                send_abort,
             })
         })
         .await
+    }
+
+    /// The flag a cancel sets on the live run. A transaction works on a copied
+    /// state, so a flag taken inside one never hears about a later cancel. A
+    /// run that is gone has nothing left to send.
+    fn live_send_abort(&self, run: &RunId) -> Arc<AtomicBool> {
+        lock_state(&self.shared)
+            .runs
+            .get(run)
+            .map(|entry| Arc::clone(&entry.send_abort))
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(true)))
     }
 
     async fn finish_recovery_prompt(&self, run_id: &RunId) -> Result<RunRecord, ServiceError> {
@@ -5878,14 +5925,13 @@ impl RuntimeService {
         let begin = self
             .begin_recovery_attempt(&record.id, observation, created_session)
             .await?;
-        let (prompt, session, attempt, continuation, send_abort) = match begin {
+        let (prompt, session, attempt, continuation) = match begin {
             RecoveryBegin::Prompt {
                 prompt,
                 session,
                 attempt,
                 continuation,
-                send_abort,
-            } => (prompt, session, attempt, continuation, send_abort),
+            } => (prompt, session, attempt, continuation),
             RecoveryBegin::CancelRequested => {
                 if record.session.is_none()
                     && let Some(created) = &created_session_id
@@ -5944,6 +5990,7 @@ impl RuntimeService {
         let send_handle = Arc::clone(handle);
         let send_session = session.clone();
         let send_prompt = prompt.clone();
+        let send_abort = self.live_send_abort(&record.id);
         let send_abort_for_send = Arc::clone(&send_abort);
         let send_result = tokio::task::spawn_blocking(move || {
             if send_abort_for_send.load(Ordering::SeqCst) {
@@ -8198,7 +8245,7 @@ impl RuntimeService {
                 return;
             }
             Ok(SendCommit::Shutdown) => return,
-            Ok(SendCommit::Send(send_abort)) => send_abort,
+            Ok(SendCommit::Send) => self.live_send_abort(&run_id),
             Err(error) => {
                 let _ = self
                     .settle_run(&run_id, RunOutcome::Failed(error.to_string()), true)
@@ -8646,6 +8693,7 @@ mod tests {
             interrupt_issued: false,
             suppress_next_busy_interrupt: false,
             settling: false,
+            held_waiting: false,
         };
         {
             let mut state = lock_state(&service.shared);
@@ -8653,6 +8701,135 @@ mod tests {
             state.runs.insert(id.clone(), entry);
         }
         (service, id)
+    }
+
+    /// The send commits in a copied state; the flag its worker reads must be
+    /// the live run's, or a Stop between the commit and the send is not heard.
+    #[tokio::test]
+    async fn a_cancel_after_the_send_commit_reaches_the_sender() {
+        use crate::harness::test_support::FakeHarness;
+        use std::sync::Mutex as StdMutex;
+
+        let (service, id) = send_race_state(ServicePhase::Open);
+        let key = (HarnessId::new("fake"), None);
+        let handle: HarnessHandle = Arc::new(StdMutex::new(
+            Box::new(FakeHarness::new("fake")) as Box<dyn Harness>
+        ));
+        {
+            let mut state = lock_state(&service.shared);
+            state.runs.get_mut(&id).expect("run").prompt_sending = false;
+            state
+                .instances
+                .insert(key.clone(), RunningInstance { handle, pump: None });
+        }
+        let commit = service
+            .transact(|state, _updates| Ok(commit_send(state, &id, &key)))
+            .await
+            .expect("commit");
+        assert!(matches!(commit, SendCommit::Send));
+        let sender_flag = service.live_send_abort(&id);
+        assert!(!sender_flag.load(Ordering::SeqCst));
+        service.cancel_run(&id).await.expect("cancel");
+        assert!(sender_flag.load(Ordering::SeqCst));
+        assert!(
+            service
+                .live_send_abort(&RunId::new("run-gone"))
+                .load(Ordering::SeqCst),
+            "a run that is gone sends nothing"
+        );
+    }
+
+    /// Recovery can leave a run waiting on an ask it could not read back. News
+    /// that says nothing about the turn must not turn it into a running one.
+    #[tokio::test]
+    async fn a_held_waiting_run_resumes_only_when_its_turn_moves() {
+        use super::slow_start_tests::{probe_run_state, probe_service};
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(Duration::from_secs(60), Duration::from_millis(200));
+        let (id, _handle) = probe_run_state(&service, FakeHarness::new("fake"));
+        {
+            let mut state = lock_state(&service.shared);
+            let entry = state.runs.get_mut(&id).expect("run");
+            entry.record.state = RunState::Waiting;
+            entry.held_waiting = true;
+        }
+        let key = (HarnessId::new("fake"), None);
+        let session = SessionId::new("s-probe");
+        service
+            .shared
+            .publish_harness_event(
+                &key,
+                HarnessEvent::SessionChanged {
+                    session: session.clone(),
+                    title: Some("Renamed".into()),
+                    parent: None,
+                    agent: None,
+                },
+            )
+            .await;
+        assert_eq!(
+            service.get_run(&id).await.expect("run").state,
+            RunState::Waiting
+        );
+        service
+            .shared
+            .publish_harness_event(
+                &key,
+                HarnessEvent::SessionStatus {
+                    session,
+                    state: SessionState::Busy,
+                },
+            )
+            .await;
+        assert_eq!(
+            service.get_run(&id).await.expect("run").state,
+            RunState::Running
+        );
+    }
+
+    /// A stopped turn's question has nobody left to hear the answer.
+    #[tokio::test]
+    async fn a_cancelled_turn_takes_its_pending_ask_with_it() {
+        use super::slow_start_tests::{probe_run_state, probe_service};
+        use crate::harness::test_support::FakeHarness;
+
+        let service = probe_service(Duration::from_secs(60), Duration::from_secs(5));
+        let (id, _handle) = probe_run_state(&service, FakeHarness::new("fake"));
+        let key = (HarnessId::new("fake"), None);
+        let session = SessionId::new("s-probe");
+        service
+            .shared
+            .publish_harness_event(
+                &key,
+                HarnessEvent::QuestionAsked {
+                    request: crate::harness::FormRequest {
+                        id: "q1".into(),
+                        session: session.clone(),
+                        title: "Go on?".into(),
+                        fields: Vec::new(),
+                    },
+                },
+            )
+            .await;
+        assert_eq!(service.pending_asks().await.expect("asks").len(), 1);
+        service.cancel_run(&id).await.expect("cancel");
+        service
+            .shared
+            .publish_harness_event(
+                &key,
+                HarnessEvent::SessionStatus {
+                    session,
+                    state: SessionState::Idle,
+                },
+            )
+            .await;
+        let record = tokio::time::timeout(Duration::from_secs(3), service.wait_run(&id))
+            .await
+            .expect("settles")
+            .expect("record");
+        assert_eq!(record.state, RunState::Cancelled);
+        assert!(service.pending_asks().await.expect("asks").is_empty());
     }
 
     #[tokio::test]
@@ -9696,6 +9873,7 @@ mod slow_start_tests {
             interrupt_issued: false,
             suppress_next_busy_interrupt: false,
             settling: false,
+            held_waiting: false,
         };
         {
             let mut state = lock_state(&service.shared);
@@ -10809,6 +10987,7 @@ mod liveness_tests {
                     interrupt_issued: false,
                     suppress_next_busy_interrupt: false,
                     settling: true,
+                    held_waiting: false,
                 })
                 .expect("run entry");
             other_entry.record.id = RunId::new("run-other-settling");

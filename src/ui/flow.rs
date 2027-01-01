@@ -95,6 +95,9 @@ pub struct FlowSheet {
     text_drafts: HashMap<QuestionKey, String>,
     /// A `multi` question's checkboxes per question key.
     multi: HashMap<QuestionKey, Vec<bool>>,
+    /// The run whose Abandon was pressed once: abandoning cannot be taken
+    /// back, so the second press is the one that sends it.
+    abandon_armed: Option<PathBuf>,
     /// The body's scroller, so a cursor step brings its card into view.
     scroll: ScrollHandle,
 }
@@ -113,6 +116,7 @@ impl FlowSheet {
             text_targets: HashMap::new(),
             text_drafts: HashMap::new(),
             multi: HashMap::new(),
+            abandon_armed: None,
             scroll: ScrollHandle::default(),
         }
     }
@@ -129,6 +133,7 @@ impl FlowSheet {
         }
         self.open = true;
         self.cursor = 0;
+        self.abandon_armed = None;
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -204,6 +209,8 @@ impl FlowSheet {
                 self.step_cursor(FLOW_PAGE as isize);
                 true
             }
+            // a held key repeats: one press runs one row once
+            "enter" if event.is_held => true,
             "enter" => self.activate_cursor(window, cx),
             "r" => {
                 let absent = matches!(
@@ -248,6 +255,8 @@ impl FlowSheet {
         if self.rows.is_empty() {
             return;
         }
+        // Walking away from an armed Abandon is the answer "no".
+        self.abandon_armed = None;
         self.cursor = next.min(self.rows.len() - 1);
         if let Some(row) = self.rows.get(self.cursor) {
             self.scroll.scroll_to_item(row.card);
@@ -265,6 +274,7 @@ impl FlowSheet {
     /// Run one row: a pointer click and Enter go through the same path, so the
     /// two can never disagree about what a row does.
     fn run_row(&mut self, action: RowAction, window: &mut Window, cx: &mut Context<Self>) {
+        let armed = self.abandon_armed.take();
         match action {
             RowAction::Answer {
                 issue,
@@ -292,6 +302,10 @@ impl FlowSheet {
                 }
             }
             RowAction::SubmitText { key } => self.submit_text(&key, cx),
+            RowAction::Drive {
+                issue,
+                action: DriveAction::Abandon,
+            } if armed.as_ref() != Some(&issue) => self.abandon_armed = Some(issue),
             RowAction::Drive { issue, action } => {
                 self.store
                     .update(cx, |store, cx| store.flow_drive(&issue, action, cx));
@@ -598,6 +612,9 @@ impl FlowSheet {
         let kind = question.control_kind();
         let choices = question.choices();
         let mut elements = Vec::new();
+        // Element ids carry the question file's path: two questions of one run,
+        // or two repositories with one issue folder name, must not share a
+        // control's click state. The selectors stay the readable folder form.
         match kind {
             QuestionKind::Approve | QuestionKind::Select => {
                 for (option_index, choice) in choices.iter().enumerate() {
@@ -607,9 +624,10 @@ impl FlowSheet {
                     // `select` is: both read as one round marker, and only
                     // `multi` reads as a checkbox.
                     let radio = matches!(kind, QuestionKind::Approve | QuestionKind::Select);
+                    let id = format!("flow-answer-{key}-{option_index}");
                     let selector = format!("flow-answer-{folder}-{option_index}");
                     let control = div()
-                        .id(gpui::ElementId::Name(selector.clone().into()))
+                        .id(gpui::ElementId::Name(id.into()))
                         .debug_selector(move || selector.clone())
                         .role(if radio {
                             Role::RadioButton
@@ -650,7 +668,7 @@ impl FlowSheet {
                     let click_answer = answer.clone();
                     let element = div()
                         .id(gpui::ElementId::Name(
-                            format!("flow-answer-row-{folder}-{option_index}").into(),
+                            format!("flow-answer-row-{key}-{option_index}").into(),
                         ))
                         .w_full()
                         .on_click(move |_, window, cx| {
@@ -685,9 +703,10 @@ impl FlowSheet {
                 let picked_now = picked.clone();
                 for (option_index, choice) in choices.iter().enumerate() {
                     let checked = picked_now.get(option_index).copied().unwrap_or(false);
+                    let id = format!("flow-multi-{key}-{option_index}");
                     let selector = format!("flow-multi-{folder}-{option_index}");
                     let control = div()
-                        .id(gpui::ElementId::Name(selector.clone().into()))
+                        .id(gpui::ElementId::Name(id.into()))
                         .debug_selector(move || selector.clone())
                         .role(Role::CheckBox)
                         .aria_label(SharedString::from(display_choice(choice)))
@@ -720,7 +739,7 @@ impl FlowSheet {
                     let toggle_key = key.clone();
                     let element = div()
                         .id(gpui::ElementId::Name(
-                            format!("flow-multi-row-{folder}-{option_index}").into(),
+                            format!("flow-multi-row-{key}-{option_index}").into(),
                         ))
                         .w_full()
                         .on_click(move |_, window, cx| {
@@ -745,7 +764,7 @@ impl FlowSheet {
                 }
                 let any_picked = picked_now.iter().any(|picked| *picked);
                 let submit = button(
-                    gpui::ElementId::Name(format!("flow-submit-{folder}-btn").into()),
+                    gpui::ElementId::Name(format!("flow-submit-{key}-btn").into()),
                     "Submit",
                     BtnKind::Primary(accent),
                     accent,
@@ -802,16 +821,14 @@ impl FlowSheet {
                     .is_some_and(|draft| !draft.trim().is_empty());
                 elements.push(
                     div()
-                        .id(gpui::ElementId::Name(
-                            format!("flow-text-box-{folder}").into(),
-                        ))
+                        .id(gpui::ElementId::Name(format!("flow-text-box-{key}").into()))
                         .debug_selector({
                             let selector = format!("flow-text-box-{folder}");
                             move || selector.clone()
                         })
                         .w_full()
                         .child(field::text(
-                            gpui::ElementId::Name(format!("flow-text-input-{folder}").into()),
+                            gpui::ElementId::Name(format!("flow-text-input-{key}").into()),
                             &text_field,
                             window,
                             cx,
@@ -819,7 +836,7 @@ impl FlowSheet {
                         .into_any_element(),
                 );
                 let submit = button(
-                    gpui::ElementId::Name(format!("flow-text-submit-{folder}-btn").into()),
+                    gpui::ElementId::Name(format!("flow-text-submit-{key}-btn").into()),
                     "Submit",
                     BtnKind::Primary(accent),
                     accent,
@@ -1014,9 +1031,17 @@ impl FlowSheet {
         if !offered.is_empty() {
             let mut buttons = div().flex().items_center().gap_2().pt_1();
             for action in offered {
+                let armed = action == DriveAction::Abandon
+                    && self.abandon_armed.as_ref() == Some(&run.issue);
                 let element = button(
-                    gpui::ElementId::Name(format!("flow-action-{}-{folder}", action.verb()).into()),
-                    action.label(),
+                    gpui::ElementId::Name(
+                        format!("flow-action-{}-{}", action.verb(), run.issue.display()).into(),
+                    ),
+                    if armed {
+                        "Confirm abandon"
+                    } else {
+                        action.label()
+                    },
                     BtnKind::Chip,
                     accent,
                     fonts.font_control,
@@ -1024,7 +1049,12 @@ impl FlowSheet {
                     {
                         let sheet = cx.entity();
                         let issue = run.issue.clone();
-                        move |_, window, cx| {
+                        move |event: &gpui::ClickEvent, window, cx| {
+                            // The second half of a double-click is not a
+                            // confirmation.
+                            if action == DriveAction::Abandon && event.click_count() > 1 {
+                                return;
+                            }
                             sheet.update(cx, |this, cx| {
                                 this.clicked_row(
                                     RowAction::Drive {
@@ -1159,7 +1189,17 @@ impl Render for FlowSheet {
             cursor: self.cursor,
         };
         let (children, rows) = self.body(&data, window, cx);
+        // The cursor stands on a row, not on a number: when the board grows or
+        // shrinks above it, Enter must still answer the question it was on.
+        let held = self.rows.get(self.cursor).map(|row| row.action.clone());
         self.rows = rows;
+        if let Some(held) = held
+            && let Some(index) = self.rows.iter().position(|row| row.action == held)
+            && index != self.cursor
+        {
+            self.cursor = index;
+            cx.notify();
+        }
         if self.rows.is_empty() {
             self.cursor = 0;
         } else if self.cursor >= self.rows.len() {

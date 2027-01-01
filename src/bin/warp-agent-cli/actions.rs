@@ -117,6 +117,18 @@ fn positional_id(other: &str, usage: &str, what: &str) -> Result<String, std::pr
     Ok(trimmed.to_string())
 }
 
+/// A folder argument as the host must see it. `.` means this command's
+/// directory, and the long-lived host runs in another one.
+fn absolute_workspace(workspace: &str) -> String {
+    let trimmed = workspace.trim();
+    if trimmed.is_empty() || trimmed == "general" {
+        return trimmed.to_string();
+    }
+    warp_agent_core::paths::absolute_folder(std::path::Path::new(trimmed))
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn idempotency_key() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -213,7 +225,7 @@ fn run_params(options: &RunOptions, key: &str) -> Value {
         json!(options.prompt.as_deref().expect("run prompt parsed")),
     );
     if let Some(workspace) = &options.workspace {
-        params.insert("workspace".into(), json!(workspace));
+        params.insert("workspace".into(), json!(absolute_workspace(workspace)));
     }
     if let Some(session) = &options.session {
         params.insert("session".into(), json!(session));
@@ -797,6 +809,7 @@ pub fn workspace_open(rest: &[String]) -> std::process::ExitCode {
         Err(code) => return code,
     };
     let path = options.path.expect("workspace path parsed");
+    let path = absolute_workspace(&path);
     let value = match request(&mut client, "open-workspace", json!({"path": path})) {
         Ok(value) => value,
         Err(code) => return code,
@@ -895,7 +908,9 @@ pub fn chat_new(rest: &[String]) -> std::process::ExitCode {
     let mut params = Map::new();
     params.insert(
         "workspace".into(),
-        json!(options.workspace.as_deref().expect("chat workspace parsed")),
+        json!(absolute_workspace(
+            options.workspace.as_deref().expect("chat workspace parsed")
+        )),
     );
     if let Some(prefill) = &options.prefill {
         params.insert("prefill".into(), json!(prefill));

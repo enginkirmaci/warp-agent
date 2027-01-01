@@ -209,6 +209,16 @@ impl Store {
             // no pull that could restore one, so the ask would be lost and the
             // run behind it would stay blocked with nothing to answer
             self.repark_pending_cards(&sid);
+            // the saved draft is written from open tiles, and this one is
+            // about to stop being one
+            if let Some(input) = self.tile_by_key(key).map(|tile| tile.input.clone()) {
+                if input.trim().is_empty() {
+                    self.ui.drafts.remove(&sid);
+                } else {
+                    self.ui.drafts.insert(sid.clone(), input);
+                }
+            }
+            self.unrestored_sessions.remove(&sid);
             self.tile_by_session.remove(&sid);
             self.forget_saved_tile(&sid);
         }
@@ -486,6 +496,7 @@ impl Store {
                 entry.attachments,
                 choice,
                 true,
+                0,
                 cx,
             );
             return;
@@ -621,6 +632,9 @@ impl Store {
         if self.drain_parked_by_session.contains(session_id) {
             return; // an explicit plain Stop parked this chat's queue
         }
+        if !force_user && self.retry_timer_by_session.contains_key(session_id) {
+            return; // the failed prompt is re-sent first; its end drains the queue
+        }
         if (!force_user && !self.has_runtime(session_id)) || self.is_busy(session_id) {
             return; // busy: a steered prompt already took over; the rest stay queued
         }
@@ -648,6 +662,7 @@ impl Store {
             entry.attachments,
             choice,
             true,
+            0,
             cx,
         );
     }
@@ -668,10 +683,52 @@ impl Store {
         Some(payload.attempts)
     }
 
+    /// Starts the pause before an armed resend. Both turn boundaries (the
+    /// durable run's terminal state and the harness idle) call this, in either
+    /// order, and only the first one finds the mark. Returns whether a resend
+    /// now owns the chat's next prompt.
+    pub(super) fn schedule_auto_retry(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        if !self.retry_due_by_session.remove(session_id) {
+            return self.retry_timer_by_session.contains_key(session_id);
+        }
+        let token = self.next_key;
+        self.next_key += 1;
+        self.retry_timer_by_session
+            .insert(session_id.to_string(), token);
+        let delay = retry_backoff(
+            self.last_prompt_by_session
+                .get(session_id)
+                .map(|p| p.attempts)
+                .unwrap_or(1),
+        );
+        let sid = session_id.to_string();
+        cx.spawn(async move |store, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = store.update(cx, |store, cx| store.fire_auto_retry(&sid, token, cx));
+        })
+        .detach();
+        true
+    }
+
+    /// Forgets a resend that is armed or waiting: a Stop, a Steer or any newer
+    /// prompt wins over it.
+    pub(super) fn cancel_auto_retry(&mut self, session_id: &str) {
+        self.retry_due_by_session.remove(session_id);
+        self.retry_timer_by_session.remove(session_id);
+    }
+
     /// The retry timer fired: put the stored prompt back on the wire.
     /// A prompt the user sent meanwhile or a stop press wins over the retry.
-    pub(super) fn fire_auto_retry(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.retry_due_by_session.remove(session_id);
+    pub(super) fn fire_auto_retry(
+        &mut self,
+        session_id: &str,
+        token: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.retry_timer_by_session.get(session_id) != Some(&token) {
+            return; // cancelled, or replaced by a newer resend
+        }
+        self.retry_timer_by_session.remove(session_id);
         if self.is_busy(session_id) || self.user_stopped_by_session.contains(session_id) {
             return;
         }
@@ -700,11 +757,12 @@ impl Store {
             self.runtime_cancel_draft_run(tile_key, cx);
             return;
         };
+        self.cancel_auto_retry(&session_id);
         let _ = self.runtime_cancel_session(&session_id, cx);
     }
 
     pub fn stop_running(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.retry_due_by_session.remove(session_id);
+        self.cancel_auto_retry(session_id);
         self.runtime_cancel_session(session_id, cx);
     }
 
@@ -809,11 +867,19 @@ impl Store {
         if text.trim().is_empty() {
             return;
         }
+        let mut draft = String::new();
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
-            tile.input = text.to_string();
+            draft = std::mem::replace(&mut tile.input, text.to_string());
             tile.reset_history();
         }
         self.send_from_tile(tile_key, cx);
+        // what the person was writing is not part of the message sent again
+        if !draft.trim().is_empty()
+            && let Some(tile) = self.tile_by_key_mut(tile_key)
+            && tile.input.is_empty()
+        {
+            tile.input = draft;
+        }
     }
 
     /// Fork from here: create a NEW session in the same workspace and open it
@@ -833,6 +899,12 @@ impl Store {
             return;
         }
         let title = derive_title(&stop_text);
+        let choice = (
+            tile.selected_model.clone(),
+            tile.selected_agent.clone(),
+            tile.selected_variant.clone(),
+            tile.variants.clone(),
+        );
         let context = fork_transcript(tile, stop_key, &self.title_for(&session_id));
         let folder = self
             .effective_workspace_path(&session_id)
@@ -846,6 +918,12 @@ impl Store {
         {
             self.install_workspace(&folder, cx);
         }
+        // A draft runs in the selected workspace, so a fork selects its
+        // source's: otherwise it would run in whatever folder the sidebar
+        // happened to show.
+        if !folder.is_empty() {
+            self.select_workspace(&folder, cx);
+        }
         // A fork is a transcript-seeded draft: the runtime creates the new
         // session when the person sends it, so the GUI never mints a session
         // behind the runtime's ownership.
@@ -854,6 +932,12 @@ impl Store {
             let key = new_tile.key.clone();
             if let Some(tile) = self.tile_by_key_mut(&key) {
                 tile.harness = harness;
+                (
+                    tile.selected_model,
+                    tile.selected_agent,
+                    tile.selected_variant,
+                    tile.variants,
+                ) = choice;
                 tile.title = title;
                 tile.input = context;
                 tile.auto_title_pending = false;

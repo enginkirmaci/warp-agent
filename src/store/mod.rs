@@ -547,6 +547,16 @@ pub struct Store {
     /// terminal/idle frame for them must not clear the new prompt's run state
     /// or drain the next queued entry.
     runtime_superseded_runs: HashSet<String>,
+    /// Prompts whose `run-prompt` answer was lost with the connection.
+    unconfirmed_prompts: Vec<PendingPrompt>,
+    /// Open transcripts missed events and are re-read with the next snapshot.
+    runtime_refresh_due: bool,
+    runtime_resync_scheduled: bool,
+    /// Saved open chats this launch has not tiled yet. They stay saved: the
+    /// grid being empty so far is not the person having closed them.
+    unrestored_sessions: HashSet<String>,
+    /// Chats whose current turn reported an error nothing will retry.
+    failed_turns: HashSet<String>,
     /// Sessions whose queue an explicit plain Stop parked. Only an explicit
     /// Steer (or the next user send) resumes automatic draining.
     drain_parked_by_session: HashSet<String>,
@@ -558,6 +568,9 @@ pub struct Store {
     stopped_note_by_session: HashSet<String>,
     /// sessions whose turn died retryable; their next session.idle re-sends
     retry_due_by_session: HashSet<String>,
+    /// Chats whose automatic resend is waiting out its pause, with the timer's
+    /// token: a timer whose token is gone was cancelled.
+    retry_timer_by_session: HashMap<String, usize>,
     /// The one evolving "connection lost" note per workspace: (tile key, note
     /// key, last event). Drops within oc::RECONNECT_RESET_AFTER of the last
     /// event update that note in place (its count climbs) instead of stacking
@@ -710,6 +723,10 @@ struct RecoveredNote {
 /// outcome lane so a rejection can roll the tile back to its pre-send state.
 #[derive(Clone)]
 struct PendingPrompt {
+    /// The request as it was first sent, key included: an answer lost with the
+    /// connection is asked for again, never submitted as a new turn.
+    request: crate::client::RunPrompt,
+    resends: u8,
     tile_key: String,
     session: Option<String>,
     user_key: Option<usize>,
@@ -742,6 +759,11 @@ struct PendingPromptOptimize {
 /// One asynchronous protocol-4 result delivered back to the GPUI store.
 #[allow(clippy::large_enum_variant)]
 enum RuntimeOutcome {
+    /// An open chat's transcript, re-read after events were missed.
+    TranscriptRefresh {
+        session_id: String,
+        result: Result<serde_json::Value, crate::client::ClientError>,
+    },
     Prompt {
         prompt: PendingPrompt,
         result: Result<serde_json::Value, crate::client::ClientError>,
@@ -997,10 +1019,16 @@ impl Store {
             prompt_in_flight: HashSet::new(),
             pending_draft_runs: HashMap::new(),
             runtime_superseded_runs: HashSet::new(),
+            unconfirmed_prompts: Vec::new(),
+            runtime_refresh_due: false,
+            runtime_resync_scheduled: false,
+            unrestored_sessions: HashSet::new(),
+            failed_turns: HashSet::new(),
             drain_parked_by_session: HashSet::new(),
             steer_requested_by_session: HashSet::new(),
             stopped_note_by_session: HashSet::new(),
             retry_due_by_session: HashSet::new(),
+            retry_timer_by_session: HashMap::new(),
             reconnect_notes: HashMap::new(),
             queue: Vec::new(),
             running_by_session: HashSet::new(),
@@ -1094,6 +1122,12 @@ impl Store {
             format!("{pending_tiles} chats were open last time")
         };
         store.show_restore_prompt = pending_tiles > 0;
+        store.unrestored_sessions = store
+            .ui
+            .workspaces
+            .iter()
+            .flat_map(|w| w.open_sessions.iter().cloned())
+            .collect();
 
         store.workspaces = store
             .ui
@@ -1262,7 +1296,7 @@ impl Store {
 
     fn persist_tiles(&mut self) {
         for ws in &mut self.workspaces {
-            let ids: Vec<String> = self
+            let mut ids: Vec<String> = self
                 .open_tiles
                 .iter()
                 // a background run's chat is never a tile the next launch
@@ -1281,6 +1315,11 @@ impl Store {
                         .unwrap_or(false)
                 })
                 .collect();
+            for id in &ws.state.open_sessions {
+                if self.unrestored_sessions.contains(id) && !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
             ws.state.open_sessions = ids;
         }
         if let Some(focus_key) = self.focused_tile.clone() {
@@ -2291,10 +2330,10 @@ impl Store {
     /// Same for a tile: an existing chat routes by its session; a draft by
     /// the harness pill the composer is showing.
     fn tile_net_key_or(&self, tile_key: &str) -> Option<String> {
-        if let Some(tile) = self.tile_by_key(tile_key) {
-            if let Some(sid) = &tile.session_id {
-                return self.net_key_for_session(sid);
-            }
+        if let Some(tile) = self.tile_by_key(tile_key)
+            && let Some(sid) = &tile.session_id
+        {
+            return self.net_key_for_session(sid);
         }
         self.tile_ws_key(tile_key)
     }
@@ -2741,7 +2780,12 @@ impl Store {
         }
         self.selected_workspace = Some(path.to_string());
         self.probe_selected_repository();
-        self.sessions.clear();
+        // The mirror follows the selection at once: a pin or rename before the
+        // next snapshot writes it back over the section.
+        self.sessions = self
+            .selected_workspace()
+            .map(|w| w.chats.clone())
+            .unwrap_or_default();
         self.update_sidebar_selection();
         let running = self
             .selected_workspace()

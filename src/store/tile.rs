@@ -632,6 +632,70 @@ impl ChatTile {
     /// Applies a `message.part.updated` event; returns whether anything the
     /// transcript shows actually changed — the caller skips the repaint when
     /// the stream re-sends an unchanged part.
+    /// Folds a re-read transcript into the rows already drawn, after events
+    /// were missed. Starts at the turn of the last message this tile knows:
+    /// everything before it was complete. The transcript may be older than a
+    /// frame that arrived meanwhile, so it only ever adds: text never shrinks
+    /// and a settled tool never goes back to running.
+    pub(super) fn catch_up(
+        &mut self,
+        messages: &[crate::oc::StoredMessage],
+        store: &Store,
+    ) -> bool {
+        let known = messages
+            .iter()
+            .rposition(|m| m.role == "assistant" && self.role_by_message.contains_key(&m.id))
+            .unwrap_or(0);
+        let start = messages
+            .iter()
+            .take(known + 1)
+            .rposition(|m| m.role == "user")
+            .unwrap_or(0);
+        let mut changed = false;
+        for message in messages.iter().skip(start) {
+            self.on_message_updated(&serde_json::json!({"info": message.info}), store);
+            if message.role != "assistant" {
+                continue;
+            }
+            for part in &message.parts {
+                if self.part_is_ahead(part) {
+                    continue;
+                }
+                changed |= self.on_part_updated(&serde_json::json!({"part": part}));
+            }
+        }
+        changed
+    }
+
+    /// Whether the drawn row already holds as much as this stored part. Step
+    /// parts draw the turn's status, which a transcript cannot know.
+    fn part_is_ahead(&self, part: &serde_json::Value) -> bool {
+        let word = |key| part.get(key).and_then(serde_json::Value::as_str);
+        let (Some(id), Some(kind)) = (word("id"), word("type")) else {
+            return true;
+        };
+        let prefix = match kind {
+            "text" => "a",
+            "reasoning" => "r",
+            "tool" => "t",
+            "step-start" | "step-finish" => return true,
+            _ => return false,
+        };
+        let Some(index) = self.find_item_index(&format!("{prefix}{id}")) else {
+            return false;
+        };
+        match self.items[index].as_ref() {
+            ChatItem::AssistantText { text, .. } | ChatItem::Reasoning { text, .. } => {
+                text.len() >= word("text").unwrap_or("").len()
+            }
+            ChatItem::Tool(tool) => matches!(
+                tool.status,
+                crate::harness::ToolStatus::Completed | crate::harness::ToolStatus::Failed
+            ),
+            _ => false,
+        }
+    }
+
     pub fn on_part_updated(&mut self, data: &serde_json::Value) -> bool {
         let Some(part) = data.get("part") else {
             return false;

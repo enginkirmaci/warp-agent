@@ -1698,3 +1698,198 @@ fn harness_method_count(door: &client_support::FakeDoor, method: &str) -> usize 
         .filter(|frame| frame["cmd"] == "harness" && frame["method"] == method)
         .count()
 }
+
+fn attach_alpha(
+    cx: &mut TestAppContext,
+    name: &str,
+) -> (RuntimeProbe, gpui::Entity<Store>, String, String) {
+    let probe = RuntimeProbe::begin(name);
+    let alpha = dir(&probe, "alpha");
+    probe.door.set_workspaces(json!([workspace(
+        &alpha,
+        "alpha",
+        json!([session("s-alpha", "Alpha chat")])
+    )]));
+    let store = probe.attach(cx);
+    let key = store.update(cx, |store, cx| {
+        store.seed_probe_tile(&alpha, "s-alpha", "Alpha chat", Vec::new(), false, cx)
+    });
+    (probe, store, alpha, key)
+}
+
+fn send(cx: &mut TestAppContext, store: &gpui::Entity<Store>, key: &str, text: &str) {
+    store.update(cx, |store, cx| {
+        store.tile_by_key_mut(key).unwrap().input = text.into();
+        store.send_from_tile(key, cx);
+    });
+}
+
+fn run_state(run: &str, state: &str, workspace: &str) -> Value {
+    json!({
+        "event": "run-state", "run": run, "state": state,
+        "owner": "runtime", "harness": "opencode", "session": "s-alpha",
+        "workspace": workspace, "background": false, "accepted": true, "sent": true
+    })
+}
+
+/// The connection drops between the send and its answer. The prompt may be
+/// running, so it is asked about by its own key, never offered as unsent.
+#[gpui::test]
+fn a_prompt_whose_answer_was_lost_is_asked_again_by_its_key(cx: &mut TestAppContext) {
+    let (probe, store, _alpha, key) = attach_alpha(cx, "store-lost-answer");
+    probe.door.close_on_next("run-prompt");
+    send(cx, &store, &key, "only once");
+    probe.wait_until(cx, &store, "the prompt is asked about again", |_| {
+        run_prompts(&probe).len() == 2
+    });
+    let prompts = run_prompts(&probe);
+    assert!(prompts[0]["idempotency"].is_string());
+    assert_eq!(prompts[0]["idempotency"], prompts[1]["idempotency"]);
+    assert_eq!(prompts[1]["prompt"], "only once");
+    store.read_with(cx, |store, _| {
+        assert_eq!(user_texts(store, &key), vec!["only once"]);
+        assert!(error_notes(store, &key).is_empty());
+        assert_eq!(store.tile_by_key(&key).unwrap().input, "");
+    });
+}
+
+/// Pushes one frame and gives it time to reach the store.
+fn push_landed(
+    probe: &RuntimeProbe,
+    cx: &mut TestAppContext,
+    store: &gpui::Entity<Store>,
+    frame: Value,
+) {
+    probe.push(cx, store, frame);
+    std::thread::sleep(Duration::from_millis(60));
+    probe.pump(cx, store);
+}
+
+/// A run the next prompt replaced still ends: the chat must not stay on
+/// "Working" because that end arrived after the replacement.
+#[gpui::test]
+fn a_replaced_run_that_ends_late_leaves_the_chat_idle(cx: &mut TestAppContext) {
+    let (probe, store, alpha, key) = attach_alpha(cx, "store-superseded");
+    send(cx, &store, &key, "first");
+    probe.wait_until(cx, &store, "first on the wire", |_| {
+        run_prompts(&probe).len() == 1
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    push_landed(&probe, cx, &store, run_state("run-1", "running", &alpha));
+    // The idle frame overtakes the run's terminal frame, and the next prompt
+    // goes out in between.
+    push_landed(&probe, cx, &store, harness_status("s-alpha", "idle"));
+    send(cx, &store, &key, "second");
+    probe.wait_until(cx, &store, "second on the wire", |_| {
+        run_prompts(&probe).len() == 2
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    probe.pump(cx, &store);
+    push_landed(&probe, cx, &store, run_state("run-2", "running", &alpha));
+    push_landed(&probe, cx, &store, run_state("run-1", "completed", &alpha));
+    store.read_with(cx, |store, _| {
+        assert!(store.is_busy("s-alpha"), "the second run still works");
+    });
+    push_landed(&probe, cx, &store, run_state("run-2", "completed", &alpha));
+    push_landed(&probe, cx, &store, harness_status("s-alpha", "idle"));
+    push_landed(
+        &probe,
+        cx,
+        &store,
+        status_event(vec![workspace(
+            &alpha,
+            "alpha",
+            json!([session("s-alpha", "Alpha chat")]),
+        )]),
+    );
+    store.read_with(cx, |store, _| {
+        assert!(!store.is_busy("s-alpha"), "nothing runs any more");
+    });
+}
+
+/// Stop during the pause before an automatic resend is the last word.
+#[gpui::test]
+fn stop_cancels_a_waiting_resend(cx: &mut TestAppContext) {
+    let (probe, store, alpha, key) = attach_alpha(cx, "store-stop-resend");
+    send(cx, &store, &key, "flaky");
+    probe.wait_until(cx, &store, "the prompt is on the wire", |_| {
+        run_prompts(&probe).len() == 1
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    push_landed(&probe, cx, &store, run_state("run-1", "running", &alpha));
+    push_landed(
+        &probe,
+        cx,
+        &store,
+        json!({
+            "event": "harness-event", "harness": "opencode", "session": "s-alpha",
+            "type": "error", "data": {"message": "lost", "retryable": true}
+        }),
+    );
+    push_landed(&probe, cx, &store, run_state("run-1", "failed", &alpha));
+    store.update(cx, |store, cx| store.stop_running("s-alpha", cx));
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(40));
+        probe.pump(cx, &store);
+    }
+    assert_eq!(
+        run_prompts(&probe).len(),
+        1,
+        "a stopped prompt is not resent"
+    );
+}
+
+/// Events lost to a dropped connection or to an overflow are read back from
+/// the transcript: the open chat shows what it missed without a reopen.
+#[gpui::test]
+fn missed_events_are_caught_up_from_the_transcript(cx: &mut TestAppContext) {
+    let (probe, store, _alpha, key) = attach_alpha(cx, "store-catch-up");
+    let transcript = |answer: &str| {
+        vec![
+            json!({
+                "message": {"id": "m-u", "session": "s-alpha", "role": "user", "created_ms": 4},
+                "parts": [{"id": "p-u", "payload": {"kind": "text", "text": "question"}}]
+            }),
+            json!({
+                "message": {"id": "m-a", "session": "s-alpha", "role": "assistant", "created_ms": 5},
+                "parts": [{"id": "p-a", "payload": {"kind": "text", "text": answer}}]
+            }),
+        ]
+    };
+    let answers = |store: &Store| -> Vec<String> {
+        store
+            .tile_by_key(&key)
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|item| match item.as_ref() {
+                ChatItem::AssistantText { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    probe.door.set_transcript(transcript("the missed"));
+    probe.door.close_connections();
+    probe.wait_until(cx, &store, "the reattached chat is caught up", |store| {
+        answers(store) == ["the missed"]
+    });
+
+    let overflow = json!({"event": "subscribe-overflow", "dropped": 7});
+    probe.door.set_transcript(transcript("the missed answer"));
+    push_landed(&probe, cx, &store, overflow.clone());
+    cx.executor().advance_clock(Duration::from_secs(2));
+    probe.wait_until(cx, &store, "the overflowed chat is caught up", |store| {
+        answers(store) == ["the missed answer"]
+    });
+
+    // An older copy of the transcript takes nothing back.
+    probe.door.set_transcript(transcript("the missed"));
+    push_landed(&probe, cx, &store, overflow);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_millis(150));
+    probe.pump(cx, &store);
+    store.read_with(cx, |store, _| {
+        assert_eq!(answers(store), ["the missed answer"]);
+    });
+}

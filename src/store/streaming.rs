@@ -123,6 +123,10 @@ impl Store {
                 let status_session = read_session_id(data);
                 let busy = status == "busy" || status == "retry";
                 if let Some(sid) = status_session {
+                    if busy {
+                        // the harness went on after the error it reported
+                        self.failed_turns.remove(sid);
+                    }
                     if self.subagent_by_session.contains_key(sid) {
                         self.set_subagent_running(sid, busy);
                     } else {
@@ -173,8 +177,13 @@ impl Store {
                     let steer = self.steer_requested_by_session.remove(sid);
                     let turn = self.note_turn_duration(sid, cx);
                     let turn_stopped = turn.is_some_and(|(stopped, _)| stopped);
-                    if let Some((stopped, elapsed)) = turn {
-                        self.alert_turn_finished(sid, stopped, elapsed, cx);
+                    let failed = self.failed_turns.remove(sid);
+                    let resending = self.retry_due_by_session.contains(sid)
+                        || self.retry_timer_by_session.contains_key(sid);
+                    if let Some((stopped, elapsed)) = turn
+                        && !resending
+                    {
+                        self.alert_turn_finished(sid, stopped, failed, elapsed, cx);
                     }
                     // A terminal run-state may already have consumed the
                     // user-stop flag; the note marker keeps "stopped in" and
@@ -189,20 +198,12 @@ impl Store {
                         .is_some_and(|tile| tile.background);
                     let _ = background;
                     let sid = sid.to_string();
-                    if self.retry_due_by_session.remove(&sid) {
-                        // the turn died retryable: re-send the stored prompt
+                    if stopped || steer {
+                        self.cancel_auto_retry(&sid);
+                    }
+                    if self.schedule_auto_retry(&sid, cx) {
+                        // the turn died retryable: the stored prompt is re-sent
                         // after a pause; the queue drains on the retry's idle
-                        let delay = retry_backoff(
-                            self.last_prompt_by_session
-                                .get(&sid)
-                                .map(|p| p.attempts)
-                                .unwrap_or(1),
-                        );
-                        cx.spawn(async move |store, cx| {
-                            cx.background_executor().timer(delay).await;
-                            let _ = store.update(cx, |store, cx| store.fire_auto_retry(&sid, cx));
-                        })
-                        .detach();
                     } else if !stopped || steer {
                         // A plain Stop parks this chat's queue until the user
                         // acts again; only Steer's own cancellation drains the
@@ -253,6 +254,9 @@ impl Store {
                     } else {
                         None
                     };
+                    if attempt.is_none() {
+                        self.failed_turns.insert(sid.to_string());
+                    }
                     // a background chat posts nothing visible: its notes
                     // would land on the user's own tiles once the hidden
                     // tile retires
@@ -311,7 +315,7 @@ impl Store {
     }
 
     /// Queue a tile into the coalesced stream flush.
-    fn mark_stream_dirty(&mut self, key: String, cx: &mut Context<Self>) {
+    pub(super) fn mark_stream_dirty(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.stream_dirty.contains(&key) {
             self.stream_dirty.push(key);
         }

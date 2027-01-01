@@ -318,6 +318,13 @@ impl Store {
         text: String,
         cx: &mut Context<Self>,
     ) -> u64 {
+        // A second click while the first answer travels is the same answer.
+        if let Some(state) = self.flow.answers.get(&issue_key(issue))
+            && state.question.as_deref() == Some(question)
+            && let Some(pending) = state.pending
+        {
+            return pending;
+        }
         let id = self.flow.allocate();
         self.flow.answers.insert(
             issue_key(issue),

@@ -3395,9 +3395,8 @@ impl TileView {
                                         .child(answer_button(
                                             "answer-allow",
                                             crate::ui::button(
-                                                gpui::ElementId::NamedInteger(
-                                                    "pill".into(),
-                                                    Self::hash("Allow"),
+                                                gpui::ElementId::Name(
+                                                    format!("perm-allow-{id}").into(),
                                                 ),
                                                 "Allow",
                                                 BtnKind::Primary(on_accent),
@@ -3424,9 +3423,8 @@ impl TileView {
                                             d.child(answer_button(
                                                 "answer-always",
                                                 crate::ui::button(
-                                                    gpui::ElementId::NamedInteger(
-                                                        "pill".into(),
-                                                        Self::hash("Always"),
+                                                    gpui::ElementId::Name(
+                                                        format!("perm-always-{id}").into(),
                                                     ),
                                                     "Always",
                                                     BtnKind::Chip,
@@ -3450,9 +3448,8 @@ impl TileView {
                                         .child(answer_button(
                                             "answer-deny",
                                             crate::ui::button(
-                                                gpui::ElementId::NamedInteger(
-                                                    "pill".into(),
-                                                    Self::hash("Deny"),
+                                                gpui::ElementId::Name(
+                                                    format!("perm-deny-{id}").into(),
                                                 ),
                                                 "Deny",
                                                 BtnKind::Chip,
@@ -4777,7 +4774,7 @@ impl TileView {
                 );
             }
         }
-        queue_rows_el.into_any_element()
+        strip.child(queue_rows_el).into_any_element()
     }
 
     /// The files sent with one user prompt, drawn inside its bubble: an image
@@ -5971,7 +5968,7 @@ impl TileView {
                     // list — never a capped preview with a dead "+N" footer.
                     // The band stays bounded to a third of the card's height
                     // (at least 96 px) so the Active list above keeps room.
-                    let finished_max_h = (card_max_h / 3.).max(96.).min(260.);
+                    let finished_max_h = (card_max_h / 3.).clamp(96., 260.);
                     let finished_scroll = self.finished_scroll.clone();
                     let mut rows = div().flex().flex_col().w_full();
                     for &ix in &finished_tasks {
@@ -7056,13 +7053,19 @@ impl TileView {
             // split acceptance: compute + close in the leaf, composer
             // write-back here — re-entering TileView from inside its own
             // action context would panic (entity already being updated).
-            // Nothing to accept leaves the menu open, like a no-op row.
             if let Some(text) = self.suggest.read(cx).compute_acceptance(cx) {
                 self.suggest
                     .update(cx, |menu, cx| menu.close_after_accept(cx));
                 self.insert_composer_text(text, window, cx);
+                return;
             }
-            return;
+            // Nothing to accept: the menu steps aside and Enter sends, so a
+            // message ending in an unknown `/word` or `@word` is not stuck.
+            self.suggest.update(cx, |menu, cx| {
+                menu.open = false;
+                menu.dismissed = true;
+                cx.notify();
+            });
         }
         let state = self.composer.clone();
         if state.read(cx).focus_handle(cx).is_focused(window) {

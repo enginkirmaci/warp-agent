@@ -417,6 +417,15 @@ fn runtime_store_prompts_streams_asks_settings_and_reopens(cx: &mut TestAppConte
     assert_eq!(reply["params"]["session"], "s-run");
     assert_eq!(reply["params"]["request"], "perm-1");
     assert_eq!(reply["params"]["decision"], "once");
+    // The accepted reply settles the card on the decision, not on "sending".
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::Permission(p)
+                    if p.id == "perm-1" && p.answer.as_deref() == Some("allowed once"))
+            })
+        })
+    });
 
     // Finish the first turn first: a follow-up into a still-running session
     // is queued by the store (B5), so the normal follow-up path needs an idle
@@ -2736,4 +2745,93 @@ fn open_session_gui_call_reveals_external_flow_session_as_live_tile(cx: &mut Tes
         1
     );
     store.update(cx, |store, _| store.shutdown());
+}
+
+/// A retryable error re-sends the failed prompt a bounded number of times, and
+/// a message queued meanwhile neither replaces it nor overtakes it. The frames
+/// arrive in the runtime's own order: error, terminal run-state, idle.
+#[gpui::test]
+fn auto_retry_is_bounded_and_keeps_the_failed_prompt(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("auto-retry");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let door = FakeDoor::start(&endpoint);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint, events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.state.sessions.contains(&"s-1".to_string()))
+    });
+    let tile_key = store.update(cx, |store, cx| {
+        store.seed_probe_tile("/tmp/client-work", "s-1", "Retry", Vec::new(), false, cx)
+    });
+    let send = |cx: &mut TestAppContext, text: &str| {
+        store.update(cx, |store, cx| {
+            store.tile_by_key_mut(&tile_key).unwrap().input = text.into();
+            store.send_from_tile(&tile_key, cx);
+        });
+    };
+    let prompts = || -> Vec<String> {
+        door.requests()
+            .iter()
+            .filter(|frame| frame["cmd"] == "run-prompt")
+            .map(|frame| frame["prompt"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    send(cx, "first");
+    send(cx, "second");
+
+    for round in 1..=4usize {
+        pump(cx, &store, &events_rx, |_| prompts().len() == round);
+        assert_eq!(
+            prompts(),
+            vec!["first".to_string(); round],
+            "the failed prompt is re-sent, never the queued one"
+        );
+        door.push_attached(json!({
+            "event": "run-state", "run": format!("run-{round}"), "state": "running",
+            "owner": "runtime", "harness": "opencode", "session": "s-1",
+            "workspace": "/tmp/client-work", "background": false,
+            "accepted": true, "sent": true
+        }));
+        door.push_attached(json!({
+            "event": "harness-event", "harness": "opencode", "session": "s-1",
+            "type": "error", "data": {"message": format!("lost {round}"), "retryable": true}
+        }));
+        door.push_attached(json!({
+            "event": "run-state", "run": format!("run-{round}"), "state": "failed",
+            "owner": "runtime", "harness": "opencode", "session": "s-1",
+            "workspace": "/tmp/client-work", "background": false,
+            "accepted": true, "sent": true, "error": "lost"
+        }));
+        door.push_attached(json!({
+            "event": "harness-event", "harness": "opencode", "session": "s-1",
+            "type": "session-status", "data": {"state": "idle"}
+        }));
+        // A marker behind the four frames: once it lands, they all did.
+        door.push_attached(json!({
+            "event": "harness-event", "harness": "opencode", "session": "s-1",
+            "type": "session-changed", "data": {"title": format!("round {round}")}
+        }));
+        pump(cx, &store, &events_rx, |store| {
+            store
+                .tile_by_key(&tile_key)
+                .is_some_and(|tile| tile.title == format!("round {round}"))
+        });
+        cx.executor().advance_clock(Duration::from_secs(20));
+    }
+    // The fourth failure spent the budget: the error stands and the queue goes on.
+    pump(cx, &store, &events_rx, |_| prompts().len() == 5);
+    assert_eq!(prompts()[4], "second");
+    cx.executor().advance_clock(Duration::from_secs(60));
+    pump(cx, &store, &events_rx, |_| true);
+    assert_eq!(prompts().len(), 5, "no further resend");
 }

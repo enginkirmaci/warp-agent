@@ -442,3 +442,141 @@ fn an_absent_door_is_one_line_and_its_retry_reconnects(cx: &mut TestAppContext) 
     let _ = seed;
     drop((door, runtime));
 }
+
+/// Abandoning a run cannot be taken back, so one press only arms it: by
+/// pointer, by a double-click and by Enter alike. Moving away disarms.
+#[gpui::test]
+fn abandon_asks_for_a_second_press(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("flow-abandon");
+    init_kit(cx);
+    let door = FakeDoor::start(&home.home.join("flow-door"));
+    let seed = seed(&door, &home.home);
+    door.set_host_runs(serde_json::json!([host_run(
+        &seed.moving_issue,
+        "A run that moves",
+        "running",
+        "2026-01-01T00:00:00Z",
+        &[],
+    )]));
+    let _env = FlowEnv::on();
+    let (flow_tx, flow_rx) = async_channel::unbounded();
+    let store = home.attach_with_flow(cx, FlowSender(flow_tx));
+    let probe = FlowProbe::new(door, flow_rx);
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    const ABANDON: &str = "flow-action-abandon-002-moving";
+    wait_until(cx, &store, &probe.events, |cx| {
+        cx.debug_bounds(ABANDON).is_some()
+    });
+    // Time for a request that should not exist to reach the door.
+    let settle = |cx: &mut VisualTestContext| {
+        std::thread::sleep(Duration::from_millis(200));
+        pump(cx, &store, &probe.events);
+        draw(cx);
+    };
+
+    // A double-click is one decision, not two.
+    let at = cx.debug_bounds(ABANDON).expect("Abandon draws").center();
+    for click_count in [1, 2] {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers: Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers: Modifiers::default(),
+            button: gpui::MouseButton::Left,
+            click_count,
+        });
+    }
+    settle(cx);
+    assert!(probe.door.actions().is_empty(), "a double-click only arms");
+
+    // Walking the cursor away and back disarms, so Enter arms again.
+    cx.simulate_keystrokes("home end enter");
+    settle(cx);
+    assert!(probe.door.actions().is_empty(), "the walk disarmed it");
+
+    // A key held down repeats; the repeats must not confirm what it armed.
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("enter"),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    settle(cx);
+    assert!(probe.door.actions().is_empty(), "a held Enter is one press");
+
+    cx.simulate_keystrokes("enter");
+    wait_until(cx, &store, &probe.events, |_| {
+        !probe.door.actions().is_empty()
+    });
+    let actions = probe.door.actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].verb, "abandon");
+    assert_eq!(actions[0].issue, seed.moving_issue.to_string_lossy());
+}
+
+/// Two repositories may name an issue folder alike. Their controls are still
+/// two controls: a press on one released on the other answers neither.
+#[gpui::test]
+fn two_repositories_with_one_issue_name_do_not_share_a_control(cx: &mut TestAppContext) {
+    let home = HomeGuard::new("flow-twins");
+    init_kit(cx);
+    let door = FakeDoor::start(&home.home.join("flow-door"));
+    door.set_host_runs(serde_json::json!([]));
+    let board = |name: &str| {
+        let repo = home.home.join(name);
+        let issue = repo.join(".scratch").join("001-demo");
+        let path = issue.join("questions").join("01.md");
+        let asked = question(
+            &path,
+            "approve",
+            "Question",
+            "Go on?",
+            "analyze",
+            &["yes", "no"],
+        );
+        repos_with_run(
+            &repo,
+            board_run(&repo, "001-demo", &issue, name, serde_json::json!([asked])),
+        )
+    };
+    let (one, two) = (board("one"), board("two"));
+    door.set_board(one.clone());
+    let _env = FlowEnv::on();
+    let (flow_tx, flow_rx) = async_channel::unbounded();
+    let store = home.attach_with_flow(cx, FlowSender(flow_tx));
+    let probe = FlowProbe::new(door, flow_rx);
+    let (_window, cx) = cx.add_window_view(|_, cx| WarpWindow::new(store.clone(), cx));
+    const YES: &str = "flow-answer-001-demo-0";
+    wait_until(cx, &store, &probe.events, |cx| {
+        cx.debug_bounds(YES).is_some()
+    });
+    let first = cx.debug_bounds(YES).expect("first card").center();
+    probe
+        .door
+        .set_board(serde_json::json!([one[0].clone(), two[0].clone()]));
+    // The later card with the same selector is the one the lookup names.
+    wait_until(cx, &store, &probe.events, |cx| {
+        cx.debug_bounds(YES).is_some_and(|at| at.center() != first)
+    });
+    let second = cx.debug_bounds(YES).expect("second card").center();
+    // The sheet is centred: it grew down by half a card and up by the other.
+    let first = gpui::point(first.x, first.y * 2.0 - second.y);
+    cx.simulate_mouse_down(first, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(second, gpui::MouseButton::Left, Modifiers::default());
+    std::thread::sleep(Duration::from_millis(200));
+    pump(cx, &store, &probe.events);
+    assert!(probe.door.answers().is_empty(), "nothing was clicked");
+    // A double-click is one answer.
+    cx.simulate_click(first, Modifiers::default());
+    cx.simulate_click(first, Modifiers::default());
+    wait_until(cx, &store, &probe.events, |_| {
+        !probe.door.answers().is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(probe.door.answers().len(), 1);
+    assert!(probe.door.answers()[0].issue.contains("/one/"));
+}

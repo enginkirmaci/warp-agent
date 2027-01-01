@@ -292,6 +292,12 @@ fn door_client_error(error: warp_agent_core::client::DoorClientError) -> Startup
 pub fn launch_folders<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     args.into_iter()
         .filter(|arg| !arg.starts_with('-') && Path::new(arg).is_dir())
+        // a running window resolves the folder in its own directory, not here
+        .map(|arg| {
+            warp_agent_core::paths::absolute_folder(Path::new(&arg))
+                .to_string_lossy()
+                .into_owned()
+        })
         .collect()
 }
 

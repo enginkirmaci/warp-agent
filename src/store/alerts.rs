@@ -95,6 +95,7 @@ impl Store {
         &mut self,
         session_id: &str,
         stopped: bool,
+        failed: bool,
         elapsed: std::time::Duration,
         cx: &mut Context<Self>,
     ) {
@@ -120,7 +121,12 @@ impl Store {
         // carries it — but the toast must name it, so fall back to the
         // session's own title and workspace
         let title = self.alert_title(session_id);
-        let text = format!("finished in {}", format_duration(elapsed));
+        let word = if failed {
+            "failed after"
+        } else {
+            "finished in"
+        };
+        let text = format!("{word} {}", format_duration(elapsed));
         self.push_alert(AlertKind::TurnFinished, title, text, cx);
     }
 
@@ -181,7 +187,13 @@ impl Store {
         stopped: bool,
         cx: &mut Context<Self>,
     ) {
-        self.alert_turn_finished(session_id, stopped, std::time::Duration::from_secs(42), cx);
+        self.alert_turn_finished(
+            session_id,
+            stopped,
+            false,
+            std::time::Duration::from_secs(42),
+            cx,
+        );
     }
 
     /// [`Self::alert_needs_you`] without a live ask.

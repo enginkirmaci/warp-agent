@@ -30,6 +30,21 @@ struct StatusSession {
     id: String,
     title: String,
     running: bool,
+    updated_ms: i64,
+    created_ms: i64,
+}
+
+/// How often one unconfirmed prompt is asked about before the person is told.
+const MAX_PROMPT_RESENDS: u8 = 3;
+
+/// A submission key no other launch can mint: process ids and counters both
+/// repeat, and a repeated key makes the runtime answer with the old run.
+pub(super) fn idempotency_key(prefix: &str, sequence: usize) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}-{}-{nanos}-{sequence}", std::process::id())
 }
 
 /// The workspace a forwarded GUI command names: `general` (or empty) is the
@@ -416,6 +431,25 @@ impl Store {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    // A re-asked prompt can already be over: its run-state went
+                    // to the lost connection, so the answer stands in for it.
+                    let over = prompt.resends > 0
+                        && value
+                            .get("state")
+                            .and_then(Value::as_str)
+                            .is_some_and(|state| {
+                                matches!(
+                                    state,
+                                    "completed" | "failed" | "interrupted" | "cancelled"
+                                )
+                            });
+                    if over && value.get("session").is_some_and(Value::is_string) {
+                        self.prompt_in_flight.remove(&tile_key);
+                        self.runtime_tile_runs.insert(run.clone(), tile_key);
+                        self.runtime_on_run_state(&value, cx);
+                        self.runtime_refresh_open_transcripts();
+                        return;
+                    }
                     if run.is_empty() {
                         if bound_on_send
                             || self
@@ -515,6 +549,12 @@ impl Store {
                         self.pending_draft_runs.insert(run, prompt);
                     }
                 }
+                // The connection ended or stopped answering with the prompt on
+                // the wire: the runtime may have accepted it, so this is not a
+                // refusal.
+                Err(error @ (ClientError::Disconnected(_) | ClientError::Timeout)) => {
+                    self.hold_unconfirmed_prompt(prompt, error, cx)
+                }
                 Err(error) => self.handle_rejected_prompt(prompt, error.to_string(), cx),
             },
             RuntimeOutcome::Settings { result } => self.runtime_apply_settings_result(result, cx),
@@ -545,7 +585,13 @@ impl Store {
                 result,
             } => match result {
                 Ok(_) => match kind {
-                    "permission" => self.resolve_permission(&id, "answered".into(), is_auto),
+                    "permission" => {
+                        let label = self
+                            .find_permission(&id)
+                            .and_then(|card| card.in_flight_result())
+                            .unwrap_or("answered");
+                        self.resolve_permission(&id, label.into(), is_auto);
+                    }
                     _ => self.resolve_question(&id, "answered"),
                 },
                 Err(error) => self.runtime_ask_reply_failed(kind, &id, &error.to_string(), cx),
@@ -660,6 +706,21 @@ impl Store {
                     self.runtime_fail(format!("chat open failed: {error}"), cx);
                 }
             },
+            RuntimeOutcome::TranscriptRefresh { session_id, result } => match result {
+                Ok(value) => {
+                    let messages = runtime_history_messages(&value, &session_id);
+                    if let Some(key) = self.tile_for_session(&session_id).map(|t| t.key.clone()) {
+                        let changed = self
+                            .with_tile(&key, |tile, store, _| tile.catch_up(&messages, store))
+                            .unwrap_or(false);
+                        if changed {
+                            self.mark_stream_dirty(key, cx);
+                        }
+                    }
+                }
+                // The chat keeps what it shows; opening it again reads it anew.
+                Err(error) => tracing::warn!("transcript refresh failed: {error}"),
+            },
             RuntimeOutcome::Deleted { session_id, result } => match result {
                 Ok(_) => {
                     self.forget_session(&session_id, cx);
@@ -738,6 +799,12 @@ impl Store {
                 // other: fetch them now, off this path, and apply each answer
                 // as its own outcome.
                 self.request_runtime_catalogs();
+                self.confirm_held_prompts(cx);
+                // What streamed while nobody listened is only in the
+                // harness's transcript.
+                if std::mem::take(&mut self.runtime_refresh_due) {
+                    self.runtime_refresh_open_transcripts();
+                }
             }
             RuntimeOutcome::UiEvent(event) => self.on_ui_event(event, cx),
             RuntimeOutcome::PromptOptimize {
@@ -780,6 +847,58 @@ impl Store {
         }
     }
 
+    /// Keeps a prompt whose answer never came. Giving the text back would
+    /// invite a second turn of a prompt the runtime may already be running;
+    /// asking again with the same idempotency key returns the one durable run.
+    fn hold_unconfirmed_prompt(
+        &mut self,
+        prompt: PendingPrompt,
+        error: ClientError,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.resends >= MAX_PROMPT_RESENDS {
+            self.handle_rejected_prompt(
+                prompt,
+                format!("{error}; check the chat before sending it again, it may have started"),
+                cx,
+            );
+            return;
+        }
+        tracing::warn!("prompt admission is unconfirmed ({error}); asking again by its key");
+        if prompt.session.is_none() {
+            self.prompt_in_flight.insert(prompt.tile_key.clone());
+        }
+        self.unconfirmed_prompts.push(prompt);
+        if self.runtime_attached && !self.runtime_reconciling {
+            self.confirm_held_prompts(cx);
+        }
+    }
+
+    /// Asks the attached runtime about every held prompt, by the key it was
+    /// first sent with.
+    fn confirm_held_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.unconfirmed_prompts.is_empty() {
+            return;
+        }
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        for mut prompt in std::mem::take(&mut self.unconfirmed_prompts) {
+            prompt.resends += 1;
+            if prompt.session.is_none() {
+                self.prompt_in_flight.insert(prompt.tile_key.clone());
+            }
+            let request = prompt.request.clone();
+            Self::spawn_reply(
+                cx,
+                sender.clone(),
+                self.runtime_tx.clone(),
+                RuntimeOutcomeTag::Prompt { prompt },
+                move |sender| sender.run_prompt(request),
+            );
+        }
+    }
+
     /// Rolls back the optimistic half of a rejected `run-prompt`. A concurrent
     /// busy refusal keeps the message by parking it back in the queue; any
     /// other refusal gives the text and attachments back to the composer when
@@ -800,6 +919,8 @@ impl Store {
             from_queue,
             previous_run,
             steer,
+            request: _,
+            resends: _,
         } = prompt;
         // The dispatch did not replace the older run: its terminal frame must
         // still be honoured, or a refused prompt can leave the queue parked.
@@ -880,8 +1001,13 @@ impl Store {
         // Any other refusal: put the unsent message back in the composer
         // instead of dropping it with the retracted bubble.
         let tile_open = if let Some(tile) = self.tile_by_key_mut(&tile_key) {
-            if tile.input.trim().is_empty() {
-                tile.input = payload.text.clone();
+            if !payload.text.trim().is_empty() {
+                // Text typed since the send stays, after the returned message.
+                tile.input = if tile.input.trim().is_empty() {
+                    payload.text.clone()
+                } else {
+                    format!("{}\n\n{}", payload.text, tile.input)
+                };
                 tile.history_index = 0;
                 tile.reset_history();
             }
@@ -1097,6 +1223,25 @@ impl Store {
         false
     }
 
+    /// After an intentional stop the window never starts a host, but it does
+    /// watch for the next one. The adapter keeps retrying once asked; the
+    /// pause lets the stopping host finish going away.
+    fn runtime_wait_for_next_host(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |store, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let _ = store.update(cx, |store, _| {
+                if !store.runtime_attached
+                    && let Some(sender) = store.client.clone()
+                {
+                    sender.reconnect();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn runtime_maybe_ensure(&mut self, _cx: &mut Context<Self>) {
         if self.runtime_intentional_shutdown
             || self.runtime_ensuring
@@ -1129,13 +1274,74 @@ impl Store {
         } else if frame.get("event").and_then(Value::as_str) == Some("status") {
             let data = frame.get("data").cloned().unwrap_or_else(|| frame.clone());
             self.runtime_apply_status(&data, cx);
+        } else if frame.get("event").and_then(Value::as_str) == Some("subscribe-overflow") {
+            self.runtime_schedule_resync(cx);
         }
+    }
+
+    /// The door dropped pushes this client was too slow for: read the whole
+    /// state again. One pass a second answers any number of overflows.
+    fn runtime_schedule_resync(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_resync_scheduled {
+            return;
+        }
+        self.runtime_resync_scheduled = true;
+        tracing::warn!("runtime event stream overflowed; re-reading the runtime state");
+        cx.spawn(async move |store, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let _ = store.update(cx, |store, cx| {
+                store.runtime_resync_scheduled = false;
+                if store.runtime_attached {
+                    store.runtime_refresh_due = true;
+                    store.request_runtime_snapshots(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-reads the transcript of every open chat; the tile folds in what it
+    /// missed.
+    fn runtime_refresh_open_transcripts(&mut self) {
+        let Some(sender) = self.client.clone() else {
+            return;
+        };
+        let wanted: Vec<(String, Value)> = self
+            .open_tiles
+            .iter()
+            .filter(|tile| !tile.background)
+            .filter_map(|tile| tile.session_id.clone())
+            .map(|session| {
+                let params = json!({
+                    "harness": self.session_harness(&session).as_str(),
+                    "session": session,
+                    "workspace": self.workspace_by_session.get(&session),
+                });
+                (session, params)
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let tx = self.runtime_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("runtime-transcripts".into())
+            .spawn(move || {
+                for (session_id, params) in wanted {
+                    let result = sender.harness_call("transcript", params).recv_blocking();
+                    let _ =
+                        tx.send_blocking(RuntimeOutcome::TranscriptRefresh { session_id, result });
+                }
+            });
     }
 
     fn runtime_on_reattached(&mut self, cx: &mut Context<Self>) {
         self.runtime_intentional_shutdown = false;
         self.runtime_ensure_attempts = 0;
         self.runtime_ensuring = false;
+        self.runtime_refresh_due = true;
         // Pending prompt workers from the old connection cannot be trusted to
         // answer on this one; a fresh connection starts with no stale gate.
         self.prompt_in_flight.clear();
@@ -1363,6 +1569,11 @@ impl Store {
                     id: id.to_string(),
                     title,
                     running,
+                    updated_ms,
+                    created_ms: session
+                        .get("created_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
                 });
             }
             changes.push((path.to_string(), rows, connected));
@@ -1407,6 +1618,17 @@ impl Store {
                 .find(|w| w.folder_path() == path)
                 .map(|w| w.state.sessions.iter().cloned().collect())
                 .unwrap_or_default();
+            // A rename being typed is the window's own state; the snapshot
+            // knows nothing of it.
+            let editing: HashMap<String, String> = self
+                .workspaces
+                .iter()
+                .find(|w| w.folder_path() == path)
+                .into_iter()
+                .flat_map(|w| &w.chats)
+                .filter(|chat| chat.is_editing)
+                .map(|chat| (chat.id.clone(), chat.draft_title.clone()))
+                .collect();
             let mut ids = Vec::new();
             let mut chats = Vec::new();
             for row in &rows {
@@ -1420,8 +1642,10 @@ impl Store {
                     .runtime_session_runs
                     .get(id)
                     .is_some_and(|run| !self.run_is_terminal(run))
-                    || self.runtime_runs.values().any(|entry| {
-                        !entry.terminal && entry.session.as_deref() == Some(id.as_str())
+                    || self.runtime_runs.iter().any(|(run, entry)| {
+                        !entry.terminal
+                            && entry.session.as_deref() == Some(id.as_str())
+                            && !self.runtime_superseded_runs.contains(run)
                     });
                 // A terminal latest run means any later `running` flag is a
                 // late/stale Busy with no durable run behind it; let the
@@ -1442,8 +1666,8 @@ impl Store {
                 chats.push(SessionItem {
                     id: id.clone(),
                     title: row.title.clone(),
-                    updated_ms: 0,
-                    created_ms: 0,
+                    updated_ms: row.updated_ms,
+                    created_ms: row.created_ms,
                     is_pinned: self.ui.pins.contains_key(id),
                     is_selected: self
                         .focused_tile
@@ -1452,10 +1676,11 @@ impl Store {
                         .and_then(|tile| tile.session_id.as_deref())
                         == Some(id.as_str()),
                     is_running: row.running || active_run || self.running_by_session.contains(id),
-                    is_editing: false,
-                    draft_title: String::new(),
+                    is_editing: editing.contains_key(id),
+                    draft_title: editing.get(id).cloned().unwrap_or_default(),
                 });
             }
+            chats.sort_by_key(super::sidebar::session_recency);
             if let Some(ws) = self.workspace_by_path_mut(&path) {
                 if ws.state.sessions != ids || ws.chats.len() != chats.len() {
                     changed = true;
@@ -1673,7 +1898,8 @@ impl Store {
     /// flight.
     fn runtime_apply_models(&mut self, value: &Value, initial: bool, cx: &mut Context<Self>) {
         let mut models = Vec::new();
-        let mut infos = Vec::new();
+        let mut infos: Vec<ModelInfo> = Vec::new();
+        let mut kept: Vec<ModelInfo> = Vec::new();
         let mut variants = HashMap::new();
         let mut limits = HashMap::new();
         for entry in value
@@ -1714,6 +1940,27 @@ impl Store {
                 variants: variant_list,
                 context_limit: limit,
             });
+        }
+        if !initial && !infos.is_empty() {
+            // A person's refresh asks one harness; the others keep their lists.
+            for known in &self.model_infos {
+                if infos.iter().any(|info| info.harness == known.harness) {
+                    continue;
+                }
+                if !models.contains(&known.key) {
+                    models.push(known.key.clone());
+                }
+                if let Some(list) = self.variants_by_model.get(&known.key) {
+                    variants
+                        .entry(known.key.clone())
+                        .or_insert_with(|| list.clone());
+                }
+                limits
+                    .entry(known.key.clone())
+                    .or_insert(known.context_limit);
+                kept.push(known.clone());
+            }
+            infos.extend(kept);
         }
         if !models.is_empty() {
             self.models = models;
@@ -1897,7 +2144,13 @@ impl Store {
         if self.runtime_superseded_runs.contains(run) {
             // A newer prompt already replaced this run on the tile. None of
             // its late frames may re-map the session, clear the new prompt's
-            // optimistic Running state or drain another queue entry.
+            // optimistic Running state or drain another queue entry. That it
+            // ended is still a fact: forgetting it would leave a run nobody
+            // finishes, and every later status would call the chat busy.
+            self.runtime_runs
+                .entry(run.to_string())
+                .or_default()
+                .terminal = terminal;
             return;
         }
         {
@@ -2020,7 +2273,13 @@ impl Store {
                 // drain the next queued prompt unless an explicit plain Stop
                 // parked the queue. A steer is an explicit send, so it also
                 // drains when a stale status had already cleared `running`.
-                if steer || (session_was_running && !was_stopped) {
+                if was_stopped || steer {
+                    self.cancel_auto_retry(session);
+                }
+                if self.schedule_auto_retry(session, cx) {
+                    // The failed prompt is re-sent first; the queue drains
+                    // when that attempt ends.
+                } else if steer || (session_was_running && !was_stopped) {
                     if steer {
                         // Like any user Drain it may wake a harness whose ready
                         // map has not caught up.
@@ -2072,7 +2331,18 @@ impl Store {
                         .unwrap_or("answered");
                     self.resolve_question(id, summary);
                 } else {
-                    let label = if auto { "auto-allowed" } else { "answered" };
+                    // The decision may have been made by another client (CLI,
+                    // Station): the push is then the only place that names it.
+                    let label = if auto {
+                        "auto-allowed"
+                    } else {
+                        match outcome.get("decision").and_then(Value::as_str) {
+                            Some("once") => "allowed once",
+                            Some("always") => "always allowed",
+                            Some("reject") => "denied",
+                            _ => "answered",
+                        }
+                    };
                     self.resolve_permission(id, label.into(), auto);
                 }
                 // A resolved ask that was only parked (chat closed) must not
@@ -2540,14 +2810,15 @@ impl Store {
                 // `runtime_fail`, so log it here (once per lost attachment;
                 // the adapter logs the connect retries themselves so a host
                 // that stays down does not flood the shared log).
+                // The same holds for the note: every retry reports the loss again.
                 if was_attached {
                     tracing::warn!("Warp Agent runtime disconnected: {reason}");
+                    self.announce(
+                        &format!("Warp Agent runtime disconnected: {reason}"),
+                        true,
+                        cx,
+                    );
                 }
-                self.announce(
-                    &format!("Warp Agent runtime disconnected: {reason}"),
-                    true,
-                    cx,
-                );
                 self.runtime_maybe_ensure(cx);
             }
             ClientEvent::State(ClientState::Attached) => {
@@ -2620,6 +2891,13 @@ impl Store {
                 if let Some(reason) = self.last_runtime_error.as_deref() {
                     tracing::info!("Warp Agent runtime shutdown: {reason}");
                 }
+                self.runtime_attached = false;
+                self.announce(
+                    "The Warp Agent runtime was stopped. This window reconnects when it starts again.",
+                    true,
+                    cx,
+                );
+                self.runtime_wait_for_next_host(cx);
             }
         }
     }
@@ -3815,6 +4093,7 @@ impl Store {
             attachments,
             choice,
             false,
+            0,
             cx,
         );
     }
@@ -3840,6 +4119,7 @@ impl Store {
         attachments: Vec<AttachmentItem>,
         choice: crate::harness::ModelChoice,
         from_queue: bool,
+        attempts: u32,
         cx: &mut Context<Self>,
     ) {
         let Some((harness, tile_session, worktree_folder)) =
@@ -3886,7 +4166,7 @@ impl Store {
             model: choice.model.clone(),
             variant: choice.variant.clone(),
             agent: choice.agent.clone(),
-            attempts: 0,
+            attempts,
         };
         // Resolve a `/name args` slash entry from this tile's command/skill
         // catalog into explicit `command` or `skill` run-prompt fields so the
@@ -3905,7 +4185,7 @@ impl Store {
             variant: choice.variant.clone(),
             agent: choice.agent.clone(),
             background: false,
-            idempotency: Some(format!("gui-{}-{}", std::process::id(), key)),
+            idempotency: Some(idempotency_key("gui", key)),
             attachments: payload
                 .attachments
                 .iter()
@@ -3923,6 +4203,8 @@ impl Store {
             // optimistic bubble or run state, handing the message back to the
             // composer with one named error.
             let pending = PendingPrompt {
+                request,
+                resends: 0,
                 tile_key: tile_key.to_string(),
                 session: None,
                 user_key: None,
@@ -3965,6 +4247,9 @@ impl Store {
             self.user_stopped_by_session.remove(session_id);
             self.quiet_stop_by_session.remove(session_id);
             self.stopped_note_by_session.remove(session_id);
+            // Whatever goes on the wire now replaces a resend that was still
+            // waiting for its pause.
+            self.cancel_auto_retry(session_id);
         }
         let prior_payload = session
             .as_ref()
@@ -3985,6 +4270,8 @@ impl Store {
             self.prompt_in_flight.insert(tile_key.to_string());
         }
         let pending = PendingPrompt {
+            request: request.clone(),
+            resends: 0,
             tile_key: tile_key.to_string(),
             session: session.clone(),
             user_key,
@@ -4028,6 +4315,7 @@ impl Store {
             payload.attachments.clone(),
             choice,
             false,
+            payload.attempts,
             cx,
         );
     }
@@ -4420,8 +4708,8 @@ fn runtime_part_json(frame: &Value, data: &Value) -> Value {
     match kind {
         "tool" => {
             part["tool"] = payload.get("name").cloned().unwrap_or(Value::Null);
-            let state = payload.get("state").cloned().unwrap_or_else(|| json!({}));
-            let kind = state
+            let wire_state = payload.get("state").cloned().unwrap_or_else(|| json!({}));
+            let kind = wire_state
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("pending");
@@ -4440,10 +4728,10 @@ fn runtime_part_json(frame: &Value, data: &Value) -> Value {
             if let Some(metadata) = payload.get("metadata") {
                 state["metadata"] = metadata.clone();
             }
-            if let Some(output) = state.get("output") {
+            if let Some(output) = wire_state.get("output") {
                 state["output"] = output.clone();
             }
-            if let Some(message) = state.get("message") {
+            if let Some(message) = wire_state.get("message") {
                 state["error"] = message.clone();
             }
             part["state"] = state;
@@ -4513,6 +4801,8 @@ mod prompt_rollback_tests {
                 .insert("s-1".into(), Instant::now());
             store.set_running(Some("s-1"), true);
             let pending = PendingPrompt {
+                request: RunPrompt::default(),
+                resends: 0,
                 tile_key: key.clone(),
                 session: Some("s-1".into()),
                 user_key: Some(user_key),

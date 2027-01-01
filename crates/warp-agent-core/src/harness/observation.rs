@@ -36,7 +36,13 @@ pub(super) fn matching_prompt_index(
         }
         let text = history_text(message);
         let text = text.trim();
-        if !text.is_empty() && candidates.contains(&text) {
+        // The same words sent in an earlier turn are that turn's prompt, and
+        // its answer is not this run's. A message without a time can only be
+        // judged by its text.
+        let earlier = request.since_ms.is_some_and(|since| {
+            message.message.created_ms > 0 && message.message.created_ms < since
+        });
+        if !earlier && !text.is_empty() && candidates.contains(&text) {
             return Some(index);
         }
     }
@@ -267,6 +273,24 @@ mod tests {
             "original prompt".into(),
             "continue after restart".into(),
         ])
+    }
+
+    /// The same words sent twice are two turns: the earlier one's answer is
+    /// not the later run's. A message that carries no time is matched by text.
+    #[test]
+    fn an_identical_earlier_prompt_does_not_prove_this_run() {
+        let history = |created_ms| {
+            let mut prompt = history_message("u1", MessageRole::User, "original prompt", None);
+            prompt.message.created_ms = created_ms;
+            vec![
+                prompt,
+                history_message("a1", MessageRole::Assistant, "old answer", Some(20)),
+            ]
+        };
+        let request = request().with_since_ms(100);
+        assert_eq!(matching_prompt_index(&history(10), &request), None);
+        assert_eq!(matching_prompt_index(&history(100), &request), Some(0));
+        assert_eq!(matching_prompt_index(&history(0), &request), Some(0));
     }
 
     fn permission() -> PermissionRequest {

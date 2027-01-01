@@ -150,6 +150,20 @@ fn a_runtime_stream_drives_the_transcript_and_asks(cx: &mut gpui::TestAppContext
     push_frame(
         &store,
         cx,
+        harness_event("opencode", "s1", "part", {
+            let mut value = part(json!({
+                "kind": "tool",
+                "name": "read",
+                "state": {"kind": "failed", "message": "no such file"},
+                "input": {"filePath": "missing.rs"},
+            }));
+            value["id"] = json!("tool2");
+            value
+        }),
+    );
+    push_frame(
+        &store,
+        cx,
         harness_event(
             "opencode",
             "s1",
@@ -177,6 +191,19 @@ fn a_runtime_stream_drives_the_transcript_and_asks(cx: &mut gpui::TestAppContext
             "id": "perm1", "kind": "permission", "harness": "opencode",
             "session": "s1", "owner_session": "s1", "auto_countdown": null,
             "request": {"kind": "permission", "action": "bash", "resources": ["ls"]},
+        }),
+    );
+    push_ask(
+        &store,
+        cx,
+        "asked",
+        json!({
+            "id": "perm2", "kind": "permission", "harness": "opencode",
+            "session": "s1", "owner_session": "s1", "auto_countdown": null,
+            "request": {
+                "kind": "permission", "action": "edit", "resources": ["src/main.rs"],
+                "message": "Allow edit?", "diff": "@@ -1 +1 @@\n-old\n+new\n",
+            },
         }),
     );
     push_frame(
@@ -210,6 +237,31 @@ fn a_runtime_stream_drives_the_transcript_and_asks(cx: &mut gpui::TestAppContext
             item.as_ref(),
             ChatItem::Tool(tool) if tool.tool == "bash" && tool.title == "bash" && tool.diff.is_some()
         )));
+        assert!(
+            tile.items.iter().any(|item| matches!(
+                item.as_ref(),
+                ChatItem::Tool(tool) if tool.tool == "bash" && tool.details.output.contains("ok")
+            )),
+            "a completed tool shows its output"
+        );
+        assert!(
+            tile.items.iter().any(|item| matches!(
+                item.as_ref(),
+                ChatItem::Tool(tool) if tool.tool == "read"
+                    && tool.is_error
+                    && tool.details.error.contains("no such file")
+            )),
+            "a failed tool shows why"
+        );
+        assert!(
+            tile.items.iter().any(|item| matches!(
+                item.as_ref(),
+                ChatItem::Permission(permission) if permission.id == "perm2"
+                    && permission.has_diff()
+                    && permission.detail == "src/main.rs\nAllow edit?"
+            )),
+            "an edit ask carries the patch and the harness's sentence"
+        );
         assert!(tile.items.iter().any(|item| matches!(
             item.as_ref(),
             ChatItem::Permission(permission) if permission.id == "perm1"

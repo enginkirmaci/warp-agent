@@ -201,6 +201,7 @@ impl Store {
                         self.next_key = next_key;
                     }
                     self.tile_by_session.insert(session_id.clone(), key.clone());
+                    self.unrestored_sessions.remove(&session_id);
                     tile.rev = Some(cx.new(|_| ()));
                     self.open_tiles.push(tile);
                     // a tile just opened: the restore banner has served its purpose

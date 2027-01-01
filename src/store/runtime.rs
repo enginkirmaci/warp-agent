@@ -1273,6 +1273,28 @@ impl Store {
                 if session.get("ownership").and_then(Value::as_str) == Some("external") {
                     if let Some(id) = session.get("id").and_then(Value::as_str) {
                         self.runtime_external_sessions.insert(id.to_string());
+                        // A session explicitly revealed as a debug tile keeps
+                        // its metadata fresh and survives status pruning,
+                        // without joining the sidebar's `rows`/`chats`.
+                        if self.revealed_external_sessions.contains(id) {
+                            let harness = session
+                                .get("harness")
+                                .and_then(Value::as_str)
+                                .map(HarnessId::new)
+                                .unwrap_or_else(|| self.settings.default_harness_id());
+                            let title = session
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("New chat")
+                                .to_string();
+                            active_sessions.insert(id.to_string());
+                            self.workspace_by_session
+                                .insert(id.to_string(), path.to_string());
+                            self.runtime_session_workspace
+                                .insert(id.to_string(), path.to_string());
+                            self.title_by_session.insert(id.to_string(), title);
+                            self.ui.harness_by_session.insert(id.to_string(), harness);
+                        }
                     }
                     continue;
                 }
@@ -1818,7 +1840,10 @@ impl Store {
         // Hidden background runs and external Flow sessions stay out of the
         // GUI chat/run stream (their own surfaces own them).
         if frame.get("background").and_then(Value::as_bool) == Some(true)
-            || session.is_some_and(|session| self.runtime_external_sessions.contains(session))
+            || session.is_some_and(|session| {
+                self.runtime_external_sessions.contains(session)
+                    && !self.revealed_external_sessions.contains(session)
+            })
         {
             return;
         }
@@ -2340,7 +2365,10 @@ impl Store {
             return;
         };
         let session = frame.get("session").and_then(Value::as_str);
-        if session.is_some_and(|session| self.runtime_external_sessions.contains(session)) {
+        if session.is_some_and(|session| {
+            self.runtime_external_sessions.contains(session)
+                && !self.revealed_external_sessions.contains(session)
+        }) {
             return;
         }
         let data = frame.get("data").cloned().unwrap_or_else(|| json!({}));
@@ -3566,6 +3594,7 @@ impl Store {
                 };
                 self.runtime_gui_new_chat(workspace, prefill, auto_send, model, cx)
             }
+            "open-session" => self.runtime_gui_open_session(params, cx),
             other => Err(format!("invalid: unsupported gui-call command {other}")),
         };
         if result.is_ok() {
@@ -3584,6 +3613,60 @@ impl Store {
                 });
         }
         self.repaint(cx);
+    }
+
+    /// Open a session as a live tile for debugging (Flow's `open-session`
+    /// bridge). The session keeps its runtime ownership (Flow's external
+    /// sessions are never adopted or made promptable by `run-prompt`); only
+    /// this GUI's event/sidebar filters admit it for the open tile.
+    fn runtime_gui_open_session(
+        &mut self,
+        params: &Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let session = params
+            .get("session")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "invalid: session is required".to_string())?
+            .to_string();
+        if let Some(workspace) = params
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.workspace_by_session
+                .insert(session.clone(), workspace.to_string());
+            self.runtime_session_workspace
+                .insert(session.clone(), workspace.to_string());
+        }
+        if let Some(harness) = params
+            .get("harness")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.ui
+                .harness_by_session
+                .insert(session.clone(), HarnessId::new(harness));
+        }
+        if let Some(title) = params
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            self.title_by_session
+                .insert(session.clone(), title.to_string());
+        }
+        self.revealed_external_sessions.insert(session.clone());
+        self.is_settings_open = false;
+        self.is_about_open = false;
+        self.runtime_open_session(&session, cx);
+        let tile = self.tile_by_session.get(&session).cloned();
+        self.repaint(cx);
+        Ok(json!({"session": session, "tile": tile}))
     }
 
     /// Open a runtime-owned chat: fetch its transcript through the runtime

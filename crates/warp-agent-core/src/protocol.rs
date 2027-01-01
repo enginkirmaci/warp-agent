@@ -3,7 +3,7 @@
 //!
 //! GUI control wire shapes (T13):
 //! - `gui-call` push: `{"event":"gui-call","correlation":"<opaque>",
-//!   "cmd":"open-workspace"|"new-chat","params":{<all original request fields
+//!   "cmd":"open-workspace"|"new-chat"|"open-session","params":{<all original request fields
 //!   except id/cmd>}, ...all original request fields except the framing `id`
 //!   preserved at the top level}`. `cmd` is the trimmed/normalized command.
 //!   The caller's answer id is never put on a push, so a GUI connection's own
@@ -40,6 +40,7 @@ pub const EVENT_FOCUS: &str = "focus";
 pub const EVENT_STATUS: &str = "status";
 pub const CMD_ASKS: &str = "asks";
 pub const EVENT_ASK: &str = "ask";
+pub const CMD_OPEN_SESSION: &str = "open-session";
 
 /// Build the GUI-only push for one proxied UI command. `correlation` is the
 /// unique opaque correlation id; the original caller request fields are kept

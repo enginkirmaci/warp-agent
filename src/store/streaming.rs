@@ -161,6 +161,13 @@ impl Store {
                     {
                         self.tile_note_remove(&tile_key, super::notes::STEP_NOTE, cx);
                     }
+                    if self.revealed_external_sessions.contains(sid) {
+                        // A revealed debug session belongs to its external
+                        // owner (Flow): show its status passively without GUI
+                        // duration notes, alerts, auto-retry or queue drains.
+                        self.repaint(cx);
+                        return;
+                    }
                     // one read of the turn for both surfaces: the transcript's
                     // "done in …" line and the alert a person elsewhere gets
                     let steer = self.steer_requested_by_session.remove(sid);
@@ -241,7 +248,7 @@ impl Store {
                     {
                         return;
                     }
-                    let attempt = if retryable {
+                    let attempt = if retryable && !self.revealed_external_sessions.contains(sid) {
                         self.arm_auto_retry(sid)
                     } else {
                         None

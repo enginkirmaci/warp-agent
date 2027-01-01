@@ -472,6 +472,11 @@ pub struct Store {
     /// Sessions the runtime snapshot marked external (Flow); their events are
     /// filtered out of the GUI chat/run stream while the Flow sheet owns them.
     runtime_external_sessions: HashSet<String>,
+    /// External sessions explicitly opened as debug tiles through the door's
+    /// `open-session` command. They keep their external ownership and stay out
+    /// of the sidebar and persisted open-session restore, but their live
+    /// harness events reach the open tile.
+    revealed_external_sessions: HashSet<String>,
     /// Unexpected-loss recovery: ensure the headless host (production: shared
     /// kit companion ensure; probes inject a closure).
     runtime_ensure: Option<RuntimeEnsure>,
@@ -958,6 +963,7 @@ impl Store {
             runtime_origin_workspaces: HashSet::new(),
             runtime_origin_sessions: HashSet::new(),
             runtime_external_sessions: HashSet::new(),
+            revealed_external_sessions: HashSet::new(),
             runtime_ensure: None,
             runtime_ensuring: false,
             runtime_ensure_attempts: 0,
@@ -1262,6 +1268,11 @@ impl Store {
                 // a background run's chat is never a tile the next launch
                 // should restore
                 .filter(|t| !t.background)
+                .filter(|t| {
+                    t.session_id
+                        .as_ref()
+                        .is_none_or(|sid| !self.revealed_external_sessions.contains(sid))
+                })
                 .filter_map(|t| t.session_id.clone())
                 .filter(|sid| {
                     self.workspace_by_session
@@ -1276,7 +1287,9 @@ impl Store {
             let focus_session = self
                 .tile_by_key(&focus_key)
                 .and_then(|t| t.session_id.clone());
-            if let Some(sid) = focus_session {
+            if let Some(sid) = focus_session
+                && !self.revealed_external_sessions.contains(&sid)
+            {
                 let owner = self.workspace_by_session.get(&sid).cloned();
                 if let Some(ws) = self.selected_workspace_mut()
                     && owner.as_deref() == Some(ws.folder_path())

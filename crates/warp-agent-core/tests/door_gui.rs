@@ -410,6 +410,59 @@ fn ui_commands_forward_all_fields_and_gui_replies_resolve_callers() {
 }
 
 #[test]
+fn open_session_proxies_to_gui_and_validates_session_and_attachment() {
+    let env = GuiEnv::start("open-session");
+    let mut unattached_caller = env.authed();
+    assert_eq!(
+        unattached_caller.call_err(
+            "open-session",
+            json!({"session": "s-flow", "harness": "opencode"}),
+        ),
+        GUI_REQUIRED
+    );
+
+    let mut gui = env.authed();
+    gui.call_ok("gui-attach", json!({}));
+    let mut caller = env.authed();
+    assert!(
+        caller
+            .call_err("open-session", json!({"harness": "opencode"}))
+            .starts_with("invalid:")
+    );
+
+    caller.say(&json!({
+        "id": 21,
+        "cmd": "open-session",
+        "session": "s-flow",
+        "harness": "opencode-v2",
+        "workspace": "/tmp/worktree",
+        "title": "warp-flow code",
+    }));
+    let call = gui.read_until_event("gui-call", |frame| frame["cmd"] == "open-session");
+    let correlation = call["correlation"].as_str().expect("string correlation");
+    assert!(
+        call.get("id").is_none(),
+        "push never carries caller id: {call}"
+    );
+    assert_eq!(call["params"]["session"], "s-flow");
+    assert_eq!(call["params"]["harness"], "opencode-v2");
+    assert_eq!(call["params"]["workspace"], "/tmp/worktree");
+    assert_eq!(call["params"]["title"], "warp-flow code");
+
+    gui.send_request(
+        70,
+        "gui-reply",
+        json!({"correlation": correlation, "result": {"session": "s-flow", "tile": "t3"}}),
+    );
+    assert_eq!(gui.read_until_id(70)["ok"], true);
+    let answer = caller.read_until_id(21);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["session"], "s-flow");
+    assert_eq!(answer["tile"], "t3");
+    env.shutdown();
+}
+
+#[test]
 fn concurrent_gui_calls_and_out_of_order_replies_stay_isolated() {
     let env = GuiEnv::start("concurrent");
     let mut gui = env.authed();

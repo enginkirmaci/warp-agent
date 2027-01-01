@@ -2562,3 +2562,178 @@ fn ask_events_buffered_during_snapshot_window_replay_in_order(cx: &mut TestAppCo
     assert_eq!(reply["params"]["session"], "s-race");
     store.update(cx, |store, _| store.shutdown());
 }
+
+#[gpui::test]
+fn open_session_gui_call_reveals_external_flow_session_as_live_tile(cx: &mut TestAppContext) {
+    let _lock = HOME_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let home = HomeGuard::new("open-session-external");
+    init_runtime_theme(cx);
+    let endpoint = home.home.join(".warp").join("agent");
+    let work = home.home.join("work");
+    std::fs::create_dir_all(&work).expect("work");
+    let work_text = work.to_string_lossy().to_string();
+    let workspaces = json!([{
+        "path": work_text, "name": "work", "general": false,
+        "connected": true, "running": true,
+        "sessions": [
+            {"id": "s-flow", "harness": "opencode", "title": "warp-flow code abc",
+             "ownership": "external", "running": true},
+            {"id": "s-1", "harness": "opencode", "title": "Chat",
+             "ownership": "runtime", "running": false}
+        ]
+    }]);
+    let door = FakeDoor::start(&endpoint);
+    door.filter_subscriptions(true);
+    door.set_workspaces(workspaces.clone());
+    door.set_transcript(vec![json!({
+        "message": {"id": "m-flow", "session": "s-flow", "role": "assistant",
+                    "provider": "openai", "model": "model-x"},
+        "parts": [{"id": "p-flow", "payload": {"kind": "text", "text": "initial flow answer"}}]
+    })]);
+    let (events_tx, events_rx) = async_channel::unbounded::<ClientEvent>();
+    let runtime = ClientRuntime::spawn_with(endpoint.clone(), events_tx, timing());
+    wait_attached(&events_rx);
+    let sender = runtime.sender();
+    let store = cx.update(|cx| Store::new_runtime(cx, sender, runtime, flow_sender()));
+    pump(cx, &store, &events_rx, |store| {
+        store.workspaces.iter().any(|workspace| {
+            workspace.folder_path() == work_text
+                && workspace.state.sessions.contains(&"s-1".to_string())
+        })
+    });
+    assert_eq!(
+        store.read_with(cx, |store, _| store.open_tiles.len()),
+        0,
+        "external Flow sessions never open tiles on their own"
+    );
+
+    door.push_gui_call("gui-open-bad", "open-session", json!({}));
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-open-bad")
+    });
+    assert_eq!(
+        door.requests()
+            .into_iter()
+            .find(|frame| { frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-open-bad" })
+            .and_then(|frame| frame.get("error").cloned()),
+        Some(Value::String("invalid: session is required".to_string()))
+    );
+
+    door.push_gui_call(
+        "gui-open-flow",
+        "open-session",
+        json!({
+            "session": "s-flow",
+            "harness": "opencode",
+            "workspace": work_text,
+            "title": "warp-flow code abc",
+        }),
+    );
+    pump(cx, &store, &events_rx, |store| {
+        store
+            .open_tiles
+            .iter()
+            .any(|tile| tile.session_id.as_deref() == Some("s-flow"))
+            && door
+                .requests()
+                .iter()
+                .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-open-flow")
+    });
+    let reply = door
+        .requests()
+        .into_iter()
+        .find(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-open-flow")
+        .expect("open-session gui-reply");
+    assert!(
+        reply.get("error").is_none(),
+        "open-session succeeded: {reply:?}"
+    );
+    assert_eq!(reply["result"]["session"], "s-flow");
+    assert!(
+        store.update(cx, |store, _| store.take_focus_request()),
+        "a revealed debug session brings its window forward"
+    );
+
+    let tile_key = store.read_with(cx, |store, _| {
+        let tile = store
+            .open_tiles
+            .iter()
+            .find(|tile| tile.session_id.as_deref() == Some("s-flow"))
+            .expect("debug tile");
+        assert_eq!(tile.title, "warp-flow code abc");
+        assert!(tile.items.iter().any(|item| {
+            matches!(item.as_ref(), ChatItem::AssistantText { text, .. }
+                if text.contains("initial flow answer"))
+        }));
+        assert_eq!(
+            store.focused_tile.as_deref(),
+            Some(tile.key.as_str()),
+            "the revealed debug tile is focused"
+        );
+        tile.key.clone()
+    });
+    assert!(
+        store.read_with(cx, |store, _| {
+            store.workspaces.iter().any(|ws| {
+                ws.folder_path() == work_text
+                    && !ws.state.sessions.contains(&"s-flow".to_string())
+                    && !ws.state.open_sessions.contains(&"s-flow".to_string())
+                    && ws.chats.iter().all(|chat| chat.id != "s-flow")
+            }) && store
+                .ui
+                .workspaces
+                .iter()
+                .all(|ws| !ws.open_sessions.contains(&"s-flow".to_string()))
+        }),
+        "revealed external session stays out of the sidebar and saved open_sessions"
+    );
+
+    // A fresh status push still lists the session as external; the revealed
+    // session must not be pruned or have its live events filtered afterwards.
+    door.push_attached(json!({"event": "status", "data": {"workspaces": workspaces}}));
+    door.push_attached(json!({
+        "event": "harness-event", "harness": "opencode", "session": "s-flow",
+        "type": "message", "data": {"id": "m-live", "role": "assistant"}
+    }));
+    door.push_attached(json!({
+        "event": "harness-event", "harness": "opencode", "session": "s-flow",
+        "type": "part",
+        "data": {
+            "id": "p-live", "message_id": "m-live",
+            "payload": {"kind": "text", "text": "live debug token"}
+        }
+    }));
+    pump(cx, &store, &events_rx, |store| {
+        store.tile_by_key(&tile_key).is_some_and(|tile| {
+            tile.items.iter().any(|item| {
+                matches!(item.as_ref(), ChatItem::AssistantText { text, .. }
+                    if text.contains("live debug token"))
+            })
+        })
+    });
+
+    // Calling open-session again focuses the existing tile instead of a duplicate.
+    door.push_gui_call(
+        "gui-open-again",
+        "open-session",
+        json!({"session": "s-flow", "harness": "opencode", "workspace": work_text}),
+    );
+    pump(cx, &store, &events_rx, |_| {
+        door.requests()
+            .iter()
+            .any(|frame| frame["cmd"] == "gui-reply" && frame["correlation"] == "gui-open-again")
+    });
+    assert_eq!(
+        store.read_with(cx, |store, _| store
+            .open_tiles
+            .iter()
+            .filter(|tile| tile.session_id.as_deref() == Some("s-flow"))
+            .count()),
+        1
+    );
+    store.update(cx, |store, _| store.shutdown());
+}

@@ -6,7 +6,7 @@
 //! pushes. It has no UI or legacy door/net-thread dependency; every command
 //! routes through [`RuntimeService`]. T13 adds the exclusive GUI control
 //! connection (`gui-attach`, `gui-reply`) and proxies `open-workspace`/
-//! `new-chat` to it (`gui-call`), with `focus` on a second attach.
+//! `new-chat`/`open-session` to it (`gui-call`), with `focus` on a second attach.
 //!
 //! Wire shapes:
 //! - `gui-attach`: normal request; success `{"attached":true,"gui_attached":true}`.
@@ -986,6 +986,7 @@ async fn dispatch_command(
         CMD_GUI_ATTACH => gui_attach_command(shared, connection_id, connection_alive, lines).await,
         CMD_GUI_REPLY => gui_reply_command(shared, connection_id, request),
         cmd::OPEN_WORKSPACE | cmd::NEW_CHAT => proxy_ui_command(shared, id, command, request).await,
+        protocol::CMD_OPEN_SESSION => open_session_command(shared, id, request).await,
         other => Err(format!("invalid: unknown command: {other}")),
     }
 }
@@ -1190,6 +1191,15 @@ fn remove_pending_ui_call(shared: &DoorShared, correlation: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     gui.pending.remove(correlation);
+}
+
+async fn open_session_command(
+    shared: &Arc<DoorShared>,
+    caller_id: u64,
+    request: &Value,
+) -> Result<Value, String> {
+    required_string(request, "session")?;
+    proxy_ui_command(shared, caller_id, protocol::CMD_OPEN_SESSION, request).await
 }
 
 async fn proxy_ui_command(

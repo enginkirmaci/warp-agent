@@ -46,8 +46,9 @@ auto-allow policy; status pushes rebuild the same snapshot. `asks` and the
 content. `harness` keeps the existing app-level method namespace; `harness
 create` records an external session by default, while the GUI's draft
 slash/catalog path passes `"ownership": "runtime"`; `fork` inherits its
-parent's ownership and `send_prompt` turns stay client-owned. `open-workspace`
-and `new-chat` are GUI-only: without an attached window they answer
+parent's ownership and `send_prompt` turns stay client-owned. `open-workspace`,
+`new-chat` and `open-session` (debug session tile reveal, which never changes
+ownership) are GUI-only: without an attached window they answer
 `gui-required:`, and an attached GUI receives a correlated `gui-call` push and
 answers with `gui-reply`; a mid-call disconnect answers `gui-disconnected:`.
 `gui-attach` is exclusive per live connection, a second attach gets

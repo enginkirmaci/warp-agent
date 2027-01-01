@@ -107,7 +107,8 @@ requests/answers and unsolicited pushes.
 
 - Commands: `ping`, `status`, `models`, `run-prompt`, `run`, `runs`, `cancel`,
   `harness`, `subscribe`/`unsubscribe`, `settings`/`settings-set`, `asks`,
-  `shutdown`, `gui-attach`, `gui-reply`, and GUI-only `open-workspace`/`new-chat`.
+  `shutdown`, `gui-attach`, `gui-reply`, and GUI-only
+  `open-workspace`/`new-chat`/`open-session`.
 - `run-prompt` answers immediately with a durable `{run, state}`; client
   idempotency keys dedupe before any prompt is sent. `run`/`runs`/`cancel` and
   run subscriptions use the durable id; snapshots never include prompts or
@@ -133,10 +134,15 @@ requests/answers and unsolicited pushes.
   records it as runtime-owned.
 - GUI control: `gui-attach` is exclusive per live connection; a second attach
   gets `gui-already-attached` and the live GUI gets a `focus` push.
-  `gui-call`/`gui-reply` proxy `open-workspace`/`new-chat` with bounded waits;
-  without a GUI they answer `gui-required:`, and a mid-call disconnect answers
-  `gui-disconnected:`. Closing the GUI connection detaches it and never stops
-  the runtime.
+  `gui-call`/`gui-reply` proxy `open-workspace`/`new-chat`/`open-session` with
+  bounded waits; without a GUI they answer `gui-required:`, and a mid-call
+  disconnect answers `gui-disconnected:`. `open-session` (required `session`)
+  reveals an existing session as a focused live tile in the GUI without
+  changing its runtime ownership or adopting it: a revealed external (Flow)
+  session stays out of the sidebar and `ui.json` `open_sessions` restore while
+  its live harness events reach the open tile, and the tile is passive (no GUI
+  auto-retry, queue drain or turn-finished alert). Closing the GUI connection
+  detaches it and never stops the runtime.
 - Pending asks: `asks` (and `status.asks`, refreshed by status pushes) expose
   pending permissions/questions plus the runtime auto-allow policy; `ask`
   pushes carry `asked`/`updated`/`resolved`/`reply-failed`. Replies stay in the

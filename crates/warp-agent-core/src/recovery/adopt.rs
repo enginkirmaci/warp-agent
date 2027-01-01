@@ -56,6 +56,31 @@ pub fn reap_stale_children_after_adoption(adopted: &[ManagedChildIdentity]) {
     crate::oc::reap_stale_children_except(adopted);
 }
 
+/// Stop the recorded children of an earlier host that this one did not adopt.
+///
+/// The argv sweep only trusts PPID 1, and a desktop session reparents orphans
+/// to `systemd --user` instead, so it never sees them there. A record is the
+/// stronger proof: the earlier host wrote the exact process it spawned, and the
+/// caller owns the instance lock, so that host is gone. A process that no
+/// longer matches its record exactly is never signalled.
+pub fn stop_recorded_children(recorded: &[ManagedChildIdentity]) {
+    for identity in recorded {
+        if !crate::oc::managed_child_identity_is_current(identity) {
+            continue;
+        }
+        match crate::oc::terminate_verified_managed_child(identity) {
+            Ok(()) => tracing::info!(
+                pid = identity.pid,
+                "stopped a managed harness child an earlier host left behind"
+            ),
+            Err(error) => tracing::warn!(
+                pid = identity.pid,
+                "could not stop a managed harness child an earlier host left behind: {error}"
+            ),
+        }
+    }
+}
+
 /// Whether a persisted managed-child identity still names the same live
 /// process owned by this user. Kept here so runtime policy can check a dead
 /// child on demand without naming the child-process module directly (the same

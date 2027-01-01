@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HarnessChoice(pub crate::harness::HarnessId);
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SettingsBuffers {
     /// Per-harness settings keyed by wire id; the Server section renders a row
     /// per registry descriptor and Save writes this map straight back.
@@ -123,6 +123,73 @@ impl SettingsBuffers {
             off_hours_start: s.off_hours_start_hour.to_string(),
             workday_start: s.workday_start_hour.to_string(),
         }
+    }
+
+    /// These values as an edit of `baseline` laid over the `live` settings: a
+    /// value the page did not touch since `baseline` was shown keeps what
+    /// another surface (the composer, the CLI, a second write) gave it since.
+    pub fn rebased(&self, baseline: &Self, live: &crate::settings::AppSettings) -> Self {
+        let mut merged = Self::from_settings(live);
+        macro_rules! take_edited {
+            ($($field:ident),+ $(,)?) => {
+                $(if self.$field != baseline.$field {
+                    merged.$field = self.$field.clone();
+                })+
+            };
+        }
+        take_edited!(
+            default_harness,
+            default_model,
+            default_variant,
+            variant_highest,
+            default_agent,
+            optimizer_enabled,
+            optimizer_harness,
+            optimizer_model,
+            auto_allow,
+            auto_allow_instant,
+            show_tooltips,
+            reduce_motion,
+            mcp_disabled,
+            notifications_enabled,
+            notifications_unfocused_only,
+            notifications_needs_you,
+            notifications_turn_finished,
+            notifications_sound,
+            notifications_volume,
+            chats_per_workspace,
+            auto_allow_default_min,
+            auto_allow_default_max,
+            auto_allow_away_min,
+            auto_allow_away_max,
+            server_idle_min,
+            lunch_start,
+            lunch_end,
+            off_hours_start,
+            workday_start,
+        );
+        // A model belongs to the harness that listed it: they move together.
+        if self.default_harness != baseline.default_harness {
+            merged.default_model = self.default_model.clone();
+            merged.default_variant = self.default_variant.clone();
+        }
+        if self.optimizer_harness != baseline.optimizer_harness {
+            merged.optimizer_model = self.optimizer_model.clone();
+        }
+        for (id, entry) in &self.harnesses {
+            let before = baseline.harnesses.get(id);
+            let target = merged
+                .harnesses
+                .entry(id.clone())
+                .or_insert_with(|| entry.clone());
+            if before.is_none_or(|before| before.enabled != entry.enabled) {
+                target.enabled = entry.enabled;
+            }
+            if before.is_none_or(|before| before.executable != entry.executable) {
+                target.executable = entry.executable.clone();
+            }
+        }
+        merged
     }
 
     pub fn parse_int(text: &str, current: i64, fallback: i64) -> i64 {
@@ -271,6 +338,34 @@ impl SettingsBuffers {
 mod tests {
     use super::SettingsBuffers;
     use crate::store::test_support::{HomeGuard, lock_home, test_store};
+
+    /// The page saves its own edits only. Writing its whole snapshot put back
+    /// what the composer or the CLI had changed while the page was open.
+    #[test]
+    fn a_save_keeps_what_changed_elsewhere_while_the_page_was_open() {
+        let opened = crate::settings::AppSettings::default();
+        let baseline = SettingsBuffers::from_settings(&opened);
+        let mut live = opened.clone();
+        live.default_model = Some("p/elsewhere".into());
+        live.mcp_disabled = !opened.mcp_disabled;
+        live.harnesses.get_mut("opencode").unwrap().executable = "/elsewhere".into();
+
+        let mut page = baseline.clone();
+        page.reduce_motion = !page.reduce_motion;
+        page.lunch_start = "11".into();
+        page.harnesses.get_mut("opencode").unwrap().enabled ^= true;
+        let saved = page.rebased(&baseline, &live);
+
+        let mut expected = SettingsBuffers::from_settings(&live);
+        expected.reduce_motion = page.reduce_motion;
+        expected.lunch_start = "11".into();
+        expected.harnesses.get_mut("opencode").unwrap().enabled ^= true;
+        assert_eq!(saved, expected);
+
+        // Another harness never keeps the old one's model.
+        page.default_harness = crate::harness::HarnessId::new("opencode-v2");
+        assert_eq!(page.rebased(&baseline, &live).default_model, "");
+    }
 
     /// The runtime checks the whole document: one value out of range would
     /// refuse every later save, and a placeholder row is no agent.

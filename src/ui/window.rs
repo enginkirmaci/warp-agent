@@ -774,6 +774,9 @@ pub struct WarpWindow {
     add_folder_sender: async_channel::Sender<String>,
     add_folder_receiver: async_channel::Receiver<String>,
     settings_buffers: SettingsBuffers,
+    /// What the open page last showed as saved: only values that differ from
+    /// it are the person's edits (see [`SettingsBuffers::rebased`]).
+    settings_baseline: SettingsBuffers,
     /// The harness whose disable is waiting for the second click because a
     /// turn is running.
     harness_disable_arm: Option<String>,
@@ -976,6 +979,7 @@ impl WarpWindow {
             menu: None,
             add_folder_sender: folder_tx,
             add_folder_receiver: folder_rx,
+            settings_baseline: settings_buffers.clone(),
             settings_buffers,
             harness_disable_arm: None,
             harness_stop_arm: None,
@@ -1692,6 +1696,7 @@ impl WarpWindow {
             s.is_settings_open = true;
         });
         self.settings_buffers = SettingsBuffers::from_settings(&self.store.read(cx).settings);
+        self.settings_baseline = self.settings_buffers.clone();
         let harness = self.settings_buffers.harness();
         self.settings_harness.update(cx, |scope, cx| {
             scope.0 = harness.clone();
@@ -6126,19 +6131,8 @@ impl WarpWindow {
     /// buffers parse and push into live state. Runs debounced from field
     /// keystrokes and at once from the toggles, so every mutation lands on
     /// disk without a Save press.
-    fn commit_settings(&self, cx: &mut App) {
+    fn commit_settings(&mut self, cx: &mut App) {
         let mut buffers = self.settings_buffers.clone();
-        // The buffers are a snapshot taken when the page opened, so a switch
-        // the composer flipped in the meantime (the auto-allow shield) would be
-        // written back from the stale copy on the next keystroke here. The live
-        // settings own these two switches — the page's own click writes them
-        // through the store — so re-read them before saving, and only the page's
-        // text fields come from the buffers.
-        {
-            let store = self.store.read(cx);
-            buffers.auto_allow = store.settings.auto_allow_always.unwrap_or(true);
-            buffers.auto_allow_instant = store.settings.auto_allow_instant;
-        }
         for (key, field) in &self.settings_fields {
             let text = field.read(cx).value().to_string();
             if let Some(id) = key.strip_prefix("executable-") {
@@ -6164,7 +6158,20 @@ impl WarpWindow {
                 _ => {}
             }
         }
-        buffers.save(&self.store, cx);
+        // The buffers are what the page shows, taken when it opened. Only what
+        // the person changed on it is written; the rest stays as the live
+        // settings have it by now.
+        let saved = {
+            let live = &self.store.read(cx).settings;
+            let mut saved = buffers.rebased(&self.settings_baseline, live);
+            // The live settings own the two switches the composer's shield
+            // shares; the page's own click already wrote them there.
+            saved.auto_allow = live.auto_allow_always.unwrap_or(true);
+            saved.auto_allow_instant = live.auto_allow_instant;
+            saved
+        };
+        self.settings_baseline = buffers;
+        saved.save(&self.store, cx);
     }
 }
 

@@ -2405,6 +2405,7 @@ fn user_prompt_attachments_are_sent_and_restored_into_the_bubble(cx: &mut TestAp
             "note.txt".into(),
             "text/plain".into(),
             b"hello".to_vec(),
+            cx,
         );
         store.send_from_tile(&tile_key, cx);
     });

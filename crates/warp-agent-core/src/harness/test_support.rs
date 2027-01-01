@@ -161,6 +161,11 @@ impl FakeHarness {
     }
 
     /// Seed the model catalog, chainable after any constructor.
+    pub fn seed_transcript(mut self, transcript: Vec<HistoryMessage>) -> Self {
+        self.transcript = transcript;
+        self
+    }
+
     pub fn seed_models(mut self, models: Vec<Model>) -> Self {
         self.models = models;
         self

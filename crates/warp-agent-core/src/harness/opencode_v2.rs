@@ -6,7 +6,7 @@
 //! surface and exposes the catalogs and sessions. Chat streaming, approvals,
 //! forms and the v2-only surfaces land in the following tickets.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,12 +19,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::interface::Harness;
+use super::shared::PendingApprovals;
 use super::types::*;
+use crate::oc::RECONNECT_MAX_ATTEMPTS;
 
 const INFO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an observation waits for the freshly attached event stream to
 /// establish a session's live status before falling back to unknown.
 const STATUS_WAIT: Duration = Duration::from_millis(500);
+/// One read-only look at a session (the live probe, or the catch-up after a
+/// dropped stream): all of its requests share this deadline.
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// The service answers the event stream's headers at once; a request still
+/// waiting after this is a dead connection.
+const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+/// The pause before the first reattach. Every event sent meanwhile is lost, so
+/// it is short; later attempts wait [`STREAM_RETRY`].
+const STREAM_FIRST_RETRY: Duration = Duration::from_millis(250);
+const STREAM_RETRY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2_000 });
 const START_POLLS: usize = 50;
 const START_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// The app's draft title. A session created with it must stay untitled on
@@ -47,6 +59,8 @@ pub struct OpenCodeV2Harness {
     pump_stop: Option<Arc<AtomicBool>>,
     /// Latest live session status observed from the v2 event stream.
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
+    /// The asks the stream or a read reported and nothing has resolved yet.
+    pending: Arc<PendingApprovals>,
     /// Per-batch workspace override for MCP calls on the shared service.
     mcp_location: Option<PathBuf>,
 }
@@ -76,6 +90,7 @@ impl OpenCodeV2Harness {
             pump: None,
             pump_stop: None,
             session_status: Arc::new(Mutex::new(HashMap::new())),
+            pending: PendingApprovals::new(),
             mcp_location: None,
         }
     }
@@ -183,6 +198,7 @@ impl OpenCodeV2Harness {
             .unwrap_or_default();
         let tx = self.tx.clone();
         let session_status = Arc::clone(&self.session_status);
+        let pending = Arc::clone(&self.pending);
         let health = Arc::clone(&self.health);
         let base_url = Arc::clone(&self.base_url);
         let password = Arc::clone(&self.password);
@@ -194,6 +210,7 @@ impl OpenCodeV2Harness {
                 tx,
                 thread_stop,
                 session_status,
+                pending,
                 health,
             )
             .await;
@@ -806,6 +823,63 @@ impl Harness for OpenCodeV2Harness {
                 permissions,
                 questions,
                 allow_never_accepted,
+                ask_state_known: true,
+            },
+        ))
+    }
+
+    /// The same evidence as [`Self::observe_turn`] from bounded reads that
+    /// never start a service. It also hands over what the stream may have
+    /// lost: asks, and the failure of a turn whose end was never heard.
+    fn probe_active_turn(
+        &mut self,
+        session: &SessionId,
+        request: &TurnObservationRequest,
+    ) -> Result<TurnObservation, HarnessError> {
+        let Some((base, password)) = self.credentials() else {
+            return Err(HarnessError::Unavailable(
+                "opencode v2 is not attached".into(),
+            ));
+        };
+        let reader = V2Reader {
+            http: self.http.clone(),
+            base,
+            password,
+        };
+        let read = match self.runtime.block_on(reader.session(session)) {
+            Ok(read) => read,
+            Err(V2ReadError::NotFound) => return Ok(TurnObservation::MissingSession),
+            Err(V2ReadError::Failed(error)) => return Err(HarnessError::Failed(error)),
+        };
+        let mut events = ask_events(&self.pending, session, &read);
+        let failed = read.ended.as_ref().filter(|end| {
+            !read.active
+                && end.error.is_some()
+                && super::observation::matching_prompt_index(&read.history, request).is_some()
+        });
+        if let Some(end) = failed {
+            events.extend(turn_end_events(session, end));
+        }
+        let failure = failed.and_then(|end| end.error.clone());
+        for event in events {
+            let _ = self.tx.try_send(event);
+        }
+        if let Some(error) = failure {
+            return Ok(TurnObservation::Indeterminate {
+                reason: format!("the service recorded the turn's end: {error}"),
+            });
+        }
+        Ok(super::observation::classify_turn_observation(
+            super::observation::TurnEvidence {
+                history: &read.history,
+                request,
+                active: Some(read.active),
+                turn_completed: !read.active,
+                message_completion_is_terminal: true,
+                permissions: read.permissions,
+                questions: read.questions,
+                // A prompt just handed over may not be stored yet.
+                allow_never_accepted: false,
                 ask_state_known: true,
             },
         ))
@@ -1800,11 +1874,121 @@ fn path_with_query(path: &str, pairs: &[(&str, &str)]) -> String {
 /// The v2 stream has no part ids: text and reasoning deltas are keyed by
 /// `(assistantMessageID, ordinal)`, tools by their assistant-scoped tool id.
 /// This state turns those deltas back into the full snapshots the app stores.
+///
+/// A dropped stream loses deltas for good. Text it was carrying cannot be
+/// continued from the next delta (the answer would close over the hole), so a
+/// part with a hole stays silent until its block ends and is then read whole
+/// from the service.
 #[derive(Default)]
 struct V2StreamState {
-    text: HashMap<(SessionId, String), String>,
-    reasoning: HashMap<(SessionId, String), String>,
+    text: HashMap<V2TextKey, V2Text>,
     tools: HashMap<(SessionId, String, String), ToolSnapshot>,
+    /// Sessions whose turn the stream is carrying.
+    live: HashSet<SessionId>,
+    /// The stream dropped at least once, so a part first seen now may have
+    /// started in the gap.
+    resumed: bool,
+    /// Messages whose start this connection saw: nothing of them is missing.
+    whole: HashSet<(SessionId, String)>,
+    /// A part with a hole finished a block: read this session again.
+    reread: Option<SessionId>,
+}
+
+/// Session, assistant message, and whether it is the reasoning text.
+type V2TextKey = (SessionId, String, bool);
+
+/// One message's text so far, block by block.
+#[derive(Default)]
+struct V2Text {
+    blocks: BTreeMap<u64, String>,
+    gapped: bool,
+}
+
+impl V2Text {
+    fn joined(&self) -> String {
+        self.blocks.values().map(String::as_str).collect()
+    }
+}
+
+impl V2StreamState {
+    fn text_entry(&mut self, key: &V2TextKey) -> &mut V2Text {
+        let gapped = self.resumed && !self.whole.contains(&(key.0.clone(), key.1.clone()));
+        self.text.entry(key.clone()).or_insert_with(|| V2Text {
+            blocks: BTreeMap::new(),
+            gapped,
+        })
+    }
+
+    fn note_live(&mut self, event: &HarnessEvent) {
+        match event {
+            HarnessEvent::SessionStatus {
+                session,
+                state: SessionState::Idle,
+            }
+            | HarnessEvent::SessionDeleted { session } => {
+                self.live.remove(session);
+                // The turn is over; its text is not needed to build on.
+                self.text.retain(|key, _| &key.0 != session);
+                self.tools.retain(|key, _| &key.0 != session);
+                self.whole.retain(|key| &key.0 != session);
+            }
+            HarnessEvent::SessionStatus { session, .. } => {
+                self.live.insert(session.clone());
+            }
+            HarnessEvent::PartSnapshot { part } => {
+                self.live.insert(part.session.clone());
+            }
+            HarnessEvent::PermissionAsked { request } => {
+                self.live.insert(request.session.clone());
+            }
+            HarnessEvent::QuestionAsked { request } => {
+                self.live.insert(request.session.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn stream_dropped(&mut self) {
+        self.resumed = true;
+        self.whole.clear();
+        self.reread = None;
+        for text in self.text.values_mut() {
+            text.gapped = true;
+        }
+    }
+
+    /// The sessions to read again after a reattach.
+    fn take_interrupted(&mut self) -> Vec<SessionId> {
+        if !self.resumed {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.live).into_iter().collect()
+    }
+
+    /// Takes a stored part over what the stream had. False when it adds
+    /// nothing: the service stores a block's text only once the block ends, so
+    /// a running block reads shorter than what is already shown.
+    fn adopt_stored(&mut self, session: &SessionId, message: &str, part: &HistoryPart) -> bool {
+        let (stored, reasoning) = match &part.payload {
+            PartPayload::Text(text) => (text, false),
+            PartPayload::Reasoning(text) => (text, true),
+            PartPayload::Tool(tool) => {
+                let id = part.id.rsplit(":tool:").next().unwrap_or_default();
+                self.tools.insert(
+                    (session.clone(), message.to_string(), id.to_string()),
+                    tool.clone(),
+                );
+                return true;
+            }
+            _ => return true,
+        };
+        let entry = self.text_entry(&(session.clone(), message.to_string(), reasoning));
+        if !entry.gapped || entry.joined().starts_with(stored.as_str()) {
+            return false;
+        }
+        entry.blocks = BTreeMap::from([(0, stored.clone())]);
+        true
+    }
 }
 
 async fn event_pump(
@@ -1814,9 +1998,12 @@ async fn event_pump(
     tx: Sender<HarnessEvent>,
     stop: Arc<AtomicBool>,
     session_status: Arc<Mutex<HashMap<SessionId, SessionState>>>,
+    pending: Arc<PendingApprovals>,
     health: Arc<Mutex<HarnessHealth>>,
 ) {
     let mut state = V2StreamState::default();
+    // Failed attaches since the stream last worked.
+    let mut attempts = 0u32;
     // Snapshot the registration once: only a registration that changes from
     // here on overrides the shared credentials, so a stale file cannot undo a
     // freshly rediscovered endpoint.
@@ -1857,15 +2044,30 @@ async fn event_pump(
         let request = http
             .get(format!("{}/api/event", base.trim_end_matches('/')))
             .basic_auth("opencode", Some(password_value.clone()))
-            .header("accept", "text/event-stream");
-        match request.send().await {
-            Ok(response) if response.status().is_success() => {
+            .header("accept", "text/event-stream")
+            .send();
+        let reader = V2Reader {
+            http: http.clone(),
+            base,
+            password: password_value,
+        };
+        match tokio::time::timeout(STREAM_HEADER_TIMEOUT, request).await {
+            Ok(Ok(response)) if response.status().is_success() => {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
                 *health.lock().expect("v2 health") = HarnessHealth::ready();
+                attempts = 0;
                 if tx.try_send(HarnessEvent::Connected).is_err() {
                     break;
+                }
+                for session in state.take_interrupted() {
+                    if catch_up(&reader, &tx, &pending, &mut state, &session, true)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
                 let mut stream = response.bytes_stream();
                 // Bytes, not a String: a socket read can split a multi-byte
@@ -1898,21 +2100,28 @@ async fn event_pump(
                         }
                         if let Some(event) = translate_v2_event(&value, &mut state) {
                             note_v2_session_status(&session_status, &event);
+                            state.note_live(&event);
+                            pending.observe(&event);
                             if tx.try_send(event).is_err() {
                                 return;
                             }
                         }
+                        if let Some(session) = state.reread.take()
+                            && catch_up(&reader, &tx, &pending, &mut state, &session, false)
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
+                state.stream_dropped();
                 if !stop.load(Ordering::SeqCst) {
-                    let _ = tx.try_send(HarnessEvent::Disconnected {
-                        reason: Some("event stream ended".into()),
-                    });
                     *health.lock().expect("v2 health") =
                         HarnessHealth::unavailable("opencode v2 event stream ended");
                 }
             }
-            Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
+            Ok(Ok(response)) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
                 if let Ok(next) = read_registration()
                     && seen_registration.as_ref() != Some(&next)
                 {
@@ -1926,7 +2135,7 @@ async fn event_pump(
                     );
                 }
             }
-            Ok(_) | Err(_) => {
+            _ => {
                 if !stop.load(Ordering::SeqCst) {
                     *health.lock().expect("v2 health") =
                         HarnessHealth::unavailable("opencode v2 service is unreachable");
@@ -1937,8 +2146,262 @@ async fn event_pump(
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // A lost stream is not a dead service: its turns go on, and reading
+        // the sessions after the reattach says how. Only a service that stays
+        // out of reach for the whole ladder is reported gone, once.
+        attempts = attempts.saturating_add(1);
+        if attempts < RECONNECT_MAX_ATTEMPTS {
+            let _ = tx.try_send(HarnessEvent::Reconnecting { attempt: attempts });
+        } else if attempts == RECONNECT_MAX_ATTEMPTS {
+            tracing::warn!("opencode v2 event stream is down; still retrying");
+            let _ = tx.try_send(HarnessEvent::Disconnected {
+                reason: Some("the event stream could not be reattached".into()),
+            });
+        }
+        tokio::time::sleep(if attempts == 1 {
+            STREAM_FIRST_RETRY
+        } else {
+            STREAM_RETRY
+        })
+        .await;
     }
+}
+
+/// Read-only requests against the attached endpoint. Unlike the adapter's own
+/// requests they never rediscover or start a service.
+struct V2Reader {
+    http: reqwest::Client,
+    base: String,
+    password: String,
+}
+
+enum V2ReadError {
+    NotFound,
+    Failed(String),
+}
+
+/// How the service recorded the end of a session's last turn.
+struct V2TurnEnd {
+    /// `None` when the turn succeeded.
+    error: Option<String>,
+}
+
+/// What the service itself says about one session right now.
+struct V2SessionRead {
+    active: bool,
+    /// The newest messages, oldest first.
+    history: Vec<HistoryMessage>,
+    /// Set when nothing follows the last turn's end in the transcript.
+    ended: Option<V2TurnEnd>,
+    permissions: Vec<PermissionRequest>,
+    questions: Vec<FormRequest>,
+}
+
+impl V2Reader {
+    async fn get(&self, path: &str) -> Result<Value, V2ReadError> {
+        let failed = |err: reqwest::Error| V2ReadError::Failed(err.to_string());
+        let response = self
+            .http
+            .get(format!("{}{path}", self.base.trim_end_matches('/')))
+            .basic_auth("opencode", Some(self.password.clone()))
+            .send()
+            .await
+            .map_err(failed)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(V2ReadError::NotFound);
+        }
+        response
+            .error_for_status()
+            .map_err(failed)?
+            .json()
+            .await
+            .map_err(failed)
+    }
+
+    async fn session(&self, session: &SessionId) -> Result<V2SessionRead, V2ReadError> {
+        tokio::time::timeout(READ_TIMEOUT, self.read_session(session))
+            .await
+            .unwrap_or_else(|_| Err(V2ReadError::Failed("the service did not answer".into())))
+    }
+
+    async fn read_session(&self, session: &SessionId) -> Result<V2SessionRead, V2ReadError> {
+        let path = format!("/api/session/{}", session.as_str());
+        self.get(&path).await?;
+        // Activity first: a transcript read after the turn stopped holds all
+        // of it, one read before might not.
+        let active = self.get("/api/session/active").await?;
+        let active = active
+            .get("data")
+            .and_then(Value::as_object)
+            .ok_or_else(|| V2ReadError::Failed("the active sessions have no data".into()))?
+            .contains_key(session.as_str());
+        let messages = format!("{path}/message?limit=100&order=desc");
+        let permissions = format!("{path}/permission");
+        let forms = format!("{path}/form");
+        let (messages, permissions, forms) = futures_util::try_join!(
+            self.get(&messages),
+            self.get(&permissions),
+            self.get(&forms)
+        )?;
+        let rows = messages
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| V2ReadError::Failed("the messages have no data".into()))?;
+        let ended = rows
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.get("type").and_then(Value::as_str),
+                    Some("user" | "assistant" | "idle")
+                )
+            })
+            .filter(|row| row.get("type").and_then(Value::as_str) == Some("idle"))
+            .map(|row| {
+                let outcome = row.get("outcome").and_then(Value::as_str);
+                V2TurnEnd {
+                    error: (!matches!(outcome, None | Some("succeeded"))).then(|| {
+                        row.pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("turn {}", outcome.unwrap_or("failed")))
+                    }),
+                }
+            });
+        Ok(V2SessionRead {
+            active,
+            history: rows
+                .iter()
+                .rev()
+                .filter_map(|row| history_message(session, row))
+                .collect(),
+            ended,
+            permissions: list_values(&permissions)
+                .filter_map(permission_from_value)
+                .collect(),
+            questions: list_values(&forms).filter_map(form_from_value).collect(),
+        })
+    }
+}
+
+/// The events an ended turn's own stream would have closed with.
+fn turn_end_events(session: &SessionId, end: &V2TurnEnd) -> Vec<HarnessEvent> {
+    let mut events = Vec::new();
+    if let Some(message) = &end.error {
+        events.push(HarnessEvent::Error {
+            session: Some(session.clone()),
+            message: message.clone(),
+            retryable: false,
+        });
+    }
+    events.push(HarnessEvent::SessionStatus {
+        session: session.clone(),
+        state: SessionState::Idle,
+    });
+    events
+}
+
+/// The ask events that bring `pending` in line with what the service lists.
+fn ask_events(
+    pending: &PendingApprovals,
+    session: &SessionId,
+    read: &V2SessionRead,
+) -> Vec<HarnessEvent> {
+    let mut events = Vec::new();
+    let known = pending.permissions_for(session);
+    for request in &read.permissions {
+        if !known.iter().any(|known| known.id == request.id) {
+            events.push(HarnessEvent::PermissionAsked {
+                request: request.clone(),
+            });
+        }
+    }
+    for gone in known {
+        if !read.permissions.iter().any(|request| request.id == gone.id) {
+            events.push(HarnessEvent::PermissionReplied {
+                session: Some(session.clone()),
+                request: gone.id,
+                decision: PermissionDecision::Once,
+            });
+        }
+    }
+    let known = pending.forms_for(session);
+    for request in &read.questions {
+        if !known.iter().any(|known| known.id == request.id) {
+            events.push(HarnessEvent::QuestionAsked {
+                request: request.clone(),
+            });
+        }
+    }
+    for gone in known {
+        if !read.questions.iter().any(|request| request.id == gone.id) {
+            events.push(HarnessEvent::QuestionResolved {
+                session: Some(session.clone()),
+                request: gone.id,
+                summary: None,
+            });
+        }
+    }
+    for event in &events {
+        pending.observe(event);
+    }
+    events
+}
+
+/// Replays what a dropped stream lost for one session, from the service's own
+/// record: the current turn's parts, its asks and, after a reattach
+/// (`whole_turn`), how it ended. `Err` means the adapter is gone.
+async fn catch_up(
+    reader: &V2Reader,
+    tx: &Sender<HarnessEvent>,
+    pending: &PendingApprovals,
+    state: &mut V2StreamState,
+    session: &SessionId,
+    whole_turn: bool,
+) -> Result<(), ()> {
+    let read = match reader.session(session).await {
+        Ok(read) => read,
+        Err(error) => {
+            if let V2ReadError::Failed(error) = error {
+                tracing::warn!("could not read {session} after the event stream dropped: {error}");
+                // still unread: the next reattach tries again
+                state.live.insert(session.clone());
+            }
+            return Ok(());
+        }
+    };
+    let turn = read
+        .history
+        .iter()
+        .rposition(|message| message.message.role == MessageRole::User)
+        .map_or(0, |index| index + 1);
+    let mut events = Vec::new();
+    for message in &read.history[turn..] {
+        for part in &message.parts {
+            if state.adopt_stored(session, &message.message.id, part) {
+                events.push(HarnessEvent::PartSnapshot {
+                    part: PartSnapshot {
+                        id: part.id.clone(),
+                        session: session.clone(),
+                        message_id: message.message.id.clone(),
+                        payload: part.payload.clone(),
+                    },
+                });
+            }
+        }
+    }
+    if whole_turn {
+        events.extend(ask_events(pending, session, &read));
+        match &read.ended {
+            Some(end) if !read.active => events.extend(turn_end_events(session, end)),
+            _ => {
+                state.live.insert(session.clone());
+            }
+        }
+    }
+    for event in events {
+        tx.try_send(event).map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 fn note_v2_session_status(
@@ -2064,9 +2527,21 @@ fn translate_v2_event(value: &Value, state: &mut V2StreamState) -> Option<Harnes
             session: event_session(data)?,
             state: SessionState::Busy,
         }),
-        "session.text.delta" => text_part(state, data, false),
-        "session.reasoning.delta" => text_part(state, data, true),
-        "session.step.started" => step_part(data, true),
+        "session.text.started" => text_part(state, data, false, V2TextChange::Started),
+        "session.text.delta" => text_part(state, data, false, V2TextChange::Delta),
+        "session.text.ended" => text_part(state, data, false, V2TextChange::Ended),
+        "session.reasoning.started" => text_part(state, data, true, V2TextChange::Started),
+        "session.reasoning.delta" => text_part(state, data, true, V2TextChange::Delta),
+        "session.reasoning.ended" => text_part(state, data, true, V2TextChange::Ended),
+        "session.step.started" => {
+            let event = step_part(data, true);
+            if let Some(HarnessEvent::PartSnapshot { part }) = &event {
+                state
+                    .whole
+                    .insert((part.session.clone(), part.message_id.clone()));
+            }
+            event
+        }
         "session.step.ended" => step_part(data, false),
         "session.step.failed" | "session.execution.failed" | "session.compaction.failed" => {
             Some(HarnessEvent::Error {
@@ -2205,22 +2680,43 @@ fn event_session(data: &Value) -> Option<SessionId> {
         .map(SessionId::new)
 }
 
-fn text_part(state: &mut V2StreamState, data: &Value, reasoning: bool) -> Option<HarnessEvent> {
+/// What one text event does to its block.
+enum V2TextChange {
+    Started,
+    Delta,
+    /// Carries the block's whole text.
+    Ended,
+}
+
+fn text_part(
+    state: &mut V2StreamState,
+    data: &Value,
+    reasoning: bool,
+    change: V2TextChange,
+) -> Option<HarnessEvent> {
     let session = event_session(data)?;
     let assistant = data.get("assistantMessageID")?.as_str()?.to_string();
-    let delta = data.get("delta")?.as_str()?;
-    let key = (session.clone(), assistant.clone());
-    let text = if reasoning {
-        state.reasoning.entry(key).or_default()
-    } else {
-        state.text.entry(key).or_default()
-    };
-    text.push_str(delta);
-    let payload = if reasoning {
-        PartPayload::Reasoning(text.clone())
-    } else {
-        PartPayload::Text(text.clone())
-    };
+    let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+    let entry = state.text_entry(&(session.clone(), assistant.clone(), reasoning));
+    if entry.gapped {
+        if matches!(change, V2TextChange::Ended) {
+            state.reread = Some(session);
+        }
+        return None;
+    }
+    let block = entry.blocks.entry(ordinal).or_default();
+    match change {
+        V2TextChange::Started => return None,
+        V2TextChange::Delta => block.push_str(data.get("delta")?.as_str()?),
+        V2TextChange::Ended => {
+            let whole = data.get("text")?.as_str()?;
+            if block == whole {
+                return None;
+            }
+            *block = whole.to_string();
+        }
+    }
+    let text = entry.joined();
     Some(HarnessEvent::PartSnapshot {
         part: PartSnapshot {
             id: format!(
@@ -2229,7 +2725,11 @@ fn text_part(state: &mut V2StreamState, data: &Value, reasoning: bool) -> Option
             ),
             session,
             message_id: assistant,
-            payload,
+            payload: if reasoning {
+                PartPayload::Reasoning(text)
+            } else {
+                PartPayload::Text(text)
+            },
         },
     })
 }
@@ -2718,9 +3218,20 @@ mod tests {
         rotation: Arc<Mutex<Option<Rotation>>>,
         requests: Arc<Mutex<Vec<String>>>,
         active: Arc<Mutex<std::collections::HashSet<String>>>,
+        /// `GET` bodies by path, ahead of the fixed routes.
+        bodies: Arc<Mutex<HashMap<String, Value>>>,
+        /// Streams that end at once, one per connection, before the held one.
+        cut_streams: Arc<Mutex<std::collections::VecDeque<Vec<Value>>>>,
     }
 
     impl FakeV2 {
+        fn set_body(&self, path: &str, body: Value) {
+            self.bodies
+                .lock()
+                .expect("bodies")
+                .insert(path.to_string(), body);
+        }
+
         fn start(password: &str) -> Self {
             // Keep the fake stream open long enough that the adapter's pump
             // does not race the test by reporting the stream ended (and thus
@@ -2744,6 +3255,10 @@ mod tests {
             let thread_sse = sse_frames.clone();
             let thread_stop = stop.clone();
             let thread_active = active.clone();
+            let bodies = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+            let thread_bodies = bodies.clone();
+            let cut_streams = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+            let thread_cuts = cut_streams.clone();
             std::thread::spawn(move || {
                 while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
@@ -2755,6 +3270,8 @@ mod tests {
                                 &thread_requests,
                                 &thread_sse,
                                 &thread_active,
+                                &thread_bodies,
+                                &thread_cuts,
                                 hold,
                             );
                         }
@@ -2771,6 +3288,8 @@ mod tests {
                 rotation,
                 requests,
                 active,
+                bodies,
+                cut_streams,
             }
         }
 
@@ -2809,6 +3328,8 @@ mod tests {
         requests: &Arc<Mutex<Vec<String>>>,
         sse_frames: &Arc<Mutex<Vec<Value>>>,
         active: &Arc<Mutex<std::collections::HashSet<String>>>,
+        bodies: &Arc<Mutex<HashMap<String, Value>>>,
+        cut_streams: &Arc<Mutex<std::collections::VecDeque<Vec<Value>>>>,
         sse_hold: Duration,
     ) {
         let Some((method, path, authorization, body)) = read_request(&mut stream) else {
@@ -2845,6 +3366,18 @@ mod tests {
             return;
         }
         let path = path.split('?').next().unwrap_or("/");
+        if method == "GET"
+            && let Some(body) = bodies.lock().expect("bodies").get(path)
+        {
+            respond(&mut stream, "200 OK", &body.to_string());
+            return;
+        }
+        if path == "/api/event"
+            && let Some(frames) = cut_streams.lock().expect("cut streams").pop_front()
+        {
+            std::thread::spawn(move || respond_sse(&mut stream, &frames, Duration::ZERO));
+            return;
+        }
         if path == "/api/event" {
             let frames = sse_frames.lock().expect("sse frames").clone();
             std::thread::spawn(move || respond_sse(&mut stream, &frames, sse_hold));
@@ -4453,5 +4986,289 @@ mod tests {
             matches!(idle, crate::harness::TurnObservation::IdleWithPrompt { .. }),
             "absence from the active map is authoritative idle, not unknown; got {idle:?}"
         );
+    }
+
+    /// One session of the fake service: `rows` is its transcript, oldest first.
+    fn seed_session(server: &FakeV2, id: &str, mut rows: Vec<Value>) {
+        rows.reverse();
+        let path = format!("/api/session/{id}");
+        server.set_body(&path, json!({"data": {"id": id, "title": "t"}}));
+        server.set_body(
+            &format!("{path}/message"),
+            json!({"data": rows, "cursor": {}}),
+        );
+        server.set_body(&format!("{path}/permission"), json!({"data": []}));
+        server.set_body(&format!("{path}/form"), json!({"data": []}));
+    }
+
+    fn user_row(text: &str) -> Value {
+        json!({"id": "u1", "time": {"created": 10}, "type": "user", "text": text})
+    }
+
+    fn assistant_row(text: &str) -> Value {
+        json!({"id": "a1", "time": {"created": 11}, "type": "assistant", "content": [
+            {"type": "text", "text": text},
+            {"type": "tool", "id": "t1", "name": "bash", "state": {"status": "completed",
+                "input": {"command": "ls"}, "content": [{"type": "text", "text": "ok"}]}}
+        ]})
+    }
+
+    /// Everything the adapter reports until `last`, without the keepalives.
+    fn events_until(
+        harness: &OpenCodeV2Harness,
+        last: impl Fn(&HarnessEvent) -> bool,
+    ) -> Vec<HarnessEvent> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        loop {
+            match harness.rx.try_recv() {
+                Ok(event) => {
+                    let done = last(&event);
+                    events.push(event);
+                    if done {
+                        return events;
+                    }
+                }
+                Err(_) => {
+                    assert!(std::time::Instant::now() < deadline, "got only {events:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    fn is_idle(event: &HarnessEvent) -> bool {
+        matches!(
+            event,
+            HarnessEvent::SessionStatus {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    }
+
+    fn texts(events: &[HarnessEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::PartSnapshot { part } => match &part.payload {
+                    PartPayload::Text(text) => Some(text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The stream drops mid-answer and the turn goes on. The run must not be
+    /// told its harness is gone, and the answer must not close over the hole.
+    #[test]
+    fn a_dropped_stream_keeps_the_turn_and_shows_no_text_with_a_hole() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("stream-gap");
+        let delta = |text: &str| {
+            json!({"type": "session.text.delta", "data":
+            {"sessionID": "s-gap", "assistantMessageID": "a1", "ordinal": 0, "delta": text}})
+        };
+        let server = FakeV2::start_with_sse(
+            "secret",
+            vec![
+                delta("the end"),
+                json!({"type": "session.text.ended", "data": {"sessionID": "s-gap",
+                    "assistantMessageID": "a1", "ordinal": 0, "text": "Hello world, the end"}}),
+                json!({"type": "session.execution.succeeded", "data": {"sessionID": "s-gap"}}),
+            ],
+            Duration::from_secs(60),
+        );
+        server.cut_streams.lock().expect("cuts").push_back(vec![
+            json!({"type": "session.execution.started", "data": {"sessionID": "s-gap"}}),
+            json!({"type": "session.step.started", "data":
+                {"sessionID": "s-gap", "assistantMessageID": "a1"}}),
+            delta("Hello wor"),
+        ]);
+        seed_session(
+            &server,
+            "s-gap",
+            vec![user_row("go"), assistant_row("Hello world, the end")],
+        );
+        server.set_active(&["s-gap"]);
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        let events = events_until(&harness, is_idle);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Reconnecting { attempt: 1 }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Disconnected { .. })),
+            "{events:?}"
+        );
+        assert_eq!(
+            texts(&events),
+            ["Hello wor", "Hello world, the end"],
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(event,
+                HarnessEvent::PartSnapshot { part } if matches!(&part.payload,
+                    PartPayload::Tool(tool) if matches!(tool.state, ToolState::Completed { .. })))),
+            "a tool that finished in the gap is not left running: {events:?}"
+        );
+    }
+
+    /// The stored text of a block that is still running is empty; reading it
+    /// must not take back what the person already sees.
+    #[test]
+    fn a_running_block_keeps_its_text_until_the_whole_one_is_stored() {
+        let mut state = V2StreamState::default();
+        let session = SessionId::new("s");
+        let event = |kind: &str, field: &str, text: &str| {
+            json!({"type": kind, "data":
+            {"sessionID": "s", "assistantMessageID": "a1", "ordinal": 0, field: text}})
+        };
+        let delta = |text: &str| event("session.text.delta", "delta", text);
+        assert!(translate_v2_event(&delta("Hel"), &mut state).is_some());
+        state.stream_dropped();
+        let stored = |text: &str| HistoryPart {
+            id: "a1:text".into(),
+            payload: PartPayload::Text(text.into()),
+        };
+        assert!(!state.adopt_stored(&session, "a1", &stored("")));
+        assert!(translate_v2_event(&delta("rld"), &mut state).is_none());
+        assert_eq!(state.reread, None);
+        let ended = event("session.text.ended", "text", "Hello world");
+        assert!(translate_v2_event(&ended, &mut state).is_none());
+        assert_eq!(state.reread, Some(session.clone()));
+        assert!(state.adopt_stored(&session, "a1", &stored("Hello world")));
+
+        // A message whose start this connection saw has no hole.
+        let step = json!({"type": "session.step.started",
+            "data": {"sessionID": "s", "assistantMessageID": "a2"}});
+        translate_v2_event(&step, &mut state);
+        let fresh = json!({"type": "session.text.delta", "data":
+            {"sessionID": "s", "assistantMessageID": "a2", "ordinal": 0, "delta": "New"}});
+        assert!(translate_v2_event(&fresh, &mut state).is_some());
+    }
+
+    /// The turn failed and its question was answered while nobody listened.
+    #[test]
+    fn what_ended_during_the_gap_is_reported_after_the_reattach() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("stream-gap-end");
+        let server = FakeV2::start_with_sse("secret", Vec::new(), Duration::from_secs(60));
+        server.cut_streams.lock().expect("cuts").push_back(vec![
+            json!({"type": "session.execution.started", "data": {"sessionID": "s-gap"}}),
+            json!({"type": "permission.asked", "data": {"id": "p1", "sessionID": "s-gap",
+                "action": "edit", "resources": ["a"], "message": "Allow?"}}),
+        ]);
+        seed_session(
+            &server,
+            "s-gap",
+            vec![
+                user_row("go"),
+                assistant_row("half"),
+                json!({"id": "i1", "time": {"created": 12}, "type": "idle",
+                    "outcome": "failed", "error": {"type": "api", "message": "boom"}}),
+            ],
+        );
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        let events = events_until(&harness, is_idle);
+        assert!(events.iter().any(|event| matches!(event,
+            HarnessEvent::PermissionReplied { request, .. } if request == "p1")));
+        assert!(events.iter().any(|event| matches!(event,
+            HarnessEvent::Error { message, .. } if message == "boom")));
+    }
+
+    /// A service that stays away is reported gone once, not on every attempt.
+    #[test]
+    fn a_service_that_stays_away_is_reported_gone_once() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("stream-gone");
+        let server = FakeV2::start_with_sse("secret", Vec::new(), Duration::ZERO);
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        *harness.password.lock().expect("password") = Some("wrong".into());
+        *harness.base_url.lock().expect("base") = Some("http://127.0.0.1:1".into());
+        drop(server);
+        events_until(&harness, |event| {
+            matches!(event, HarnessEvent::Disconnected { .. })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let mut later = Vec::new();
+        while let Ok(event) = harness.rx.try_recv() {
+            later.push(event);
+        }
+        assert!(later.is_empty(), "{later:?}");
+    }
+
+    #[test]
+    fn the_live_probe_reads_the_turn_without_starting_a_service() {
+        let _lock = lock_home();
+        let xdg = XdgGuard::new("live-probe");
+        let server = FakeV2::start_with_sse("secret", Vec::new(), Duration::from_secs(60));
+        xdg.write_registration(&server.url, "secret");
+        let mut harness = v2_harness(&fake_cli(xdg.dir(), &server.url, false));
+        harness.start().expect("attaches");
+        let session = SessionId::new("s-gap");
+        let request = TurnObservationRequest::new(vec!["go".into()]);
+        let mut probe = || harness.probe_active_turn(&session, &request);
+
+        assert_eq!(
+            probe().expect("unknown session"),
+            TurnObservation::MissingSession
+        );
+        let idle = |outcome: &str| {
+            json!({"id": "i1", "time": {"created": 12}, "type": "idle",
+            "outcome": outcome, "error": {"message": "boom"}})
+        };
+        seed_session(
+            &server,
+            "s-gap",
+            vec![user_row("go"), assistant_row("done"), idle("succeeded")],
+        );
+        server.set_active(&["s-gap"]);
+        assert!(matches!(
+            probe().expect("running"),
+            TurnObservation::Active { .. }
+        ));
+        server.set_active(&[]);
+        assert!(matches!(probe().expect("finished"),
+            TurnObservation::Completed { result, .. } if result == "done"));
+        // Half an answer and a recorded failure is no completed turn.
+        seed_session(
+            &server,
+            "s-gap",
+            vec![user_row("go"), assistant_row("half"), idle("failed")],
+        );
+        assert!(matches!(
+            probe().expect("failed"),
+            TurnObservation::Indeterminate { .. }
+        ));
+        server.set_body(
+            "/api/session/s-gap/permission",
+            json!({"data": [{"id": "p9", "sessionID": "s-gap", "action": "edit",
+                "resources": ["a"], "message": "Allow?"}]}),
+        );
+        assert!(matches!(
+            probe().expect("asking"),
+            TurnObservation::Waiting { .. } | TurnObservation::Indeterminate { .. }
+        ));
+        let events = events_until(
+            &harness,
+            |event| matches!(event, HarnessEvent::PermissionAsked { request } if request.id == "p9"),
+        );
+        assert!(events.iter().any(|event| matches!(event,
+            HarnessEvent::Error { message, .. } if message == "boom")));
+        // A probe of a dead service is an error, never a cold start.
+        drop(server);
+        *harness.base_url.lock().expect("base") = Some("http://127.0.0.1:1".into());
+        assert!(harness.probe_active_turn(&session, &request).is_err());
     }
 }

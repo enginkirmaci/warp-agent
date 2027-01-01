@@ -1732,6 +1732,29 @@ fn run_state(run: &str, state: &str, workspace: &str) -> Value {
     })
 }
 
+/// Files that cannot travel on one door line are named when attached, not when
+/// the message is sent.
+#[gpui::test]
+fn files_that_outgrow_one_message_are_skipped_with_a_note(cx: &mut TestAppContext) {
+    let (_probe, store, _alpha, key) = attach_alpha(cx, "store-big-paste");
+    store.update(cx, |store, cx| {
+        store.attach_image(&key, vec![0; 3 * 1024 * 1024], cx);
+        store.attach_image(&key, vec![0; 3 * 1024 * 1024], cx);
+        store.attach_file(&key, "a.txt".into(), "text/plain".into(), vec![0; 9], cx);
+        let tile = store.tile_by_key_mut(&key).unwrap();
+        let names: Vec<_> = tile
+            .attachments
+            .iter()
+            .map(|a| a.file_name.as_str())
+            .collect();
+        assert_eq!(names, ["paste-1.png", "a.txt"]);
+        assert!(tile.items.iter().any(|item| matches!(
+            item.as_ref(),
+            ChatItem::SystemNote { text, is_error: true, .. } if text.contains("does not fit")
+        )));
+    });
+}
+
 /// The connection drops between the send and its answer. The prompt may be
 /// running, so it is asked about by its own key, never offered as unsent.
 #[gpui::test]

@@ -37,7 +37,11 @@ model cache, durable state and the auto-allow policy.
 - Framing is the suite door's existing NDJSON contract: one `{"auth": token}`
   line, a welcome answer, then requests `{"id","cmd",...}` with answers
   `{"id","ok",...}` and unsolicited push frames. `MAX_LINE` stays 8 MiB; an
-  oversized line drops the connection. `id`/`ok` are reserved framing fields.
+  oversized line drops the connection. Neither side writes one: both clients
+  refuse an oversized request with `invalid:` before sending it, the door
+  answers `unavailable:` in place of an oversized answer (a transcript first
+  gives up its oldest attachments' data URLs and keeps their names), and an
+  oversized push is not sent. `id`/`ok` are reserved framing fields.
 - **Protocol 4.** `ping` answers `{"version": 4, "app": "warp-agent"}` and
   clients require exactly 4 for this contract. The shared constant and command
   names live in `warpui-kit-platform::door`. Mixed old-GUI (v3) and new-CLI

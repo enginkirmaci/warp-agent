@@ -2807,7 +2807,41 @@ impl Store {
         self.request_runtime_snapshots(cx);
     }
 
-    pub fn attach_image(&mut self, tile_key: &str, png: Vec<u8>) {
+    /// Whether `data` still fits the one door line a prompt travels on with
+    /// what is already attached (base64, with room for the text). A file that
+    /// does not fit is named on the tile instead of failing at send.
+    fn attachment_fits(
+        &mut self,
+        tile_key: &str,
+        name: &str,
+        data: &[u8],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        const TEXT_ROOM: usize = 1024 * 1024;
+        let encoded = |bytes: usize| bytes.div_ceil(3) * 4;
+        let attached: usize = self.tile_by_key_mut(tile_key).map_or(0, |tile| {
+            tile.attachments
+                .iter()
+                .map(|item| encoded(item.data.len()))
+                .sum()
+        });
+        let limit = warpui_kit_platform::door::MAX_LINE - TEXT_ROOM;
+        if attached + encoded(data.len()) <= limit {
+            return true;
+        }
+        self.tile_note(
+            tile_key,
+            &format!("{name} does not fit: one message carries about 5 MB of files — skipped."),
+            true,
+            cx,
+        );
+        false
+    }
+
+    pub fn attach_image(&mut self, tile_key: &str, png: Vec<u8>, cx: &mut Context<Self>) {
+        if !self.attachment_fits(tile_key, "The pasted image", &png, cx) {
+            return;
+        }
         let akey = self.next_key;
         self.next_key += 1;
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
@@ -2821,7 +2855,17 @@ impl Store {
         }
     }
 
-    pub fn attach_file(&mut self, tile_key: &str, file_name: String, mime: String, data: Vec<u8>) {
+    pub fn attach_file(
+        &mut self,
+        tile_key: &str,
+        file_name: String,
+        mime: String,
+        data: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.attachment_fits(tile_key, &file_name, &data, cx) {
+            return;
+        }
         let akey = self.next_key;
         self.next_key += 1;
         if let Some(tile) = self.tile_by_key_mut(tile_key) {
@@ -2869,7 +2913,7 @@ impl Store {
                 continue;
             }
             let mime = crate::ui::mime_for_path(&name);
-            self.attach_file(tile_key, name, mime.into(), data);
+            self.attach_file(tile_key, name, mime.into(), data, cx);
         }
         self.repaint(cx);
     }

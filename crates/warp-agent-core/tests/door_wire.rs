@@ -13,10 +13,11 @@ use warpui_kit_platform::door::MAX_LINE;
 use warp_agent_core::door::{DoorServer, PROTOCOL};
 use warp_agent_core::harness::test_support::{FakeCreateGate, FakeHarness, FakeSendGate};
 use warp_agent_core::harness::{
-    ConnectionKind, FormAnswer, FormField, FormFieldKind, FormRequest, Harness,
+    ConnectionKind, FileSnapshot, FormAnswer, FormField, FormFieldKind, FormRequest, Harness,
     HarnessCapabilities, HarnessConfig, HarnessDescriptor, HarnessEvent, HarnessId,
-    HarnessRegistry, InstanceScope, MessageRole, MessageSnapshot, Model, PartPayload, PartSnapshot,
-    PermissionDecision, PermissionRequest, Prompt, SessionId, SessionState, SessionSummary,
+    HarnessRegistry, HistoryMessage, HistoryPart, InstanceScope, MessageRole, MessageSnapshot,
+    Model, PartPayload, PartSnapshot, PermissionDecision, PermissionRequest, Prompt, SessionId,
+    SessionState, SessionSummary,
 };
 use warp_agent_core::runtime::{RuntimePaths, RuntimeService, SessionOwnership};
 
@@ -488,6 +489,69 @@ fn auth_framing_malformed_reserved_unknown_and_oversized_are_enforced() {
     env.shutdown();
 }
 
+/// An answer or push the client would hang up on never goes out: a transcript
+/// gives up its oldest attachment bytes, anything else becomes a named error.
+#[test]
+fn an_oversize_answer_or_push_keeps_the_connection() {
+    let file = |index: usize| HistoryMessage {
+        message: message(&format!("m-{index}"), "s-1", MessageRole::User),
+        parts: vec![HistoryPart {
+            id: format!("p-{index}"),
+            payload: PartPayload::File(FileSnapshot {
+                url: format!("data:image/png;base64,{}", "A".repeat(3 * 1024 * 1024)),
+                filename: format!("shot-{index}.png"),
+            }),
+        }],
+    };
+    let env = DoorEnv::start_with("oversize-files", |fake, _| {
+        fake.seed_transcript((0..4).map(file).collect())
+    });
+    let mut wire = env.authed();
+    let read = json!({"method": "transcript",
+        "params": {"harness": WORKSPACE, "session": "s-1", "directory": env.workspace}});
+    let answer = wire.call_ok("harness", read.clone());
+    let kept: Vec<bool> = (0..4)
+        .map(|index| {
+            let payload = &answer["messages"][index]["parts"][0]["payload"];
+            assert_eq!(payload["filename"], format!("shot-{index}.png"));
+            !payload["url"].as_str().expect("url").is_empty()
+        })
+        .collect();
+    assert_eq!(kept, [false, false, true, true], "the newest files stay");
+
+    wire.call_ok("subscribe", json!({"subscription": "all"}));
+    env.send(HarnessEvent::PartSnapshot {
+        part: text_part("huge", "s-1", "m-9", &"x".repeat(MAX_LINE)),
+    });
+    env.send(HarnessEvent::PartSnapshot {
+        part: text_part("small", "s-1", "m-9", "next"),
+    });
+    let next = wire.read_until_event("harness-event", |frame| {
+        frame["type"]
+            .as_str()
+            .is_some_and(|kind| kind.contains("part"))
+    });
+    assert!(next.to_string().contains("small"), "{next}");
+    env.shutdown();
+
+    let env = DoorEnv::start_with("oversize-text", |fake, _| {
+        fake.seed_transcript(vec![HistoryMessage {
+            message: message("m-1", "s-1", MessageRole::Assistant),
+            parts: vec![HistoryPart {
+                id: "p-1".into(),
+                payload: PartPayload::Text("x".repeat(MAX_LINE)),
+            }],
+        }])
+    });
+    let mut wire = env.authed();
+    let mut read = read;
+    read["params"]["directory"] = json!(env.workspace);
+    let error = wire.call_err("harness", read);
+    assert!(error.starts_with("unavailable:"), "{error}");
+    wire.call_ok("ping", json!({}));
+    env.shutdown();
+}
+
 #[test]
 fn ping_status_models_settings_and_gui_required_work_headless() {
     let env = DoorEnv::start("commands");
@@ -565,7 +629,11 @@ fn ping_status_models_settings_and_gui_required_work_headless() {
 
 #[test]
 fn run_prompt_is_immediate_durable_idempotent_and_queryable_across_reconnect() {
-    let env = DoorEnv::start("runs");
+    // The finished background run retires the session it created, so the run
+    // cancelled below needs another one to be created.
+    let env = DoorEnv::start_with("runs", |fake, workspace| {
+        fake.seed_session(summary("s-2", workspace))
+    });
     let mut wire = env.authed();
     let sub = wire.call_ok("subscribe", json!({"subscription": "sub-all"}));
     assert_eq!(sub["subscription"], "sub-all");
@@ -683,7 +751,7 @@ fn run_prompt_is_immediate_durable_idempotent_and_queryable_across_reconnect() {
     let second_id = second["run"].as_str().expect("second run").to_string();
     let cancelled = reconnected.call_ok("cancel", json!({"run": second_id}));
     assert_eq!(cancelled["run"], second_id);
-    assert_eq!(cancelled["cancelled"], true);
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
     let repeated = reconnected.call_ok("cancel", json!({"run": second_id}));
     assert_eq!(repeated["cancelled"], true);
     let missing = reconnected.call_err("cancel", json!({"run": "run_missing"}));

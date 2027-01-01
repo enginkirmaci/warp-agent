@@ -155,6 +155,9 @@ requests/answers and unsolicited pushes.
   `question-resolved`) and the ask reply/introspection methods (`permissions`,
   `forms`, `reply_permission`, `reply_form`); every other hidden-session call
   returns `not-found: session ...`.
+- A line over `MAX_LINE` drops the connection, so neither side writes one: see
+  `bounded_answer`/`write_pump` in `door.rs` and `oversize_request` in
+  `client.rs`. Composer attachments are checked against it when attached.
 - The reader owns its socket cancel-safely on its own task; never poll a
   `read_line` future that may be dropped. A dropped client connection must not
   cancel a durable mutation.
@@ -253,6 +256,14 @@ spawns or reaps a harness child, and no store code parses a harness format.
   and leave settlement to probes/SSE instead of failing a possibly-running turn;
   `interrupt` bumps `send_epochs` on every attempt and `run_command` guards
   errors by epoch.
+- opencode v2 stream loss is not service death: the pump emits `Reconnecting`
+  and only reports `Disconnected` (which fails the runs) once, after
+  `RECONNECT_MAX_ATTEMPTS` failed attaches. After a reattach `catch_up` re-reads
+  every session whose turn was live and replays its parts, asks and recorded
+  end (the transcript's `idle` row with its `outcome`). Text with a hole is
+  never continued from deltas: it stays silent until `session.text.ended`, then
+  is read whole. `probe_active_turn` uses the same bounded reads and never
+  discovers or starts a service.
 - The transcript's "Working…" line is the turn's status, not a row. The typed
   path draws it from a step part; a raw-only adapter has no typed payload, so
   `session.status`/`session.idle` carry it. One text
@@ -412,7 +423,10 @@ press starts a move on Linux — the defect `tests/titlebar_probe.rs` pins.
   Linux `PR_SET_PDEATHSIG` must not be used: it fires when the *parent thread*
   exits and killed every child ~20 s after launch. The host owns a child through
   `kill_on_drop`/`StopServer`; `oc::reap_stale_children_except` sweeps managed
-  shapes orphaned by a SIGKILL on startup, skipping identity-verified adopted
+  shapes orphaned to init by a SIGKILL on startup, and
+  `recovery::stop_recorded_children` stops the children the dead host recorded
+  (exact identity, any parent: desktop sessions reparent orphans to
+  `systemd --user`), both skipping identity-verified adopted
   children. **If you add a long-lived child, give it the same cleanup and add
   its argv shape to that sweep.**
 - Composer key overrides are bound inside the bootstrap with `Some("Input")`

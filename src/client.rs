@@ -1012,6 +1012,8 @@ impl Drop for LineConnection {
 enum FrameIoError {
     Timeout,
     Closed(String),
+    /// The host would drop the connection over this line; nothing was written.
+    TooLarge(usize),
 }
 
 impl LineConnection {
@@ -1042,6 +1044,9 @@ impl LineConnection {
     async fn write_frame(&mut self, frame: &Value, timeout: Duration) -> Result<(), FrameIoError> {
         let mut line = frame.to_string();
         line.push('\n');
+        if line.len() > door::MAX_LINE {
+            return Err(FrameIoError::TooLarge(line.len()));
+        }
         let write = async {
             self.writer.write_all(line.as_bytes()).await?;
             self.writer.flush().await
@@ -1135,6 +1140,9 @@ fn io_state(error: FrameIoError) -> ClientState {
     match error {
         FrameIoError::Timeout => ClientState::Timeout,
         FrameIoError::Closed(reason) => ClientState::Disconnected { reason },
+        FrameIoError::TooLarge(bytes) => ClientState::Disconnected {
+            reason: warp_agent_core::client::oversize_request(bytes),
+        },
     }
 }
 
@@ -1326,6 +1334,14 @@ async fn serve_attached(
                         let call_timeout = timeout.unwrap_or(timing.call);
                         if let Err(error) = connection.write_frame(&frame, call_timeout).await {
                             let (error, timed_out) = match error {
+                                FrameIoError::TooLarge(bytes) => {
+                                    // Nothing reached the socket: this request
+                                    // is refused and the connection stays.
+                                    let _ = reply.try_send(Err(ClientError::Refused(
+                                        warp_agent_core::client::oversize_request(bytes),
+                                    )));
+                                    continue;
+                                }
                                 FrameIoError::Timeout => (ClientError::Timeout, true),
                                 FrameIoError::Closed(reason) => {
                                     (ClientError::Disconnected(reason.clone()), false)

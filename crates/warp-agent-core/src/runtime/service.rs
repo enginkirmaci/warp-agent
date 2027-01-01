@@ -77,8 +77,9 @@ use crate::harness::call::Call;
 use crate::harness::{
     ConnectionKind, FormAnswer, Harness, HarnessCapabilities, HarnessConfig, HarnessError,
     HarnessEvent, HarnessHandle, HarnessHealth, HarnessHost, HarnessId, HarnessRegistry,
-    InstanceScope, ManagedChildRecord, McpStatus, MessageRole, Model, ModelChoice, NewSession,
-    PermissionDecision, Prompt, SessionId, SessionState, TurnObservation, TurnObservationRequest,
+    InstanceScope, ManagedChildIdentity, ManagedChildRecord, McpStatus, MessageRole, Model,
+    ModelChoice, NewSession, PermissionDecision, Prompt, SessionId, SessionState, TurnObservation,
+    TurnObservationRequest,
 };
 use crate::recovery::{
     AdoptFailure, AdoptedChild, AdoptionReport, RecoveryDecision, RecoveryOutcome, RecoveryReport,
@@ -334,6 +335,10 @@ struct RunEntry {
     /// yet reached the adapter cannot fire.
     send_abort: Arc<AtomicBool>,
     prompt_sending: bool,
+    /// Set by the blocking send the moment the adapter took the prompt, before
+    /// the `sent` fact is journalled. A fast failure lands in between, and it
+    /// is this run's own. One flag per run, shared with every staged copy.
+    prompt_taken: Arc<AtomicBool>,
     /// A follow-up waits for the next Busy/Retry before reading its turn, so
     /// late events from the previous turn cannot win the new run. A
     /// session-scoped Error still fails it (async prompts can fail without a
@@ -1341,6 +1346,7 @@ fn clone_staging_state(live: &ServiceState) -> ServiceState {
                     turn: entry.turn.clone(),
                     send_abort: Arc::new(AtomicBool::new(entry.send_abort.load(Ordering::SeqCst))),
                     prompt_sending: entry.prompt_sending,
+                    prompt_taken: Arc::clone(&entry.prompt_taken),
                     awaiting_turn_start: entry.awaiting_turn_start,
                     interrupt_error: entry.interrupt_error.clone(),
                     idle_seen: entry.idle_seen,
@@ -1500,6 +1506,7 @@ fn apply_staged_state(live: &mut ServiceState, baseline: &ServiceState, draft: &
                         draft_entry.send_abort.load(Ordering::SeqCst),
                     )),
                     prompt_sending: draft_entry.prompt_sending,
+                    prompt_taken: Arc::clone(&draft_entry.prompt_taken),
                     awaiting_turn_start: draft_entry.awaiting_turn_start,
                     interrupt_error: draft_entry.interrupt_error.clone(),
                     idle_seen: draft_entry.idle_seen,
@@ -2625,12 +2632,16 @@ impl ServiceShared {
                                         .clone()
                                         .or_else(|| Some(message.clone())),
                                 });
-                            } else if !(entry.prompt_sending && !entry.record.sent) {
-                                // While our own POST send is still in flight
-                                // (`prompt_sending && !sent`), no prompt of this
-                                // run has reached the adapter: a session error
-                                // here belongs to an older turn or startup
-                                // noise, not this run's send result.
+                            } else if !entry.prompt_sending
+                                || entry.record.sent
+                                || entry.record.accepted
+                                || entry.prompt_taken.load(Ordering::SeqCst)
+                            {
+                                // Until the adapter takes the prompt or its turn
+                                // is seen moving, a session error belongs to an
+                                // older turn or startup noise. After that it is
+                                // this run's own, even when the send has not been
+                                // journalled yet.
                                 outcome = Some(RunOutcome::Failed(message.clone()));
                             }
                         }
@@ -2848,6 +2859,7 @@ impl RuntimeService {
                         turn: TurnTracker::default(),
                         send_abort: Arc::new(AtomicBool::new(cancel_requested)),
                         prompt_sending: false,
+                        prompt_taken: Arc::new(AtomicBool::new(false)),
                         awaiting_turn_start,
                         interrupt_error: None,
                         idle_seen: false,
@@ -4241,6 +4253,7 @@ impl RuntimeService {
                         turn: TurnTracker::default(),
                         send_abort: Arc::new(AtomicBool::new(false)),
                         prompt_sending: false,
+                        prompt_taken: Arc::new(AtomicBool::new(false)),
                         awaiting_turn_start,
                         interrupt_error: None,
                         idle_seen: false,
@@ -4836,12 +4849,29 @@ impl RuntimeService {
         self.adopt_managed_children_locked().await
     }
 
-    /// Adoption followed by the existing exact-shape stale sweep for the
-    /// remainder. The adopted identities are protected from the sweep.
+    /// Adoption followed by stopping the recorded children it left out and the
+    /// existing exact-shape stale sweep for the remainder. Only a host that
+    /// owns the instance lock may call this: that lock is what proves the
+    /// recorded children's own host is gone. The adopted identities, and any
+    /// child of a live instance, are protected.
     pub async fn adopt_and_reap_managed_children(&self) -> Result<AdoptionReport, ServiceError> {
+        let recorded = || -> Vec<ManagedChildIdentity> {
+            lock_state(&self.shared)
+                .children
+                .values()
+                .map(|record| record.reattach.identity.clone())
+                .collect()
+        };
+        let before = recorded();
         let report = self.adopt_managed_children().await?;
+        let kept = recorded();
         let protected = report.adopted_identities();
+        let left: Vec<ManagedChildIdentity> = before
+            .into_iter()
+            .filter(|identity| !kept.contains(identity) && !protected.contains(identity))
+            .collect();
         let _ = tokio::task::spawn_blocking(move || {
+            crate::recovery::stop_recorded_children(&left);
             crate::recovery::reap_stale_children_after_adoption(&protected);
         })
         .await;
@@ -5883,6 +5913,17 @@ impl RuntimeService {
         .await
     }
 
+    /// The live run's cancel flag and its "the adapter took the prompt" flag.
+    /// A run that is gone has nothing left to send.
+    fn live_send_flags(&self, run: &RunId) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+        let taken = lock_state(&self.shared)
+            .runs
+            .get(run)
+            .map(|entry| Arc::clone(&entry.prompt_taken))
+            .unwrap_or_default();
+        (self.live_send_abort(run), taken)
+    }
+
     /// The flag a cancel sets on the live run. A transaction works on a copied
     /// state, so a flag taken inside one never hears about a later cancel. A
     /// run that is gone has nothing left to send.
@@ -5993,10 +6034,13 @@ impl RuntimeService {
         let send_abort = self.live_send_abort(&record.id);
         let send_abort_for_send = Arc::clone(&send_abort);
         let send_result = tokio::task::spawn_blocking(move || {
+            // Read after the adapter lock: a cancel may land while another
+            // call holds it.
+            let mut harness = lock_harness(&send_handle);
             if send_abort_for_send.load(Ordering::SeqCst) {
                 return SendOutcome::Skipped;
             }
-            SendOutcome::Sent(lock_harness(&send_handle).send_prompt(&send_session, send_prompt))
+            SendOutcome::Sent(harness.send_prompt(&send_session, send_prompt))
         })
         .await;
         let send_outcome = match send_result {
@@ -8221,7 +8265,7 @@ impl RuntimeService {
         let commit = self
             .transact(|state, _updates| Ok(commit_send(state, &run_id, &plan.key)))
             .await;
-        let send_abort = match commit {
+        let (send_abort, prompt_taken) = match commit {
             Ok(SendCommit::Skip) => return,
             Ok(SendCommit::Cancel) => {
                 let _ = self
@@ -8245,7 +8289,7 @@ impl RuntimeService {
                 return;
             }
             Ok(SendCommit::Shutdown) => return,
-            Ok(SendCommit::Send) => self.live_send_abort(&run_id),
+            Ok(SendCommit::Send) => self.live_send_flags(&run_id),
             Err(error) => {
                 let _ = self
                     .settle_run(&run_id, RunOutcome::Failed(error.to_string()), true)
@@ -8261,7 +8305,11 @@ impl RuntimeService {
             if send_abort.load(Ordering::SeqCst) {
                 return SendOutcome::Skipped;
             }
-            SendOutcome::Sent(harness.send_prompt(&send_session, adapter_prompt))
+            let sent = harness.send_prompt(&send_session, adapter_prompt);
+            if sent.is_ok() {
+                prompt_taken.store(true, Ordering::SeqCst);
+            }
+            SendOutcome::Sent(sent)
         })
         .await;
         let send_outcome = match send_result {
@@ -8687,6 +8735,7 @@ mod tests {
             turn: TurnTracker::default(),
             send_abort: Arc::new(AtomicBool::new(false)),
             prompt_sending: true,
+            prompt_taken: Arc::new(AtomicBool::new(false)),
             awaiting_turn_start: false,
             interrupt_error: None,
             idle_seen: false,
@@ -9867,6 +9916,7 @@ mod slow_start_tests {
             turn: TurnTracker::default(),
             send_abort: Arc::new(AtomicBool::new(false)),
             prompt_sending: false,
+            prompt_taken: Arc::new(AtomicBool::new(false)),
             awaiting_turn_start: false,
             interrupt_error: None,
             idle_seen: false,
@@ -10754,6 +10804,7 @@ mod liveness_tests {
             let entry = state.runs.get_mut(&id).expect("run");
             entry.prompt_sending = true;
             entry.record.sent = false;
+            entry.record.accepted = false;
         }
         let key = (HarnessId::new("fake"), None);
         let session = SessionId::new("s-probe");
@@ -10794,6 +10845,43 @@ mod liveness_tests {
         let record = service.get_run(&id).await.expect("run");
         assert_eq!(record.state, RunState::Failed);
         assert_eq!(record.error.as_deref(), Some("current turn send failed"));
+        service.shutdown().await.expect("shutdown");
+    }
+
+    /// A send that fails at once reports the error before the runtime has
+    /// journalled `sent`; dropping it left the run "running" forever.
+    #[tokio::test]
+    async fn an_error_after_the_adapter_took_the_prompt_fails_the_run() {
+        let service = probe_service(Duration::from_millis(10), Duration::from_millis(200));
+        for taken in [true, false] {
+            let (id, _handle) = probe_run_state(&service, FakeHarness::new("fake"));
+            {
+                let mut state = lock_state(&service.shared);
+                let entry = state.runs.get_mut(&id).expect("run");
+                entry.prompt_sending = true;
+                entry.record.sent = false;
+                // Either the adapter's answer or the turn itself is proof.
+                entry.record.accepted = !taken;
+                entry.prompt_taken.store(taken, Ordering::SeqCst);
+            }
+            service
+                .shared
+                .publish_harness_event(
+                    &(HarnessId::new("fake"), None),
+                    HarnessEvent::Error {
+                        session: Some(SessionId::new("s-probe")),
+                        message: "model not found".into(),
+                        retryable: false,
+                    },
+                )
+                .await;
+            let record = service.get_run(&id).await.expect("run");
+            assert_eq!(record.state, RunState::Failed, "taken={taken}");
+            assert_eq!(record.error.as_deref(), Some("model not found"));
+            let mut state = lock_state(&service.shared);
+            apply_after_send(&mut state, &id, &SendOutcome::Sent(Ok(())));
+            assert_eq!(state.runs[&id].record.state, RunState::Failed);
+        }
         service.shutdown().await.expect("shutdown");
     }
 
@@ -10981,6 +11069,7 @@ mod liveness_tests {
                     turn: entry.turn.clone(),
                     send_abort: Arc::clone(&entry.send_abort),
                     prompt_sending: false,
+                    prompt_taken: Arc::new(AtomicBool::new(false)),
                     awaiting_turn_start: false,
                     interrupt_error: None,
                     idle_seen: false,

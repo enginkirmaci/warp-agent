@@ -235,6 +235,10 @@ impl DoorClient {
             .map_err(|error| DoorClientError::Transport(error.to_string()))?;
         let mut line = value.to_string();
         line.push('\n');
+        // The host drops the connection over a longer line without a word.
+        if line.len() > MAX_LINE {
+            return Err(DoorClientError::Door(oversize_request(line.len())));
+        }
         stream
             .write_all(line.as_bytes())
             .and_then(|()| stream.flush())
@@ -273,6 +277,16 @@ impl DoorClient {
             DoorClientError::Transport(format!("door sent malformed JSON: {error}"))
         })
     }
+}
+
+/// The refusal both clients give a request the host would hang up on.
+pub fn oversize_request(bytes: usize) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    format!(
+        "invalid: the message is {:.1} MB with its attachments; the limit is {} MB",
+        bytes as f64 / MB,
+        MAX_LINE / (1024 * 1024)
+    )
 }
 
 /// Passive probe: never starts a host or writes anything.

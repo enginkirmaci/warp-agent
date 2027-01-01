@@ -1895,7 +1895,9 @@ impl TileView {
                             .unwrap_or_else(|| path.display().to_string());
                         let mime = crate::ui::mime_for_path(&name);
                         let key = key.clone();
-                        store.update(cx, move |s, _| s.attach_file(&key, name, mime.into(), data));
+                        store.update(cx, move |s, cx| {
+                            s.attach_file(&key, name, mime.into(), data, cx)
+                        });
                     }
                 }
             }
@@ -8280,7 +8282,7 @@ impl Render for ComposerField {
                         if let Some(image) = image {
                             let png = image.bytes.clone();
                             let key = key.clone();
-                            store.update(cx, move |s, _| s.attach_image(&key, png));
+                            store.update(cx, move |s, cx| s.attach_image(&key, png, cx));
                             true
                         } else {
                             false

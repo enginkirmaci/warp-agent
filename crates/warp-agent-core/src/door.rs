@@ -658,6 +658,15 @@ async fn read_line(reader: &mut BufReader<OwnedReadHalf>) -> Option<String> {
 
 async fn write_pump(mut write: OwnedWriteHalf, mut lines: mpsc::Receiver<String>) {
     while let Some(line) = lines.recv().await {
+        // The client drops the whole connection over a longer line; losing one
+        // push is the smaller loss. Answers were bounded before they got here.
+        if line.len() >= MAX_LINE {
+            tracing::warn!(
+                bytes = line.len(),
+                "a door push over the line limit was not sent"
+            );
+            continue;
+        }
         let broken = write.write_all(line.as_bytes()).await.is_err()
             || write.write_all(b"\n").await.is_err()
             || write.flush().await.is_err();
@@ -957,13 +966,75 @@ async fn handle_request(
         &lines,
     )
     .await;
-    let answer = door::answer_frame(id, result);
-    let _ = lines.send(answer.to_string()).await;
+    let _ = lines.send(bounded_answer(id, result)).await;
     if is_shutdown {
         // The answer is queued on this connection's writer before the manager
         // starts runtime shutdown and closes connections.
         shared.shutdown_tx.send_replace(true);
     }
+}
+
+/// The answer line, never longer than the client accepts. Stored attachments
+/// ride a transcript as data URLs, so a few screenshots can outgrow the line:
+/// the oldest ones give up their bytes first and keep their names. Anything
+/// still too long becomes a named error, which leaves the connection up.
+fn bounded_answer(id: u64, result: Result<Value, String>) -> String {
+    let mut answer = door::answer_frame(id, result);
+    let mut line = answer.to_string();
+    if line.len() < MAX_LINE {
+        return line;
+    }
+    let mut excess = line.len() - (MAX_LINE - 1);
+    let mut emptied = 0usize;
+    'trim: for message in answer
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for part in message
+            .get_mut("parts")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let Some(url) = part.pointer_mut("/payload/url") else {
+                continue;
+            };
+            let Some(bytes) = url
+                .as_str()
+                .filter(|url| url.starts_with("data:"))
+                .map(str::len)
+            else {
+                continue;
+            };
+            *url = json!("");
+            emptied += 1;
+            excess = excess.saturating_sub(bytes);
+            if excess == 0 {
+                break 'trim;
+            }
+        }
+    }
+    if emptied > 0 {
+        line = answer.to_string();
+        if line.len() < MAX_LINE {
+            tracing::info!(emptied, "a long transcript answer left out attachment data");
+            return line;
+        }
+    }
+    tracing::warn!(
+        bytes = line.len(),
+        "a door answer over the line limit was refused"
+    );
+    door::answer_frame(
+        id,
+        Err(format!(
+            "unavailable: the answer is larger than the door's {} MB limit",
+            MAX_LINE / (1024 * 1024)
+        )),
+    )
+    .to_string()
 }
 
 async fn dispatch_command(

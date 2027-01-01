@@ -462,6 +462,41 @@ fn subscriptions_preserve_push_order_and_request_id_correlation() {
     stop_runtime(runtime, &events);
 }
 
+/// The host hangs up on a line over the limit, which used to fail every other
+/// pending request too. The client refuses it by name and stays attached.
+#[test]
+fn an_oversize_prompt_is_refused_and_the_connection_stays() {
+    let _home = home_lock();
+    let root = scratch("oversize-prompt");
+    let endpoint = root.join("endpoint");
+    let door = FakeDoor::start(&endpoint);
+    let (runtime, sender, _events) = attach_with_events(&door, fast_timing());
+
+    let error = sender
+        .run_prompt(RunPrompt {
+            attachments: vec![RunPromptAttachment {
+                filename: "huge.png".into(),
+                mime: "image/png".into(),
+                data: Arc::new(vec![0; MAX_LINE]),
+            }],
+            ..RunPrompt::new("look at this")
+        })
+        .recv_blocking()
+        .expect_err("over the door line");
+    assert!(
+        matches!(&error, ClientError::Refused(reason) if reason.contains("the limit is 8 MB")),
+        "{error:?}"
+    );
+    assert_eq!(door.request_count("run-prompt"), 0);
+    sender
+        .run_prompt(RunPrompt::new("small"))
+        .recv_blocking()
+        .expect("the same connection still answers");
+    assert_eq!(door.request_count("gui-attach"), 1, "never reconnected");
+    drop(runtime);
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn run_prompt_disconnect_fails_pending_without_resending_the_prompt() {
     let _home = home_lock();

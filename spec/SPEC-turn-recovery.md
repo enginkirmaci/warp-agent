@@ -104,7 +104,11 @@ durable mechanism and the safety limits.
    A verified adopted child is excluded from the reaper and reattached. A
    child that fails verification is not used; normal reaping applies and the
    runtime starts a fresh harness for the existing session (if the adapter can
-   still open it).
+   still open it). A recorded child that was not adopted is stopped by its
+   exact recorded identity whatever its parent is now: a desktop session
+   reparents orphans to its own subreaper, and the instance lock proves the
+   host that recorded it is gone. Unrecorded processes are only swept under
+   init.
 5. For each active runtime-owned run after restart, the runtime reconciles with
    the harness using an adapter observation (session/turn/activity/transcript).
    It follows these rules in order:

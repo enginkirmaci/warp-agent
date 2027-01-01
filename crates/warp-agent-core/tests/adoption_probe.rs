@@ -614,6 +614,40 @@ async fn wrong_health_child_is_not_adopted_and_its_record_is_pruned_for_the_swee
     assert!(runtime_children(&setup.paths).is_empty());
 }
 
+/// A desktop session reparents orphans to its own subreaper, never to init, so
+/// the argv sweep alone left them running. The record names the exact process.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recorded_child_that_is_not_adopted_is_stopped_whatever_its_parent() {
+    let _guard = test_lock().lock().await;
+    for (variant, stopped) in [("unhealthy", true), ("another-process", false)] {
+        let setup = setup_active_run(&format!("recorded-{variant}")).await;
+        if !stopped {
+            edit_child_record(&setup.paths, |child| {
+                let start = child["reattach"]["identity"]["start_time"]
+                    .as_u64()
+                    .expect("start time");
+                child["reattach"]["identity"]["start_time"] = (start + 1).into();
+            });
+        }
+        reset_fixture(
+            &setup.directory,
+            "s-run",
+            None,
+            false,
+            Some(TurnObservation::active()),
+        );
+        let (fresh, _) = fresh_service(&setup.paths).await;
+        let report = fresh
+            .adopt_and_reap_managed_children()
+            .await
+            .expect("adopt and reap");
+        assert!(report.adopted.is_empty(), "{variant}: {report:?}");
+        assert_eq!(!child_alive(&setup.child), stopped, "{variant}");
+        assert!(runtime_children(&setup.paths).is_empty());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn wrong_identity_endpoint_or_workspace_association_is_not_adopted() {

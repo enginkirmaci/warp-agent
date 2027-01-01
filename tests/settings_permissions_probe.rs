@@ -207,6 +207,9 @@ fn a_permission_number_field_lands_on_disk(cx: &mut TestAppContext) {
         1,
         "the default working-hours minimum"
     );
+    // The composer, the CLI or a second window changes something else while the
+    // page is open; the page must not write its older copy of it back.
+    store.update(cx, |store, _| store.settings.reduce_motion = true);
     // The field is reached through its own input: the page's fields are leaves
     // whose state outlives a frame, and the probe types into that state.
     let (field, _) = window
@@ -244,4 +247,9 @@ fn a_permission_number_field_lands_on_disk(cx: &mut TestAppContext) {
         serde_json::json!(7),
         "the typed value lands in settings.json"
     );
+    assert!(
+        store.read_with(cx, |store, _| store.settings.reduce_motion),
+        "a value changed elsewhere survives the page's save"
+    );
+    assert_eq!(saved(&home)["reduce_motion"], serde_json::json!(true));
 }

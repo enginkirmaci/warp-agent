@@ -8134,7 +8134,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent"
-version = "0.1.182"
+version = "0.1.183"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8168,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "warp-agent-core"
-version = "0.1.182"
+version = "0.1.183"
 dependencies = [
  "anyhow",
  "async-channel",
